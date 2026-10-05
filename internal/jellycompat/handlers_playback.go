@@ -1002,6 +1002,35 @@ func (h *PlaybackHandler) allow4KVideoTranscode(ctx context.Context) bool {
 	return v == "true"
 }
 
+type compatTranscodingPolicyChecker interface {
+	CheckTranscodingAllowed(context.Context, int, bool) error
+}
+
+// compatTranscodingPermitted reports whether HLS/transcode routes may be offered
+// in PlaybackInfo. Jellyfin Web prefers master.m3u8 when SupportsTranscoding is
+// true; advertising it while policy forbids transcode yields 403 and a spinner.
+func (h *PlaybackHandler) compatTranscodingPermitted(ctx context.Context, streamAppUserID int) bool {
+	if h.PlaybackConfig != nil && !h.PlaybackConfig().TranscodeEnabled {
+		return false
+	}
+	if streamAppUserID <= 0 {
+		return false
+	}
+	checker, ok := h.sessionMgr.(compatTranscodingPolicyChecker)
+	if !ok {
+		return true
+	}
+	return checker.CheckTranscodingAllowed(ctx, streamAppUserID, true) == nil
+}
+
+func suppressCompatTranscoding(source PlaybackMediaSource) PlaybackMediaSource {
+	source.SupportsTranscoding = false
+	source.HLSRemux = false
+	source.TranscodeAudio = false
+	source.HLSRemuxAudioStreamIndexes = nil
+	return source
+}
+
 func is4KResolution(res string) bool {
 	return access.CompareQuality(res, "2160p") >= 0
 }
@@ -1967,6 +1996,7 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 	sourceDTOs := make([]mediaSourceDTO, 0, len(detail.Versions))
 
 	allow4KTranscode := h.allow4KVideoTranscode(r.Context())
+	transcodePermitted := h.compatTranscodingPermitted(r.Context(), session.StreamAppUserID)
 	toneMapPolicy := tonemap.PolicyNone
 	toneMapPolicyLoaded := false
 	var toneMapCapabilities tonemap.Capabilities
@@ -1992,6 +2022,9 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 	}
 	for _, version := range detail.Versions {
 		source := h.buildPlaybackSource(routeItemID, playSessionID, version, profile, req, allow4KTranscode)
+		if !transcodePermitted {
+			source = suppressCompatTranscoding(source)
+		}
 		if req.MediaSourceID != "" && !mediaSourceIDsEqual(source.ID, req.MediaSourceID) {
 			continue
 		}
@@ -2282,7 +2315,10 @@ func (h *PlaybackHandler) mediaSourceDTO(routeItemID, playSessionID, compatToken
 		Container:                           strings.ToLower(source.Version.Container),
 		Size:                                source.Version.FileSize,
 		Name:                                mediaSourceName(source.Version),
-		IsRemote:                            false,
+		// Jellyfin Web sets crossOrigin=anonymous for local File sources, which
+		// changes how <video> issues byte-range requests. Treat library files as
+		// remote HTTP sources so the player uses plain same-origin range GETs.
+		IsRemote:                            true,
 		ETag:                                source.ETag,
 		RunTimeTicks:                        secondsToTicks(float64(source.Version.Duration)),
 		ReadAtNativeFramerate:               false,
@@ -2320,8 +2356,10 @@ func (h *PlaybackHandler) mediaSourceDTO(routeItemID, playSessionID, compatToken
 			url.QueryEscape(playSessionID),
 		)
 	}
-	dto.TranscodingSubProtocol = "hls"
 	if source.SupportsTranscoding {
+		// Jellyfin Web treats TranscodingSubProtocol=hls as "use hls.js" on Chrome/Opera.
+		// Must stay unset for direct-play-only sources or the player feeds stream.mp4 to hls.js.
+		dto.TranscodingSubProtocol = "hls"
 		basePath := compatVideoPath(routeItemID, false)
 		if routePathSegment := compatHLSRoutePathSegment(source); routePathSegment != "" {
 			basePath += "/" + routePathSegment

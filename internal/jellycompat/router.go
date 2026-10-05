@@ -40,7 +40,9 @@ func NewRouter(deps Dependencies) chi.Router {
 		AllowedHeaders: []string{
 			"Accept", "Authorization", "Content-Type",
 			"X-Emby-Authorization", "X-Emby-Token", "X-Mediabrowser-Token",
+			"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since",
 		},
+		ExposedHeaders:   []string{"Content-Range", "Accept-Ranges", "Content-Length", "ETag"},
 		AllowCredentials: false,
 		MaxAge:           86400,
 	}))

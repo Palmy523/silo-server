@@ -630,3 +630,23 @@ func (w *deadlineResponseWriter) WriteHeader(status int) {
 func (w *deadlineResponseWriter) Write([]byte) (int, error) {
 	return 0, os.ErrDeadlineExceeded
 }
+
+func TestServeDirectPlaySynthesizesInitialRangeForLargeFiles(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "large.mp4")
+	payload := bytes.Repeat([]byte("a"), int(initialDirectPlayChunk+512))
+	if err := os.WriteFile(filePath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	rr := httptest.NewRecorder()
+	if err := ServeDirectPlay(rr, req, filePath); err != nil {
+		t.Fatalf("ServeDirectPlay: %v", err)
+	}
+	if rr.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", rr.Code)
+	}
+	if rr.Body.Len() != int(initialDirectPlayChunk) {
+		t.Fatalf("body len = %d, want %d", rr.Body.Len(), initialDirectPlayChunk)
+	}
+}

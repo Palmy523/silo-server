@@ -53,6 +53,28 @@ func MimeFromExtension(name string) string {
 	}
 }
 
+// initialDirectPlayChunk is the minimum first response when a client opens a
+// direct-play URL without a Range header. Jellyfin Web (and some browsers
+// through Cloudflare Tunnel) do this; a full-file 200 stalls until timeout.
+const initialDirectPlayChunk int64 = 1 << 20 // 1 MiB
+
+// synthesizeDirectPlayRangeHeader adds Range: bytes=0-(prefix-1) for large GETs
+// that omitted Range. Returns true when a range was injected.
+func synthesizeDirectPlayRangeHeader(r *http.Request, file *os.File, size int64) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Range")) != "" {
+		return false
+	}
+	chunkEnd := synthesizedDirectPlayEnd(file, size)
+	if size <= chunkEnd {
+		return false
+	}
+	r.Header.Set("Range", fmt.Sprintf("bytes=0-%d", chunkEnd-1))
+	return true
+}
+
 // ServeDirectPlay serves a media file with HTTP byte-range support.
 // Uses http.ServeContent for proper range handling, which supports
 // Range requests, conditional requests (including If-Match, If-Range, and
@@ -92,7 +114,8 @@ func ServeDirectPlay(w http.ResponseWriter, r *http.Request, filePath string) er
 	// Set Content-Type explicitly so ServeContent does not sniff.
 	w.Header().Set("Content-Type", MimeFromExtension(filePath))
 
-	hadRange := len(r.Header.Values("Range")) > 0
+	synthesizedRange := synthesizeDirectPlayRangeHeader(r, f, stat.Size())
+	hadRange := synthesizedRange || strings.TrimSpace(r.Header.Get("Range")) != ""
 	hadIfMatch := len(r.Header.Values("If-Match")) > 0
 	hadIfRange := len(r.Header.Values("If-Range")) > 0
 	ifRangeResult := directStreamIfRangeResult(r, etag, stat.ModTime())
@@ -109,6 +132,7 @@ func ServeDirectPlay(w http.ResponseWriter, r *http.Request, filePath string) er
 		"status", status,
 		"bytes_sent", bytesSent,
 		"range_requested", hadRange,
+		"range_synthesized", synthesizedRange,
 		"range_start", rangeStart,
 		"had_if_match", hadIfMatch,
 		"had_if_range", hadIfRange,
