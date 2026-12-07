@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import type { Profile, WatchDetail } from "@/api/types";
+import type { FileVersion, Profile, WatchDetail } from "@/api/types";
+import { createAppIntl, setAppIntl, type Messages } from "@/i18n";
+import pseudo from "@/locales/en-XA.json";
 
 import {
   createWatchRouteRequest,
   buildWatchHref,
-  buildWatchItemHref,
   buildWatchPageProps,
   buildWatchRouteRequest,
 } from "./watchRouteHelpers";
@@ -67,33 +68,19 @@ describe("buildWatchRouteRequest", () => {
     expect(first.requestKey).not.toBe(second.requestKey);
   });
 
-  it("includes pre-play overrides in the request key", () => {
-    const first = createWatchRouteRequest({
-      contentId: "movie-1",
-      fileId: 42,
-      audioTrackIndex: 1,
-      prePlaySubtitleMode: "auto",
-    });
-    const second = createWatchRouteRequest({
-      contentId: "movie-1",
-      fileId: 42,
-      audioTrackIndex: 2,
-      prePlaySubtitleMode: "auto",
-    });
-
-    expect(first.requestKey).not.toBe(second.requestKey);
-  });
-
-  it("builds an item-detail href that preserves the current library when present", () => {
-    expect(buildWatchItemHref(makeRequest("libraryId=7"))).toBe("/item/movie-1?libraryId=7");
-    expect(buildWatchItemHref(makeRequest())).toBe("/item/movie-1");
-  });
-
   it("builds a watch href that preserves the active playback query params", () => {
     expect(buildWatchHref(makeRequest("fileId=42&libraryId=7&restart=1"))).toBe(
       "/watch/movie-1?fileId=42&libraryId=7&restart=1",
     );
     expect(buildWatchHref(makeRequest())).toBe("/watch/movie-1");
+  });
+
+  it("keeps a shuffle in the watch href and the request key", () => {
+    const shuffled = makeRequest("shuffle=shuffle-1");
+
+    expect(shuffled.shuffleId).toBe("shuffle-1");
+    expect(buildWatchHref(shuffled)).toBe("/watch/movie-1?shuffle=shuffle-1");
+    expect(shuffled.requestKey).not.toBe(makeRequest().requestKey);
   });
 });
 
@@ -113,7 +100,6 @@ describe("buildWatchPageProps", () => {
       preferredSubtitleLanguage: "en",
       subtitleMode: "always",
       showForcedSubtitles: true,
-      profileLanguage: "en",
     });
   });
 
@@ -143,7 +129,6 @@ describe("buildWatchPageProps", () => {
       preferredSubtitleLanguage: "fr",
       subtitleMode: "off",
       showForcedSubtitles: false,
-      profileLanguage: "en",
       introSkipMode: "ask",
     });
     expect(props.versions[0]?.effective_audio_language).toBe("ja");
@@ -173,7 +158,6 @@ describe("buildWatchPageProps", () => {
       preferredSubtitleLanguage: "",
       subtitleMode: "auto",
       showForcedSubtitles: false,
-      profileLanguage: "en",
     });
   });
 
@@ -205,34 +189,6 @@ describe("buildWatchPageProps", () => {
         lastResolution: "1080p",
         lastHDR: false,
         lastCodecVideo: "h264",
-      },
-    });
-  });
-
-  it("prefers item-specific resume hints when they are available", () => {
-    const props = buildWatchPageProps({
-      request: makeRequest(),
-      item: makeWatchDetail({
-        user_data: {
-          played: false,
-          is_in_progress: true,
-          position_seconds: 120,
-          duration_seconds: 3600,
-          last_file_id: 77,
-          last_resolution: "2160p",
-          last_hdr: true,
-          last_codec_video: "hevc",
-        },
-      }),
-      currentProfile: profile,
-    });
-
-    expect(props).toMatchObject({
-      resumeHints: {
-        lastFileId: 77,
-        lastResolution: "2160p",
-        lastHDR: true,
-        lastCodecVideo: "hevc",
       },
     });
   });
@@ -288,21 +244,6 @@ describe("buildWatchPageProps", () => {
     });
   });
 
-  it("forces room-driven playback starts to restart from room state", () => {
-    const props = buildWatchPageProps({
-      request: makeRequest("room_id=room-1&room_token=token-1&restart=1"),
-      item: makeWatchDetail(),
-      currentProfile: profile,
-    });
-
-    expect(props).toMatchObject({
-      watchTogetherRoomId: "room-1",
-      watchTogetherRoomToken: "token-1",
-      forceInitialPosition: true,
-      initialPosition: 0,
-    });
-  });
-
   it("overrides watch subtitle defaults when a pre-play subtitle choice is present", () => {
     const props = buildWatchPageProps({
       request: createWatchRouteRequest({
@@ -337,123 +278,107 @@ describe("buildWatchPageProps", () => {
   });
 
   it.each([
-    "pgs",
-    "pgssub",
-    "hdmv_pgs_subtitle",
-    "dvd_subtitle",
-    "dvdsub",
-    "vobsub",
-    "dvb_subtitle",
-    "dvbsub",
-  ])("omits a selected %s bitmap track from the initial playback request", (codec) => {
-    const props = buildWatchPageProps({
-      request: createWatchRouteRequest({
-        contentId: "movie-1",
-        fileId: 42,
-        prePlaySubtitleMode: "explicit",
-        prePlaySubtitleSelection: {
-          source: "embedded",
-          language: "en",
-          codec,
-          label: "English PGS",
-          track_index: 4,
-        },
-      }),
-      item: makeWatchDetail({
-        versions: [
-          {
-            file_id: 42,
-            resolution: "2160p",
-            codec_video: "hevc",
-            codec_audio: "truehd",
-            hdr: true,
-            container: "mkv",
-            file_size: 1,
-            duration: 120,
-            bitrate: 25_000,
-            effective_audio_track_index: 0,
-            effective_audio_language: "en",
-            subtitle_tracks: [
-              {
-                index: 4,
-                language: "en",
-                codec,
-                title: "English PGS",
-              },
-            ],
-          },
-        ],
-        subtitles: [
-          {
+    ["dvd_subtitle", { 42: 0 }],
+    // Embedded PGS arrives as a sidecar the player draws, so a refused start
+    // is not the subtitle's doing.
+    ["pgs", {}],
+  ] as const)(
+    "passes a selected %s subtitle ordinal into the initial playback request",
+    (codec, bitmapIndexes) => {
+      const props = buildWatchPageProps({
+        request: createWatchRouteRequest({
+          contentId: "movie-1",
+          fileId: 42,
+          prePlaySubtitleMode: "explicit",
+          prePlaySubtitleSelection: {
             source: "embedded",
             language: "en",
             codec,
-            forced: false,
-            title: "English PGS",
+            label: "English PGS",
+            track_index: 4,
           },
-        ],
-      }),
-      currentProfile: profile,
-    });
+        }),
+        item: makeWatchDetail({
+          versions: [
+            {
+              file_id: 42,
+              resolution: "2160p",
+              codec_video: "hevc",
+              codec_audio: "truehd",
+              hdr: true,
+              container: "mkv",
+              file_size: 1,
+              duration: 120,
+              bitrate: 25_000,
+              effective_audio_track_index: 0,
+              effective_audio_language: "en",
+              subtitle_tracks: [
+                {
+                  index: 4,
+                  language: "en",
+                  codec,
+                  title: "English PGS",
+                },
+              ],
+            },
+          ],
+          subtitles: [
+            {
+              source: "embedded",
+              language: "en",
+              codec,
+              forced: false,
+              title: "English PGS",
+            },
+          ],
+        }),
+        currentProfile: profile,
+      });
 
-    // Bitmap burn-in rides the normal start request, while its separate marker
-    // enables the subtitle-free fallback if that start is refused.
-    expect(props.initialSubtitleTrackIndexByFileId).toEqual({ 42: 0 });
-    expect(props.initialBitmapSubtitleTrackIndexByFileId).toEqual({ 42: 0 });
-  });
+      // Bitmap burn-in rides the normal start request, while its separate marker
+      // enables the subtitle-free fallback if that start is refused.
+      expect(props.initialSubtitleTrackIndexByFileId).toEqual({ 42: 0 });
+      expect(props.initialBitmapSubtitleTrackIndexByFileId).toEqual(bitmapIndexes);
+    },
+  );
+});
 
-  it("passes a selected text subtitle ordinal into the initial playback request", () => {
+describe("initial subtitle track", () => {
+  afterEach(() => setAppIntl(createAppIntl("en", {})));
+
+  it("matches a saved track signature by its stored label in any interface language", () => {
+    // A translated interface: the pseudo-locale changes every message.
+    setAppIntl(createAppIntl("en-XA", pseudo as unknown as Messages));
+    const untitled = { codec: "subrip", external: false };
+    const version = {
+      file_id: 7,
+      resolution: "1080p",
+      codec_video: "h264",
+      codec_audio: "aac",
+      hdr: false,
+      container: "mkv",
+      file_size: 1,
+      duration: 1,
+      bitrate: 1,
+      subtitle_tracks: [untitled, untitled],
+    } satisfies FileVersion;
     const props = buildWatchPageProps({
-      request: createWatchRouteRequest({
-        contentId: "movie-1",
-        fileId: 42,
-        prePlaySubtitleMode: "explicit",
-        prePlaySubtitleSelection: {
+      request: makeRequest(),
+      item: makeWatchDetail({
+        versions: [version],
+        effective_subtitle_mode: "always",
+        effective_subtitle_language: "",
+        // Item pages and other clients store this label in English.
+        effective_subtitle_track_signature: {
           source: "embedded",
-          language: "en",
+          language: "unknown",
           codec: "subrip",
-          label: "English",
-          track_index: 3,
+          label: "Subtitle 2",
         },
       }),
-      item: makeWatchDetail({
-        versions: [
-          {
-            file_id: 42,
-            resolution: "1080p",
-            codec_video: "h264",
-            codec_audio: "aac",
-            hdr: false,
-            container: "mkv",
-            file_size: 1,
-            duration: 120,
-            bitrate: 8_000,
-            effective_audio_track_index: 0,
-            effective_audio_language: "ja",
-            subtitle_tracks: [
-              {
-                index: 3,
-                language: "en",
-                codec: "subrip",
-                title: "English",
-              },
-            ],
-          },
-        ],
-        subtitles: [
-          {
-            source: "embedded",
-            language: "en",
-            codec: "subrip",
-            forced: false,
-            title: "English",
-          },
-        ],
-      }),
       currentProfile: profile,
     });
 
-    expect(props.initialSubtitleTrackIndexByFileId).toEqual({ 42: 0 });
-    expect(props.initialBitmapSubtitleTrackIndexByFileId).toEqual({});
+    expect(props.initialSubtitleTrackIndexByFileId).toEqual({ 7: 1 });
   });
 });

@@ -7,7 +7,8 @@
  * Documented non-2xx responses are RFC 9457 Problem Details and are thrown as
  * `V2ProblemError`; anything the contract does not describe (an HTML error
  * page, an unparseable body) is a `V2TransportError`; a failed fetch rejects
- * with the network error itself.
+ * with the network error itself. A read the server does not finish answering
+ * within its deadline is a `V2TimeoutError`.
  *
  * Session handling (bearer token, refresh-then-retry on 401, profile and
  * device headers) is the same machinery the v1 client uses, shared through
@@ -18,10 +19,14 @@ import {
   fetchWithSession,
   isProfileRequestContextCurrent,
   reportProfileUnverified,
+  SessionRefreshUnavailableError,
   StaleApiRequestContextError,
   type ProfileRequestContextSnapshot,
 } from "../client";
+import { API_READ_TIMEOUT_MS, startRequestDeadline } from "../requestDeadline";
+import { serverText } from "@/i18n";
 import { v2Operations } from "./operations";
+import { problemId } from "./problemId";
 import type { components, paths } from "./schema";
 
 // ---------------------------------------------------------------------------
@@ -47,6 +52,30 @@ const authExchangeOperations = new Set<V2OperationKey>([
   "POST /api/v2/auth/device/poll",
 ]);
 
+// Reads sent as POST because their input is a JSON document. They wait for
+// the server only as long as a GET does.
+const readOnlyPostOperations = new Set<V2OperationKey>([
+  "POST /api/v2/catalog/query",
+  "POST /api/v2/admin/sections/preview",
+  "POST /api/v2/direct-download/links",
+  // The link's token goes in the body to stay out of the URL.
+  "POST /api/v2/password-resets/lookup",
+  "POST /api/v2/invitations/lookup",
+]);
+
+/**
+ * The deadline a request gets when its caller sets none: reads fail with
+ * `V2TimeoutError` after `API_READ_TIMEOUT_MS`. Writes have no deadline, since
+ * abandoning one leaves its outcome unknown, and uploads may legitimately run
+ * for minutes.
+ */
+function defaultTimeoutMs(method: string, key: V2OperationKey): number | false {
+  if (method === "GET" || method === "HEAD" || readOnlyPostOperations.has(key)) {
+    return API_READ_TIMEOUT_MS;
+  }
+  return false;
+}
+
 /** The operation id the spec assigns to a `METHOD /path`. */
 export type V2OperationId<K extends V2OperationKey> = (typeof v2Operations)[K];
 
@@ -70,7 +99,12 @@ type QueryOf<Op> =
       : Q
     : never;
 
-type SessionHeader = "authorization" | "x-profile-id" | "x-profile-token" | "x-device-id";
+type SessionHeader =
+  | "authorization"
+  | "x-profile-id"
+  | "x-profile-token"
+  | "x-device-id"
+  | "x-silo-device-id";
 type CallerHeaders<H extends object> = {
   [Key in keyof H as Key extends string
     ? Lowercase<Key> extends SessionHeader
@@ -89,6 +123,17 @@ type HeadersOf<Op> =
 
 type BodyOf<Op> = Op extends { requestBody: { content: { "application/json": infer B } } }
   ? B
+  : never;
+
+// An operation whose JSON body the server marks optional (`requestBody?`).
+// `requestBody?: never` (no body at all) must not match, and `[never]` is
+// assignable to any tuple, so it is excluded first.
+type OptionalBodyOf<Op> = Op extends { requestBody?: infer R }
+  ? [NonNullable<R>] extends [never]
+    ? never
+    : [NonNullable<R>] extends [{ content: { "application/json": infer B } }]
+      ? B
+      : never
   : never;
 
 type FormBodyOf<Op> = Op extends { requestBody: { content: { "multipart/form-data": infer F } } }
@@ -127,6 +172,11 @@ export type V2Result<K extends V2OperationKey> = V2<SuccessOf<OperationOf<K>>>;
 
 /** The JSON request body type of a v2 operation (`never` when it has none). */
 export type V2Body<K extends V2OperationKey> = BodyOf<OperationOf<K>>;
+
+/** The JSON body of a v2 operation that may be sent without one (`never` otherwise). */
+export type V2OptionalBody<K extends V2OperationKey> = [V2Body<K>] extends [never]
+  ? OptionalBodyOf<OperationOf<K>>
+  : never;
 
 /**
  * The multipart form of a v2 operation (`never` when it has none): each
@@ -168,12 +218,19 @@ interface CommonOptions {
   retryAuthentication?: boolean;
   /** Inspect metadata from a successfully decoded response, such as its ETag. */
   onResponse?: (response: Response) => void;
+  /**
+   * How long to wait for the complete response before failing with
+   * `V2TimeoutError`; `false` waits indefinitely. Reads default to
+   * `API_READ_TIMEOUT_MS`, other requests to no limit.
+   */
+  timeoutMs?: number | false;
 }
 
 export type V2RequestOptions<K extends V2OperationKey> = CommonOptions &
   ([V2PathParams<K>] extends [never] ? unknown : { path: V2PathParams<K> }) &
   ([V2Query<K>] extends [never] ? unknown : { query?: V2Query<K> }) &
   ([V2Body<K>] extends [never] ? unknown : { body: V2Body<K> }) &
+  ([V2OptionalBody<K>] extends [never] ? unknown : { body?: V2OptionalBody<K> }) &
   ([V2Form<K>] extends [never] ? unknown : { form: V2Form<K> }) &
   ([V2Headers<K>] extends [never]
     ? unknown
@@ -181,7 +238,8 @@ export type V2RequestOptions<K extends V2OperationKey> = CommonOptions &
       ? { headers?: V2Headers<K> }
       : { headers: V2Headers<K> });
 
-type RequestArgs<K extends V2OperationKey> =
+/** The arguments after the operation key: options, optional when nothing is required. */
+export type V2RequestArgs<K extends V2OperationKey> =
   Record<never, never> extends V2RequestOptions<K>
     ? [options?: V2RequestOptions<K>]
     : [options: V2RequestOptions<K>];
@@ -196,14 +254,25 @@ export type Problem = components["schemas"]["Problem"];
 /** One field-level validation detail inside a `validation_failed` problem. */
 export type ProblemError = components["schemas"]["ProblemError"];
 
-/** The machine-readable identifier: the final path segment of `Problem.type`. */
-export function problemId(problem: Pick<Problem, "type">): string {
-  const path = problem.type.split("?")[0] ?? "";
-  const segment = path.slice(path.lastIndexOf("/") + 1);
-  return segment.replace(/#.*$/, "");
+export { problemId };
+
+/**
+ * A field error's text for display: `error.field.<code>` in a translated
+ * interface, else the server's `detail` exactly as sent.
+ */
+export function problemFieldDetail(error: ProblemError): string {
+  return serverText(`error.field.${error.code}`, undefined, error.detail);
 }
 
-/** A documented v2 error: the server answered with a Problem Details body. */
+/**
+ * A documented v2 error: the server answered with a Problem Details body.
+ * `message` is its text for display. In English it is the server's `detail`
+ * (or `title`). In a translated interface it is the catalog's text for the
+ * first field error's code (`error.field.<code>`), else for the problem type
+ * (`error.<type>`), else that same `detail`. It is fixed in the language of the
+ * moment the error arrived, and stays a plain data property so the error
+ * clones and logs like any other.
+ */
 export class V2ProblemError extends Error {
   readonly operationId: string;
   readonly problem: Problem;
@@ -224,7 +293,7 @@ export class V2ProblemError extends Error {
     currentETag: string | null = null,
     headers: Headers = new Headers(),
   ) {
-    super(problem.detail || problem.title);
+    super(problemText(problem));
     this.name = "V2ProblemError";
     this.operationId = operationId;
     this.problem = problem;
@@ -234,6 +303,91 @@ export class V2ProblemError extends Error {
     this.currentETag = currentETag;
     this.headers = headers;
   }
+}
+
+/** A problem's display text in the current language; see `V2ProblemError`. */
+function problemText(problem: Problem): string {
+  return problemDisplayText(problem, problem.detail || problem.title);
+}
+
+/**
+ * The display text for a problem body parsed outside `v2()` (the player's own
+ * fetches). `english` is what the caller shows today, always kept in English;
+ * a translated interface shows `error.field.<code>` of the first field error,
+ * then `error.<type>`, then `english`.
+ */
+export function problemDisplayText(
+  problem: { type?: unknown; errors?: { code?: unknown }[] },
+  english: string,
+): string {
+  const type = typeof problem.type === "string" ? problemId({ type: problem.type }) : "";
+  const text = type ? serverText(`error.${type}`, undefined, english) : english;
+  const code = problem.errors?.[0]?.code;
+  return typeof code === "string" ? serverText(`error.field.${code}`, undefined, text) : text;
+}
+
+/**
+ * Whether the server answered that there is nothing to show. A proxy's 404 page
+ * is a `V2TransportError`, not this: only the contract can say a resource is
+ * missing, and it says so the same way for hidden resources.
+ */
+export function isNotFoundProblem(error: unknown): boolean {
+  return error instanceof V2ProblemError && error.status === 404;
+}
+
+/**
+ * The text to show for a failed v2 request: the server's answer (a
+ * `V2ProblemError`) or the session layer's translated notice that a refresh
+ * got no verdict, else `fallback`. A failed fetch (`TypeError`), a
+ * `V2TimeoutError`, or a `V2TransportError` (a proxy's error page) carries
+ * developer English, not text written for the reader.
+ */
+export function v2ErrorText(error: unknown, fallback: string): string {
+  return error instanceof V2ProblemError || error instanceof SessionRefreshUnavailableError
+    ? error.message
+    : fallback;
+}
+
+/**
+ * Like `v2ErrorText`, for actions whose own code also throws translated
+ * `Error`s (a value that doesn't parse, a batch that stopped part-way): any
+ * `Error`'s message, except the ones written in developer English: a failed
+ * fetch (`TypeError`), a `V2TimeoutError`, a `V2TransportError`, or a
+ * `StaleApiRequestContextError`. Those, and anything that isn't an `Error`,
+ * get `fallback`.
+ */
+export function readableErrorText(error: unknown, fallback: string): string {
+  const developerText =
+    error instanceof TypeError ||
+    error instanceof V2TimeoutError ||
+    error instanceof V2TransportError ||
+    error instanceof StaleApiRequestContextError;
+  return error instanceof Error && !developerText ? error.message : fallback;
+}
+
+/**
+ * Whether a failed v2 request may succeed if sent again later: the server was
+ * busy (429, 5xx), never answered (a network error, the deadline), or a
+ * session refresh got no verdict. Any other 4xx is the server's answer.
+ */
+export function isTransientV2Error(error: unknown): boolean {
+  if (error instanceof V2ProblemError) return error.status === 429 || error.status >= 500;
+  if (error instanceof V2TransportError)
+    return error.status === 0 || error.status === 429 || error.status >= 500;
+  return (
+    error instanceof TypeError ||
+    error instanceof V2TimeoutError ||
+    error instanceof SessionRefreshUnavailableError
+  );
+}
+
+/** How long to wait before retrying `error`: `fallbackMs`, or longer when the server sent `Retry-After`. */
+export function v2RetryDelayMs(error: unknown, fallbackMs: number): number {
+  const retryAfter =
+    error instanceof V2ProblemError || error instanceof V2TransportError
+      ? error.retryAfterSeconds
+      : null;
+  return retryAfter === null ? fallbackMs : Math.max(fallbackMs, retryAfter * 1000);
 }
 
 /** Parses a delta-seconds `Retry-After` header; an HTTP-date form is not a contract shape. */
@@ -253,12 +407,38 @@ function retryAfterSecondsOf(res: Response): number | null {
 export class V2TransportError extends Error {
   readonly operationId: string;
   readonly status: number;
+  /** The `Retry-After` delay in seconds when the response carried one (a proxy's 429 or 503). */
+  readonly retryAfterSeconds: number | null;
 
-  constructor(operationId: string, status: number, reason: string) {
+  constructor(
+    operationId: string,
+    status: number,
+    reason: string,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(`${operationId}: ${reason} (HTTP ${status})`);
     this.name = "V2TransportError";
     this.operationId = operationId;
+    this.retryAfterSeconds = retryAfterSeconds;
     this.status = status;
+  }
+}
+
+/**
+ * The server did not answer within the request's deadline: it accepted the
+ * connection and then went quiet (a frozen process, a black-holed network, a
+ * stuck reverse proxy). A caller's own abort is not this; it rejects with the
+ * caller's reason.
+ */
+export class V2TimeoutError extends Error {
+  readonly operationId: string;
+  readonly timeoutMs: number;
+
+  constructor(operationId: string, timeoutMs: number) {
+    super(`${operationId}: the server did not respond within ${Math.round(timeoutMs / 1000)} s`);
+    this.name = "V2TimeoutError";
+    this.operationId = operationId;
+    this.timeoutMs = timeoutMs;
   }
 }
 
@@ -272,7 +452,7 @@ export const V2_CLIENT_HEADERS: Readonly<Record<string, string>> = {
   "X-Silo-Client-Version": typeof __SILO_WEB_VERSION__ === "string" ? __SILO_WEB_VERSION__ : "dev",
 };
 
-function isProblem(value: unknown): value is Problem {
+export function isProblem(value: unknown): value is Problem {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
   return (
@@ -323,12 +503,22 @@ async function readBody(res: Response, operationId: string): Promise<unknown> {
   const text = await res.text();
   if (text.trim() === "") return undefined;
   if (!isJsonMediaType(res.headers.get("Content-Type"))) {
-    throw new V2TransportError(operationId, res.status, "the response body is not JSON");
+    throw new V2TransportError(
+      operationId,
+      res.status,
+      "the response body is not JSON",
+      retryAfterSecondsOf(res),
+    );
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new V2TransportError(operationId, res.status, "the response body is not valid JSON");
+    throw new V2TransportError(
+      operationId,
+      res.status,
+      "the response body is not valid JSON",
+      retryAfterSecondsOf(res),
+    );
   }
 }
 
@@ -338,7 +528,7 @@ async function readBody(res: Response, operationId: string): Promise<unknown> {
  */
 export async function v2<K extends V2OperationKey>(
   key: K,
-  ...args: RequestArgs<K>
+  ...args: V2RequestArgs<K>
 ): Promise<V2Result<K>> {
   const [method, route] = key.split(" ", 2) as [string, string];
   const options = (args[0] ?? {}) as CommonOptions & {
@@ -383,11 +573,69 @@ export async function v2<K extends V2OperationKey>(
     headers["X-Profile-Token"] = snapshot.profileToken ?? "";
   }
 
+  const url = buildUrl(route, options.path, options.query);
+  const timeoutMs = options.timeoutMs ?? defaultTimeoutMs(method, key);
+  if (timeoutMs === false) {
+    return sendV2(key, url, init, snapshot, options);
+  }
+  return withV2Deadline(key, timeoutMs, options.signal, (signal) => {
+    init.signal = signal;
+    return sendV2(key, url, init, snapshot, options);
+  });
+}
+
+/**
+ * Runs one v2 exchange under a deadline: `send` gets a signal that aborts
+ * after `timeoutMs` or when `callerSignal` does, and must finish reading the
+ * response under it, since a server can send the headers and then stall. A
+ * failure the deadline caused rejects with `V2TimeoutError`. Exposed for the
+ * few callers that issue the fetch themselves (an explicit bearer token
+ * outside the shared session).
+ */
+export async function withV2Deadline<T>(
+  key: V2OperationKey,
+  timeoutMs: number,
+  callerSignal: AbortSignal | null | undefined,
+  send: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const deadline = startRequestDeadline(
+    timeoutMs,
+    () => new V2TimeoutError(v2Operations[key], timeoutMs),
+    callerSignal,
+  );
+  try {
+    return await send(deadline.signal);
+  } catch (err) {
+    // A network or abort failure after the deadline fired is the deadline's
+    // doing; a server answer or a context change that arrived in time stands.
+    if (
+      deadline.expired &&
+      !(
+        err instanceof V2ProblemError ||
+        err instanceof V2TransportError ||
+        err instanceof StaleApiRequestContextError
+      )
+    ) {
+      throw deadline.signal.reason;
+    }
+    throw err;
+  } finally {
+    deadline.dispose();
+  }
+}
+
+async function sendV2<K extends V2OperationKey>(
+  key: K,
+  url: string,
+  init: RequestInit,
+  snapshot: ProfileRequestContextSnapshot | undefined,
+  options: CommonOptions,
+): Promise<V2Result<K>> {
   let requestProfileId: string | null = null;
   let requestProfileToken: string | null = null;
   try {
     const session = await fetchWithSession(
-      buildUrl(route, options.path, options.query),
+      url,
       init,
       snapshot,
       options.retryAuthentication !== false && !authExchangeOperations.has(key),
@@ -449,6 +697,7 @@ export async function decodeV2Response<K extends V2OperationKey>(
       operationId,
       res.status,
       "the error response is not a problem document",
+      retryAfterSecondsOf(res),
     );
   }
   throw new V2ProblemError(

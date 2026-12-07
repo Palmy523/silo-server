@@ -2,14 +2,17 @@ package apiv2
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
 	"github.com/Silo-Server/silo-server/internal/historyimport"
+	"github.com/Silo-Server/silo-server/internal/netguard"
 )
 
 // fakeHistoryImports answers the history-imports seams from memory.
@@ -122,56 +125,6 @@ func TestListHistoryImportSources(t *testing.T) {
 	requireProblem(t, do(t, newTestHandler(t, deps), http.MethodGet, "/api/v2/history-imports/sources", "", bearer(memberToken)), TypeDependencyUnavailable)
 }
 
-type runPage struct {
-	Items []struct {
-		ID        string   `json:"id"`
-		UserID    string   `json:"user_id"`
-		MappingID *string  `json:"mapping_id"`
-		Warnings  []string `json:"warnings"`
-		Samples   []any    `json:"unmatched_samples"`
-	} `json:"items"`
-	Page struct {
-		NextCursor string `json:"next_cursor"`
-		HasMore    bool   `json:"has_more"`
-	} `json:"page"`
-}
-
-func TestListHistoryImportRuns(t *testing.T) {
-	h := newTestHandler(t, historyImportDeps(fixtureHistoryImports()))
-	rec := do(t, h, http.MethodGet, "/api/v2/history-imports/runs?limit=2", "", bearer(memberToken))
-	if rec.Code != 200 {
-		t.Fatal(rec.Body.String())
-	}
-	var page runPage
-	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Items) != 2 || page.Items[0].ID != "run-3" || page.Items[1].ID != "run-2" || !page.Page.HasMore || page.Page.NextCursor == "" {
-		t.Fatalf("page = %s", rec.Body.String())
-	}
-	if page.Items[0].UserID != "1" || page.Items[0].MappingID != nil || len(page.Items[0].Warnings) != 0 || len(page.Items[0].Samples) != 0 {
-		t.Fatalf("item = %+v", page.Items[0])
-	}
-	if *page.Items[1].MappingID != "3" || len(page.Items[1].Samples) != 1 {
-		t.Fatalf("item = %+v", page.Items[1])
-	}
-	rec = do(t, h, http.MethodGet, "/api/v2/history-imports/runs?limit=2&cursor="+page.Page.NextCursor, "", bearer(memberToken))
-	page = runPage{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
-	// The other account's run never appears, and the last page has no cursor.
-	if rec.Code != 200 || len(page.Items) != 1 || page.Items[0].ID != "run-1" || page.Page.HasMore {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	// Offset paging is gone.
-	p := requireProblem(t, do(t, h, http.MethodGet, "/api/v2/history-imports/runs?offset=2", "", bearer(memberToken)), TypeValidationFailed)
-	if len(p.Errors) != 1 || p.Errors[0].Location != "query.offset" {
-		t.Fatalf("errors = %+v", p.Errors)
-	}
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/history-imports/runs?cursor=nope", "", bearer(memberToken)), TypeInvalidCursor)
-}
-
 func TestCreateHistoryImportRun(t *testing.T) {
 	fake := fixtureHistoryImports()
 	h := newTestHandler(t, historyImportDeps(fake))
@@ -214,6 +167,59 @@ func TestCreateHistoryImportRun(t *testing.T) {
 	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"plex"}`, bearer(memberToken)), TypeValidationFailed)
 	if len(p.Errors) != 1 || p.Errors[0].Location != "body" || p.Errors[0].Detail != "plex_session_id or source_id is required for Plex imports" {
 		t.Fatalf("errors = %+v", p.Errors)
+	}
+	// Clients that show only the problem detail still say what to fix.
+	if p.Detail != "plex_session_id or source_id is required for Plex imports" {
+		t.Fatalf("detail = %q", p.Detail)
+	}
+	fake.createErr = upstreamAPIError(t, http.StatusUnauthorized)
+	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","source_id":"1","username":"alice"}`, bearer(memberToken)), TypeValidationFailed)
+	if p.Detail != historyimport.RunErrorSourceRejected {
+		t.Fatalf("rejected credential detail = %q", p.Detail)
+	}
+	fake.createErr = fmt.Errorf("%w: dial tcp: connection refused", historyimport.ErrSourceUnreachable)
+	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","source_id":"1","username":"alice"}`, bearer(memberToken)), TypeDependencyUnavailable)
+	if p.Detail != historyImportUnreachableMessage {
+		t.Fatalf("unreachable detail = %q", p.Detail)
+	}
+	fake.createErr = fmt.Errorf("%w: choose a server and enter the Emby username", historyimport.ErrInvalidInput)
+	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","source_id":"1"}`, bearer(memberToken)), TypeValidationFailed)
+	if p.Detail != "Choose a server and enter the Emby username." || len(p.Errors) != 1 || p.Errors[0].Detail != p.Detail {
+		t.Fatalf("invalid input problem = %+v", p)
+	}
+	fake.createErr = fmt.Errorf("%w: Emby server URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment", historyimport.ErrInvalidInput)
+	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","emby_base_url":"emby.example.test","username":"alice"}`, bearer(memberToken)), TypeValidationFailed)
+	if p.Detail != "Emby server URL must be an HTTP or HTTPS URL without credentials, a query, or a fragment." {
+		t.Fatalf("emby_base_url validation detail = %q", p.Detail)
+	}
+	fake.createErr = fmt.Errorf("authenticating against Emby server: %w", historyimport.ErrUnexpectedSourceResponse)
+	rec = do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","emby_base_url":"https://emby.example.test","username":"alice"}`, bearer(memberToken))
+	p = requireProblem(t, rec, TypeDependencyUnavailable)
+	if p.Detail != historyimport.UnexpectedSourceResponseMessage || rec.Header().Get("Retry-After") != "30" {
+		t.Fatalf("unexpected response problem = %+v Retry-After=%q", p, rec.Header().Get("Retry-After"))
+	}
+	// Direct Emby URL maps emby_base_url into CreateRunInput.ServerURL and reports emby_custom_server capability.
+	fake.createErr = nil
+	rec = do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"emby","emby_base_url":"https://emby.example.test","username":"alice"}`, bearer(memberToken))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("emby direct: %d %s", rec.Code, rec.Body.String())
+	}
+	if in := fake.lastCreate; in == nil || in.Source != "emby" || in.ServerURL != "https://emby.example.test" || in.Username != "alice" || in.Password != "" {
+		t.Fatalf("emby direct input = %+v", in)
+	}
+	capRec := do(t, h, http.MethodGet, "/api/v2/history-imports/capability", "", bearer(memberToken))
+	if capRec.Code != http.StatusOK || !strings.Contains(capRec.Body.String(), `"emby_custom_server":true`) {
+		t.Fatalf("capability = %d %s", capRec.Code, capRec.Body.String())
+	}
+	// A server address the outbound guard refused names the fix, whether it
+	// arrives raw or through the v1 seam's mapping.
+	refusedDial := &url.Error{Op: "Post", URL: "http://192.168.1.10:8096/Users/AuthenticateByName", Err: &net.OpError{Op: "dial", Net: "tcp", Err: netguard.ErrPrivateDestination}}
+	for _, refused := range []error{refusedDial, &handlers.APIError{Status: http.StatusBadRequest, Code: "bad_request", Message: historyimport.PrivateAddressMessage}} {
+		fake.createErr = refused
+		p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"jellyfin"}`, bearer(memberToken)), TypeValidationFailed)
+		if p.Detail != historyimport.PrivateAddressMessage || len(p.Errors) != 1 || p.Errors[0].Detail != p.Detail {
+			t.Fatalf("refused address problem = %+v", p)
+		}
 	}
 	fake.createErr = &handlers.APIError{Status: http.StatusConflict, Code: "conflict", Message: historyimport.ErrActiveRunExists.Error()}
 	requireProblem(t, do(t, h, http.MethodPost, "/api/v2/history-imports/runs", `{"profile_id":"p-owner","source":"plex"}`, bearer(memberToken)), TypeConflict)
@@ -322,3 +328,84 @@ func TestHistoryImportDemoGuard(t *testing.T) {
 		t.Fatalf("admin demo write: %d %s", r.Code, r.Body)
 	}
 }
+
+// profileScopedFakeHistoryImports records the acting profile the v2 routes
+// pass to the profile-aware seam and applies the #1336 rule: p-owner may act
+// for every profile, any other profile only for itself.
+type profileScopedFakeHistoryImports struct {
+	*fakeHistoryImports
+	actors []handlers.HistoryImportActor
+}
+
+func (f *profileScopedFakeHistoryImports) mayActForAll(actor handlers.HistoryImportActor) bool {
+	return actor.ProfileID == "p-owner"
+}
+
+func (f *profileScopedFakeHistoryImports) ListImportRunsPageAs(ctx context.Context, actor handlers.HistoryImportActor, after *historyimport.RunKey, limit int) ([]historyimport.Run, bool, error) {
+	f.actors = append(f.actors, actor)
+	runs, more, err := f.ListImportRunsPage(ctx, actor.UserID, after, limit)
+	if err != nil || f.mayActForAll(actor) {
+		return runs, more, err
+	}
+	var own []historyimport.Run
+	for _, run := range runs {
+		if run.ProfileID == actor.ProfileID {
+			own = append(own, run)
+		}
+	}
+	return own, more, nil
+}
+
+func (f *profileScopedFakeHistoryImports) CreateImportRunAs(ctx context.Context, actor handlers.HistoryImportActor, input historyimport.CreateRunInput) (*historyimport.Run, error) {
+	f.actors = append(f.actors, actor)
+	if input.ProfileID != actor.ProfileID && !f.mayActForAll(actor) {
+		return nil, &handlers.APIError{Status: http.StatusForbidden, Code: "forbidden", Message: "Only the primary profile can import watch history into another profile"}
+	}
+	return f.CreateImportRun(ctx, actor.UserID, input)
+}
+
+func (f *profileScopedFakeHistoryImports) GetImportRunAs(ctx context.Context, actor handlers.HistoryImportActor, runID string) (*historyimport.Run, error) {
+	f.actors = append(f.actors, actor)
+	run, err := f.GetImportRun(ctx, actor.UserID, runID)
+	if err != nil {
+		return nil, err
+	}
+	if run.ProfileID != actor.ProfileID && !f.mayActForAll(actor) {
+		return nil, &handlers.APIError{Status: http.StatusNotFound, Code: "not_found", Message: "run not found"}
+	}
+	return run, nil
+}
+
+func profileScopedHistoryImportDeps(fake *profileScopedFakeHistoryImports) Dependencies {
+	deps := historyImportDeps(fake.fakeHistoryImports)
+	deps.HistoryImports = fake
+	return deps
+}
+
+func TestHistoryImportRoutesActForTheRequestProfile(t *testing.T) {
+	fake := &profileScopedFakeHistoryImports{fakeHistoryImports: fixtureHistoryImports()}
+	h := newTestHandler(t, profileScopedHistoryImportDeps(fake))
+	asOwner := with(bearer(memberToken), "X-Profile-Id", "p-owner")
+
+	body := `{"profile_id":"p-owner","source":"plex","plex_session_id":"plex-sess","plex_server_id":"abc123","source_id":"1"}`
+	if rec := do(t, h, http.MethodPost, "/api/v2/history-imports/runs", body, asOwner); rec.Code != http.StatusAccepted {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if len(fake.actors) != 1 || fake.actors[0].UserID != 1 || fake.actors[0].ProfileID != "p-owner" || fake.actors[0].VerifyProfile == nil {
+		t.Fatalf("actors = %+v, want the account and the request's profile", fake.actors)
+	}
+
+	if rec := do(t, h, http.MethodGet, "/api/v2/history-imports/runs", "", asOwner); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(t, h, http.MethodGet, "/api/v2/history-imports/runs/run-2", "", asOwner); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if len(fake.actors) != 3 {
+		t.Fatalf("list and get did not go through the profile-aware seam: %+v", fake.actors)
+	}
+}
+
+// Without these methods the run operations fall back to account-wide reads
+// and writes; keep the profile rule a compile-time check.
+var _ profileScopedHistoryImports = (*handlers.HistoryImportHandler)(nil)

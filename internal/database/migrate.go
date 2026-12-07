@@ -7,11 +7,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 )
@@ -58,7 +58,9 @@ func MigrationContext(ctx context.Context) (context.Context, context.CancelFunc)
 	return context.WithCancel(ctx)
 }
 
-// RunMigrations applies all pending Goose migrations from fsys/dir.
+// RunMigrations applies all pending Goose migrations from fsys/dir, one at a
+// time, logging each migration's start and finish and a heartbeat while a long
+// one runs, so a slow startup is visibly working rather than silent.
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir string) error {
 	provider, err := newMigrationProvider(pool, fsys, dir)
 	if err != nil {
@@ -66,9 +68,12 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	defer provider.Close()
 
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("running goose migrations: %w", err)
+	if err := applyMigrationsLogged(ctx, provider, slog.Default(), migrationHeartbeatInterval); err != nil {
+		return err
 	}
+	// Connections look up the vector types when they open. On a new database
+	// the migrations create them, so reconnect for the binary codecs.
+	pool.Reset()
 	return nil
 }
 
@@ -90,9 +95,39 @@ func MigrateDownTo(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	defer func() { _ = provider.Close() }()
 
-	if _, err := provider.DownTo(ctx, version); err != nil {
+	logger := slog.Default()
+	// Log and start the heartbeat before Status: it takes the migration lock,
+	// and waiting on another primary's lock must not be silent.
+	logger.InfoContext(ctx, "rolling back database migrations", "to_version", version)
+	started := time.Now()
+	stop := startMigrationHeartbeat(migrationHeartbeatInterval, func(elapsed string) {
+		logger.InfoContext(ctx, "database migration rollback still running",
+			"to_version", version, "elapsed", elapsed)
+	})
+	defer stop()
+	// goose's DownTo rolls every migration back before it returns, so progress
+	// can't name the migration running at the moment. Log the applied
+	// migrations newer than the target instead, so a long rollback shows what
+	// it may cover.
+	if statuses, statusErr := provider.Status(ctx); statusErr != nil {
+		logger.WarnContext(ctx, "could not list the migrations to roll back", "to_version", version, "error", statusErr)
+	} else {
+		candidates := migrationRollbackCandidates(statuses, version)
+		logger.InfoContext(ctx, "database migration rollback candidates",
+			"to_version", version,
+			"count", len(candidates),
+			"candidates", migrationNames(candidates))
+	}
+	results, err := provider.DownTo(ctx, version)
+	stop()
+	rolledBack := logMigrationRollbackResults(ctx, logger, version, results, err)
+	if err != nil {
 		return fmt.Errorf("rolling back goose migrations to %d: %w", version, err)
 	}
+	logger.InfoContext(ctx, "database migration rollback finished",
+		"to_version", version,
+		"rolled_back", rolledBack,
+		"duration", roundMigrationDuration(time.Since(started)))
 	return nil
 }
 
@@ -136,44 +171,80 @@ func MigrationStatuses(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir 
 }
 
 func newMigrationProvider(pool *pgxpool.Pool, fsys fs.FS, dir string) (*goose.Provider, error) {
-	migrationFS, err := migrationSubFS(fsys, dir)
+	p, err := openMigrationProvider(pool, fsys, dir, goMigrations())
 	if err != nil {
 		return nil, err
 	}
+	return p.Provider, nil
+}
 
-	sqlDB := stdlib.OpenDBFromPool(pool)
-
-	locker, err := lock.NewPostgresSessionLocker(lock.WithLockID(schemaMigrationsLockID))
-	if err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("creating goose migration lock: %w", err)
-	}
-
+func newGooseProvider(sqlDB *sql.DB, migrationFS fs.FS, locker lock.SessionLocker, goMigs []*goose.Migration) (*goose.Provider, error) {
 	provider, err := goose.NewProvider(
 		goose.DialectPostgres,
 		sqlDB,
 		migrationFS,
 		goose.WithTableName(gooseVersionTable),
 		goose.WithAllowOutofOrder(true),
-		goose.WithSessionLocker(&legacyBootstrapLocker{delegate: locker}),
+		goose.WithSessionLocker(locker),
 		// These are Go rather than SQL because their conversion rules live
 		// in Go packages shared with other write paths: the settings backfill
 		// validates every value against the contract and re-encodes it as
 		// typed JSON, the displayprefs move parses the legacy jellycompat
-		// keys, and the subtitle language backfill applies the scanner's
-		// lang.CompatibleTag — none expressible in SQL without duplicating
-		// those rules.
-		goose.WithGoMigrations(
-			settingsBackfillMigration(),
-			displayPrefsMoveMigration(),
-			subtitleLanguageBackfillMigration(),
-		),
+		// keys, the subtitle language backfill applies the scanner's
+		// lang.CompatibleTag, and the sidecar subtitle name backfill applies
+		// the scanner's naming.SidecarSubtitleTags. None of these can be
+		// expressed in SQL without duplicating those rules. The invalid index rebuild and the
+		// push attempt key scope decide per index whether to drop and build it
+		// concurrently, which SQL cannot do outside a transaction.
+		goose.WithGoMigrations(goMigs...),
 	)
 	if err != nil {
-		_ = sqlDB.Close()
 		return nil, fmt.Errorf("creating goose migration provider: %w", err)
 	}
 	return provider, nil
+}
+
+func goMigrations() []*goose.Migration {
+	return []*goose.Migration{
+		settingsBackfillMigration(),
+		displayPrefsMoveMigration(),
+		subtitleLanguageBackfillMigration(),
+		invalidIndexRebuildMigration(),
+		pushAttemptKeyScopeMigration(),
+		externalSubtitleNameBackfillMigration(),
+		blobGCQueueChapterFileIndexMigration(),
+		contentRatingAgeRederiveMigration(),
+		isbn13BackfillMigration(),
+	}
+}
+
+// MigrationVersions lists every migration version this binary carries, SQL
+// and Go, in ascending order. A restore refuses a backup whose schema is
+// newer than the last of them, or that has applied a version not among them:
+// migrations run out of order, so a database can hold a version older than
+// the newest one here that this binary does not carry.
+func MigrationVersions(fsys fs.FS, dir string) ([]int64, error) {
+	migrationFS, err := migrationSubFS(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	names, err := fs.Glob(migrationFS, "*.sql")
+	if err != nil {
+		return nil, err
+	}
+	versions := make([]int64, 0, len(names)+len(goMigrations()))
+	for _, name := range names {
+		version, err := goose.NumericComponent(name)
+		if err != nil {
+			return nil, fmt.Errorf("migration %s: %w", name, err)
+		}
+		versions = append(versions, version)
+	}
+	for _, m := range goMigrations() {
+		versions = append(versions, m.Version)
+	}
+	slices.Sort(versions)
+	return slices.Compact(versions), nil
 }
 
 func migrationSubFS(fsys fs.FS, dir string) (fs.FS, error) {

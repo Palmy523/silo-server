@@ -2,12 +2,15 @@ package apiv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
-	"github.com/Silo-Server/silo-server/internal/models"
+	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	mediarequests "github.com/Silo-Server/silo-server/internal/requests"
 	"github.com/Silo-Server/silo-server/internal/watchsync"
 	"github.com/jackc/pgx/v5"
@@ -20,6 +23,7 @@ const opUpdateWatchProviderConnection = "updateWatchProviderConnection"
 // RequestLifecycleService preserves the domain's viewer checks for cancellation.
 type RequestLifecycleService interface {
 	Cancel(context.Context, mediarequests.Viewer, string, string) (*mediarequests.Request, error)
+	RemoveFailed(context.Context, mediarequests.Viewer, string) error
 	GetFeatureStatus(context.Context, mediarequests.Viewer) (mediarequests.FeatureStatus, error)
 	RequestCapabilityAllowed(context.Context, mediarequests.Viewer) (bool, error)
 }
@@ -32,10 +36,37 @@ type RequestCancelInput struct {
 		Reason string `json:"reason,omitempty" maxLength:"2000"`
 	}
 }
+type RequestRemoveInput struct {
+	ID ID `path:"id"`
+}
 type FeatureStatus struct {
 	Capability
 	RequestsEnabled            bool `json:"requests_enabled"`
 	RatingRestrictionsEnforced bool `json:"rating_restrictions_enforced"`
+	// FollowSupported advertises PUT/DELETE /requests/follows/{media_type}/{tmdb_id}
+	// and the following flag on request state.
+	FollowSupported bool `json:"follow_supported"`
+	// SeasonRequestsSupported advertises seasons on createRequest, the season
+	// list on series detail, and season progress on requests.
+	SeasonRequestsSupported bool `json:"season_requests_supported"`
+	// MissingSeasonsRequestable reports whether a series already in the
+	// library can be requested for its missing seasons.
+	MissingSeasonsRequestable bool `json:"missing_seasons_requestable" doc:"Whether a series already in the library can be requested for the seasons it is missing. False while a download server that takes series uses a request plugin that cannot fetch individual seasons, so such a series stays already_available."`
+	// DownloadProgressSupported advertises download on requests, their
+	// targets, and the title detail's request state.
+	DownloadProgressSupported bool `json:"download_progress_supported" doc:"Whether the server reports download progress (download on requests, their targets, the title detail's request state, and watchlist titles). Whether a given request has any depends on its download server's request plugin."`
+	// WatchlistTitlesSupported advertises the /watchlist/titles operations
+	// and in_watchlist on discovery results and title detail. It follows
+	// RequestsEnabled because the operations answer 409 capability_disabled
+	// while requests are off.
+	WatchlistTitlesSupported bool `json:"watchlist_titles_supported" doc:"Whether the server keeps watchlist entries for titles the library doesn't have: the /watchlist/titles operations, and in_watchlist on discovery results and the title detail. False while requests are disabled, when those operations answer 409 capability_disabled, and for a profile blocked from requests, when they answer 403; the entries are kept."`
+	// WatchlistRequests is the effective watchlist-requests setting for the
+	// viewer.
+	WatchlistRequests bool `json:"watchlist_requests" doc:"Whether adding a title the library doesn't have to the watchlist also requests it (or follows its request) for this viewer: requests and watchlist requests are on for the server, the profile has not opted out, and the viewer may request."`
+	// DiscoverRowsSupported advertises the admin-defined Discover layout.
+	DiscoverRowsSupported bool `json:"discover_rows_supported" doc:"Whether the Discover page follows an admin-defined layout: listDiscoverSections may hold rows beyond the six built-in ones, in any order, and lists every row in row_order; getDiscoverRow pages any title row."`
+	// RemoveFailedSupported advertises DELETE /requests/{id}.
+	RemoveFailedSupported bool `json:"remove_failed_supported" doc:"Whether removeFailedRequest is available: a requester can delete their own failed request that delivered nothing."`
 }
 type RequestFeatureStatusOutput struct {
 	Status       int
@@ -80,22 +111,28 @@ type WatchProviderSettingsOutput struct {
 	Body WatchProviderSettings
 }
 
-// WatchProviderSettings contains only persisted connection preferences.
-// Provider metadata and runtime capability/configuration state have no place
-// in this representation: its strong validator is the connection row version.
+// WatchProviderSettings contains only connection preferences. Provider
+// metadata and runtime capability/configuration state have no place in this
+// representation. Its strong validator is the connection row version plus the
+// resolved connection_settings, which also depend on the provider's declared
+// settings and defaults (see watchConnectionTag).
 type WatchProviderSettings struct {
-	ImportWatchedEnabled         bool `json:"import_watched_enabled"`
-	ImportProgressEnabled        bool `json:"import_progress_enabled"`
-	ExportWatchedEnabled         bool `json:"export_watched_enabled"`
-	ExportUnwatchedEnabled       bool `json:"export_unwatched_enabled"`
-	ImportFavoritesEnabled       bool `json:"import_favorites_enabled"`
-	ExportFavoritesEnabled       bool `json:"export_favorites_enabled"`
-	SyncFavoriteRemovalsEnabled  bool `json:"sync_favorite_removals_enabled"`
-	ImportWatchlistEnabled       bool `json:"import_watchlist_enabled"`
-	ExportWatchlistEnabled       bool `json:"export_watchlist_enabled"`
-	SyncWatchlistRemovalsEnabled bool `json:"sync_watchlist_removals_enabled"`
-	SyncWatchlistOrderEnabled    bool `json:"sync_watchlist_order_enabled"`
-	ScrobbleEnabled              bool `json:"scrobble_enabled"`
+	ImportWatchedEnabled         bool           `json:"import_watched_enabled"`
+	ImportProgressEnabled        bool           `json:"import_progress_enabled"`
+	ExportWatchedEnabled         bool           `json:"export_watched_enabled"`
+	ExportUnwatchedEnabled       bool           `json:"export_unwatched_enabled" doc:"Has no effect: mark unwatched keeps watch history, so Silo sends providers no history removals."`
+	ImportFavoritesEnabled       bool           `json:"import_favorites_enabled"`
+	ExportFavoritesEnabled       bool           `json:"export_favorites_enabled"`
+	SyncFavoriteRemovalsEnabled  bool           `json:"sync_favorite_removals_enabled"`
+	ImportWatchlistEnabled       bool           `json:"import_watchlist_enabled"`
+	ExportWatchlistEnabled       bool           `json:"export_watchlist_enabled"`
+	SyncWatchlistRemovalsEnabled bool           `json:"sync_watchlist_removals_enabled"`
+	SyncWatchlistOrderEnabled    bool           `json:"sync_watchlist_order_enabled"`
+	ScrobbleEnabled              bool           `json:"scrobble_enabled"`
+	ImportRatingsEnabled         bool           `json:"import_ratings_enabled" doc:"Import the provider's movie and series ratings, 1 to 10, unchanged."`
+	ExportRatingsEnabled         bool           `json:"export_ratings_enabled" doc:"Send the profile's ratings, 1 to 10, to the provider unchanged and clear removed ones."`
+	SyncDroppedEnabled           bool           `json:"sync_dropped_enabled" doc:"Sync dropped shows both ways: dismissing a show, or one of its episodes, from Home drops the show on the provider, shows dropped on the provider are hidden from Continue Watching and the profile-wide Next Up (a single series' Next Up still lists them), and watching a dropped show again undrops it on both sides."`
+	ConnectionSettings           map[string]any `json:"connection_settings" doc:"The value of every setting in the provider's connection_settings, keyed by setting key: true or false for a boolean setting. A setting the profile has not changed has its default. Empty when the provider declares none."`
 }
 
 func watchProviderSettingsOf(status watchsync.ConnectionStatus) WatchProviderSettings {
@@ -112,15 +149,38 @@ func watchProviderSettingsOf(status watchsync.ConnectionStatus) WatchProviderSet
 		SyncWatchlistRemovalsEnabled: status.SyncWatchlistRemovalsEnabled,
 		SyncWatchlistOrderEnabled:    status.SyncWatchlistOrderEnabled,
 		ScrobbleEnabled:              status.ScrobbleEnabled,
+		ImportRatingsEnabled:         status.ImportRatingsEnabled,
+		ExportRatingsEnabled:         status.ExportRatingsEnabled,
+		SyncDroppedEnabled:           status.SyncDroppedEnabled,
+		ConnectionSettings:           watchProviderSettingValuesOf(status.ConnectionSettingValues),
 	}
+}
+
+func watchProviderSettingValuesOf(values map[string]any) map[string]any {
+	if values == nil {
+		return map[string]any{}
+	}
+	return values
 }
 
 type guardedWatchProviderService interface {
 	UpdateConnectionConditional(context.Context, int, string, string, watchsync.ConnectionVersion, watchsync.ConnectionUpdate) (watchsync.ConnectionStatus, error)
 }
 
+// watchConnectionTag is the strong validator of WatchProviderSettings. The
+// connection row version covers the stored preferences; connection_settings
+// also reflects the provider's declared keys and defaults, which a plugin
+// upgrade can change without touching the row, so the resolved values are
+// part of the scope.
 func watchConnectionTag(userID int, profileID, provider string, status watchsync.ConnectionStatus) EntityTag {
-	return RenderETag("watch-provider-settings/"+strconv.Itoa(userID)+"/"+profileID+"/"+provider, status.Version.ID, status.Version.UpdatedAt.UnixMicro())
+	scope := "watch-provider-settings/" + strconv.Itoa(userID) + "/" + profileID + "/" + provider
+	if len(status.ConnectionSettingValues) > 0 {
+		// json.Marshal sorts map keys, so equal values encode identically.
+		if encoded, err := json.Marshal(status.ConnectionSettingValues); err == nil {
+			scope += "/connection-settings/" + string(encoded)
+		}
+	}
+	return RenderETag(scope, status.Version.ID, status.Version.UpdatedAt.UnixMicro())
 }
 
 type WatchProviderRunsOutput struct {
@@ -138,7 +198,7 @@ type WatchProviderDeviceAuth struct {
 	ID              ID      `json:"id"`
 	Provider        string  `json:"provider"`
 	UserCode        string  `json:"user_code"`
-	VerificationURL string  `json:"verification_url"`
+	VerificationURL string  `json:"verification_url" format:"uri-reference"`
 	IntervalSeconds int     `json:"interval_seconds"`
 	ExpiresAt       Instant `json:"expires_at"`
 }
@@ -158,28 +218,52 @@ func registerRequestLifecycle(reg *Registry, requests RequestLifecycleService, p
 		if requests == nil {
 			return &RequestFeatureStatusOutput{Body: FeatureStatus{Capability: Capability{State: StateNotConfigured}}}, nil
 		}
-		status, err := requests.GetFeatureStatus(ctx, lifecycleViewer(ctx))
+		viewer, p := lifecycleViewer(ctx)
+		if p != nil {
+			return nil, p
+		}
+		status, err := requests.GetFeatureStatus(ctx, viewer)
 		if err != nil {
 			return nil, requestProblem(err)
 		}
 		allowed := false
 		if status.RequestsEnabled {
-			allowed, err = requests.RequestCapabilityAllowed(ctx, lifecycleViewer(ctx))
+			allowed, err = requests.RequestCapabilityAllowed(ctx, viewer)
 			if err != nil {
 				return nil, requestProblem(err)
 			}
 		}
-		return &RequestFeatureStatusOutput{Body: FeatureStatus{Capability: Capability{State: enabledCapabilityState(status.RequestsEnabled), Allowed: &allowed}, RequestsEnabled: status.RequestsEnabled, RatingRestrictionsEnforced: status.RatingRestrictionsEnforced}}, nil
+		return &RequestFeatureStatusOutput{Body: FeatureStatus{Capability: Capability{State: enabledCapabilityState(status.RequestsEnabled), Allowed: &allowed}, RequestsEnabled: status.RequestsEnabled, RatingRestrictionsEnforced: status.RatingRestrictionsEnforced, FollowSupported: true, SeasonRequestsSupported: true, MissingSeasonsRequestable: status.MissingSeasonsRequestable, DownloadProgressSupported: true, DiscoverRowsSupported: true, RemoveFailedSupported: true,
+			WatchlistTitlesSupported: status.RequestsEnabled && !status.ProfileRequestsBlocked && reg.deps.WatchlistTitles != nil && reg.deps.WatchlistRequests != nil, WatchlistRequests: status.WatchlistRequests && allowed}}, nil
 	})
 	Register(reg, op(http.MethodPost, "/requests/{id}/cancel", "cancelRequest", "Cancel an accessible request."), func(ctx context.Context, in *RequestCancelInput) (*MediaRequestOutput, error) {
 		if requests == nil {
 			return nil, unavailable("requests")
 		}
-		result, err := requests.Cancel(ctx, lifecycleViewer(ctx), string(in.ID), in.Body.Reason)
+		viewer, p := lifecycleViewer(ctx)
+		if p != nil {
+			return nil, p
+		}
+		result, err := requests.Cancel(ctx, viewer, string(in.ID), in.Body.Reason)
 		if err != nil {
 			return nil, requestProblem(err)
 		}
-		return &MediaRequestOutput{Body: mediaRequestOf(result)}, nil
+		return &MediaRequestOutput{Body: mediaRequestOf(result, viewer)}, nil
+	})
+	remove := op(http.MethodDelete, "/requests/{id}", "removeFailedRequest", "Delete an accessible failed request that delivered nothing. Answers 409 when the request is no longer failed (an admin retried it, or the library completed it) or delivered a copy before failing.")
+	remove.DefaultStatus = http.StatusNoContent
+	Register(reg, remove, func(ctx context.Context, in *RequestRemoveInput) (*struct{}, error) {
+		if requests == nil {
+			return nil, unavailable("requests")
+		}
+		viewer, p := lifecycleViewer(ctx)
+		if p != nil {
+			return nil, p
+		}
+		if err := requests.RemoveFailed(ctx, viewer, string(in.ID)); err != nil {
+			return nil, requestProblem(err)
+		}
+		return nil, nil
 	})
 	scope := func(ctx context.Context) (int, string, error) {
 		if providers == nil {
@@ -198,7 +282,7 @@ func registerRequestLifecycle(reg *Registry, requests RequestLifecycleService, p
 			if err != nil {
 				return nil, serviceProblem(err)
 			}
-			out.Body.Items = append(out.Body.Items, WatchProviderSummary{Key: row.Key, DisplayName: row.DisplayName, Capabilities: row.Capabilities, ConnectionConfigSchema: schemas})
+			out.Body.Items = append(out.Body.Items, WatchProviderSummary{Key: row.Key, DisplayName: row.DisplayName, Capabilities: watchProviderCapabilitiesOf(row.Capabilities), ConnectionConfigSchema: schemas, ConnectionSettings: watchProviderConnectionSettingsOf(row.ConnectionSettings)})
 		}
 		return out, nil
 	})
@@ -295,12 +379,26 @@ func registerRequestLifecycle(reg *Registry, requests RequestLifecycleService, p
 		}
 		return &WatchProviderDeviceAuthOutput{Body: WatchProviderDeviceAuth{ID(s.ID), s.Provider, s.UserCode, s.VerificationURL, s.IntervalSeconds, NewInstant(s.ExpiresAt)}}, nil
 	})
-	Register(reg, op(http.MethodPost, "/watch-providers/{provider}/auth/poll", "pollWatchProviderDeviceAuth", "Poll device authorization. Concurrent polls are not durably coalesced."), func(ctx context.Context, in *WatchProviderPollInput) (*WatchProviderConnectionOutput, error) {
+	poll := op(http.MethodPost, "/watch-providers/{provider}/auth/poll", "pollWatchProviderDeviceAuth", "Poll device authorization. Concurrent polls are not durably coalesced.")
+	poll.Description = "Refusals, by problem type: 409 conflict (the person has not approved the code yet); 410 device_login_expired (the code expired, or was already used and the connection no longer exists); 403 not_permitted (the person declined it on the provider's site). Polling a session that already completed answers the connection again, so retrying after a lost answer is safe."
+	poll.Errors = append(poll.Errors, http.StatusGone)
+	Register(reg, poll, func(ctx context.Context, in *WatchProviderPollInput) (*WatchProviderConnectionOutput, error) {
 		u, p, err := scope(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if _, err = providers.PollDeviceAuth(ctx, u, p, in.Provider, in.Body.AuthSessionID); err != nil {
+			if errors.Is(err, watchsync.ErrAuthSessionCompleted) {
+				// A retry after a lost success answer: report the connection
+				// that poll created rather than fail.
+				out, connErr := connection(ctx, u, p, in.Provider)
+				if connErr != nil {
+					return nil, connErr
+				}
+				if out.Body.Connected {
+					return out, nil
+				}
+			}
 			return nil, watchProviderProblem(err)
 		}
 		return connection(ctx, u, p, in.Provider)
@@ -348,9 +446,16 @@ func registerRequestLifecycle(reg *Registry, requests RequestLifecycleService, p
 		return out, nil
 	})
 }
-func lifecycleViewer(ctx context.Context) mediarequests.Viewer {
-	c := claimsFrom(ctx)
-	return mediarequests.Viewer{UserID: c.UserID, ProfileID: profileFrom(ctx), IsAdmin: c.Role == models.RoleAdmin}
+
+// lifecycleViewer is the request service's viewer for the current profile.
+// Admin reach over other accounts' requests follows the acting profile
+// (apimw.ActingAdmin), not the account role.
+func lifecycleViewer(ctx context.Context) (mediarequests.Viewer, *Problem) {
+	isAdmin, err := apimw.ActingAdmin(ctx)
+	if err != nil {
+		return mediarequests.Viewer{}, serviceProblem(err)
+	}
+	return mediarequests.Viewer{UserID: claimsFrom(ctx).UserID, ProfileID: profileFrom(ctx), IsAdmin: isAdmin}, nil
 }
 func watchProviderProblem(err error) *Problem {
 	if errors.Is(err, watchsync.ErrSettingsCleanupUnavailable) {
@@ -360,11 +465,25 @@ func watchProviderProblem(err error) *Problem {
 	if _, ok := errors.AsType[watchsync.UnknownProviderError](err); ok {
 		return NewProblem(TypeNotFound, "Watch provider not found.")
 	}
+	if invalid, ok := errors.AsType[watchsync.InvalidConnectionSettingError](err); ok {
+		return NewProblem(TypeValidationFailed, fmt.Sprintf("Connection setting %q %s.", invalid.Key, invalid.Reason))
+	}
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, watchsync.ErrConnectionNotFound) || errors.Is(err, watchsync.ErrAuthSessionMismatch) {
 		return NewProblem(TypeNotFound, "Watch-provider connection or authorization session not found.")
 	}
-	if errors.Is(err, watchsync.ErrAuthSessionCompleted) || errors.Is(err, watchsync.ErrAuthSessionExpired) || watchsync.IsDeviceAuthPending(err) {
-		return NewProblem(TypeConflict, err.Error())
+	// Each device-authorization outcome has its own type, so a client can
+	// say what to do next in the viewer's language.
+	if watchsync.IsDeviceAuthPending(err) {
+		return NewProblem(TypeConflict, "Authorization isn't finished yet. Approve the code on the watch provider's site, then try again.")
+	}
+	if errors.Is(err, watchsync.ErrAuthSessionExpired) {
+		return NewProblem(TypeDeviceLoginExpired, "The authorization code expired. Start connecting again.")
+	}
+	if errors.Is(err, watchsync.ErrAuthSessionCompleted) {
+		return NewProblem(TypeDeviceLoginExpired, "This authorization code was already used. Start connecting again.")
+	}
+	if errors.Is(err, watchsync.ErrDeviceAuthDenied) {
+		return NewProblem(TypeNotPermitted, "The authorization was declined on the watch provider's site.")
 	}
 	if _, ok := errors.AsType[watchsync.ProviderCapabilityError](err); ok {
 		return NewProblem(TypeCapabilityUnsupported, "The watch provider does not support this operation.")
@@ -373,8 +492,17 @@ func watchProviderProblem(err error) *Problem {
 		p := NewProblem(TypeRateLimited, "Watch provider sync recently ran. Try again later.")
 		return p.WithHeader("Retry-After", strconv.Itoa(max(1, cooldown.RetryAfterSeconds)))
 	}
+	if limited, ok := watchsync.AsRateLimited(err); ok {
+		// The provider throttled this call (for example Trakt's slow_down answer
+		// to a device-code poll); pass its wait on so the client backs off.
+		p := NewProblem(TypeRateLimited, "The watch provider is rate limiting requests. Try again later.")
+		return p.WithHeader("Retry-After", strconv.Itoa(max(1, int(math.Ceil(limited.RetryAfter.Seconds())))))
+	}
 	if watchsync.IsInvalidCredentialError(err) {
 		return NewProblem(TypeValidationFailed, "The watch provider rejected the supplied credential.")
+	}
+	if invalid, ok := errors.AsType[watchsync.InvalidConnectionInputError](err); ok {
+		return NewProblem(TypeValidationFailed, invalid.Message)
 	}
 	if watchsync.IsRetryableProviderError(err) {
 		return NewProblem(TypeDependencyUnavailable, "The watch provider is temporarily unavailable.")
@@ -382,17 +510,60 @@ func watchProviderProblem(err error) *Problem {
 	return NewProblem(TypeInternalError, "Watch-provider operation failed.")
 }
 
+// WatchProviderCapabilities is the v2 projection of a provider's sync
+// capabilities. It is separate from watchsync.Capabilities so the frozen v1
+// responses, which serialize that type, keep their original fields.
+type WatchProviderCapabilities struct {
+	ImportWatched   bool `json:"import_watched"`
+	ImportProgress  bool `json:"import_progress"`
+	ExportWatched   bool `json:"export_watched"`
+	ExportUnwatched bool `json:"export_unwatched" doc:"Always false: mark unwatched keeps watch history, so Silo sends providers no history removals."`
+	ImportFavorites bool `json:"import_favorites"`
+	ExportFavorites bool `json:"export_favorites"`
+	RemoveFavorites bool `json:"remove_favorites"`
+	ImportWatchlist bool `json:"import_watchlist"`
+	ExportWatchlist bool `json:"export_watchlist"`
+	RemoveWatchlist bool `json:"remove_watchlist"`
+	// ProvidesWatchlistOrder is true when the provider returns its watchlist in a
+	// user-configurable order that Silo can mirror locally.
+	ProvidesWatchlistOrder bool `json:"provides_watchlist_order"`
+	ScrobblePlayback       bool `json:"scrobble_playback"`
+	ImportRatings          bool `json:"import_ratings"`
+	ExportRatings          bool `json:"export_ratings"`
+	SyncDropped            bool `json:"sync_dropped" doc:"The provider can read, drop, and undrop dropped shows."`
+}
+
+func watchProviderCapabilitiesOf(c watchsync.Capabilities) WatchProviderCapabilities {
+	return WatchProviderCapabilities{
+		ImportWatched:          c.ImportWatched,
+		ImportProgress:         c.ImportProgress,
+		ExportWatched:          c.ExportWatched,
+		ExportUnwatched:        c.ExportUnwatched,
+		ImportFavorites:        c.ImportFavorites,
+		ExportFavorites:        c.ExportFavorites,
+		RemoveFavorites:        c.RemoveFavorites,
+		ImportWatchlist:        c.ImportWatchlist,
+		ExportWatchlist:        c.ExportWatchlist,
+		RemoveWatchlist:        c.RemoveWatchlist,
+		ProvidesWatchlistOrder: c.ProvidesWatchlistOrder,
+		ScrobblePlayback:       c.ScrobblePlayback,
+		ImportRatings:          c.ImportRatings,
+		ExportRatings:          c.ExportRatings,
+		SyncDropped:            c.SyncDropped,
+	}
+}
+
 type WatchProviderConnection struct {
 	Provider                     string                    `json:"provider"`
 	DisplayName                  string                    `json:"display_name"`
-	Capabilities                 watchsync.Capabilities    `json:"capabilities"`
+	Capabilities                 WatchProviderCapabilities `json:"capabilities"`
 	AuthMethod                   string                    `json:"auth_method"`
 	Connected                    bool                      `json:"connected"`
 	ProviderUsername             string                    `json:"provider_username,omitempty"`
 	ImportWatchedEnabled         bool                      `json:"import_watched_enabled"`
 	ImportProgressEnabled        bool                      `json:"import_progress_enabled"`
 	ExportWatchedEnabled         bool                      `json:"export_watched_enabled"`
-	ExportUnwatchedEnabled       bool                      `json:"export_unwatched_enabled"`
+	ExportUnwatchedEnabled       bool                      `json:"export_unwatched_enabled" doc:"Has no effect: mark unwatched keeps watch history, so Silo sends providers no history removals."`
 	ImportFavoritesEnabled       bool                      `json:"import_favorites_enabled"`
 	ExportFavoritesEnabled       bool                      `json:"export_favorites_enabled"`
 	SyncFavoriteRemovalsEnabled  bool                      `json:"sync_favorite_removals_enabled"`
@@ -401,6 +572,9 @@ type WatchProviderConnection struct {
 	SyncWatchlistRemovalsEnabled bool                      `json:"sync_watchlist_removals_enabled"`
 	SyncWatchlistOrderEnabled    bool                      `json:"sync_watchlist_order_enabled"`
 	ScrobbleEnabled              bool                      `json:"scrobble_enabled"`
+	ImportRatingsEnabled         bool                      `json:"import_ratings_enabled"`
+	ExportRatingsEnabled         bool                      `json:"export_ratings_enabled"`
+	SyncDroppedEnabled           bool                      `json:"sync_dropped_enabled"`
 	CredentialsConfigured        bool                      `json:"credentials_configured"`
 	ConnectionConfigSchema       []AdminPluginConfigSchema `json:"connection_config_schema,omitempty"`
 	LastInboundSyncAt            *Instant                  `json:"last_inbound_sync_at,omitempty"`
@@ -420,7 +594,7 @@ func watchProviderConnectionOf(s watchsync.ConnectionStatus) (WatchProviderConne
 	return WatchProviderConnection{
 		Provider:                     s.Provider,
 		DisplayName:                  s.DisplayName,
-		Capabilities:                 s.Capabilities,
+		Capabilities:                 watchProviderCapabilitiesOf(s.Capabilities),
 		AuthMethod:                   s.AuthMethod,
 		Connected:                    s.Connected,
 		ProviderUsername:             s.ProviderUsername,
@@ -436,6 +610,9 @@ func watchProviderConnectionOf(s watchsync.ConnectionStatus) (WatchProviderConne
 		SyncWatchlistRemovalsEnabled: s.SyncWatchlistRemovalsEnabled,
 		SyncWatchlistOrderEnabled:    s.SyncWatchlistOrderEnabled,
 		ScrobbleEnabled:              s.ScrobbleEnabled,
+		ImportRatingsEnabled:         s.ImportRatingsEnabled,
+		ExportRatingsEnabled:         s.ExportRatingsEnabled,
+		SyncDroppedEnabled:           s.SyncDroppedEnabled,
 		CredentialsConfigured:        s.CredentialsConfigured,
 		ConnectionConfigSchema:       schemas,
 		LastInboundSyncAt:            instantPtr(s.LastInboundSyncAt),
@@ -470,6 +647,10 @@ type WatchProviderSyncRun struct {
 	OutboundWatchlistFound   int      `json:"outbound_watchlist_found"`
 	OutboundWatchlistSent    int      `json:"outbound_watchlist_sent"`
 	WatchlistRemovalsSent    int      `json:"watchlist_removals_sent"`
+	InboundRatingsFound      int      `json:"inbound_ratings_found"`
+	InboundRatingsImported   int      `json:"inbound_ratings_imported"`
+	OutboundRatingsFound     int      `json:"outbound_ratings_found" doc:"Movie and series ratings the profile holds."`
+	OutboundRatingsSent      int      `json:"outbound_ratings_sent" doc:"Ratings set or cleared on the provider."`
 	Warning                  string   `json:"warning,omitempty"`
 	Error                    string   `json:"error,omitempty"`
 	StartedAt                Instant  `json:"started_at"`
@@ -500,6 +681,10 @@ func watchProviderSyncRunOf(s watchsync.SyncRun) WatchProviderSyncRun {
 		OutboundWatchlistFound:   s.OutboundWatchlistFound,
 		OutboundWatchlistSent:    s.OutboundWatchlistSent,
 		WatchlistRemovalsSent:    s.WatchlistRemovalsSent,
+		InboundRatingsFound:      s.InboundRatingsFound,
+		InboundRatingsImported:   s.InboundRatingsImported,
+		OutboundRatingsFound:     s.OutboundRatingsFound,
+		OutboundRatingsSent:      s.OutboundRatingsSent,
 		Warning:                  s.Warning,
 		Error:                    s.Error,
 		StartedAt:                NewInstant(s.StartedAt),
@@ -508,12 +693,35 @@ func watchProviderSyncRunOf(s watchsync.SyncRun) WatchProviderSyncRun {
 	}
 }
 
-var requestLifecycleOperationIDs = []string{"getRequestStatus", "cancelRequest", "listWatchProviders", opGetWatchProviderConnection, opGetWatchProviderSettings, opUpdateWatchProviderConnection, "deleteWatchProviderConnection", "startWatchProviderDeviceAuth", "pollWatchProviderDeviceAuth", "connectWatchProviderAPIKey", "triggerWatchProviderSync", "listWatchProviderSyncRuns"}
-
 // WatchProviderSummary shares configuration forms with plugin administration.
 type WatchProviderSummary struct {
-	Key                    string                    `json:"key"`
-	DisplayName            string                    `json:"display_name"`
-	Capabilities           watchsync.Capabilities    `json:"capabilities"`
-	ConnectionConfigSchema []AdminPluginConfigSchema `json:"connection_config_schema,omitempty"`
+	Key                    string                           `json:"key"`
+	DisplayName            string                           `json:"display_name"`
+	Capabilities           WatchProviderCapabilities        `json:"capabilities"`
+	ConnectionConfigSchema []AdminPluginConfigSchema        `json:"connection_config_schema,omitempty"`
+	ConnectionSettings     []WatchProviderConnectionSetting `json:"connection_settings" doc:"Settings a profile can change on its connection at any time, shown with the connection's other sync options. Their values are read and written through the connection's settings. Empty when the provider declares none."`
+}
+
+// WatchProviderConnectionSetting is a setting a provider declares for each
+// connection, such as whether Simkl logs rewatches.
+type WatchProviderConnectionSetting struct {
+	Key          string `json:"key" doc:"The setting's key in connection_settings."`
+	Label        string `json:"label"`
+	Description  string `json:"description,omitempty"`
+	Type         string `json:"type" enum:"boolean" doc:"The value type. boolean is a switch whose value is true or false. A client skips a setting whose type it does not know; the server keeps its value."`
+	DefaultValue any    `json:"default_value" doc:"The value of a connection that has not changed the setting."`
+}
+
+func watchProviderConnectionSettingsOf(settings []watchsync.ConnectionSetting) []WatchProviderConnectionSetting {
+	out := make([]WatchProviderConnectionSetting, 0, len(settings))
+	for _, setting := range settings {
+		out = append(out, WatchProviderConnectionSetting{
+			Key:          setting.Key,
+			Label:        setting.Label,
+			Description:  setting.Description,
+			Type:         string(setting.Type),
+			DefaultValue: setting.Default,
+		})
+	}
+	return out
 }

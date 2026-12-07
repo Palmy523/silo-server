@@ -2,29 +2,28 @@ package intromarkers
 
 import "testing"
 
-func TestConfigNormalizedDefaultsSilenceNoiseThreshold(t *testing.T) {
-	cfg := (Config{}).normalized()
-	if cfg.SilenceNoiseThresholdDB == nil || *cfg.SilenceNoiseThresholdDB != -50 {
-		t.Fatalf("expected default silence threshold -50, got %v", cfg.SilenceNoiseThresholdDB)
+// Every stored fingerprint carries this key. Changing it discards the cache,
+// and re-reading a large library's audio takes days.
+func TestConfigHashKeepsStoredFingerprintKey(t *testing.T) {
+	cfg := DefaultConfig("ffmpeg")
+	if got := cfg.ConfigHash(); got != "475b8bded0ab1398" {
+		t.Fatalf("ConfigHash() = %s, want the stored fingerprint key 475b8bded0ab1398", got)
+	}
+	cfg.MinimumIntroDurationSeconds, cfg.MaximumIntroDurationSeconds = 8, 200
+	if got := cfg.ConfigHash(); got != "475b8bded0ab1398" {
+		t.Fatalf("ConfigHash() with other duration bounds = %s, want it unchanged", got)
+	}
+	cfg.AnalysisPercent = 30
+	if cfg.ConfigHash() == "475b8bded0ab1398" {
+		t.Fatal("ConfigHash() must change with the analysis window")
 	}
 }
 
-func TestConfigNormalizedPreservesExplicitZeroSilenceNoiseThreshold(t *testing.T) {
-	cfg := DefaultConfig("ffmpeg")
-	cfg.SilenceNoiseThresholdDB = intPtr(0)
-
-	normalized := cfg.normalized()
-	if normalized.SilenceNoiseThresholdDB == nil || *normalized.SilenceNoiseThresholdDB != 0 {
-		t.Fatalf("expected explicit silence threshold 0, got %v", normalized.SilenceNoiseThresholdDB)
-	}
-}
-
-func TestConfigNormalizedRejectsPositiveSilenceNoiseThreshold(t *testing.T) {
-	cfg := DefaultConfig("ffmpeg")
-	cfg.SilenceNoiseThresholdDB = intPtr(5)
-
-	normalized := cfg.normalized()
-	if normalized.SilenceNoiseThresholdDB == nil || *normalized.SilenceNoiseThresholdDB != -50 {
-		t.Fatalf("expected positive silence threshold to fall back to -50, got %v", normalized.SilenceNoiseThresholdDB)
+// Stored season analysis state carries this key, and changing it re-runs every
+// season comparison. A deliberate change, such as bumping
+// AnalysisBehaviorVersion, updates this value in the same commit.
+func TestAnalysisConfigHashKeepsStoredSeasonStateKey(t *testing.T) {
+	if got := DefaultConfig("ffmpeg").AnalysisConfigHash(); got != "13a6f9f116188aff" {
+		t.Fatalf("AnalysisConfigHash() = %s, want the stored season state key 13a6f9f116188aff", got)
 	}
 }

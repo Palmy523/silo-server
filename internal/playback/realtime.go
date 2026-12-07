@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/Silo-Server/silo-server/internal/models"
 )
 
 // Realtime message types exchanged over /playback/ws/{session_id}.
@@ -22,22 +24,28 @@ type RealtimeEventName string
 
 const (
 	RealtimeEventChapterThumbnailReady    RealtimeEventName = "chapter_thumbnail_ready"
+	RealtimeEventMarkerThumbnailReady     RealtimeEventName = "marker_thumbnail_ready"
 	RealtimeEventMarkersUpdated           RealtimeEventName = "markers_updated"
 	RealtimeEventSubtitleReady            RealtimeEventName = "subtitle_ready"
 	RealtimeEventSubtitleTranslationStart RealtimeEventName = "subtitle_translation_started"
 	RealtimeEventSubtitleTranslationCues  RealtimeEventName = "subtitle_translation_cues"
 	RealtimeEventSubtitleTranslationDone  RealtimeEventName = "subtitle_translation_completed"
 	RealtimeEventSubtitleTranslationFail  RealtimeEventName = "subtitle_translation_failed"
+	RealtimeEventSubtitleTimingChanged    RealtimeEventName = "subtitle_timing_changed"
+	RealtimeEventSubtitleSyncUpdated      RealtimeEventName = "subtitle_sync_updated"
 )
 
 var supportedRealtimeEventNameSet = map[RealtimeEventName]struct{}{
 	RealtimeEventChapterThumbnailReady:    {},
 	RealtimeEventMarkersUpdated:           {},
+	RealtimeEventMarkerThumbnailReady:     {},
 	RealtimeEventSubtitleReady:            {},
 	RealtimeEventSubtitleTranslationStart: {},
 	RealtimeEventSubtitleTranslationCues:  {},
 	RealtimeEventSubtitleTranslationDone:  {},
 	RealtimeEventSubtitleTranslationFail:  {},
+	RealtimeEventSubtitleTimingChanged:    {},
+	RealtimeEventSubtitleSyncUpdated:      {},
 }
 
 // CommandName identifies a supported realtime command.
@@ -59,10 +67,11 @@ const (
 	CommandSetSubtitleTrack   CommandName = "set_subtitle_track"
 	// CommandPlanInvalidated tells a playing client that the plan it is running
 	// can no longer serve this source, so it must replan off that plan. It is
-	// the first server-initiated control push in the v3 protocol, and it is only
-	// sent to a session whose attempt negotiated FeaturePlanInvalidatedV3 and
-	// which has a live realtime connection; every other session is stopped
-	// instead. See CopySafetyNotifier.
+	// the first server-initiated control push in the v3 protocol, and it may
+	// only be sent to a session whose attempt negotiated
+	// FeaturePlanInvalidatedV3 and which has a live realtime connection; every
+	// other session is stopped instead. No server path sends it today (see
+	// §6.1 of the v3 protocol doc).
 	CommandPlanInvalidated CommandName = "plan_invalidated"
 )
 
@@ -135,12 +144,13 @@ type TimeRangePayload struct {
 }
 
 type MarkersUpdatedPayload struct {
-	SessionID string            `json:"session_id"`
-	FileID    int               `json:"file_id"`
-	Intro     *TimeRangePayload `json:"intro"`
-	Credits   *TimeRangePayload `json:"credits"`
-	Recap     *TimeRangePayload `json:"recap"`
-	Preview   *TimeRangePayload `json:"preview"`
+	SessionID      string                 `json:"session_id"`
+	FileID         int                    `json:"file_id"`
+	Intro          *TimeRangePayload      `json:"intro"`
+	Credits        *TimeRangePayload      `json:"credits"`
+	Recap          *TimeRangePayload      `json:"recap"`
+	Preview        *TimeRangePayload      `json:"preview"`
+	MarkerSegments []models.MarkerSegment `json:"marker_segments"`
 }
 
 // SubtitleReadyPayload announces that a newly generated subtitle track (AI
@@ -266,14 +276,19 @@ func NewMarkersUpdatedEvent(
 	credits *TimeRangePayload,
 	recap *TimeRangePayload,
 	preview *TimeRangePayload,
+	segments ...models.MarkerSegment,
 ) (EventEnvelope, error) {
+	if segments == nil {
+		segments = []models.MarkerSegment{}
+	}
 	payload, err := json.Marshal(MarkersUpdatedPayload{
-		SessionID: sessionID,
-		FileID:    fileID,
-		Intro:     intro,
-		Credits:   credits,
-		Recap:     recap,
-		Preview:   preview,
+		SessionID:      sessionID,
+		FileID:         fileID,
+		Intro:          intro,
+		Credits:        credits,
+		Recap:          recap,
+		Preview:        preview,
+		MarkerSegments: segments,
 	})
 	if err != nil {
 		return EventEnvelope{}, err
@@ -302,6 +317,82 @@ func NewSubtitleReadyEvent(
 		return EventEnvelope{}, err
 	}
 	return NewEventEnvelope(sessionID, RealtimeEventSubtitleReady, payload)
+}
+
+// SubtitleTimingChangedPayload tells a player that a stored subtitle or a
+// sidecar of its file was retimed (sync or a manual adjustment). A player
+// showing that track fetches it again; its stream URL already serves the new
+// timing.
+type SubtitleTimingChangedPayload struct {
+	SessionID string `json:"session_id"`
+	FileID    int    `json:"file_id"`
+	// SubtitleID is the stored subtitle's ID; absent for a sidecar.
+	SubtitleID int `json:"subtitle_id,omitempty"`
+	// SyncKey names the retimed subtitle, as the inventory's sync_key does.
+	SyncKey string `json:"sync_key"`
+	// Track identifies the retimed track in the session's inventory, as in
+	// SubtitleReadyPayload. Absent when the inventory could not be resolved.
+	Track *SubtitleInventoryItemV3 `json:"track,omitempty"`
+}
+
+// NewSubtitleTimingChangedEvent creates a validated subtitle-timing event.
+func NewSubtitleTimingChangedEvent(sessionID string, fileID, subtitleID int, syncKey string, track *SubtitleInventoryItemV3) (EventEnvelope, error) {
+	payload, err := json.Marshal(SubtitleTimingChangedPayload{
+		SessionID: sessionID, FileID: fileID, SubtitleID: subtitleID, SyncKey: syncKey, Track: track,
+	})
+	if err != nil {
+		return EventEnvelope{}, err
+	}
+	return NewEventEnvelope(sessionID, RealtimeEventSubtitleTimingChanged, payload)
+}
+
+// SubtitleSyncTiming is a subtitle's timing correction: original time t plays
+// at t * scale + offset_ms.
+type SubtitleSyncTiming struct {
+	OffsetMS int     `json:"offset_ms"`
+	Scale    float64 `json:"scale"`
+}
+
+// SubtitleSyncJob is a sync job's state, in the shape of the native API's
+// SubtitleSyncJobState.
+type SubtitleSyncJob struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Trigger string `json:"trigger"`
+	// Phase and Progress (0..1) describe a queued or running job.
+	Phase    string   `json:"phase,omitempty"`
+	Progress *float64 `json:"progress,omitempty"`
+	// Failure says why a failed job failed.
+	Failure    string              `json:"failure,omitempty"`
+	Confidence *float64            `json:"confidence"`
+	Result     *SubtitleSyncTiming `json:"result,omitempty"`
+	CreatedAt  string              `json:"created_at"`
+	FinishedAt *string             `json:"finished_at"`
+}
+
+// SubtitleSyncUpdatedPayload reports a subtitle sync job of the session's
+// file: queued, each step while it runs, and how it ended. A synced job has
+// already applied its result, and subtitle_timing_changed follows. SyncKey
+// matches the inventory track's sync_key.
+type SubtitleSyncUpdatedPayload struct {
+	SessionID string `json:"session_id"`
+	FileID    int    `json:"file_id"`
+	// SyncKey names the subtitle, as the inventory's sync_key does.
+	SyncKey string `json:"sync_key"`
+	// SubtitleID is the stored subtitle's ID; absent for a sidecar.
+	SubtitleID int `json:"subtitle_id,omitempty"`
+	// Timing is the subtitle's correction after this step.
+	Timing SubtitleSyncTiming `json:"timing"`
+	Job    SubtitleSyncJob    `json:"job"`
+}
+
+// NewSubtitleSyncUpdatedEvent creates a validated subtitle-sync event.
+func NewSubtitleSyncUpdatedEvent(payload SubtitleSyncUpdatedPayload) (EventEnvelope, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return EventEnvelope{}, err
+	}
+	return NewEventEnvelope(payload.SessionID, RealtimeEventSubtitleSyncUpdated, raw)
 }
 
 // NewSubtitleTranslationStartedEvent creates a validated translation-started event.
@@ -409,9 +500,9 @@ type CommandIssuedBy struct {
 
 // PlanInvalidationReason values a plan_invalidated command can carry.
 const (
-	// PlanInvalidatedVideoCopyUnsafe means the asynchronous H.264 copy-safety
-	// scan came back multi-PPS after the plan was already playing, so the video
-	// stream-copy route it named cannot serve this source.
+	// PlanInvalidatedVideoCopyUnsafe means the H.264 copy-safety scan came back
+	// multi-PPS after the plan was already playing. The server no longer
+	// withdraws a copy for it; the value stays part of the wire contract.
 	PlanInvalidatedVideoCopyUnsafe = "video_copy_unsafe"
 )
 
@@ -600,4 +691,14 @@ func normalizeJSONPayload(payload json.RawMessage) (json.RawMessage, error) {
 		return nil, ErrInvalidRealtimePayload
 	}
 	return payload, nil
+}
+
+// MarkerThumbnailReadyPayload is native-v2-only and requires negotiation.
+type MarkerThumbnailReadyPayload struct {
+	SessionID string `json:"session_id"`
+	FileID    int    `json:"file_id"`
+	models.MarkerSegment
+	ThumbnailURL            string  `json:"thumbnail_url"`
+	ThumbnailThumbhash      string  `json:"thumbnail_thumbhash,omitempty"`
+	ThumbnailCaptureSeconds float64 `json:"thumbnail_capture_seconds"`
 }

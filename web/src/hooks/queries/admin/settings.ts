@@ -8,6 +8,8 @@ import {
   type SettingsBaseline,
 } from "@/api/v2/adminSettingsSnapshot";
 import { jellyfinCompatStatusKey } from "@/api/v2/jellyfinStatusCache";
+import { PASSWORD_RESET_CAPABILITY_KEY } from "@/hooks/queries/passwordReset";
+import { refreshAuthProviders } from "../authProviders";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   captureProfileRequestContext,
@@ -24,8 +26,12 @@ import type {
   JellyfinCompatStatus,
   JellyfinCompatWebInstallRequest,
 } from "@/api/types";
+import { serverText } from "@/i18n";
 import { adminKeys, compatKeys, settingsKeys, themeKeys } from "../keys";
+import { invalidateAdminDefaultQueries } from "../settingValues";
+import { adminDefaultSettingFor } from "@/lib/settingsAdminDefaults";
 import { toast } from "sonner";
+import { t, type MessageKey } from "@/i18n";
 
 /**
  * server_settings keys surfaced by GET /settings/overlay-config, in the order
@@ -41,6 +47,22 @@ export const OVERLAY_CONFIG_SERVER_KEYS = [
 
 function affectsOverlayConfig(key: string) {
   return (OVERLAY_CONFIG_SERVER_KEYS as readonly string[]).includes(key);
+}
+
+function invalidateAdminDefaults(
+  queryClient: ReturnType<typeof useQueryClient>,
+  serverSettingKeys: string[],
+) {
+  return serverSettingKeys.flatMap((serverSettingKey) => {
+    const key = adminDefaultSettingFor(serverSettingKey);
+    return key ? [invalidateAdminDefaultQueries(queryClient, key)] : [];
+  });
+}
+
+// Connect Apps connect-info reads the compat settings and, for
+// password_login_available, the server-wide local password switch.
+function affectsConnectInfo(key: string) {
+  return key.startsWith("jellyfin_compat.") || key === "auth.local_password_login";
 }
 
 /* eslint-disable react-hooks/refs -- baseline capture must observe authority synchronously. */
@@ -64,17 +86,15 @@ function useRetainedSettingsBaseline(
     },
   };
 }
-/* eslint-enable react-hooks/refs */
+/* eslint-enable react-hooks/refs -- ends the baseline-capture exception */
 
 export type CatalogSearchStatus = V2Result<"GET /api/v2/admin/catalog/search/status">;
 
-export function useAdminServerSettings() {
-  const profileContext = captureProfileRequestContext();
-  return useQuery({
+function adminServerSettingsQuery(profileContext: ReturnType<typeof captureProfileRequestContext>) {
+  return {
     queryKey: profileContext
       ? adminSettingsKey(profileContext)
       : [...adminKeys.serverSettings(), null],
-    enabled: profileContext !== null,
     queryFn: () => {
       if (!profileContext) throw new StaleApiRequestContextError();
       return readAdminSettings(profileContext);
@@ -83,6 +103,90 @@ export function useAdminServerSettings() {
     // with an older equal-valued record when only a redacted secret changed.
     structuralSharing: false,
     staleTime: 30_000,
+  };
+}
+
+export function useAdminServerSettings({ enabled = true }: { enabled?: boolean } = {}) {
+  const profileContext = captureProfileRequestContext();
+  return useQuery({
+    ...adminServerSettingsQuery(profileContext),
+    enabled: enabled && profileContext !== null,
+  });
+}
+
+const ADMIN_SENSITIVE_STATUS_QUERY = {
+  queryKey: [...adminKeys.serverSettings(), "sensitive-status"] as const,
+  queryFn: () => v2("GET /api/v2/admin/settings/sensitive-status"),
+  staleTime: 30_000,
+};
+
+/**
+ * Warms what every settings page waits on before it can draw, so a click on
+ * Settings lands on a filled page instead of a skeleton. Call on intent
+ * (hover, focus); fresh entries are left alone.
+ */
+export function usePrefetchAdminServerSettings() {
+  const queryClient = useQueryClient();
+  return () => {
+    const profileContext = captureProfileRequestContext();
+    if (!profileContext) return;
+    void queryClient.prefetchQuery(adminServerSettingsQuery(profileContext));
+    void queryClient.prefetchQuery(ADMIN_SENSITIVE_STATUS_QUERY);
+  };
+}
+
+export type StorageTransitionPolicy = "start_fresh" | "preserve_uploads" | "migrate_all";
+export type StorageTransitionCapabilities =
+  V2Result<"GET /api/v2/admin/storage-transitions/capabilities">;
+export type StorageTransitionSourceHealth =
+  V2Result<"GET /api/v2/admin/storage-transitions/source-health">;
+
+export function useStorageTransitionCapabilities() {
+  return useQuery({
+    queryKey: [...adminKeys.serverStatus(), "storage-transition-capabilities"] as const,
+    queryFn: () => v2("GET /api/v2/admin/storage-transitions/capabilities"),
+    retry: false,
+    staleTime: 60_000,
+  });
+}
+
+export function useStorageTransitionSourceHealth(probe: boolean, enabled: boolean) {
+  return useQuery({
+    queryKey: [...adminKeys.serverStatus(), "storage-transition-source-health", probe] as const,
+    enabled,
+    queryFn: () => v2("GET /api/v2/admin/storage-transitions/source-health", { query: { probe } }),
+    retry: false,
+    staleTime: 0,
+    refetchInterval: (query) =>
+      !probe && query.state.data?.recovery_pending === true ? 5_000 : false,
+  });
+}
+
+export function useCreateStorageTransition() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: (request: { policy: StorageTransitionPolicy; values: Record<string, string> }) =>
+      v2("POST /api/v2/admin/storage-transitions", { body: request }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: adminKeys.serverSettings() }),
+        queryClient.invalidateQueries({ queryKey: adminKeys.serverStatus() }),
+        queryClient.invalidateQueries({ queryKey: ["admin", "jobs"] }),
+        queryClient.invalidateQueries({ queryKey: adminKeys.jobs("storage_transition") }),
+      ]);
+    },
+  });
+}
+
+export function useCancelStorageTransition() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: (id: string) => v2("POST /api/v2/admin/jobs/{id}/cancel", { path: { id } }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: adminKeys.jobs("storage_transition") });
+    },
   });
 }
 
@@ -107,18 +211,20 @@ export function useAdminRestartKeys() {
   });
 }
 
+/** Reads server status from whichever process answers, bypassing the query cache. */
+export async function fetchAdminServerStatus(): Promise<AdminServerStatus> {
+  const profileContext = captureProfileRequestContext();
+  if (!profileContext) throw new StaleApiRequestContextError();
+  const status = await v2("GET /api/v2/admin/server/status", { profileContext });
+  if (!isCapturedProfileAuthorityActive(profileContext)) throw new StaleApiRequestContextError();
+  return status;
+}
+
 export function useAdminServerStatus(enabled = true) {
   return useQuery({
     queryKey: adminKeys.serverStatus(),
     enabled,
-    queryFn: async (): Promise<AdminServerStatus> => {
-      const profileContext = captureProfileRequestContext();
-      if (!profileContext) throw new StaleApiRequestContextError();
-      const status = await v2("GET /api/v2/admin/server/status", { profileContext });
-      if (!isCapturedProfileAuthorityActive(profileContext))
-        throw new StaleApiRequestContextError();
-      return status;
-    },
+    queryFn: fetchAdminServerStatus,
     staleTime: 15_000,
   });
 }
@@ -152,12 +258,29 @@ export function useUpdateServerSettings(displayed?: SettingsValues) {
           queryKey: [...adminKeys.serverSettings(), "sensitive-status"] as const,
         }),
       ];
+      if (keys.includes("auth.local_password_login") || keys.includes("server.public_url")) {
+        invalidations.push(refreshAuthProviders(queryClient));
+      }
       if (keys.some((key) => key.startsWith("jellyfin_compat."))) {
         invalidations.push(
           queryClient.invalidateQueries({ queryKey: adminKeys.jellyfinCompatStatus() }),
-          // The user-facing Connect Apps card reads the same settings and
-          // caches them for minutes, so it has to drop its copy too.
-          queryClient.invalidateQueries({ queryKey: compatKeys.all }),
+        );
+      }
+      if (keys.some(affectsConnectInfo)) {
+        // The user-facing Connect Apps card reads the same settings and
+        // caches them for minutes, so it has to drop its copy too.
+        invalidations.push(queryClient.invalidateQueries({ queryKey: compatKeys.all }));
+      }
+      if (keys.includes("server.public_url")) {
+        // Invitation and reset links are built on the public URL, so the
+        // capability answers that gate them change with it.
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: adminKeys.users(),
+            predicate: (query) => query.queryKey.at(-1) === "capabilities",
+          }),
+          // Self-service reset also needs the public URL.
+          queryClient.invalidateQueries({ queryKey: PASSWORD_RESET_CAPABILITY_KEY }),
         );
       }
       if (keys.some((key) => key.startsWith("catalog.search."))) {
@@ -165,23 +288,29 @@ export function useUpdateServerSettings(displayed?: SettingsValues) {
           queryClient.invalidateQueries({ queryKey: adminKeys.catalogSearchStatus() }),
         );
       }
-      if (keys.some((key) => key.startsWith("branding.") || key.startsWith("ui.admin_"))) {
-        invalidations.push(
-          queryClient.invalidateQueries({ queryKey: themeKeys.adminCss() }),
-          queryClient.invalidateQueries({ queryKey: themeKeys.branding() }),
-        );
+      if (keys.some((key) => key.startsWith("branding."))) {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: themeKeys.branding() }));
       }
       if (keys.some(affectsOverlayConfig)) {
         invalidations.push(
           queryClient.invalidateQueries({ queryKey: settingsKeys.overlayConfig() }),
         );
       }
+      invalidations.push(...invalidateAdminDefaults(queryClient, keys));
       await Promise.all(invalidations);
       if (isCapturedProfileAuthorityActive(profileContext)) retained.reset();
     },
     onError: (err, intent) => {
       if (!isCapturedProfileAuthorityActive(intent.profileContext)) return;
-      toast.error(err instanceof Error ? err.message : "Failed to update settings");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.settings.hooks.settings.updateFailed"),
+      );
+      // A validation refusal can mean a restart left one of these keys set by
+      // the environment. Read the list again so the form drops that draft and
+      // the next save can go through.
+      if (err instanceof V2ProblemError && err.problemType === "validation_failed") {
+        void queryClient.invalidateQueries({ queryKey: ADMIN_SENSITIVE_STATUS_QUERY.queryKey });
+      }
     },
   });
   const capture = (values: SettingsValues) => ({
@@ -204,11 +333,25 @@ export function useUpdateServerSettings(displayed?: SettingsValues) {
           },
         });
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Reload settings before saving.");
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t("web.admin.settings.hooks.settings.reloadBeforeSaving"),
+        );
       }
     },
     mutateAsync: async (values: SettingsValues) => {
-      const intent = capture(values);
+      let intent;
+      try {
+        intent = capture(values);
+      } catch (error) {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t("web.admin.settings.hooks.settings.reloadBeforeSaving"),
+        );
+        throw error;
+      }
       const result = await mutation.mutateAsync(intent);
       if (!isCapturedProfileAuthorityActive(intent.profileContext))
         throw new StaleApiRequestContextError();
@@ -253,37 +396,42 @@ export function useUpdateServerSetting(displayed?: SettingsValues) {
           queryKey: [...adminKeys.serverSettings(), "sensitive-status"] as const,
         }),
       ];
+      if (variables.key === "auth.local_password_login" || variables.key === "server.public_url") {
+        invalidations.push(refreshAuthProviders(queryClient));
+      }
       if (variables.key.startsWith("jellyfin_compat.")) {
         invalidations.push(
           queryClient.invalidateQueries({ queryKey: adminKeys.jellyfinCompatStatus() }),
         );
+      }
+      if (affectsConnectInfo(variables.key)) {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: compatKeys.all }));
       }
       if (variables.key.startsWith("catalog.search.")) {
         invalidations.push(
           queryClient.invalidateQueries({ queryKey: adminKeys.catalogSearchStatus() }),
         );
       }
-      // Branding and admin theme settings are served live by public endpoints
-      // (`/theme/branding`, `/theme/admin-css`) and require no restart. Refresh
-      // those caches so saved changes apply immediately instead of waiting out
-      // the 60s / 5min stale windows.
-      if (variables.key.startsWith("branding.") || variables.key.startsWith("ui.admin_")) {
-        invalidations.push(
-          queryClient.invalidateQueries({ queryKey: themeKeys.adminCss() }),
-          queryClient.invalidateQueries({ queryKey: themeKeys.branding() }),
-        );
+      // Branding settings are served live by the public `/theme/branding`
+      // endpoint and require no restart. Refresh that cache so saved changes
+      // apply immediately instead of waiting out its stale window.
+      if (variables.key.startsWith("branding.")) {
+        invalidations.push(queryClient.invalidateQueries({ queryKey: themeKeys.branding() }));
       }
       if (affectsOverlayConfig(variables.key)) {
         invalidations.push(
           queryClient.invalidateQueries({ queryKey: settingsKeys.overlayConfig() }),
         );
       }
+      invalidations.push(...invalidateAdminDefaults(queryClient, [variables.key]));
       await Promise.all(invalidations);
       if (isCapturedProfileAuthorityActive(variables.profileContext)) retained.reset();
     },
     onError: (err, intent) => {
       if (!isCapturedProfileAuthorityActive(intent.profileContext)) return;
-      toast.error(err instanceof Error ? err.message : "Failed to update setting");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.settings.hooks.settings.updateOneFailed"),
+      );
     },
   });
   const capture = (values: { key: string; value: string }) => ({
@@ -308,7 +456,11 @@ export function useUpdateServerSetting(displayed?: SettingsValues) {
           },
         });
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Reload settings before saving.");
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t("web.admin.settings.hooks.settings.reloadBeforeSaving"),
+        );
       }
     },
     mutateAsync: async (values: { key: string; value: string }) => {
@@ -322,32 +474,51 @@ export function useUpdateServerSetting(displayed?: SettingsValues) {
 }
 
 export function useAdminSensitiveStatus() {
-  return useQuery({
-    queryKey: [...adminKeys.serverSettings(), "sensitive-status"] as const,
-    queryFn: () => v2("GET /api/v2/admin/settings/sensitive-status"),
-    staleTime: 30_000,
-  });
+  return useQuery(ADMIN_SENSITIVE_STATUS_QUERY);
 }
 
+/**
+ * Runs one server-side connection check. The result's `message` is already in
+ * the interface language: the catalog's text for `message_key` when this
+ * language has it, else the server's English.
+ */
 export function useCheckAdminSettingsConnection() {
   return useMutation({
-    mutationFn: ({ kind, body }: { kind: string; body: AdminSettingsConnectionCheckRequest }) =>
-      v2("POST /api/v2/admin/settings/check/{kind}", {
+    mutationFn: async ({
+      kind,
+      body,
+    }: {
+      kind: string;
+      body: AdminSettingsConnectionCheckRequest;
+    }) => {
+      const result = await v2("POST /api/v2/admin/settings/check/{kind}", {
         path: { kind },
         body,
         retryAuthentication: false,
-      }),
+      });
+      return {
+        ...result,
+        message: serverText(result.message_key, result.message_args, result.message),
+      };
+    },
     retry: false,
   });
 }
 
-export function useCatalogSearchStatus(enabled = true) {
+/**
+ * Search status. The Search page polls it every 2s while an index rebuild is
+ * pending; `pollRebuild: false` is for readers that sit on every admin page
+ * (the sidebar's health dots), where that poll would run a full-catalog count
+ * on the server every 2s from anywhere in admin.
+ */
+export function useCatalogSearchStatus(enabled = true, { pollRebuild = true } = {}) {
   return useQuery({
     queryKey: adminKeys.catalogSearchStatus(),
     queryFn: ({ signal }) => v2("GET /api/v2/admin/catalog/search/status", { signal }),
     enabled,
     staleTime: 15_000,
-    refetchInterval: (query) => (query.state.data?.index.rebuild_required ? 2_000 : false),
+    refetchInterval: (query) =>
+      pollRebuild && query.state.data?.index.rebuild_required ? 2_000 : false,
   });
 }
 
@@ -401,7 +572,11 @@ export function useUpdateJellyfinCompatSettings() {
     },
     onError: (err, intent) => {
       if (!isCapturedProfileAuthorityActive(intent.profileContext)) return;
-      toast.error(err instanceof Error ? err.message : "Failed to update Jellyfin compatibility");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t("web.admin.settings.hooks.settings.jellyfinCompat.updateFailed"),
+      );
     },
   });
   const capture = (body: JellyfinCompatSettingsPatch) => ({
@@ -415,7 +590,11 @@ export function useUpdateJellyfinCompatSettings() {
       try {
         mutation.mutate(capture(body));
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Reload settings before saving.");
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t("web.admin.settings.hooks.settings.reloadBeforeSaving"),
+        );
       }
     },
     mutateAsync: async (body: JellyfinCompatSettingsPatch) => {
@@ -445,7 +624,11 @@ function jellyfinWebIntent(body: JellyfinCompatWebInstallRequest = {}): Jellyfin
 function jellyfinWebAuthorityActive(intent: JellyfinWebIntent): boolean {
   return intent.profileContext !== null && isCapturedProfileAuthorityActive(intent.profileContext);
 }
-function useJellyfinWebCommand(kind: "install" | "remove", started: string, failed: string) {
+function useJellyfinWebCommand(
+  kind: "install" | "remove",
+  started: MessageKey,
+  failed: MessageKey,
+) {
   const queryClient = useQueryClient();
   return useMutation({
     retry: false,
@@ -470,7 +653,7 @@ function useJellyfinWebCommand(kind: "install" | "remove", started: string, fail
     },
     onSuccess: async (_result, intent) => {
       if (!intent.profileContext || !jellyfinWebAuthorityActive(intent)) return;
-      toast.success(started);
+      toast.success(t(started));
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: jellyfinCompatStatusKey(intent.profileContext),
@@ -482,7 +665,7 @@ function useJellyfinWebCommand(kind: "install" | "remove", started: string, fail
     },
     onError: (err, intent) => {
       if (!jellyfinWebAuthorityActive(intent)) return;
-      toast.error(err instanceof Error ? err.message : failed);
+      toast.error(err instanceof Error ? err.message : t(failed));
     },
   });
 }
@@ -490,8 +673,8 @@ function useJellyfinWebCommand(kind: "install" | "remove", started: string, fail
 export function useInstallJellyfinCompatWeb() {
   const mutation = useJellyfinWebCommand(
     "install",
-    "Jellyfin Web install started",
-    "Failed to install Jellyfin Web assets",
+    "web.admin.settings.hooks.settings.jellyfinWeb.installStarted",
+    "web.admin.settings.hooks.settings.jellyfinWeb.installFailed",
   );
   return {
     ...mutation,
@@ -506,8 +689,8 @@ export function useInstallJellyfinCompatWeb() {
 export function useRemoveJellyfinCompatWeb() {
   const mutation = useJellyfinWebCommand(
     "remove",
-    "Jellyfin Web removal started",
-    "Failed to remove Jellyfin Web assets",
+    "web.admin.settings.hooks.settings.jellyfinWeb.removeStarted",
+    "web.admin.settings.hooks.settings.jellyfinWeb.removeFailed",
   );
   return {
     ...mutation,

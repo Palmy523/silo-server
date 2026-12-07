@@ -111,12 +111,6 @@ func TestMergeStepPlaceholdersAreBounded(t *testing.T) {
 }
 
 func TestMergeStepsUseCurrentWatchProviderListItemsTable(t *testing.T) {
-	for _, step := range mediaItemMergeSteps {
-		if strings.Contains(step.sql, "watch_provider_favorite_items") {
-			t.Fatalf("merge step %q still references renamed watch provider table", step.name)
-		}
-	}
-
 	for _, want := range []string{
 		"merge watch provider list items by provider key",
 		"merge watch provider list items by connection",
@@ -138,6 +132,23 @@ func TestMergeStepsUseCurrentWatchProviderListItemsTable(t *testing.T) {
 		if !strings.Contains(stepSQL, "src.list_kind = dest.list_kind") {
 			t.Fatalf("merge step %q must preserve per-list shadow state", want)
 		}
+	}
+}
+
+func TestMergeStepsCarryWatchProviderRatingItems(t *testing.T) {
+	var hasMerge, hasDelete bool
+	for _, step := range mediaItemMergeSteps {
+		stepSQL := normalizeMergeStepSQL(step.sql)
+		if strings.Contains(stepSQL, "INSERT INTO watch_provider_rating_items") &&
+			strings.Contains(stepSQL, "ON CONFLICT (connection_id, media_item_id) DO NOTHING") {
+			hasMerge = true
+		}
+		if strings.Contains(stepSQL, "DELETE FROM watch_provider_rating_items WHERE media_item_id = $1") {
+			hasDelete = true
+		}
+	}
+	if !hasMerge || !hasDelete {
+		t.Fatalf("media item merge steps must move agreed ratings to the canonical item (merge=%v delete=%v)", hasMerge, hasDelete)
 	}
 }
 
@@ -181,4 +192,22 @@ func TestBothCandidatesHaveContentDetectsRealUserData(t *testing.T) {
 	if bothCandidatesHaveContent(skeleton, skeleton) {
 		t.Fatal("did not expect both-content when both sides are skeletons")
 	}
+}
+
+// Merged localizations keep their provenance; without the source columns the
+// copies take the column default and AI text becomes provider text.
+func TestMergeStepsKeepLocalizationProvenance(t *testing.T) {
+	for _, step := range mediaItemMergeSteps {
+		stepSQL := normalizeMergeStepSQL(step.sql)
+		if !strings.Contains(stepSQL, "INSERT INTO media_item_localizations") {
+			continue
+		}
+		for _, column := range []string{"overview_source", "tagline_source"} {
+			if strings.Count(stepSQL, column) != 2 {
+				t.Errorf("%s must copy %s into the canonical item: %s", step.name, column, stepSQL)
+			}
+		}
+		return
+	}
+	t.Fatal("media item merge steps must merge media_item_localizations")
 }

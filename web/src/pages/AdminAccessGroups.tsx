@@ -1,6 +1,9 @@
-import { ArrowLeft, Plus, Trash2, UsersRound } from "lucide-react";
-import { useRef, useState } from "react";
+import { Plus, UsersRound } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router";
+import { toast } from "sonner";
 
+import { ClampedText } from "@/components/ClampedText";
 import { useAuth } from "@/hooks/useAuth";
 import {
   accessGroupScope,
@@ -8,110 +11,125 @@ import {
   getAccessGroup,
   type AccessGroupEditor as GroupEditor,
 } from "@/api/v2/accessGroups";
-import { V2ProblemError } from "@/api/v2/request";
-import type { AccessGroup, AccessGroupInput } from "@/api/types";
-import { LibraryAccessSelector } from "@/components/LibraryAccessSelector";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import type { AccessGroup } from "@/api/types";
+import { AccessGroupEditor } from "@/components/admin/access-groups/AccessGroupEditor";
+import { PageHeader } from "@/components/page/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import {
   useAccessGroupCapabilities,
   useAccessGroups,
   useCreateAccessGroup,
-  useDeleteAccessGroup,
-  useUpdateAccessGroup,
 } from "@/hooks/queries/admin/accessGroups";
-import { useAdminLibraries } from "@/hooks/queries/admin/libraries";
+import { useRequestGroupLimit } from "@/hooks/queries/admin/requests";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
-import { PERMISSION_MARKER_EDIT, PERMISSION_METADATA_CURATION } from "@/lib/permissions";
-import {
-  PLAYBACK_QUALITY_OPTIONS,
-  playbackQualityPresetFromValue,
-  playbackQualityValueFromPreset,
-  type PlaybackQualityPreset,
-} from "@/lib/playback-quality";
-
-// The two assignable permissions (mirrors auth.assignablePermissions). A group
-// mask of `null` means "all assignable"; a list narrows to those named.
-const ASSIGNABLE_PERMISSIONS: Array<{ value: string; label: string; description: string }> = [
-  {
-    value: PERMISSION_METADATA_CURATION,
-    label: "Metadata curation",
-    description: "Edit metadata for items in the member's libraries.",
-  },
-  {
-    value: PERMISSION_MARKER_EDIT,
-    label: "Marker editing",
-    description: "Create and adjust intro / credit markers.",
-  },
-];
-
-function limitLabel(value: number) {
-  return value > 0 ? String(value) : "Unlimited";
-}
+import { useT, type MessageKey } from "@/i18n";
+import { requestGroupLimitSummary } from "@/lib/requestAccess";
+import { TOUCH_TARGETS } from "@/lib/touchTargets";
+import { cn } from "@/lib/utils";
 
 export default function AdminAccessGroups() {
   useAuth();
   return <AccessGroupsPage key={accessGroupScope()} />;
 }
 function AccessGroupsPage() {
-  useDocumentTitle("Access Groups");
+  const t = useT();
+  useDocumentTitle(t("web.admin.access.groups.title"));
   const groups = useAccessGroups();
   const capabilities = useAccessGroupCapabilities();
   const available = capabilities.data?.access_groups === true;
+  // The open group lives in the URL (/admin/access-groups/:id) so Back returns
+  // to the list and a group link can be reloaded or shared.
+  const { id: selectedId } = useParams();
+  const navigate = useNavigate();
   const [selected, setSelected] = useState<GroupEditor | null>(null);
   const [authority] = useState(captureAccessGroupAuthority);
   const busy = useRef(false);
-  const [error, setError] = useState("");
+  // The failure and the message to show when it carries none; text is resolved
+  // at render so the load effect does not depend on the language.
+  const [error, setError] = useState<{ cause: unknown; fallback: MessageKey } | null>(null);
+  const errorText = error
+    ? error.cause instanceof Error
+      ? error.cause.message
+      : t(error.fallback)
+    : "";
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
+  // Bumped to retry a failed load of the group already in the URL.
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const mounted = useRef(true);
+  // One page instance serves the list and every group URL, so a finished create
+  // or delete compares history entries to tell whether the admin moved on meanwhile.
+  const location = useLocation();
+  const locationKey = useRef(location.key);
   const createGroup = useCreateAccessGroup();
 
-  async function select(id: number) {
-    if (busy.current || !available) return;
-    busy.current = true;
-    setLoading(true);
-    setError("");
-    try {
-      setSelected(await getAccessGroup(id, authority));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load group.");
-    } finally {
-      busy.current = false;
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    locationKey.current = location.key;
+  }, [location.key]);
+
+  function stillOn(key: string) {
+    return mounted.current && locationKey.current === key;
+  }
+
+  useEffect(() => {
+    setSelected(null);
+    if (!selectedId || !available) {
+      // A load cancelled by leaving the group must not leave its status behind.
       setLoading(false);
+      setError(null);
+      return;
     }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    getAccessGroup(Number(selectedId), authority)
+      .then((editor) => {
+        if (!cancelled) setSelected(editor);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setError({ cause: err, fallback: "web.admin.access.groups.groupLoadFailed" });
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, available, authority, loadAttempt]);
+
+  function select(id: number | string) {
+    if (!available) return;
+    if (String(id) === selectedId) {
+      setLoadAttempt((attempt) => attempt + 1);
+      return;
+    }
+    navigate(`/admin/access-groups/${id}`);
   }
   async function create() {
     const name = newName.trim();
     if (!name || busy.current || !available) return;
     busy.current = true;
-    setError("");
+    const startedAt = locationKey.current;
+    setError(null);
     try {
       const group = await createGroup.mutateAsync({ body: { name }, profileContext: authority });
       setNewName("");
       setCreating(false);
-      setSelected(await getAccessGroup(group.id, authority));
+      // Don't pull the admin away if they opened another group or left the page
+      // while the group was created.
+      if (stillOn(startedAt)) select(group.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not create group.");
+      setError({ cause: err, fallback: "web.admin.access.groups.createFailed" });
     } finally {
       busy.current = false;
     }
@@ -119,69 +137,70 @@ function AccessGroupsPage() {
 
   if (selected && available) {
     return (
-      <div className="page-shell space-y-6 py-4 sm:py-6">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="text-muted-foreground -ml-2 w-fit"
-          onClick={() => setSelected(null)}
-        >
-          <ArrowLeft className="size-4" />
-          All groups
-        </Button>
+      <div className={cn("space-y-6 pb-4 sm:pb-6", TOUCH_TARGETS)}>
         <AccessGroupEditor
           key={selected.group.id}
           initialEditor={selected}
-          onDeleted={() => setSelected(null)}
+          onBack={() => navigate("/admin/access-groups")}
+          onSaved={() => {
+            toast.success(t("web.admin.access.groups.saved"));
+            // Replace the group's entry so Back and "All groups" reach the same list.
+            if (stillOn(location.key)) navigate("/admin/access-groups", { replace: true });
+          }}
+          onDeleted={() => {
+            if (stillOn(location.key)) navigate("/admin/access-groups", { replace: true });
+          }}
         />
       </div>
     );
   }
 
   return (
-    <div className="page-shell space-y-6 py-4 sm:py-6">
-      <div className="page-header gap-5">
-        <div className="space-y-3">
-          <h1 className="page-title text-[clamp(2rem,4vw,3rem)]">Access Groups</h1>
-          <p className="page-subtitle text-sm sm:text-base">
-            The shared policy layer for a set of users. A group supplies the value for every field
-            its members leave on Inherit; a per-user override replaces the group value in either
-            direction.
-          </p>
-        </div>
-        {!creating && available && (
-          <Button type="button" onClick={() => setCreating(true)}>
-            <Plus className="size-4" />
-            New group
-          </Button>
-        )}
-      </div>
+    <div className={cn("space-y-6 pb-4 sm:pb-6", TOUCH_TARGETS)}>
+      <PageHeader
+        title={t("web.admin.access.groups.title")}
+        subtitle={t("web.admin.access.groups.subtitle")}
+        // On a phone the New group button takes a row of its own, full width.
+        className="max-lg:[&>div:last-child]:w-full"
+        actions={
+          !creating &&
+          available && (
+            <Button type="button" className="max-lg:flex-1" onClick={() => setCreating(true)}>
+              <Plus className="size-4" />
+              {t("web.admin.access.groups.newGroup")}
+            </Button>
+          )
+        }
+      />
 
-      {!available && <p role="status">Access group editing is unavailable.</p>}
-      {error && <p role="alert">{error}</p>}
-      {loading && <p>Loading group editor...</p>}
+      {!available && <p role="status">{t("web.admin.access.groups.unavailable")}</p>}
+      {errorText && <p role="alert">{errorText}</p>}
+      {loading && <p>{t("web.admin.access.groups.loadingEditor")}</p>}
       {groups.isError && (
         <div role="alert">
-          Could not load access groups.{" "}
-          <Button onClick={() => void groups.refetch()}>Reload groups</Button>
+          {t("web.admin.access.groups.loadFailed", {
+            reload: (chunks) => <Button onClick={() => void groups.refetch()}>{chunks}</Button>,
+          })}
         </div>
       )}
       {creating && available && (
-        <div className="surface-panel-subtle flex flex-wrap items-center gap-2 rounded-2xl p-4">
+        <form
+          className="surface-panel-subtle flex flex-wrap items-center gap-2 rounded-2xl p-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void create();
+          }}
+        >
           <Input
             value={newName}
             onChange={(event) => setNewName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") void create();
-            }}
-            placeholder="Group name (e.g. Kids, Guests)"
-            aria-label="New group name"
-            className="max-w-xs"
+            placeholder={t("web.admin.access.groups.create.placeholder")}
+            aria-label={t("web.admin.access.groups.create.nameLabel")}
+            className="max-lg:basis-full lg:max-w-xs"
             autoFocus
           />
-          <Button type="button" onClick={create} disabled={createGroup.isPending}>
-            Create
+          <Button type="submit" className="max-lg:flex-1" disabled={createGroup.isPending}>
+            {t("web.admin.access.groups.create.submit")}
           </Button>
           <Button
             type="button"
@@ -192,30 +211,29 @@ function AccessGroupsPage() {
               setNewName("");
             }}
           >
-            Cancel
+            {t("common.cancel")}
           </Button>
-        </div>
+        </form>
       )}
 
       {groups.isLoading && (
-        <p className="text-muted-foreground text-sm">Loading access groups...</p>
+        <p className="text-muted-foreground text-sm">{t("web.admin.access.groups.loadingList")}</p>
       )}
 
       {!groups.isLoading && groups.data?.length === 0 && !creating && (
         <div className="surface-panel-subtle rounded-2xl p-8 text-center">
           <UsersRound className="text-muted-foreground mx-auto size-8" />
-          <h2 className="mt-3 text-lg font-semibold">No access groups yet</h2>
+          <h2 className="mt-3 text-lg font-semibold">{t("web.admin.access.groups.empty.title")}</h2>
           <p className="text-muted-foreground mx-auto mt-1 max-w-md text-sm">
-            Create a group to manage libraries, downloads, streams, and permissions for many users
-            at once, then assign users to it from their profile.
+            {t("web.admin.access.groups.empty.body")}
           </p>
         </div>
       )}
 
       {groups.data && groups.data.length > 0 && (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {groups.data.map((group) => (
-            <AccessGroupCard key={group.id} group={group} onClick={() => void select(group.id)} />
+            <AccessGroupCard key={group.id} group={group} onClick={() => select(group.id)} />
           ))}
         </div>
       )}
@@ -224,36 +242,65 @@ function AccessGroupsPage() {
 }
 
 function AccessGroupCard({ group, onClick }: { group: AccessGroup; onClick: () => void }) {
+  const t = useT();
+  const requestLimit = useRequestGroupLimit(Number(group.id));
+  // The group's own request approval and limit, when it sets any; a group
+  // that only follows the server-wide defaults says nothing more.
+  const requestTerms =
+    group.requests_allowed && requestLimit.data ? requestGroupLimitSummary(requestLimit.data) : "";
   const facts = [
     group.library_ids === null
-      ? "All libraries"
-      : `${group.library_ids.length} librar${group.library_ids.length === 1 ? "y" : "ies"}`,
-    group.download_allowed ? "Downloads on" : "No downloads",
-    `${limitLabel(group.max_streams)} stream${group.max_streams === 1 ? "" : "s"}`,
-    group.requests_allowed ? "Requests on" : "No requests",
+      ? t("web.admin.access.groups.card.allLibraries")
+      : t("web.admin.access.groups.card.libraryCount", {
+          count: group.library_ids.length,
+          count_text: group.library_ids.length,
+        }),
+    group.download_allowed
+      ? t("web.admin.access.groups.card.downloadsOn")
+      : t("web.admin.access.groups.card.downloadsOff"),
+    t("web.admin.access.groups.card.streams", {
+      count: Math.max(group.max_streams, 0),
+      count_text: Math.max(group.max_streams, 0),
+    }),
+    group.requests_allowed
+      ? t("web.admin.access.groups.card.requestsOn")
+      : t("web.admin.access.groups.card.requestsOff"),
+    ...(requestTerms ? [requestTerms] : []),
   ];
   return (
     <button
       type="button"
       onClick={onClick}
-      className="surface-panel hover:border-ring/40 focus-visible:ring-ring/60 flex flex-col gap-3 rounded-2xl border border-transparent p-5 text-left transition-colors outline-none focus-visible:ring-2"
+      className="surface-panel hover:border-ring/40 focus-visible:ring-ring/60 flex min-w-0 flex-col gap-3 rounded-2xl border border-transparent p-5 text-start transition-colors outline-none focus-visible:ring-2"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h2 className="truncate text-base font-semibold tracking-tight">{group.name}</h2>
+            <ClampedText
+              as="h2"
+              kind="name"
+              text={group.name}
+              className="truncate text-base font-semibold tracking-tight max-lg:line-clamp-2 max-lg:whitespace-normal"
+            />
             {group.is_default && (
-              <span className="border-border text-muted-foreground shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide uppercase">
-                Default
+              <span className="border-border text-muted-foreground shrink-0 rounded-full border px-2 py-0.5 text-[0.625rem] font-medium tracking-wide uppercase">
+                {t("web.admin.access.groups.card.default")}
               </span>
             )}
           </div>
           {group.description && (
-            <p className="text-muted-foreground mt-0.5 line-clamp-2 text-sm">{group.description}</p>
+            <ClampedText
+              kind="name"
+              text={group.description}
+              className="text-muted-foreground mt-0.5 line-clamp-2 text-sm"
+            />
           )}
         </div>
         <span className="bg-secondary text-secondary-foreground shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium">
-          {group.member_count} {group.member_count === 1 ? "member" : "members"}
+          {t("web.admin.access.groups.card.memberCount", {
+            count: group.member_count,
+            count_text: group.member_count,
+          })}
         </span>
       </div>
       <div className="flex flex-wrap gap-1.5">
@@ -267,396 +314,5 @@ function AccessGroupCard({ group, onClick }: { group: AccessGroup; onClick: () =
         ))}
       </div>
     </button>
-  );
-}
-
-interface AccessGroupEditorProps {
-  initialEditor: GroupEditor;
-  onDeleted: () => void;
-}
-
-function AccessGroupEditor({ initialEditor, onDeleted }: AccessGroupEditorProps) {
-  const [editor, setEditor] = useState(initialEditor);
-  const group = editor.group;
-  const busy = useRef(false);
-  const [error, setError] = useState("");
-  const [conflict, setConflict] = useState(false);
-  const [reloading, setReloading] = useState(false);
-  function failed(err: unknown) {
-    setError(err instanceof Error ? err.message : "Group action failed.");
-    if (err instanceof V2ProblemError && err.status === 412) setConflict(true);
-  }
-  async function reload() {
-    if (busy.current) return;
-    busy.current = true;
-    setReloading(true);
-    try {
-      setEditor(await getAccessGroup(group.id, editor.profileContext));
-      setConflict(false);
-      setError("");
-    } catch (err) {
-      failed(err);
-    } finally {
-      busy.current = false;
-      setReloading(false);
-    }
-  }
-
-  const libraries = useAdminLibraries();
-  const updateGroup = useUpdateAccessGroup();
-  const deleteGroup = useDeleteAccessGroup();
-  const [confirmDelete, setConfirmDelete] = useState(false);
-
-  // Draft state, keyed by group id via the parent's selection so switching
-  // groups remounts this component with fresh initial values.
-  const [name, setName] = useState(group.name);
-  const [description, setDescription] = useState(group.description);
-  const [libraryIds, setLibraryIds] = useState<number[] | null>(group.library_ids);
-  const [qualityPreset, setQualityPreset] = useState<PlaybackQualityPreset>(
-    playbackQualityPresetFromValue(group.max_playback_quality),
-  );
-  const [downloadAllowed, setDownloadAllowed] = useState(group.download_allowed);
-  const [transcodeAllowed, setTranscodeAllowed] = useState(group.download_transcode_allowed);
-  const [videoTranscodeAllowed, setVideoTranscodeAllowed] = useState(group.transcode_allowed);
-  const [audioTranscodeAllowed, setAudioTranscodeAllowed] = useState(group.audio_transcode_allowed);
-  const [maxStreams, setMaxStreams] = useState(group.max_streams);
-  const [maxTranscodes, setMaxTranscodes] = useState(group.max_transcodes);
-  const [permissions, setPermissions] = useState<string[] | null>(group.allowed_permissions);
-  const [requestsAllowed, setRequestsAllowed] = useState(group.requests_allowed);
-  const [isDefault, setIsDefault] = useState(group.is_default);
-
-  const allPermissions = permissions === null;
-
-  function setPermissionAllowed(permission: string, allowed: boolean) {
-    const current = permissions ?? ASSIGNABLE_PERMISSIONS.map((entry) => entry.value);
-    const next = allowed
-      ? Array.from(new Set([...current, permission]))
-      : current.filter((value) => value !== permission);
-    setPermissions(next);
-  }
-
-  async function save() {
-    if (busy.current || conflict) return;
-    busy.current = true;
-    setError("");
-    const body: AccessGroupInput = {
-      name: name.trim(),
-      description: description.trim(),
-      library_ids: libraryIds,
-      max_playback_quality: playbackQualityValueFromPreset(qualityPreset),
-      download_allowed: downloadAllowed,
-      // The transcode toggle is disabled (not reset) when downloads are off,
-      // so clamp it here to avoid saving a contradictory record.
-      download_transcode_allowed: downloadAllowed && transcodeAllowed,
-      transcode_allowed: videoTranscodeAllowed,
-      audio_transcode_allowed: audioTranscodeAllowed,
-      max_streams: maxStreams,
-      max_transcodes: maxTranscodes,
-      allowed_permissions: permissions,
-      requests_allowed: requestsAllowed,
-      is_default: isDefault,
-    };
-    try {
-      setEditor(await updateGroup.mutateAsync({ editor, body }));
-    } catch (err) {
-      failed(err);
-    } finally {
-      busy.current = false;
-    }
-  }
-
-  async function remove() {
-    if (busy.current || conflict) return;
-    busy.current = true;
-    setError("");
-    try {
-      await deleteGroup.mutateAsync(editor);
-      setConfirmDelete(false);
-      onDeleted();
-    } catch (err) {
-      failed(err);
-    } finally {
-      busy.current = false;
-    }
-  }
-
-  return (
-    <div className="space-y-5">
-      {error && <p role="alert">{error}</p>}
-      {conflict && (
-        <div>
-          Your draft is preserved. Reload the current group before submitting again.{" "}
-          <Button disabled={reloading} onClick={() => void reload()}>
-            Reload current group
-          </Button>
-        </div>
-      )}
-      <div className="surface-panel space-y-4 rounded-2xl border-0 p-5">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-2">
-            <Label htmlFor="group-name">Name</Label>
-            <Input id="group-name" value={name} onChange={(event) => setName(event.target.value)} />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="group-description">Description</Label>
-            <Input
-              id="group-description"
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-              placeholder="Optional"
-            />
-          </div>
-        </div>
-        <ToggleRow
-          label="Default for new users"
-          description={
-            group.is_default
-              ? "Newly created accounts are placed in this group automatically. To change this, make another group the default."
-              : "Newly created accounts are placed in this group automatically. Existing users are never moved."
-          }
-          checked={isDefault}
-          onCheckedChange={setIsDefault}
-          disabled={group.is_default}
-        />
-      </div>
-
-      <section className="surface-panel space-y-4 rounded-2xl border-0 p-5">
-        <h2 className="text-sm font-semibold">Libraries &amp; playback</h2>
-        <LibraryAccessSelector
-          libraries={libraries.data ?? []}
-          value={libraryIds}
-          onChange={setLibraryIds}
-        />
-        <div className="space-y-2">
-          <Label htmlFor="group-quality">Maximum playback quality</Label>
-          <Select
-            value={qualityPreset}
-            onValueChange={(value) => setQualityPreset(value as PlaybackQualityPreset)}
-          >
-            <SelectTrigger id="group-quality" className="w-full sm:w-72">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {PLAYBACK_QUALITY_OPTIONS.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label} — {option.description}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      </section>
-
-      <section className="surface-panel space-y-3 rounded-2xl border-0 p-5">
-        <h2 className="text-sm font-semibold">Downloads &amp; requests</h2>
-        <ToggleRow
-          label="Allow downloads"
-          description="Members may download items to their devices."
-          checked={downloadAllowed}
-          onCheckedChange={setDownloadAllowed}
-        />
-        <ToggleRow
-          label="Allow transcoded downloads"
-          description="Members may download converted versions, not just the original file."
-          checked={transcodeAllowed}
-          onCheckedChange={setTranscodeAllowed}
-          disabled={!downloadAllowed}
-        />
-        <ToggleRow
-          label="Allow media requests"
-          description="Members may request titles that aren't in the library yet."
-          checked={requestsAllowed}
-          onCheckedChange={setRequestsAllowed}
-        />
-      </section>
-
-      <section className="surface-panel space-y-4 rounded-2xl border-0 p-5">
-        <h2 className="text-sm font-semibold">Concurrent streams</h2>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <LimitField
-            id="group-streams"
-            label="Max streams"
-            hint="0 = unlimited"
-            value={maxStreams}
-            onChange={setMaxStreams}
-          />
-          <LimitField
-            id="group-transcodes"
-            label="Max transcodes"
-            hint="0 = unlimited"
-            value={maxTranscodes}
-            onChange={setMaxTranscodes}
-          />
-        </div>
-        <ToggleRow
-          label="Allow video transcoding"
-          description="Members may play items that need server-side video conversion."
-          checked={videoTranscodeAllowed}
-          onCheckedChange={setVideoTranscodeAllowed}
-        />
-        <ToggleRow
-          label="Allow audio transcoding"
-          description="Members may play items that need audio conversion without video encoding."
-          checked={audioTranscodeAllowed}
-          onCheckedChange={setAudioTranscodeAllowed}
-        />
-      </section>
-
-      <section className="surface-panel space-y-3 rounded-2xl border-0 p-5">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold">Permissions</h2>
-            <p className="text-muted-foreground mt-0.5 text-xs">
-              A member also needs the permission granted on their own account.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-muted-foreground text-xs">Allow all</span>
-            <Switch
-              checked={allPermissions}
-              onCheckedChange={(checked) =>
-                setPermissions(checked ? null : ASSIGNABLE_PERMISSIONS.map((entry) => entry.value))
-              }
-              aria-label="Allow all permissions"
-            />
-          </div>
-        </div>
-        {!allPermissions && (
-          <div className="space-y-2">
-            {ASSIGNABLE_PERMISSIONS.map((permission) => (
-              <ToggleRow
-                key={permission.value}
-                label={permission.label}
-                description={permission.description}
-                checked={permissions?.includes(permission.value) ?? false}
-                onCheckedChange={(checked) => setPermissionAllowed(permission.value, checked)}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-col gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            className="text-destructive hover:text-destructive"
-            onClick={() => setConfirmDelete(true)}
-            disabled={group.is_default}
-          >
-            <Trash2 className="size-4" />
-            Delete group
-          </Button>
-          {group.is_default && (
-            <p className="text-muted-foreground text-xs">
-              The default group can’t be deleted. Make another group the default first.
-            </p>
-          )}
-        </div>
-        <Button
-          type="button"
-          onClick={save}
-          disabled={updateGroup.isPending || deleteGroup.isPending || conflict || reloading}
-        >
-          {updateGroup.isPending ? "Saving..." : "Save changes"}
-        </Button>
-      </div>
-
-      <AlertDialog
-        open={confirmDelete}
-        onOpenChange={(open) => {
-          if (!busy.current) setConfirmDelete(open);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete “{group.name}”?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {group.member_count > 0
-                ? `${group.member_count} ${
-                    group.member_count === 1 ? "member" : "members"
-                  } will move to no group and fall back to the built-in defaults. Their own restrictions are unchanged.`
-                : "Members will move to no group and fall back to built-in defaults. This can't be undone."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {error && <p role="alert">{error}</p>}
-          {conflict && (
-            <Button disabled={reloading} onClick={() => void reload()}>
-              Reload current group
-            </Button>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleteGroup.isPending || reloading}>
-              Cancel
-            </AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                event.preventDefault();
-                void remove();
-              }}
-              disabled={deleteGroup.isPending || conflict || reloading}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </div>
-  );
-}
-
-interface ToggleRowProps {
-  label: string;
-  description: string;
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-  disabled?: boolean;
-}
-
-function ToggleRow({ label, description, checked, onCheckedChange, disabled }: ToggleRowProps) {
-  return (
-    <div className="border-border flex items-center justify-between gap-4 rounded-lg border px-3 py-2.5">
-      <div className="min-w-0">
-        <p className="text-sm font-medium">{label}</p>
-        <p className="text-muted-foreground text-xs">{description}</p>
-      </div>
-      <Switch
-        checked={checked}
-        onCheckedChange={onCheckedChange}
-        disabled={disabled}
-        aria-label={label}
-      />
-    </div>
-  );
-}
-
-interface LimitFieldProps {
-  id: string;
-  label: string;
-  hint: string;
-  value: number;
-  onChange: (value: number) => void;
-}
-
-function LimitField({ id, label, hint, value, onChange }: LimitFieldProps) {
-  return (
-    <div className="space-y-2">
-      <div className="flex items-baseline justify-between">
-        <Label htmlFor={id}>{label}</Label>
-        <span className="text-muted-foreground text-xs">{hint}</span>
-      </div>
-      <Input
-        id={id}
-        type="number"
-        min={0}
-        value={value}
-        onChange={(event) => {
-          const next = Number.parseInt(event.target.value, 10);
-          onChange(Number.isFinite(next) && next > 0 ? next : 0);
-        }}
-      />
-    </div>
   );
 }

@@ -1,4 +1,6 @@
 import type { CSSProperties } from "react";
+import { t } from "@/i18n";
+import type { VideoFitMode } from "@/player/types";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -6,6 +8,8 @@ export interface SubtitleAppearance {
   fontSize: "small" | "medium" | "large" | "xlarge" | "xxlarge";
   fontFamily: "sans-serif" | "serif" | "monospace";
   fontColor: string;
+  /** Opacity of the subtitle text itself, 1-100. Independent of backgroundOpacity. */
+  textOpacity: number;
   backgroundColor: string;
   backgroundStyle: "box" | "shadow" | "outline" | "none";
   backgroundOpacity: number;
@@ -20,6 +24,7 @@ export const DEFAULT_SUBTITLE_APPEARANCE: SubtitleAppearance = {
   fontSize: "large",
   fontFamily: "sans-serif",
   fontColor: "#ffffff",
+  textOpacity: 100,
   backgroundColor: "#000000",
   backgroundStyle: "box",
   backgroundOpacity: 75,
@@ -31,30 +36,105 @@ export const DEFAULT_SUBTITLE_APPEARANCE: SubtitleAppearance = {
 // ─── Option Arrays ──────────────────────────────────────────────────────────
 
 export const FONT_SIZE_OPTIONS = [
-  { value: "small" as const, label: "Small" },
-  { value: "medium" as const, label: "Medium" },
-  { value: "large" as const, label: "Large" },
-  { value: "xlarge" as const, label: "X-Large" },
-  { value: "xxlarge" as const, label: "XX-Large" },
+  {
+    value: "small" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontSize.small");
+    },
+  },
+  {
+    value: "medium" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontSize.medium");
+    },
+  },
+  {
+    value: "large" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontSize.large");
+    },
+  },
+  {
+    value: "xlarge" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontSize.xLarge");
+    },
+  },
+  {
+    value: "xxlarge" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontSize.xxLarge");
+    },
+  },
 ];
 
 export const FONT_FAMILY_OPTIONS = [
-  { value: "sans-serif" as const, label: "Sans-serif" },
-  { value: "serif" as const, label: "Serif" },
-  { value: "monospace" as const, label: "Monospace" },
+  {
+    value: "sans-serif" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontFamily.sansSerif");
+    },
+  },
+  {
+    value: "serif" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontFamily.serif");
+    },
+  },
+  {
+    value: "monospace" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.fontFamily.monospace");
+    },
+  },
 ];
 
 export const BACKGROUND_STYLE_OPTIONS = [
-  { value: "box" as const, label: "Box" },
-  { value: "shadow" as const, label: "Drop Shadow" },
-  { value: "outline" as const, label: "Outline" },
-  { value: "none" as const, label: "None" },
+  {
+    value: "box" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundStyle.box");
+    },
+  },
+  {
+    value: "shadow" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundStyle.dropShadow");
+    },
+  },
+  {
+    value: "outline" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundStyle.outline");
+    },
+  },
+  {
+    value: "none" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundStyle.none");
+    },
+  },
 ];
 
 export const POSITION_OPTIONS = [
-  { value: "bottom" as const, label: "Bottom" },
-  { value: "lower-third" as const, label: "Lower Third" },
-  { value: "top" as const, label: "Top" },
+  {
+    value: "bottom" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.position.bottom");
+    },
+  },
+  {
+    value: "lower-third" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.position.lowerThird");
+    },
+  },
+  {
+    value: "top" as const,
+    get label() {
+      return t("web.settings.subtitleOptions.position.top");
+    },
+  },
 ];
 
 // ─── Color Palettes ─────────────────────────────────────────────────────────
@@ -65,22 +145,93 @@ interface ColorSwatch {
 }
 
 export const FONT_COLOR_PALETTE: ColorSwatch[] = [
-  { hex: "#ffffff", label: "White" },
-  { hex: "#facc15", label: "Yellow" },
-  { hex: "#22c55e", label: "Green" },
-  { hex: "#06b6d4", label: "Cyan" },
-  { hex: "#d946ef", label: "Magenta" },
-  { hex: "#ef4444", label: "Red" },
-  { hex: "#3b82f6", label: "Blue" },
-  { hex: "#000000", label: "Black" },
+  {
+    hex: "#ffffff",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.white");
+    },
+  },
+  {
+    hex: "#facc15",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.yellow");
+    },
+  },
+  {
+    hex: "#22c55e",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.green");
+    },
+  },
+  {
+    hex: "#06b6d4",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.cyan");
+    },
+  },
+  {
+    hex: "#d946ef",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.magenta");
+    },
+  },
+  {
+    hex: "#ef4444",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.red");
+    },
+  },
+  {
+    hex: "#3b82f6",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.blue");
+    },
+  },
+  {
+    hex: "#9ca3af",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.gray");
+    },
+  },
+  {
+    hex: "#000000",
+    get label() {
+      return t("web.settings.subtitleOptions.fontColor.black");
+    },
+  },
 ];
 
 export const BG_COLOR_PALETTE: ColorSwatch[] = [
-  { hex: "#000000", label: "Black" },
-  { hex: "#374151", label: "Dark Gray" },
-  { hex: "#1e3a5f", label: "Navy" },
-  { hex: "#7f1d1d", label: "Dark Red" },
-  { hex: "#14532d", label: "Dark Green" },
+  {
+    hex: "#000000",
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundColor.black");
+    },
+  },
+  {
+    hex: "#374151",
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundColor.darkGray");
+    },
+  },
+  {
+    hex: "#1e3a5f",
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundColor.navy");
+    },
+  },
+  {
+    hex: "#7f1d1d",
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundColor.darkRed");
+    },
+  },
+  {
+    hex: "#14532d",
+    get label() {
+      return t("web.settings.subtitleOptions.backgroundColor.darkGreen");
+    },
+  },
 ];
 
 // ─── Parser ─────────────────────────────────────────────────────────────────
@@ -120,6 +271,13 @@ export function parseSubtitleAppearance(value: unknown): SubtitleAppearance {
         typeof p.fontColor === "string" && /^#[0-9a-fA-F]{6}$/.test(p.fontColor)
           ? p.fontColor
           : DEFAULT_SUBTITLE_APPEARANCE.fontColor,
+      textOpacity:
+        typeof p.textOpacity === "number" &&
+        Number.isInteger(p.textOpacity) &&
+        p.textOpacity >= 1 &&
+        p.textOpacity <= 100
+          ? p.textOpacity
+          : DEFAULT_SUBTITLE_APPEARANCE.textOpacity,
       backgroundColor:
         typeof p.backgroundColor === "string" && /^#[0-9a-fA-F]{6}$/.test(p.backgroundColor)
           ? p.backgroundColor
@@ -223,14 +381,28 @@ export interface SubtitleStyles {
   cueStyle: CSSProperties;
 }
 
+// The bundled Arabic face for each choice (fonts.css), ahead of the generic.
+// Its unicode-range covers Arabic script only, so Latin text still draws in
+// the generic; Arabic gets the same face on every system instead of the
+// system's one Arabic fallback, whatever the choice. Arabic has no monospaced
+// style, so Monospace uses the sans face.
+const FONT_FAMILY_STACKS: Record<SubtitleAppearance["fontFamily"], string> = {
+  "sans-serif": '"Noto Sans Arabic", sans-serif',
+  serif: '"Noto Naskh Arabic", serif',
+  monospace: '"Noto Sans Arabic", monospace',
+};
+
 export function computeSubtitleStyles(settings: SubtitleAppearance, fontScale = 1): SubtitleStyles {
   const containerStyle: CSSProperties = computePositionStyle(settings.position);
   const cueStyle: CSSProperties = {};
 
   // Font
   cueStyle.fontSize = computeSubtitleFontSize(settings.fontSize, fontScale);
-  cueStyle.fontFamily = settings.fontFamily;
-  cueStyle.color = settings.fontColor;
+  cueStyle.fontFamily = FONT_FAMILY_STACKS[settings.fontFamily];
+  {
+    const { r, g, b } = hexToRgb(settings.fontColor);
+    cueStyle.color = `rgba(${r}, ${g}, ${b}, ${settings.textOpacity / 100})`;
+  }
 
   // Background
   if (settings.backgroundStyle === "box") {
@@ -269,7 +441,7 @@ function computePositionStyle(position: SubtitleAppearance["position"]): CSSProp
 
 /**
  * Height (px) of a 16:9 reference frame centered on the actually-rendered
- * video area (object-fit: contain), or null before measurements are known.
+ * video area, or null before measurements are known.
  * The frame matches the shorter dimension of the video so it never contracts
  * inside it; for wider-than-16:9 content it extends into the letterbox.
  */
@@ -277,10 +449,16 @@ function resolveSubtitleReferenceHeight(
   playerWidth: number,
   playerHeight: number,
   videoAspect: number,
+  videoFit: VideoFitMode,
 ): number | null {
   if (!Number.isFinite(videoAspect) || videoAspect <= 0 || playerWidth <= 0 || playerHeight <= 0) {
     return null;
   }
+
+  // Cover mode crops the rendered video to the player bounds, so subtitle
+  // sizing and placement should follow the visible viewport rather than the
+  // larger off-screen video frame.
+  if (videoFit === "cover") return playerHeight;
 
   // Rendered video dimensions inside the player (object-fit: contain).
   const playerAspect = playerWidth / playerHeight;
@@ -291,38 +469,50 @@ function resolveSubtitleReferenceHeight(
 }
 
 /**
- * Font scale factor for the rendered video size: 1 at the 720px reference
- * height, growing/shrinking proportionally with the window so subtitles keep
- * the same size relative to the video. Falls back to 1 until measured.
+ * Font scale factor for the player size: 1 when the largest 16:9 frame that
+ * fits the player is 720px tall, growing and shrinking with the window. The
+ * picture's own aspect ratio is deliberately not an input, so one size setting
+ * draws the same text for a 2.39:1 film, a 16:9 episode and a 4:3 show in the
+ * same window. Fill follows the visible player height, as its picture covers
+ * the whole window. Falls back to 1 until the player is measured.
  */
 export function computeSubtitleFontScale(
   playerWidth: number,
   playerHeight: number,
-  videoAspect: number,
+  videoFit: VideoFitMode = "contain",
 ): number {
-  const refHeight = resolveSubtitleReferenceHeight(playerWidth, playerHeight, videoAspect);
-  return refHeight === null ? 1 : refHeight / SUBTITLE_REFERENCE_HEIGHT;
+  if (playerWidth <= 0 || playerHeight <= 0) return 1;
+  const refHeight =
+    videoFit === "cover" ? playerHeight : Math.min(playerHeight, playerWidth * (9 / 16));
+  return refHeight / SUBTITLE_REFERENCE_HEIGHT;
 }
 
 /**
  * Aspect-aware positioning. "Bottom" is anchored to the player window so it
  * can use the available letterbox space. "Lower Third" and "Top" are anchored
  * to a 16:9 reference frame centered on the actually-rendered video area
- * (object-fit: contain), keeping those positions attached to the video frame
- * regardless of whether content is 16:9, 4:3, or 2.35:1.
+ * while Fit is active, keeping those positions attached to the video frame
+ * regardless of whether content is 16:9, 4:3, or 2.35:1. Fill mode anchors
+ * them to the visible player viewport because the video extends beyond it.
  */
 export function computeSubtitlePositionStyle(
   position: SubtitleAppearance["position"],
   playerWidth: number,
   playerHeight: number,
   videoAspect: number,
+  videoFit: VideoFitMode = "contain",
 ): CSSProperties {
   if (position === "bottom") {
     if (playerHeight <= 0) return computePositionStyle(position);
     return { bottom: `${POSITION_OFFSETS.bottom * playerHeight}px` };
   }
 
-  const refHeight = resolveSubtitleReferenceHeight(playerWidth, playerHeight, videoAspect);
+  const refHeight = resolveSubtitleReferenceHeight(
+    playerWidth,
+    playerHeight,
+    videoAspect,
+    videoFit,
+  );
   if (refHeight === null) {
     return computePositionStyle(position);
   }

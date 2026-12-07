@@ -24,6 +24,19 @@ type MediaFolder struct {
 	AutoTranslateMetadata    bool   // AI-translate descriptions when providers lack this language
 	ChapterThumbnailsEnabled bool
 	IntroDetectionEnabled    bool
+	// TrickplayEnabled generates seek-bar previews for the library's video
+	// files (internal/trickplay). Off by default.
+	TrickplayEnabled bool
+	// BoxSetsEnabled browses the movies TMDB lists in one collection as a
+	// single box set card once at least BoxSetMinMovies of them are in the
+	// library. BoxSetsInSearch also lists matching box sets in search.
+	BoxSetsEnabled  bool
+	BoxSetMinMovies int
+	BoxSetsInSearch bool
+	// RealtimeMonitoring is the library's real-time monitoring switch. It
+	// takes effect only while the server-wide scanner.realtime_monitoring
+	// setting is on and the library is enabled.
+	RealtimeMonitoring bool
 	// TrailerKinds is the allow-list of remote video kinds (ExtraKind values)
 	// fetched during metadata refresh for this library. Empty disables remote
 	// videos entirely.
@@ -35,6 +48,8 @@ type MediaFolder struct {
 	ScanWarningAt         *time.Time
 	AllowEmptyCleanupOnce bool
 	SortOrder             int
+	// EpisodeOrderProvider ("tvdb", "tmdb") numbers the shows; empty: first enabled remote Episodes provider.
+	EpisodeOrderProvider string
 }
 
 // MediaFile represents a row in the media_files table.
@@ -66,12 +81,15 @@ type MediaFile struct {
 	HDR                          bool
 	Container                    string             // mkv, mp4
 	Duration                     int                // seconds
+	PreciseDuration              float64            // fractional seconds (precise_duration); 0 when not probed since it was stored
+	AudioDetails                 *AudioFileDetails  // audio-only probe details (audio_details); nil when not recorded
 	Bitrate                      int                // kbps
 	VideoTracks                  []VideoTrack       // JSONB
 	AudioTracks                  []AudioTrack       // JSONB
 	SubtitleTracks               []SubtitleTrack    // JSONB
 	ExternalSubtitles            []ExternalSubtitle // JSONB
 	Chapters                     []MediaChapter     // JSONB; nil means not yet probed for chapters
+	MarkerThumbnails             []MarkerThumbnail  `json:"-"`
 	ChapterThumbnailRetryAfter   *time.Time
 	ChapterThumbnailFailureCount int
 	ChapterThumbnailLastError    string
@@ -83,6 +101,7 @@ type MediaFile struct {
 	RecapEnd                     *float64
 	PreviewStart                 *float64
 	PreviewEnd                   *float64
+	MarkerSegments               []MarkerSegment // JSONB; legacy bounds expose SingularMarkerSegment per kind
 	MarkersSource                *string
 	MarkersConfidence            *float64
 	IntroMarkersSource           *string
@@ -128,11 +147,15 @@ type MediaFile struct {
 	MultiplePPSScanMtime *time.Time `json:"-"`
 	ProbeSource          string     // arrs, local
 	ProbeUpdatedAt       *time.Time
+	ProbeFailedAt        *time.Time // last local ffprobe rejected the file; cleared by a successful probe (see ProbeRejected)
 	MatchAttemptedAt     *time.Time
 	MissingSince         *time.Time
 	FirstSeenScanRunID   string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+
+	// Non-nil only for an ephemeral on-demand overlay; fences canonical edits.
+	MarkerThumbnailBaseSegments []MarkerSegment `json:"-"`
 }
 
 // MediaChapter represents a single media chapter derived from embedded file metadata.
@@ -246,7 +269,9 @@ type AudioOnlyProbeFacts struct {
 	HasNonImageVideoTracks bool
 }
 
-func isImageVideoCodec(codec string) bool {
+// IsImageVideoCodec reports whether codec names a still-image stream that
+// audio containers embed for cover or chapter artwork.
+func IsImageVideoCodec(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case mediaCodecMJPEG, "jpeg", "png", "webp", "gif", "bmp":
 		return true
@@ -255,21 +280,25 @@ func isImageVideoCodec(codec string) bool {
 	}
 }
 
+// IsAudioBaseType reports whether baseType names a known audio media kind.
+func IsAudioBaseType(baseType string) bool {
+	return baseType == mediaBaseTypeAudiobook || baseType == mediaBaseTypePodcast
+}
+
 // HasLegacyAttachedPictureVideo reports the stale shape in which every video
 // track on known audio media is embedded cover art.
 func (f AudioOnlyProbeFacts) HasLegacyAttachedPictureVideo() bool {
-	knownAudioType := f.BaseType == mediaBaseTypeAudiobook || f.BaseType == mediaBaseTypePodcast
 	hasAudio := f.HasAudioTracks || strings.TrimSpace(f.CodecAudio) != ""
-	if !knownAudioType || !hasAudio {
+	if !IsAudioBaseType(f.BaseType) || !hasAudio {
 		return false
 	}
 	if !f.HasVideoTracks {
-		return isImageVideoCodec(f.CodecVideo)
+		return IsImageVideoCodec(f.CodecVideo)
 	}
 	if f.HasNonImageVideoTracks {
 		return false
 	}
-	return strings.TrimSpace(f.CodecVideo) == "" || isImageVideoCodec(f.CodecVideo)
+	return strings.TrimSpace(f.CodecVideo) == "" || IsImageVideoCodec(f.CodecVideo)
 }
 
 // IsAudioOnly reports whether these facts contain positive evidence for known
@@ -293,7 +322,7 @@ func (f *MediaFile) AudioOnlyProbeFacts() AudioOnlyProbeFacts {
 		HasAudioTracks: len(f.AudioTracks) > 0,
 	}
 	for _, track := range f.VideoTracks {
-		if !isImageVideoCodec(track.Codec) {
+		if !IsImageVideoCodec(track.Codec) {
 			facts.HasNonImageVideoTracks = true
 			break
 		}
@@ -306,6 +335,20 @@ func (f *MediaFile) AudioOnlyProbeFacts() AudioOnlyProbeFacts {
 // audio evidence keep genuine MJPEG video from being normalized away.
 func (f *MediaFile) HasLegacyAttachedPictureVideo() bool {
 	return f.AudioOnlyProbeFacts().HasLegacyAttachedPictureVideo()
+}
+
+// ProbeRejected reports whether ffprobe rejected this file and no usable
+// stream metadata exists for it: no successful probe has been recorded and
+// nothing describes a video or audio stream. Such a file cannot be played until
+// it is replaced, as opposed to a file that has simply not been probed yet.
+// Rows that still carry stream metadata from an earlier probe or an import are
+// not rejected, so a transient probe failure never hides a known-good source.
+func (f *MediaFile) ProbeRejected() bool {
+	if f == nil || f.ProbeFailedAt == nil || f.ProbeUpdatedAt != nil {
+		return false
+	}
+	return strings.TrimSpace(f.CodecVideo) == "" && strings.TrimSpace(f.CodecAudio) == "" &&
+		len(f.VideoTracks) == 0 && len(f.AudioTracks) == 0
 }
 
 // IsAudioOnly reports whether a probed file carries no playable video stream —
@@ -392,12 +435,18 @@ type VideoTrack struct {
 	VideoRange          string `json:"video_range,omitempty"`
 	VideoRangeType      string `json:"video_range_type,omitempty"`
 	ColorRange          string `json:"color_range,omitempty"`
-	ColorPrimaries      string `json:"color_primaries,omitempty"`
-	ColorSpace          string `json:"color_space,omitempty"`
-	ColorTransfer       string `json:"color_transfer,omitempty"`
-	BitDepth            int    `json:"bit_depth,omitempty"`
-	PixelFormat         string `json:"pixel_format,omitempty"`
-	ReferenceFrames     int    `json:"reference_frames,omitempty"`
+	// FrameColorRange is the range FFmpeg reported on the primary PQ track's
+	// first decoded frame, "unknown" when the frame carried none. The decoder
+	// takes it from the bitstream, which can contradict the container's tag in
+	// ColorRange, and tone-map graphs see the decoder's value. It is empty
+	// when the frame was not read.
+	FrameColorRange string `json:"frame_color_range,omitempty" doc:"Color range FFmpeg reported on the first decoded frame of a PQ track (tv, pc, or unknown when the frame carried none); absent when the frame was not read. Can differ from color_range, the container's tag"`
+	ColorPrimaries  string `json:"color_primaries,omitempty"`
+	ColorSpace      string `json:"color_space,omitempty"`
+	ColorTransfer   string `json:"color_transfer,omitempty"`
+	BitDepth        int    `json:"bit_depth,omitempty"`
+	PixelFormat     string `json:"pixel_format,omitempty"`
+	ReferenceFrames int    `json:"reference_frames,omitempty"`
 	// MultiplePPS records whether an H.264 stream redefines the same
 	// pic_parameter_set_id in-band with more than one distinct content. Such
 	// streams cannot be safely stream-copied into an avc1/fMP4 HLS segment:
@@ -412,6 +461,12 @@ type VideoTrack struct {
 	// safety scan cannot establish that video stream-copy is safe. It is
 	// runtime-only so transient scan failures are retried on a later request.
 	VideoCopyUnsafe bool `json:"-"`
+	// HDR10PlusUnchecked records that the track's HDR10+ status was never
+	// read from a decoded frame: it was probed before frame-level detection,
+	// by playback's quick repair, or when the frame read failed transiently.
+	// MarshalJSON writes hdr10_plus only for checked tracks, so a stored PQ
+	// track without the key is checked by the HDR10+ backfill task.
+	HDR10PlusUnchecked bool `json:"-"`
 }
 
 // UnmarshalJSON preserves raw-key presence so rolling older scanners cannot
@@ -430,14 +485,28 @@ func (v *VideoTrack) UnmarshalJSON(data []byte) error {
 	current := raw["dv_config_present"] != nil && raw["dv_bl_compat_id_present"] != nil
 	*v = VideoTrack(decoded)
 	v.DVProvenanceCurrent = &current
+	v.HDR10PlusUnchecked = raw["hdr10_plus"] == nil
 	return nil
+}
+
+// MarshalJSON writes hdr10_plus, false included, for a track whose HDR10+
+// status was checked, and leaves it out of an unchecked one.
+func (v VideoTrack) MarshalJSON() ([]byte, error) {
+	type videoTrackAlias VideoTrack
+	if v.HDR10PlusUnchecked {
+		return json.Marshal(videoTrackAlias(v))
+	}
+	return json.Marshal(struct {
+		videoTrackAlias
+		HDR10Plus bool `json:"hdr10_plus"`
+	}{videoTrackAlias(v), v.HDR10Plus})
 }
 
 // AudioTrack represents a probed audio stream stored as JSONB.
 type AudioTrack struct {
 	Title         string `json:"title,omitempty"`
 	EmbeddedTitle string `json:"embedded_title,omitempty"`
-	Language      string `json:"language,omitempty"`
+	Language      string `json:"language,omitempty" doc:"Track language from the file: BCP 47 tag, ISO 639-1 where one exists (en, pt-BR); und when the file marks it undetermined. Older scans may carry an ISO 639-2 code or the file's raw tag"`
 	Codec         string `json:"codec,omitempty"`
 	Profile       string `json:"profile,omitempty"`
 	Layout        string `json:"layout,omitempty"`
@@ -462,6 +531,11 @@ type SubtitleTrack struct {
 	HearingImpaired  bool   `json:"hearing_impaired"`
 	External         bool   `json:"external"`
 	FileName         string `json:"file_name,omitempty"`
+	// IndexOnly marks an embedded track FFmpeg can't demux from the source,
+	// such as a Matroska S_TEXT/WEBVTT track, which the server reads through
+	// the container's index instead (embeddedsub). No route that demuxes the
+	// source with FFmpeg, on the server or in a client, can carry it.
+	IndexOnly bool `json:"index_only,omitempty"`
 }
 
 // ExternalSubtitle represents a sidecar subtitle file stored as JSONB.
@@ -489,6 +563,8 @@ const (
 	PersonKindComposer  PersonKind = 6
 	PersonKindAuthor    PersonKind = 7
 	PersonKindNarrator  PersonKind = 8
+	// PersonKindCreator credits a series' creators, who are not its directors.
+	PersonKindCreator PersonKind = 9
 )
 
 // String returns the Jellyfin-compatible type string for this PersonKind.
@@ -510,6 +586,8 @@ func (k PersonKind) String() string {
 		return "Author"
 	case PersonKindNarrator:
 		return "Narrator"
+	case PersonKindCreator:
+		return "Creator"
 	default:
 		return "Unknown"
 	}
@@ -520,6 +598,8 @@ func PersonKindFromJob(job string) PersonKind {
 	switch strings.ToLower(strings.TrimSpace(job)) {
 	case "director":
 		return PersonKindDirector
+	case "creator":
+		return PersonKindCreator
 	case "writer", "screenplay", "story", "novel":
 		return PersonKindWriter
 	case "composer", "original music composer", "music":
@@ -561,16 +641,48 @@ type ItemPerson struct {
 	Kind      PersonKind
 	Character string
 	SortOrder int
-}
-
-// AudiobookSeriesMembership captures a book's membership in an audiobook
-// series and its optional sequence number within that series.
-type AudiobookSeriesMembership struct {
-	Name  string
-	Index *float64
+	// LocalPhotoSource is a photo the item's local metadata (an NFO actor
+	// <thumb>) names for the person: a file:// sidecar or an http(s) URL. It
+	// travels through the metadata pipeline only; the person's photo takes it
+	// when the person has no cached photo (see metadata.applyLocalPersonPhotos).
+	LocalPhotoSource string
 }
 
 // MediaItem represents a row in the media_items table.
+// AdvisoryColumns normalizes an advisory age and its source for storage.
+//
+// The pair is all-or-nothing: an age Silo cannot attribute is an anonymous
+// number shown to a parent, and a source with no age says nothing. Whenever
+// either half is missing, both columns store NULL, so "no advisory" has one
+// spelling in the database rather than a NULL, an empty string, and a zero.
+//
+// Only movies and series store an advisory (see AdvisoryAgeApplies), so a
+// profile's advisory-age limit can never hide an item of any other type, such
+// as a title in the beta book libraries.
+//
+// Every write path funnels through here, including the COPY-based bulk import,
+// which cannot lean on a NULLIF in SQL, and the catalog-bundle imports, which
+// may carry an advisory from any source.
+func AdvisoryColumns(itemType string, age *int, source string) (*int, *string) {
+	if !AdvisoryAgeApplies(itemType) || age == nil || *age <= 0 || source == "" {
+		return nil, nil
+	}
+	return age, &source
+}
+
+// AdvisoryAgeApplies reports whether an item of itemType may carry an advisory
+// age. Only movies and series do: those are the types advisory services rate
+// and the only ones the profile advisory-age limit is meant for.
+func AdvisoryAgeApplies(itemType string) bool {
+	return itemType == advisoryItemTypeMovie || itemType == advisoryItemTypeSeries
+}
+
+// The media_items.type values that may carry an advisory age.
+const (
+	advisoryItemTypeMovie  = "movie"
+	advisoryItemTypeSeries = "series"
+)
+
 type MediaItem struct {
 	ContentID               string // Sonyflake ID (PK)
 	Type                    string // movie, series
@@ -581,10 +693,22 @@ type MediaItem struct {
 	Year                    int
 	Genres                  []string
 	ContentRating           string // PG-13, TV-MA
-	Runtime                 int    // minutes
+	// AdvisoryAge is a recommended minimum viewer age from an advisory service
+	// (Common Sense Media), distinct from the certification in ContentRating.
+	// It never feeds ContentRating or content_rating_age; a profile's
+	// separate advisory-age limit (access.MaturityLimits.MaxAdvisoryAge)
+	// compares against it, and a nil age never hides a title from that limit.
+	// Nil means no advisory; the column is nullable and a stored age is always
+	// positive, since providers spell "unknown" as zero.
+	AdvisoryAge *int
+	// AdvisorySource attributes AdvisoryAge so the UI can name who recommended
+	// it. Empty when AdvisoryAge is nil.
+	AdvisorySource string
+	Runtime        int // minutes
 	// AudiobookDurationSeconds is an exact transient duration overlay loaded
 	// from active audiobook file stats for protocol adapters that use seconds.
-	AudiobookDurationSeconds     int
+	AudiobookDurationSeconds     float64
+	AudiobookFiles               *AudiobookFileStats // transient overlay: the audiobook's active files summarized; nil when not loaded
 	Overview                     string
 	Tagline                      string
 	RatingIMDB                   *float64
@@ -613,13 +737,17 @@ type MediaItem struct {
 	Keywords                     []string
 	OriginalLanguage             string
 	ReleaseDate                  *string // ISO date, nullable
+	DigitalReleaseDate           *string // ISO date (movies only): earliest digital release in any country, nullable
+	PhysicalReleaseDate          *string // ISO date (movies only): earliest physical (disc) release in any country, nullable
 	FirstAirDate                 *string // ISO date (series only), nullable
 	LastAirDate                  *string // ISO date (series only), nullable
 	AirTime                      *string // Series broadcast time (e.g. "20:00"), nullable
 	AirTimezone                  *string // Series broadcast timezone (IANA name, e.g. "America/New_York"), nullable
+	EpisodeLabels                string  // How clients label a series' episodes, "" (season and episode numbers) or EpisodeLabelsAirDate; an episode row from the episode catalog carries its series' value
 	ShowStatus                   string  // Series lifecycle: "returning", "ended", "cancelled", "in_production", "upcoming", or "" if unknown (series; manga uses its own domain, e.g. "Ongoing")
 	People                       []ItemPerson
 	AudiobookSeries              []AudiobookSeriesMembership
+	AudiobookChapters            []MediaChapter // transient overlay: an audiobook's admin chapter list on the whole book's timeline, replacing its files' chapters; nil when it has none
 	MatchedAt                    *time.Time
 	EpisodeMetadataIncomplete    bool
 	EpisodeMetadataLastCheckedAt *time.Time
@@ -633,6 +761,61 @@ type MediaItem struct {
 	// PlayContentID is transient presentation metadata populated by resolvers
 	// whose displayed item differs from the leaf item that should play.
 	PlayContentID string
+	// MachineTranslatedFields is transient presentation metadata set by
+	// localization: the fields ("overview", "tagline") whose localized text
+	// came from AI translation rather than a provider or a person.
+	MachineTranslatedFields []string `json:"-"`
+	// PosterIsEpisodeStill and BackdropIsEpisodeStill are transient provenance
+	// set by the query that picks an episode card's artwork: true when the
+	// path is the episode's own still, false for season or series artwork, nil
+	// when no such query loaded the item. They travel with the paths so a
+	// cached item never pairs old artwork with newer provenance. json:"-"
+	// because some frozen v1 responses serialize MediaItem directly.
+	PosterIsEpisodeStill   *bool `json:"-"`
+	BackdropIsEpisodeStill *bool `json:"-"`
+	// ParentArtwork is transient presentation metadata on an episode card:
+	// its season's and series' own artwork, as raw paths before sizing or
+	// signing, set by the query that loads the card. nil when no such query
+	// loaded the item. json:"-" for the same frozen v1 responses.
+	ParentArtwork *EpisodeParentArtwork `json:"-"`
+	// Banner, thumb (landscape), clear art and disc art follow the poster,
+	// backdrop and logo slots. Clear art and disc art are cut-outs and, like
+	// the logo, carry no thumbhash. json:"-" for the same frozen v1 responses.
+	BannerPath         string `json:"-"`
+	BannerSourcePath   string `json:"-"`
+	BannerThumbhash    string `json:"-"`
+	ThumbPath          string `json:"-"`
+	ThumbSourcePath    string `json:"-"`
+	ThumbThumbhash     string `json:"-"`
+	ClearArtPath       string `json:"-"`
+	ClearArtSourcePath string `json:"-"`
+	DiscPath           string `json:"-"`
+	DiscSourcePath     string `json:"-"`
+}
+
+// EpisodeParentArtwork is an episode's season poster and its series' poster
+// and backdrop, so an episode card can draw a hero from series artwork rather
+// than the episode still. Section cards also carry the season backdrop, which
+// v2 Continue Watching and Next Up cards show before the series backdrop.
+type EpisodeParentArtwork struct {
+	SeriesPosterPath        string
+	SeriesPosterThumbhash   string
+	SeriesBackdropPath      string
+	SeriesBackdropThumbhash string
+	SeasonPosterPath        string
+	SeasonPosterThumbhash   string
+	SeasonBackdropPath      string
+	SeasonBackdropThumbhash string
+}
+
+// ItemBackdrop is one backdrop after an item's primary, a media_item_backdrops
+// row. Ordinal 1 is the second backdrop the item shows.
+type ItemBackdrop struct {
+	ID         int64
+	Ordinal    int
+	Path       string
+	SourcePath string
+	Thumbhash  string
 }
 
 // MediaItemAlias is a provider-confirmed searchable title for a media item.
@@ -661,33 +844,28 @@ type Season struct {
 	MetadataSource          string
 	CreatedAt               time.Time
 	UpdatedAt               time.Time
-}
-
-// Episode represents a row in the episodes table.
-type Episode struct {
-	ContentID               string // episode Sonyflake ID (PK)
-	SeriesID                string
-	SeasonID                string // FK to seasons.content_id
-	SeasonNumber            int
-	EpisodeNumber           int
-	Title                   string
-	DefaultMetadataLanguage string
-	Overview                string
-	AirDate                 *time.Time
-	Runtime                 int // minutes
-	RatingIMDB              *float64
-	RatingTMDB              *float64
-	ImdbID                  string
-	TmdbID                  string
-	TvdbID                  string
-	StillPath               string
-	StillSourcePath         string
-	StillThumbhash          string
-	MetadataS3Path          string
-	MetadataEtag            string
-	MetadataSource          string
-	CreatedAt               time.Time
-	UpdatedAt               time.Time
+	// MachineTranslatedFields is transient; see MediaItem.
+	MachineTranslatedFields []string `json:"-"`
+	// BackdropPath is the season's landscape art, from a metadata provider or
+	// an admin pick. Like the poster, the series' Images lock keeps a pick.
+	BackdropPath       string
+	BackdropSourcePath string
+	BackdropThumbhash  string
+	// WriteBackdrop is transient: a season upsert writes the three backdrop
+	// columns only when it is set, replacing or clearing the stored backdrop.
+	// Otherwise the stored backdrop stays, whatever the backdrop fields hold.
+	WriteBackdrop bool `json:"-"`
+	// BackdropFillOnly, with WriteBackdrop, writes only while the stored
+	// backdrop is still empty when the upsert holds the row.
+	BackdropFillOnly bool `json:"-"`
+	// LockedFields lists the fields a refresh keeps; see catalog.childLockedColumn.
+	LockedFields []int
+	// No metadata provider writes these; admin edits and seed imports do.
+	OriginalTitle string
+	Tagline       string
+	ImdbID        string
+	TmdbID        string
+	TvdbID        string
 }
 
 // MediaItemRoot represents a row in the media_item_roots table.
@@ -726,8 +904,8 @@ type EpisodeLibrary struct {
 
 // Localization field provenance values. Precedence when writing:
 // manual beats provider beats ai — a provider refresh may overwrite an AI
-// translation but never a manual edit, and AI never overwrites either
-// (except provider, when the admin explicitly forces a re-translation).
+// translation but never a manual edit, and AI never overwrites either, not
+// even when the admin forces a re-translation.
 const (
 	LocalizationSourceProvider = "provider"
 	LocalizationSourceAI       = "ai"

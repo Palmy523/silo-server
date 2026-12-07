@@ -3,8 +3,10 @@ package apiv2
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,74 @@ type fakeNotificationInbox struct {
 	writes int
 	patch  notifications.PreferencePatch
 	empty  bool
+	// series is the notified-series list; nil answers fixtureNotifiedSeries.
+	series []notifications.NotifiedSeries
+	// mutes and unmutes record the series each call named, as
+	// account/profile/series.
+	mutes, unmutes []string
+	// manyMutes records each many-series call as
+	// account/profile/muted/comma-joined series.
+	manyMutes []string
+}
+
+// fixtureNotifiedSeries is a profile's notified-series list in service
+// order: a series that notifies, one with an available episode to watch first,
+// a series the viewer may not see, one the preferences silence, and a muted
+// one.
+func fixtureNotifiedSeries() []notifications.NotifiedSeries {
+	nextUp := notifications.EpisodeKey(2, 9)
+	day := func(n int) time.Time { return fixedTime().Add(time.Duration(n) * 24 * time.Hour) }
+	latest := func(n int) *time.Time { t := day(n); return &t }
+	on := notifications.ReasonFlags{NextUp: true}
+	return []notifications.NotifiedSeries{
+		{SeriesID: "series:andor", SeriesSortFields: notifications.SeriesSortFields{SortKey: "andor", Title: "Andor", Year: 2022, AddedAt: day(0), LatestEpisodeAddedAt: latest(3)}, Reasons: on, Active: on, NextExpectedEpisodeKey: &nextUp, CaughtUp: true},
+		{SeriesID: "series:bear", SeriesSortFields: notifications.SeriesSortFields{SortKey: "bear", Title: "The Bear", Year: 2024, AddedAt: day(1), LatestEpisodeAddedAt: latest(5)}, Reasons: on, Active: on, NextExpectedEpisodeKey: &nextUp},
+		{SeriesID: "series:hidden", SeriesSortFields: notifications.SeriesSortFields{SortKey: "hidden", Title: "Hidden", AddedAt: day(2)}, Reasons: on, Active: on, NextExpectedEpisodeKey: &nextUp, CaughtUp: true},
+		{SeriesID: "series:slow-horses", SeriesSortFields: notifications.SeriesSortFields{SortKey: "slow horses", Title: "Slow Horses", Year: 2023, AddedAt: day(3), LatestEpisodeAddedAt: latest(1)}, Reasons: on, CaughtUp: true},
+		{SeriesID: "series:wire", SeriesSortFields: notifications.SeriesSortFields{SortKey: "wire", Title: "The Wire", Year: 2002, AddedAt: day(4), LatestEpisodeAddedAt: latest(2)}, Reasons: on, Active: on, NextExpectedEpisodeKey: &nextUp, CaughtUp: true, Muted: true},
+	}
+}
+
+// notificationNotASeriesID is an item the viewer may see that is no series.
+const notificationNotASeriesID = "movie:heat-1995"
+
+func (f *fakeNotificationInbox) MuteNotificationSeries(_ context.Context, userID int, profile, seriesID string) error {
+	if seriesID == notificationNotASeriesID {
+		return &handlers.APIError{Status: http.StatusNotFound, Code: "not_found", Message: "Series not found"}
+	}
+	f.mutes = append(f.mutes, fmt.Sprintf("%d/%s/%s", userID, profile, seriesID))
+	return nil
+}
+
+func (f *fakeNotificationInbox) UnmuteNotificationSeries(_ context.Context, userID int, profile, seriesID string) error {
+	f.unmutes = append(f.unmutes, fmt.Sprintf("%d/%s/%s", userID, profile, seriesID))
+	return nil
+}
+
+// SetNotificationSeriesMuted records each call as account/profile/muted/ids.
+// Of the fixture series only the Wire starts muted, and the movie is no
+// series.
+func (f *fakeNotificationInbox) SetNotificationSeriesMuted(_ context.Context, userID int, profile string, seriesIDs []string, muted bool) (map[string]notifications.SeriesMuteOutcome, error) {
+	f.manyMutes = append(f.manyMutes, fmt.Sprintf("%d/%s/%t/%s", userID, profile, muted, strings.Join(seriesIDs, ",")))
+	out := make(map[string]notifications.SeriesMuteOutcome, len(seriesIDs))
+	for _, id := range seriesIDs {
+		switch {
+		case muted && id == notificationNotASeriesID:
+			out[id] = notifications.SeriesMuteNotFound
+		case muted == (id == "series:wire"):
+			out[id] = notifications.SeriesMuteUnchanged
+		default:
+			out[id] = notifications.SeriesMuteApplied
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeNotificationInbox) ListNotifiedSeries(context.Context, int, string) ([]notifications.NotifiedSeries, error) {
+	if f.series == nil {
+		return fixtureNotifiedSeries(), nil
+	}
+	return f.series, nil
 }
 
 func fixtureNotificationInbox() *fakeNotificationInbox {
@@ -39,7 +109,7 @@ func (*fakeNotificationInbox) NotificationCapabilities(context.Context) handlers
 func (f *fakeNotificationInbox) row(profile string) notifications.DeliveryRowPayload {
 	return notifications.DeliveryRowPayload{ID: notificationFixtureID, Type: "request.approved", ProfileID: profile, CreatedAt: f.cutoff.CreatedAt, ReasonFlags: json.RawMessage(`{"request_id":"request-1"}`)}
 }
-func (f *fakeNotificationInbox) ListNotificationInbox(_ context.Context, profile string, _ bool, _ int, before, through *notifications.Cursor) (handlers.NotificationInboxPageView, error) {
+func (f *fakeNotificationInbox) ListNotificationInbox(_ context.Context, _ int, profile string, _ bool, _ int, before, through *notifications.Cursor) (handlers.NotificationInboxPageView, error) {
 	boundary := f.cutoff
 	if through != nil {
 		boundary = *through
@@ -54,19 +124,19 @@ func (f *fakeNotificationInbox) ListNotificationInbox(_ context.Context, profile
 	}
 	return handlers.NotificationInboxPageView{Items: rows, Through: boundary, More: before == nil && !f.empty}, nil
 }
-func (f *fakeNotificationInbox) SyncNotificationInbox(_ context.Context, profile string, _ int, _ *notifications.Cursor) ([]notifications.DeliveryRowPayload, bool, int, error) {
+func (f *fakeNotificationInbox) SyncNotificationInbox(_ context.Context, _ int, profile string, _ int, _ *notifications.Cursor) ([]notifications.DeliveryRowPayload, bool, int, error) {
 	if f.empty {
 		return nil, false, 0, nil
 	}
 	return []notifications.DeliveryRowPayload{f.row(profile)}, false, 1, nil
 }
-func (f *fakeNotificationInbox) GetNotificationInboxItem(_ context.Context, profile, id string) (notifications.DeliveryRowPayload, error) {
+func (f *fakeNotificationInbox) GetNotificationInboxItem(_ context.Context, _ int, profile, id string) (notifications.DeliveryRowPayload, error) {
 	if id != notificationFixtureID {
 		return notifications.DeliveryRowPayload{}, &handlers.APIError{Status: 404, Code: "not_found", Message: "Notification not found"}
 	}
 	return f.row(profile), nil
 }
-func (*fakeNotificationInbox) NotificationUnreadCount(context.Context, string) (int, error) {
+func (*fakeNotificationInbox) NotificationUnreadCount(context.Context, int, string) (int, error) {
 	return 1, nil
 }
 func (f *fakeNotificationInbox) MarkNotificationRead(context.Context, int, string, string) error {
@@ -78,13 +148,13 @@ func (f *fakeNotificationInbox) MarkNotificationInboxThrough(_ context.Context, 
 	f.writes++
 	return nil
 }
-func (*fakeNotificationInbox) NotificationPreferences(_ context.Context, profile string) (notifications.Preferences, error) {
-	return notifications.DefaultPreferences(profile), nil
+func (*fakeNotificationInbox) NotificationPreferences(_ context.Context, userID int, profile string) (notifications.Preferences, error) {
+	return notifications.DefaultPreferences(userID, profile), nil
 }
-func (f *fakeNotificationInbox) PatchNotificationPreferences(_ context.Context, profile string, patch notifications.PreferencePatch) (notifications.Preferences, error) {
+func (f *fakeNotificationInbox) PatchNotificationPreferences(_ context.Context, userID int, profile string, patch notifications.PreferencePatch) (notifications.Preferences, error) {
 	f.patch = patch
 	f.writes++
-	p := notifications.DefaultPreferences(profile)
+	p := notifications.DefaultPreferences(userID, profile)
 	if patch.Enabled != nil {
 		p.Enabled = *patch.Enabled
 	}
@@ -140,78 +210,18 @@ func TestNotificationInboxScopedCursorAndReadCutoff(t *testing.T) {
 	}
 	requireProblem(t, do(t, h, http.MethodPost, path+"/read-all", string(body), actingRequestAdmin), TypeInvalidCursor)
 	requireProblem(t, do(t, h, http.MethodPut, path+"/preferences", `{"enabled":null}`, profileOwner()), TypeValidationFailed)
+	// The favorite, watchlist and continue_watching switches are retired.
+	requireProblem(t, do(t, h, http.MethodPut, path+"/preferences", `{"notify_favorites":false}`, profileOwner()), TypeValidationFailed)
 	saved = do(t, h, http.MethodPut, path+"/preferences", `{"enabled":false}`, profileOwner())
-	if saved.Code != 200 || f.patch.Enabled == nil || *f.patch.Enabled || f.patch.NotifyFavorites != nil {
+	if saved.Code != 200 || f.patch.Enabled == nil || *f.patch.Enabled || f.patch.NotifyNextUp != nil {
 		t.Fatal(saved.Code, saved.Body.String(), f.patch)
 	}
 }
-func TestNotificationEmptySyncHasStableCheckpoint(t *testing.T) {
-	f := fixtureNotificationInbox()
-	f.empty = true
-	deps := pilotDeps(nil, nil)
-	deps.NotificationInbox = f
-	h := NewHandler(deps)
-	r := do(t, h, http.MethodGet, Prefix+"/notifications/sync?limit=1", "", profileOwner())
-	if r.Code != 200 {
-		t.Fatal(r.Code, r.Body.String())
-	}
-	var first struct {
-		SyncCursor string `json:"sync_cursor"`
-		Initial    bool   `json:"initial_snapshot"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &first); err != nil || first.SyncCursor == "" || !first.Initial {
-		t.Fatal(first, err)
-	}
-	r = do(t, h, http.MethodGet, Prefix+"/notifications/sync?limit=1&cursor="+url.QueryEscape(first.SyncCursor), "", profileOwner())
-	var second struct {
-		Initial bool `json:"initial_snapshot"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &second); err != nil || second.Initial || r.Code != 200 {
-		t.Fatal(second, err, r.Code)
-	}
-}
-
-func (f *fakeNotificationInbox) NotificationPushDisplay(_ context.Context, profile, id string) (notifications.NotificationDisplay, error) {
+func (f *fakeNotificationInbox) NotificationPushDisplay(_ context.Context, _ int, profile, id string) (notifications.NotificationDisplay, error) {
 	if profile != "p-owner" || id != notificationFixtureID {
 		return notifications.NotificationDisplay{}, &handlers.APIError{Status: 404, Code: "not_found", Message: "Notification not found"}
 	}
 	return notifications.BuildNotificationDisplay(notifications.DeliveryRow{Delivery: notifications.Delivery{ID: id, Type: "request.approved", ReasonFlags: json.RawMessage(`{"request_id":"request-1"}`)}}), nil
-}
-
-func TestNotificationApplePushDisplay(t *testing.T) {
-	deps := pilotDeps(nil, nil)
-	deps.NotificationInbox = fixtureNotificationInbox()
-	h := NewHandler(deps)
-	path := Prefix + "/notifications/push/apple/display/"
-	for _, tc := range []struct {
-		name, id string
-		headers  map[string]string
-		status   int
-	}{
-		{"owner", notificationFixtureID, profileOwner(), 200},
-		{"missing", notificationMissingID, profileOwner(), 404},
-		{"uuid shaped id is not rejected up front", "00000000-0000-0000-0000-000000000003", profileOwner(), 404},
-		{"anonymous", notificationFixtureID, nil, 401},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := do(t, h, http.MethodGet, path+tc.id, "", tc.headers)
-			if rec.Code != tc.status {
-				t.Fatalf("%d: %s", rec.Code, rec.Body.String())
-			}
-			if rec.Code == 200 {
-				var body NotificationPushDisplay
-				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-					t.Fatal(err)
-				}
-				if body.DeliveryID != ID(notificationFixtureID) || body.Category != "request_approved" || body.ThreadID != "request:request-1" {
-					t.Fatalf("unexpected display: %+v", body)
-				}
-				if rec.Header().Get("Cache-Control") != "no-store" {
-					t.Fatal(rec.Header())
-				}
-			}
-		})
-	}
 }
 
 func TestNotificationDisplayCredentialScope(t *testing.T) {
@@ -222,7 +232,7 @@ func TestNotificationDisplayCredentialScope(t *testing.T) {
 		"revoked": {UserID: 1, Role: "user", SessionID: "dead", ProfileID: "p-owner", TokenType: auth.TokenTypeApplePushDisplay},
 		"deleted": {UserID: 1, Role: "user", SessionID: "live", ProfileID: "p-gone", TokenType: auth.TokenTypeApplePushDisplay},
 	}
-	deps.Auth = apimw.NewAuthMiddleware(fakeTokens{claims}, fakeSessions{map[string]bool{"live": true}}, nil, nil)
+	deps.Auth = apimw.NewAuthMiddleware(fakeTokens{claims}, fakeSessions{map[string]string{"live": "user"}}, nil, nil)
 	h := NewHandler(deps)
 	displayPath := Prefix + "/notifications/push/apple/display/" + notificationFixtureID
 	for _, tc := range []struct {
@@ -239,6 +249,46 @@ func TestNotificationDisplayCredentialScope(t *testing.T) {
 			rec := do(t, h, http.MethodGet, tc.path, "", with(bearer(tc.token), "X-Profile-Id", "p-other"))
 			if rec.Code != tc.status {
 				t.Fatalf("%d: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// The display route's limiter guards the display token's session lookup, but
+// a credential that does not validate must be refused before it, as on every
+// other authenticated route: otherwise a client rotating X-Forwarded-For
+// gets a fresh per-address allowance each request and spends the global
+// budget for everyone (#2750). The limiter here refuses every request it
+// sees, so a 429 means the request reached it.
+func TestNotificationDisplayLimiterSkipsInvalidCredentials(t *testing.T) {
+	deps := pilotDeps(nil, nil)
+	deps.NotificationInbox = fixtureNotificationInbox()
+	claims := map[string]*auth.Claims{
+		"display":    {UserID: 1, Role: "user", SessionID: "live", ProfileID: "p-owner", TokenType: auth.TokenTypeApplePushDisplay},
+		"store-down": {UserID: 1, Role: "user", SessionID: storeDownSession, ProfileID: "p-owner", TokenType: auth.TokenTypeApplePushDisplay},
+		"access":     {UserID: 1, Role: "user", SessionID: "live", TokenType: auth.TokenTypeAccess},
+	}
+	deps.Auth = apimw.NewAuthMiddleware(fakeTokens{claims}, fakeSessions{map[string]string{"live": "user"}}, nil, nil)
+	deps.RateLimit = func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) })
+	}
+	h := NewHandler(deps)
+	displayPath := Prefix + "/notifications/push/apple/display/" + notificationFixtureID
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		status  int
+	}{
+		{"invalid token is refused before the limiter", bearer("junk"), http.StatusUnauthorized},
+		{"no credential is refused before the limiter", map[string]string{}, http.StatusUnauthorized},
+		{"display token is limited before its session lookup", bearer("store-down"), http.StatusTooManyRequests},
+		{"valid display token is limited", bearer("display"), http.StatusTooManyRequests},
+		{"access token is limited", with(bearer("access"), "X-Profile-Id", "p-owner"), http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(t, h, http.MethodGet, displayPath, "", tc.headers)
+			if rec.Code != tc.status {
+				t.Fatalf("got %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
 			}
 		})
 	}

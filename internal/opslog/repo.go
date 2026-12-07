@@ -208,14 +208,16 @@ func buildListQuery(opts ListOptions) (string, []any, int, error) {
 		if err != nil {
 			return "", nil, 0, err
 		}
-		conditions = append(conditions, fmt.Sprintf("(timestamp, id) < ($%d, $%d)", argIdx, argIdx+1))
+		// The redundant bare bound lets PostgreSQL prune partitions newer than
+		// the cursor; it cannot prune on the row comparison.
+		conditions = append(conditions, fmt.Sprintf("(timestamp, id) < ($%d, $%d) AND timestamp <= $%d", argIdx, argIdx+1, argIdx))
 		args = append(args, cursorTs, cursorID)
 		argIdx += 2
 	}
 
 	query := fmt.Sprintf(`
 		SELECT id, timestamp, level, component, message, COALESCE(request_id, ''), user_id, COALESCE(session_id, ''), COALESCE(playback_session_id, ''),
-		       COALESCE(client_ip::text, ''), COALESCE(node_id, ''), attrs
+		       COALESCE(host(client_ip), ''), COALESCE(node_id, ''), attrs
 		FROM operational_logs
 		WHERE %s
 		ORDER BY timestamp DESC, id DESC

@@ -1,7 +1,12 @@
 # Ebook reader API
 
-The v2 reader progress operations share the existing reader stores and media
-authorization with the frozen v1 bridge. They require account authentication and
+> Release scope: the ebook reader is a **beta** feature. It stays available
+> as-is in 1.0, outside the support promise, until a consolidated Books effort
+> replaces it (no assigned release date). See the
+> [scope decision](architecture/v1-scope.md#library-scope-books-deferred).
+
+The reader progress operations use the reader stores and the shared media
+authorization. They require account authentication and
 a verified `X-Profile-Id`. Current item access is checked on reads; writes also
 check that the accessible ebook file belongs to the requested item.
 
@@ -30,14 +35,13 @@ newer than the submitted event.
 
 The existing finished-book rule remains: after a book reaches the finished
 threshold, ordinary autosaves can change its location but cannot mark it unread.
-Explicit unread deletes the saved progress. V1 continues assigning server times
-and does not gain v2 retry guarantees.
+Explicit unread deletes the saved progress.
 
 The progress request body is capped at 16 KiB; locations are limited to 8192
 characters. Invalid input returns a validation problem. Inaccessible files and
-files belonging to another item return not found. Reader config, annotations,
-and binary delivery migration are tracked separately; the progress capability
-does not advertise completion of those flows.
+files belonging to another item return not found. Reader configuration,
+annotations and ebook bytes are described below; the capability advertises each
+with its own field (`guarded_config`, `guarded_annotations`, `reader_files`).
 
 ## Reader configuration
 
@@ -51,9 +55,8 @@ current ETag. `If-None-Match`, when supplied, is evaluated after `If-Match`.
 The configuration object is client-owned, and the entire request is limited to
 256 KiB. The server does not interpret renderer-specific keys.
 
-The database locks the same configuration row that v1 writes. Concurrent first
-writes serialize; a failed guard leaves no persisted default. A legacy write
-invalidates the v2 validator. Clients should retain their validator while the
+The database locks the configuration row. Concurrent first writes serialize; a
+failed guard leaves no persisted default. Clients should retain their validator while the
 user edits and handle a conflict by reloading and reconciling, rather than
 retrying with an unconditional overwrite. The capability's `guarded_config`
 field advertises this contract.
@@ -73,14 +76,19 @@ starts the conversion: it advertises EPUB without a Content-Length, while GET
 produces the authoritative representation. A failed conversion returns the raw
 original with the conversion-failed header and no-store caching. Cached converted
 EPUB responses retain their conversion-key ETag and revalidation policy.
+The conversion cache directory must be private to Silo's user: when it is a
+symlink, belongs to another user, or is writable by its group or other users,
+conversion stays off. Cache reads, writes, and evictions go only through the
+directory Silo checked at startup, and the reader serves the file the cache
+opened rather than reopening it by name.
 
-The web reader loads these bytes through the v2 session boundary using its
+The web reader loads these bytes through the session boundary using its
 captured profile authority. The existing 512 MiB Content-Length check remains;
 files beyond that size require downloading instead of an in-tab blob.
 
 ## Annotations
 
-The capability's `guarded_annotations` field advertises the v2 annotation flow.
+The capability's `guarded_annotations` field advertises the guarded annotation flow.
 `GET /api/v2/ebooks/{content_id}/annotations` returns an `items` array and
 `page` continuation. The default page contains at most 20 annotations; `limit`
 accepts 1–50. Continue with `page.next_cursor` until `page.has_more` is false.
@@ -98,11 +106,10 @@ Each annotation carries `etag`; create and edit also return the `ETag` header.
 `PATCH /api/v2/ebooks/{content_id}/annotations/{annotation_id}` and `DELETE`
 require this validator in `If-Match`. Missing validators return 428; stale
 validators return 412. Optional `If-None-Match` is evaluated second.
-Guards run under the same database row lock used by legacy edits.
+Guards run under a database row lock on the annotation.
 Successful deletion returns a bodyless 204; a missing annotation returns 404.
 
 PATCH omission retains a field, explicit null clears a string, and metadata null
 clears the client-owned object. The merged annotation must still have a valid
 kind and a CFI range or location. Create and edit requests are capped at 256 KiB.
 All operations check current item access before reaching scoped annotation storage.
-The frozen v1 routes retain their existing shapes and unguarded semantics.

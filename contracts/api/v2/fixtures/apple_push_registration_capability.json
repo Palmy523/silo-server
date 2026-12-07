@@ -1,6 +1,7 @@
 {
-  "revision": "4bc701e05299627e8b05db8a01da13a810e2fc870e80d43066bf735ddf1e014a",
-  "state": "not_configured",
+  "revision": "88e8498c79e9d656ebc37ba282679ac0a839870436adc4a955ff1a9e7f338bbd",
+  "state": "available",
   "allowed": false,
-  "registration_available": false
+  "registration_available": true,
+  "installation_reset_available": false
 }

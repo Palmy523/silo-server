@@ -1,15 +1,15 @@
 package downloads
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"log/slog"
-	"strconv"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/config"
@@ -20,33 +20,32 @@ import (
 )
 
 func TestParamsHashStableAndDistinct(t *testing.T) {
-	base := paramsHash("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false)
-	if base == "" || len(base) != 64 {
-		t.Fatalf("params hash should be a 64-char sha256 hex, got %q", base)
+	params := paramsHashParams{
+		format: "transcode", container: "mp4", codecVideo: "h264", codecAudio: "aac", resolution: "1080p",
+		audioTrackIndex: -1, targetBitrateKbps: 10000, policy: tonemap.PolicyNone,
 	}
-	// Deterministic for identical inputs (dedup key).
-	if again := paramsHash("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false); again != base {
+	base := paramsHashWithToneMapRevision(params)
+	if again := paramsHashWithToneMapRevision(params); again != base {
 		t.Fatalf("params hash not stable: %q != %q", base, again)
 	}
-	// Distinct when any parameter differs.
-	for _, other := range []string{
-		paramsHash("remux", "mp4", "h264", "aac", "1080p", -1, 10000, false),
-		paramsHash("transcode", "mp4", "hevc", "aac", "1080p", -1, 10000, false),
-		paramsHash("transcode", "mp4", "h264", "aac", "720p", -1, 10000, false),
-		paramsHash("transcode", "mp4", "h264", "aac", "1080p", 1, 10000, false),
-		paramsHash("transcode", "mp4", "h264", "aac", "1080p", -1, 5000, false),
-		paramsHash("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, true),
+	for name, change := range map[string]func(*paramsHashParams){
+		"format":           func(p *paramsHashParams) { p.format = "remux" },
+		"video codec":      func(p *paramsHashParams) { p.codecVideo = "hevc" },
+		"resolution":       func(p *paramsHashParams) { p.resolution = "720p" },
+		"audio track":      func(p *paramsHashParams) { p.audioTrackIndex = 1 },
+		"bitrate":          func(p *paramsHashParams) { p.targetBitrateKbps = 5000 },
+		"subtitle burn-in": func(p *paramsHashParams) { p.subtitleBurnIn = true },
 	} {
-		if other == base {
-			t.Fatalf("params hash collision: %q", other)
+		other := params
+		change(&other)
+		if paramsHashWithToneMapRevision(other) == base {
+			t.Fatalf("%s did not change the artifact hash", name)
 		}
 	}
 }
 
 // TestParamsHashIncludesFrozenToneMapRecipe verifies recipe changes produce distinct artifacts.
 func TestParamsHashIncludesFrozenToneMapRecipe(t *testing.T) {
-	base := paramsHash("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false)
-	legacy := paramsHashWithToneMap("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false, tonemap.PolicyNone, "", "", "")
 	hashWithRevision := func(policy tonemap.Policy, mode tonemap.Mode, sourceKind tonemap.SourceKind, recipeVersion string, preflightRequired bool, sourceRevision tonemap.SourceRevision) string {
 		return paramsHashWithToneMapRevision(paramsHashParams{
 			format: "transcode", container: "mp4", codecVideo: "h264", codecAudio: "aac", resolution: "1080p",
@@ -55,19 +54,13 @@ func TestParamsHashIncludesFrozenToneMapRecipe(t *testing.T) {
 			preflightRequired: preflightRequired, sourceRevision: sourceRevision,
 		})
 	}
-	if legacy != base {
-		t.Fatalf("non-tone-mapped hash changed: %q != %q", legacy, base)
-	}
-	toneMapped := paramsHashWithToneMap("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false,
-		tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourcePQ, playback.TransformationHDRToSDRToneMapRecipeVersionV3)
+	base := hashWithRevision(tonemap.PolicyNone, "", "", "", false, tonemap.SourceRevision{})
+	toneMapped := hashWithRevision(tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourcePQ, playback.TransformationHDRToSDRToneMapRecipeVersionV3, false, tonemap.SourceRevision{})
 	for name, other := range map[string]string{
 		"non-tone-mapped": base,
-		"source kind": paramsHashWithToneMap("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false,
-			tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourceHLG, playback.TransformationHDRToSDRToneMapRecipeVersionV3),
-		"recipe version": paramsHashWithToneMap("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false,
-			tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourcePQ, "2"),
-		"execution mode": paramsHashWithToneMap("transcode", "mp4", "h264", "aac", "1080p", -1, 10000, false,
-			tonemap.PolicyHardwareThenSoftware, tonemap.ModeSoftware, tonemap.SourcePQ, playback.TransformationHDRToSDRToneMapRecipeVersionV3),
+		"source kind":     hashWithRevision(tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourceHLG, playback.TransformationHDRToSDRToneMapRecipeVersionV3, false, tonemap.SourceRevision{}),
+		"recipe version":  hashWithRevision(tonemap.PolicyHardwareThenSoftware, tonemap.ModeHardware, tonemap.SourcePQ, "2", false, tonemap.SourceRevision{}),
+		"execution mode":  hashWithRevision(tonemap.PolicyHardwareThenSoftware, tonemap.ModeSoftware, tonemap.SourcePQ, playback.TransformationHDRToSDRToneMapRecipeVersionV3, false, tonemap.SourceRevision{}),
 	} {
 		if other == toneMapped {
 			t.Fatalf("%s did not affect tone-map artifact hash", name)
@@ -94,56 +87,36 @@ func TestParamsHashIncludesFrozenToneMapRecipe(t *testing.T) {
 	}
 }
 
-// TestBuildOptsWarnsWithoutLoggingInvalidSourceRevisionValue verifies invalid revisions are handled safely.
-func TestBuildOptsWarnsWithoutLoggingInvalidSourceRevisionValue(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
-
-	manager := &ArtifactManager{}
-	artifact := &Artifact{ID: "artifact-invalid-revision", ToneMapMode: tonemap.ModeSoftware, ToneMapSourceRevision: "sensitive-invalid-value"}
-	opts := manager.buildOpts(&models.MediaFile{}, artifact)
-	if opts.ToneMapSourceRevision.MediaFileID != -1 {
-		t.Fatalf("fallback source revision = %#v", opts.ToneMapSourceRevision)
-	}
-	output := logs.String()
-	if !strings.Contains(output, "artifact-invalid-revision") || !strings.Contains(output, `"source_revision_length":23`) {
-		t.Fatalf("warning = %s", output)
-	}
-	if strings.Contains(output, artifact.ToneMapSourceRevision) {
-		t.Fatalf("warning exposed the stored source revision: %s", output)
-	}
-}
-
 func TestValidateArtifactToneMapRevisionRejectsCatalogProbeDrift(t *testing.T) {
 	file := hdrDownloadTestFile()
 	revision := tonemap.RevisionForFile(file)
-	artifact := &Artifact{ToneMapMode: tonemap.ModeSoftware, ToneMapSourceRevision: revision.Encode()}
+	artifact := &Artifact{ToneMapMode: tonemap.ModeSoftware, ToneMapSourceKind: tonemap.SourcePQ, ToneMapSourceRevision: revision.Encode()}
 	if err := validateArtifactToneMapRevision(file, artifact); err != nil {
 		t.Fatalf("validateArtifactToneMapRevision(original) error = %v", err)
 	}
 
-	reprobed := *file
-	reprobed.VideoTracks = append([]models.VideoTrack(nil), file.VideoTracks...)
-	reprobed.VideoTracks[0].BitDepth++
-	if err := validateArtifactToneMapRevision(&reprobed, artifact); err == nil {
-		t.Fatal("validateArtifactToneMapRevision accepted changed probe metadata")
-	}
-}
-
-func TestArtifactReadyStatusIncludesFencedRecipeRows(t *testing.T) {
-	if !artifactReady(&Artifact{Status: ArtifactReady}) {
-		t.Fatal("ordinary ready artifact was not ready")
-	}
-	if !artifactReady(&Artifact{Status: ArtifactToneMapReady}) {
-		t.Fatal("fenced tone-map ready artifact was not ready")
-	}
-	if !artifactReady(&Artifact{Status: ArtifactAudioV2Ready}) {
-		t.Fatal("fenced audio-v2 ready artifact was not ready")
-	}
-	if artifactReady(&Artifact{Status: ArtifactToneMapRunning}) {
-		t.Fatal("running tone-map artifact was ready")
+	for _, tt := range []struct {
+		name    string
+		mutate  func(*models.VideoTrack)
+		wantErr bool
+	}{
+		{name: "reprobed stream", mutate: func(track *models.VideoTrack) { track.BitDepth++ }, wantErr: true},
+		// The HDR10+ backfill records the first frame's range without a new
+		// probe. A range that changes the source kind voids the frozen recipe;
+		// one that confirms the tag leaves it valid.
+		{name: "frame range changes the kind", mutate: func(track *models.VideoTrack) { track.FrameColorRange = "pc" }, wantErr: true},
+		{name: "frame range keeps the kind", mutate: func(track *models.VideoTrack) { track.FrameColorRange = "tv" }},
+	} {
+		changed := *file
+		changed.VideoTracks = append([]models.VideoTrack(nil), file.VideoTracks...)
+		tt.mutate(&changed.VideoTracks[0])
+		err := validateArtifactToneMapRevision(&changed, artifact)
+		if tt.wantErr && !errors.Is(err, tonemap.ErrSourceRevisionChanged) {
+			t.Fatalf("%s: validateArtifactToneMapRevision() = %v, want ErrSourceRevisionChanged", tt.name, err)
+		}
+		if !tt.wantErr && err != nil {
+			t.Fatalf("%s: validateArtifactToneMapRevision() = %v, want nil", tt.name, err)
+		}
 	}
 }
 
@@ -160,17 +133,17 @@ func TestToneMapArtifactExecutionFingerprintRejectsRefreshedPathOrDuration(t *te
 	}
 	original := manager.buildOpts(file, artifact)
 	artifact.ParamsHash = downloadprepare.NewRequest(artifact.ID, original).ExecutionFingerprint()
-	if !toneMapArtifactExecutionFingerprintMatches(artifact, original) {
+	if !artifactExecutionFingerprintMatches(artifact, original) {
 		t.Fatal("frozen execution request did not match its artifact hash")
 	}
 	changedPath := original
 	changedPath.InputPath = "/media/replaced.mkv"
-	if toneMapArtifactExecutionFingerprintMatches(artifact, changedPath) {
+	if artifactExecutionFingerprintMatches(artifact, changedPath) {
 		t.Fatal("changed input path reused the frozen artifact hash")
 	}
 	changedDuration := original
 	changedDuration.TotalDuration++
-	if toneMapArtifactExecutionFingerprintMatches(artifact, changedDuration) {
+	if artifactExecutionFingerprintMatches(artifact, changedDuration) {
 		t.Fatal("changed duration reused the frozen artifact hash")
 	}
 }
@@ -185,7 +158,7 @@ func TestPreparedAudioBoostFreezesSelectedSourceChannelsInExecutionFingerprint(t
 		ID: "artifact-audio", MediaFileID: file.ID, Format: "transcode",
 		Container: "mp4", CodecVideo: "h264", CodecAudio: "aac", AudioTrackIndex: 1,
 	}
-	artifact.ParamsHash = paramsHash(artifact.Format, artifact.Container, artifact.CodecVideo, artifact.CodecAudio, artifact.Resolution, artifact.AudioTrackIndex, artifact.TargetBitrateKbps, false)
+	artifact.ParamsHash = "legacy-parameter-hash"
 	opts := manager.buildOpts(file, artifact)
 	if opts.SourceAudioChannels != 6 {
 		t.Fatalf("SourceAudioChannels = %d, want selected surround track", opts.SourceAudioChannels)
@@ -206,149 +179,133 @@ func TestPreparedAudioBoostFreezesSelectedSourceChannelsInExecutionFingerprint(t
 	}
 }
 
-func TestPreparedSourceAudioChannelsRequiresAACSurroundToDefaultStereo(t *testing.T) {
-	file := &models.MediaFile{AudioTracks: []models.AudioTrack{{Channels: 2}, {Channels: 6}}}
-	for _, test := range []struct {
-		name       string
-		trackIndex int
-		codec      string
-		want       int
-	}{
-		{name: "AAC surround", trackIndex: 1, codec: "aac", want: 6},
-		{name: "AAC stereo", trackIndex: 0, codec: "aac"},
-		{name: "EAC3 surround", trackIndex: 1, codec: "eac3"},
-		{name: "Opus surround", trackIndex: 1, codec: "opus"},
-		{name: "copy surround", trackIndex: 1, codec: "copy"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := preparedSourceAudioChannels(file, test.trackIndex, test.codec); got != test.want {
-				t.Fatalf("preparedSourceAudioChannels() = %d, want %d", got, test.want)
-			}
-		})
-	}
-}
-
-func TestResolveToneMapTargetRejectsHDRTranscodeWhenToneMapPolicyUnavailable(t *testing.T) {
-	file := hdrDownloadTestFile()
-	target := playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"}
-	for _, test := range []struct {
-		name     string
-		settings SettingsReader
-	}{
-		{name: "settings unavailable"},
-		{name: "policy disabled", settings: staticDownloadSettings{
-			config.Allow4KTranscodeSettingKey:                 "false",
-			config.PlaybackTranscodeHardwareToneMapSettingKey: "false",
-			config.PlaybackTranscodeSoftwareToneMapSettingKey: "false",
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			manager := &ArtifactManager{settings: test.settings}
-			_, err := manager.resolveToneMapTarget(context.Background(), file, target)
-			if !errors.Is(err, ErrQualityUnavailable) {
-				t.Fatalf("resolveToneMapTarget() error = %v, want ErrQualityUnavailable", err)
-			}
-		})
-	}
-}
-
-func TestResolveToneMapTargetRetainsFourKRestrictionWhenPolicyDisabled(t *testing.T) {
-	file := hdrDownloadTestFile()
-	file.VideoTracks[0].Height = 2160
-	manager := &ArtifactManager{settings: staticDownloadSettings{
-		config.Allow4KTranscodeSettingKey:                 "false",
-		config.PlaybackTranscodeHardwareToneMapSettingKey: "false",
-		config.PlaybackTranscodeSoftwareToneMapSettingKey: "false",
-	}}
-	_, err := manager.resolveToneMapTarget(context.Background(), file, playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-	if !errors.Is(err, ErrQualityUnavailable) || !strings.Contains(err.Error(), "4K transcoding is disabled") {
-		t.Fatalf("resolveToneMapTarget() error = %v, want disabled 4K ErrQualityUnavailable", err)
-	}
-}
-
-func TestResolveToneMapTargetFailsClosedForFourKWhenSettingsUnavailable(t *testing.T) {
-	file := hdrDownloadTestFile()
-	file.VideoTracks[0].Height = 2160
+func TestPreparedTracksFreezeStreamLayoutInExecutionFingerprint(t *testing.T) {
 	manager := &ArtifactManager{}
+	file := &models.MediaFile{
+		ID: 42, FilePath: "/media/movie.mkv", Duration: 3600, CodecAudio: "ac3",
+		AudioTracks:    []models.AudioTrack{{Codec: "ac3", Channels: 6}, {Codec: "aac", Channels: 2, Language: "ja"}},
+		SubtitleTracks: []models.SubtitleTrack{{Codec: "subrip", Language: "en"}},
+	}
+	artifact := &Artifact{
+		ID: "artifact-tracks", MediaFileID: file.ID, Format: "transcode",
+		Container: "mp4", CodecVideo: "h264", CodecAudio: "aac", AudioTrackIndex: -1,
+		TrackRecipeVersion: playback.PreparedTracksRecipeVersion,
+	}
+	opts := manager.buildOpts(file, artifact)
+	if opts.PreparedTracks == nil || len(opts.PreparedTracks.Audio) != 2 || len(opts.PreparedTracks.Subtitles) != 1 {
+		t.Fatalf("PreparedTracks = %+v, want every audio track and the text subtitle", opts.PreparedTracks)
+	}
+	if opts.SourceAudioChannels != 0 {
+		t.Fatalf("SourceAudioChannels = %d, want the per-track layout to own downmix facts", opts.SourceAudioChannels)
+	}
+	artifact.ParamsHash = downloadprepare.NewRequest(artifact.ID, opts).ExecutionFingerprint()
+	if !artifactUsesExecutionFingerprint(artifact) || !artifactExecutionFingerprintMatches(artifact, opts) {
+		t.Fatal("track recipe was not protected by its execution fingerprint")
+	}
+	// A rescan that changes the source track list must not reuse the frozen file.
+	rescanned := *file
+	rescanned.AudioTracks = append(rescanned.AudioTracks, models.AudioTrack{Codec: "aac", Channels: 2})
+	if artifactExecutionFingerprintMatches(artifact, manager.buildOpts(&rescanned, artifact)) {
+		t.Fatal("changed source tracks reused the frozen multi-track artifact")
+	}
 
-	_, err := manager.resolveToneMapTarget(context.Background(), file, playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-	if !errors.Is(err, ErrQualityUnavailable) || !strings.Contains(err.Error(), "settings are unavailable") {
-		t.Fatalf("resolveToneMapTarget() error = %v, want unavailable-settings ErrQualityUnavailable", err)
+	legacy := *artifact
+	legacy.TrackRecipeVersion = ""
+	if opts := manager.buildOpts(file, &legacy); opts.PreparedTracks != nil {
+		t.Fatalf("legacy artifact gained a multi-track layout: %+v", opts.PreparedTracks)
 	}
 }
 
-func TestResolveToneMapTargetClassifiesSettingsReadFailureAsCapabilityUnavailable(t *testing.T) {
-	manager := &ArtifactManager{settings: failingDownloadSettings{err: context.DeadlineExceeded}}
-
-	_, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrCapabilityUnavailable) || errors.Is(err, ErrQualityUnavailable) {
-		t.Fatalf("resolveToneMapTarget() error = %v, want retryable settings capability failure", err)
-	}
+// resolveToneMapRefusalCase is one TestResolveToneMapTargetRefusals case.
+type resolveToneMapRefusalCase struct {
+	name     string
+	file     *models.MediaFile
+	preparer EncodePreparer
+	settings SettingsReader
+	canceled bool
+	wantErr  func(error) bool
+	// unfrozen asserts the returned target is the one passed in.
+	unfrozen bool
 }
 
-func TestToneMapPlanningTimeoutAllowsColdProbeWithoutLocalFallback(t *testing.T) {
-	provider := capacityAwareToneMapPreparer{}
-	if got := toneMapPlanningTimeout(provider, true); got != toneMapPlanTimeout {
-		t.Fatalf("planning timeout with local fallback = %s, want %s", got, toneMapPlanTimeout)
-	}
-	if got := toneMapPlanningTimeout(provider, false); got != remoteOnlyToneMapPlanTimeout {
-		t.Fatalf("remote-only planning timeout = %s, want %s", got, remoteOnlyToneMapPlanTimeout)
-	}
-}
-
-func TestResolveToneMapTargetAppliesFourKRestrictionBeforeDynamicRangeHandling(t *testing.T) {
-	target := playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"}
-	settings := staticDownloadSettings{
+var resolveToneMapTargetRefusalsCases = func() []resolveToneMapRefusalCase {
+	policyOff := staticDownloadSettings{
 		config.Allow4KTranscodeSettingKey:                 "false",
 		config.PlaybackTranscodeHardwareToneMapSettingKey: "false",
 		config.PlaybackTranscodeSoftwareToneMapSettingKey: "false",
 	}
-	for _, test := range []struct {
-		name  string
-		track models.VideoTrack
-	}{
-		{name: "SDR", track: models.VideoTrack{Height: 2160, VideoRange: "SDR"}},
-		{name: "unknown dynamic range", track: models.VideoTrack{Height: 2160}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			manager := &ArtifactManager{settings: settings}
-			file := &models.MediaFile{VideoTracks: []models.VideoTrack{test.track}}
-			_, err := manager.resolveToneMapTarget(context.Background(), file, target)
-			if !errors.Is(err, ErrQualityUnavailable) || !strings.Contains(err.Error(), "4K transcoding is disabled") {
-				t.Fatalf("resolveToneMapTarget() error = %v, want disabled 4K ErrQualityUnavailable", err)
-			}
-		})
-	}
-}
-
-func TestResolveToneMapTargetRejectsUnclassifiableHDRWhenPolicyDisabled(t *testing.T) {
-	manager := &ArtifactManager{settings: staticDownloadSettings{
-		config.Allow4KTranscodeSettingKey:                 "true",
-		config.PlaybackTranscodeHardwareToneMapSettingKey: "false",
-		config.PlaybackTranscodeSoftwareToneMapSettingKey: "false",
-	}}
-	file := &models.MediaFile{HDR: true, VideoTracks: []models.VideoTrack{{
-		Codec: "hevc", DolbyVision: "Profile 5", DVProfile: 5, VideoRange: "DolbyVision",
-	}}}
-	target := playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"}
-	_, err := manager.resolveToneMapTarget(context.Background(), file, target)
-	if !errors.Is(err, ErrQualityUnavailable) {
-		t.Fatalf("resolveToneMapTarget() error = %v, want ErrQualityUnavailable", err)
-	}
-}
-
-func TestResolveToneMapTargetReturnsCancellationWhenExecutorInventoryIsEmpty(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	manager := &ArtifactManager{settings: staticDownloadSettings{
+	softwareOn := staticDownloadSettings{
 		config.Allow4KTranscodeSettingKey:                 "true",
 		config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
-	}}
-	_, err := manager.resolveToneMapTarget(ctx, hdrDownloadTestFile(), playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("resolveToneMapTarget() error = %v, want context.Canceled", err)
 	}
-}
+	hardwarePQ := tonemap.Capability{Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}}
+	softwarePQ := softwarePQToneMap()[0]
+	fourK := hdrDownloadTestFile()
+	fourK.VideoTracks[0].Height = 2160
+	return []resolveToneMapRefusalCase{
+		{name: "settings unavailable", wantErr: func(err error) bool { return errors.Is(err, ErrQualityUnavailable) }},
+		{name: "policy disabled", settings: policyOff, wantErr: func(err error) bool { return errors.Is(err, ErrQualityUnavailable) }},
+		{name: "4K fails closed when settings are unavailable", file: fourK, wantErr: func(err error) bool {
+			return errors.Is(err, ErrQualityUnavailable) && strings.Contains(err.Error(), "settings are unavailable")
+		}},
+		{name: "settings read failure is a retryable capability failure", settings: failingDownloadSettings{err: context.DeadlineExceeded}, wantErr: func(err error) bool {
+			return errors.Is(err, context.DeadlineExceeded) && errors.Is(err, ErrCapabilityUnavailable) && !errors.Is(err, ErrQualityUnavailable)
+		}},
+		// The 4K restriction applies before dynamic-range handling.
+		{name: "4K SDR", file: &models.MediaFile{VideoTracks: []models.VideoTrack{{Height: 2160, VideoRange: "SDR"}}}, settings: policyOff, wantErr: func(err error) bool {
+			return errors.Is(err, ErrQualityUnavailable) && strings.Contains(err.Error(), "4K transcoding is disabled")
+		}},
+		{name: "4K unknown dynamic range", file: &models.MediaFile{VideoTracks: []models.VideoTrack{{Height: 2160}}}, settings: policyOff, wantErr: func(err error) bool {
+			return errors.Is(err, ErrQualityUnavailable) && strings.Contains(err.Error(), "4K transcoding is disabled")
+		}},
+		{name: "cancellation with an empty executor inventory", settings: softwareOn, canceled: true, wantErr: func(err error) bool { return errors.Is(err, context.Canceled) }},
+		{
+			name:     "saturated executors are capacity, not quality",
+			preparer: capacityAwareToneMapPreparer{capabilities: tonemap.Capabilities{hardwarePQ, softwarePQ}, available: map[tonemap.Mode]bool{}},
+			settings: staticDownloadSettings{
+				config.Allow4KTranscodeSettingKey:                 "true",
+				config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
+				config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
+			},
+			wantErr: func(err error) bool {
+				return err != nil && errors.Is(err, ErrCapacityUnavailable) && !errors.Is(err, ErrQualityUnavailable)
+			},
+			unfrozen: true,
+		},
+		{
+			name: "incompatible permitted mode remains quality unavailable",
+			preparer: capacityAwareToneMapPreparer{
+				capabilities: tonemap.Capabilities{softwarePQ},
+				available:    map[tonemap.Mode]bool{tonemap.ModeSoftware: true},
+			},
+			settings: staticDownloadSettings{
+				config.Allow4KTranscodeSettingKey:                 "true",
+				config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
+				config.PlaybackTranscodeSoftwareToneMapSettingKey: "false",
+			},
+			wantErr: func(err error) bool { return errors.Is(err, ErrQualityUnavailable) },
+		},
+		{
+			name: "partial inventory error remains retryable when capacity is unknown",
+			preparer: capacityAwareToneMapPreparer{
+				capabilities: tonemap.Capabilities{hardwarePQ},
+				available:    map[tonemap.Mode]bool{},
+				capacityErr:  map[tonemap.Mode]error{tonemap.ModeHardware: context.DeadlineExceeded},
+			},
+			settings: staticDownloadSettings{
+				config.Allow4KTranscodeSettingKey:                 "true",
+				config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
+			},
+			wantErr: func(err error) bool {
+				return errors.Is(err, context.DeadlineExceeded) && errors.Is(err, ErrCapabilityUnavailable) && !errors.Is(err, ErrCapacityUnavailable) && !errors.Is(err, ErrQualityUnavailable)
+			},
+		},
+		{
+			name: "transient capability error before freezing the recipe", preparer: unavailableToneMapPreparer{}, settings: softwareOn,
+			wantErr: func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }, unfrozen: true,
+		},
+	}
+}()
 
 type unavailableToneMapPreparer struct{}
 
@@ -382,159 +339,6 @@ func (p capacityAwareToneMapPreparer) ToneMapModeAvailable(_ context.Context, mo
 	return p.available[mode], p.capacityErr[mode]
 }
 
-func TestResolveToneMapTargetDistinguishesSaturatedExecutorsFromUnavailableQuality(t *testing.T) {
-	tests := []struct {
-		name         string
-		hardware     bool
-		software     bool
-		capabilities tonemap.Capabilities
-	}{
-		{
-			name:     "hardware only",
-			hardware: true,
-			capabilities: tonemap.Capabilities{{
-				Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-			}},
-		},
-		{
-			name:     "software only",
-			software: true,
-			capabilities: tonemap.Capabilities{{
-				Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-			}},
-		},
-		{
-			name:     "hardware then software",
-			hardware: true,
-			software: true,
-			capabilities: tonemap.Capabilities{
-				{Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-				{Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			manager := &ArtifactManager{
-				preparer: capacityAwareToneMapPreparer{capabilities: test.capabilities, available: map[tonemap.Mode]bool{}},
-				settings: staticDownloadSettings{
-					config.Allow4KTranscodeSettingKey:                 "true",
-					config.PlaybackTranscodeHardwareToneMapSettingKey: strconv.FormatBool(test.hardware),
-					config.PlaybackTranscodeSoftwareToneMapSettingKey: strconv.FormatBool(test.software),
-				},
-			}
-			target := playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"}
-			got, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), target)
-			if err == nil {
-				t.Fatal("resolveToneMapTarget() error = nil, want retryable capacity exhaustion")
-			}
-			if !errors.Is(err, ErrCapacityUnavailable) || errors.Is(err, ErrQualityUnavailable) {
-				t.Fatalf("resolveToneMapTarget() error = %v, want ErrCapacityUnavailable distinct from ErrQualityUnavailable", err)
-			}
-			if got != target {
-				t.Fatalf("target = %#v, want unfrozen %#v", got, target)
-			}
-		})
-	}
-}
-
-func TestResolveToneMapTargetKeepsPermanentCapabilityAndPartialInventoryOutcomes(t *testing.T) {
-	t.Run("incompatible permitted mode remains quality unavailable", func(t *testing.T) {
-		manager := &ArtifactManager{
-			preparer: capacityAwareToneMapPreparer{
-				capabilities: tonemap.Capabilities{{
-					Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-				}},
-				available: map[tonemap.Mode]bool{tonemap.ModeSoftware: true},
-			},
-			settings: staticDownloadSettings{
-				config.Allow4KTranscodeSettingKey:                 "true",
-				config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
-			},
-		}
-		_, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-		if !errors.Is(err, ErrQualityUnavailable) {
-			t.Fatalf("resolveToneMapTarget() error = %v, want permanent ErrQualityUnavailable", err)
-		}
-	})
-
-	t.Run("partial inventory error remains retryable when capacity is unknown", func(t *testing.T) {
-		manager := &ArtifactManager{
-			preparer: capacityAwareToneMapPreparer{
-				capabilities: tonemap.Capabilities{{
-					Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-				}},
-				available:   map[tonemap.Mode]bool{},
-				capacityErr: map[tonemap.Mode]error{tonemap.ModeHardware: context.DeadlineExceeded},
-			},
-			settings: staticDownloadSettings{
-				config.Allow4KTranscodeSettingKey:                 "true",
-				config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
-			},
-		}
-		_, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"})
-		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrCapabilityUnavailable) || errors.Is(err, ErrCapacityUnavailable) || errors.Is(err, ErrQualityUnavailable) {
-			t.Fatalf("resolveToneMapTarget() error = %v, want retryable capability error", err)
-		}
-	})
-}
-
-func TestResolveToneMapTargetHashesSoftwareWhenHardwareHasNoCapacity(t *testing.T) {
-	preparer := capacityAwareToneMapPreparer{
-		capabilities: tonemap.Capabilities{
-			{Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-			{Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-		},
-		available: map[tonemap.Mode]bool{tonemap.ModeSoftware: true},
-	}
-	manager := &ArtifactManager{
-		preparer: preparer,
-		settings: staticDownloadSettings{
-			config.Allow4KTranscodeSettingKey:                 "true",
-			config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
-			config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
-		},
-	}
-	target, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), playback.PrepareTarget{
-		Container: "mp4", CodecVideo: "h264", CodecAudio: "aac", Resolution: "1080p", AudioTrackIndex: -1, TargetBitrateKbps: 10000,
-	})
-	if err != nil {
-		t.Fatalf("resolveToneMapTarget() error = %v", err)
-	}
-	hashForMode := func(mode tonemap.Mode) string {
-		return paramsHashWithToneMapRevision(paramsHashParams{
-			format: "transcode", container: target.Container, codecVideo: target.CodecVideo, codecAudio: target.CodecAudio, resolution: target.Resolution,
-			audioTrackIndex: target.AudioTrackIndex, targetBitrateKbps: target.TargetBitrateKbps,
-			policy: target.ToneMapPolicy, mode: mode, sourceKind: target.ToneMapSourceKind,
-			recipeVersion: target.ToneMapRecipeVersion, preflightRequired: target.ToneMapPreflightRequired, sourceRevision: target.ToneMapSourceRevision,
-		})
-	}
-	gotHash := hashForMode(target.ToneMapMode)
-	softwareHash := hashForMode(tonemap.ModeSoftware)
-	hardwareHash := hashForMode(tonemap.ModeHardware)
-	if target.ToneMapMode != tonemap.ModeSoftware || gotHash != softwareHash || gotHash == hardwareHash {
-		t.Fatalf("tone-map target = mode %q hash %q; want software hash %q and not hardware hash %q", target.ToneMapMode, gotHash, softwareHash, hardwareHash)
-	}
-}
-
-func TestResolveToneMapTargetReturnsTransientCapabilityErrorBeforeFreezingRecipe(t *testing.T) {
-	manager := &ArtifactManager{
-		preparer: unavailableToneMapPreparer{},
-		settings: staticDownloadSettings{
-			config.Allow4KTranscodeSettingKey:                 "true",
-			config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
-		},
-	}
-	target := playback.PrepareTarget{CodecVideo: "h264", Resolution: "1080p"}
-	got, err := manager.resolveToneMapTarget(context.Background(), hdrDownloadTestFile(), target)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("resolveToneMapTarget() error = %v, want transient capability deadline", err)
-	}
-	if got != target {
-		t.Fatalf("target = %#v, want unfrozen %#v", got, target)
-	}
-}
-
 func hdrDownloadTestFile() *models.MediaFile {
 	return &models.MediaFile{
 		HDR: true,
@@ -542,20 +346,6 @@ func hdrDownloadTestFile() *models.MediaFile {
 			Codec: "hevc", Height: 1080, BitDepth: 10, VideoRange: "HDR10",
 			ColorRange: "tv", ColorPrimaries: "bt2020", ColorTransfer: "smpte2084", ColorSpace: "bt2020nc",
 		}},
-	}
-}
-
-func TestArtifactOutputPathDeterministic(t *testing.T) {
-	p1 := artifactOutputPath("/var/artifacts", 42, "transcode", "abcdef0123456789deadbeef")
-	p2 := artifactOutputPath("/var/artifacts", 42, "transcode", "abcdef0123456789deadbeef")
-	if p1 != p2 {
-		t.Fatalf("output path not deterministic: %q != %q", p1, p2)
-	}
-	if !strings.HasPrefix(p1, "/var/artifacts/") || !strings.HasSuffix(p1, ".mp4") {
-		t.Fatalf("unexpected output path %q", p1)
-	}
-	if !strings.Contains(p1, "42_transcode_") {
-		t.Fatalf("output path missing identity components: %q", p1)
 	}
 }
 
@@ -614,131 +404,265 @@ func (p *lifecycleTestPreparer) DeleteArtifact(ctx context.Context, artifact *Ar
 	return p.deleteErr
 }
 
-func TestArtifactManagerDeletesRemoteBytesThroughOwningNode(t *testing.T) {
-	preparer := &lifecycleTestPreparer{}
-	m := &ArtifactManager{preparer: preparer}
-	artifact := &Artifact{ID: "row-1", OriginNodeURL: "http://transcode", OriginArtifactID: "opaque-1"}
-	if !m.deleteArtifactBytes(context.Background(), artifact) {
-		t.Fatal("remote cleanup failed")
-	}
-	if preparer.deleted != "opaque-1" {
-		t.Fatalf("deleted = %q", preparer.deleted)
-	}
-}
-
-func TestRemoteArtifactRequeueRejectsNonPositiveNodeID(t *testing.T) {
-	manager := &ArtifactManager{repo: &ArtifactRepository{}}
-	_, err := manager.requeueRemoteArtifactNow(context.Background(), &Artifact{
-		ID: "row-1", OriginNodeID: -1, OriginNodeURL: "http://transcode", OriginArtifactID: "opaque-1",
-	}, "invalid node")
-	if err == nil {
-		t.Fatal("expected invalid remote locator error")
-	}
-}
-
-func TestEffectiveArtifactDir(t *testing.T) {
-	// Explicit config wins verbatim.
-	if got := effectiveArtifactDir("/data/artifacts", "/tmp/silo-transcode"); got != "/data/artifacts" {
-		t.Fatalf("explicit dir = %q, want /data/artifacts", got)
-	}
-	// Unset: a sibling of the transcode dir, never inside it (the transcode
-	// cleanup sweep would otherwise delete a nested artifact dir) and never the
-	// process cwd (a relative/empty path).
-	got := effectiveArtifactDir("", "/var/lib/silo/transcode")
-	if got != "/var/lib/silo/silo-download-artifacts" {
-		t.Fatalf("default dir = %q, want sibling of transcode dir", got)
-	}
-	if strings.HasPrefix(got, "/var/lib/silo/transcode/") {
-		t.Fatalf("default dir %q is nested under the transcode dir", got)
-	}
-	// Unset transcode dir falls back to the absolute default root, not "".
-	fallback := effectiveArtifactDir("", "")
-	if !strings.HasPrefix(fallback, "/") {
-		t.Fatalf("fallback dir %q is not absolute", fallback)
-	}
-}
-
 type fakeUserRepo struct{ user *models.User }
 
 func (f fakeUserRepo) GetByID(context.Context, int) (*models.User, error) { return f.user, nil }
 
-func TestCapabilityQualityPresetsGating(t *testing.T) {
-	newSvc := func(user *models.User, transcodeEnabled bool) *Service {
-		cfg := config.DownloadConfig{Enabled: true, TranscodeEnabled: transcodeEnabled}
-		return NewService(nil, nil, nil, nil, nil, nil, fakeUserRepo{user}, nil, nil, &cfg)
-	}
-	allowAll := &models.User{DownloadAllowed: ptrBool(true), DownloadTranscodeAllowed: ptrBool(true)}
-
-	// No artifact pipeline wired → only original is fulfillable.
-	svc := newSvc(allowAll, true)
-	capInfo, err := svc.Capability(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(capInfo.QualityPresets, ","); got != "original" {
-		t.Fatalf("quality presets without pipeline = %q, want original", got)
-	}
-
-	// Pipeline wired + transcode server/user gates open → full bitrate ladder.
-	svc = newSvc(allowAll, true)
-	svc.SetArtifactManager(&ArtifactManager{})
-	capInfo, _ = svc.Capability(context.Background(), 1)
-	if got := strings.Join(capInfo.QualityPresets, ","); got != "original,20mbps,10mbps,5mbps,2mbps,1mbps" {
-		t.Fatalf("quality presets with pipeline = %q, want full ladder", got)
-	}
-
-	// Transcode gated off (user flag) → original only.
-	svc = newSvc(&models.User{DownloadAllowed: ptrBool(true), DownloadTranscodeAllowed: ptrBool(false)}, true)
-	svc.SetArtifactManager(&ArtifactManager{})
-	capInfo, _ = svc.Capability(context.Background(), 1)
-	if got := strings.Join(capInfo.QualityPresets, ","); got != "original" {
-		t.Fatalf("quality presets with transcode gated = %q, want original", got)
-	}
-
-	// Download permission revoked → an EMPTY array, never nil: the capability
-	// contract documents quality_presets as an array, and a nil slice would
-	// serialize as JSON null and break typed clients.
-	svc = newSvc(&models.User{DownloadAllowed: ptrBool(false)}, true)
-	capInfo, _ = svc.Capability(context.Background(), 1)
-	if capInfo.QualityPresets == nil {
-		t.Fatal("quality presets for a denied user must be an empty array, not nil")
-	}
-	if len(capInfo.QualityPresets) != 0 {
-		t.Fatalf("quality presets for a denied user = %v, want empty", capInfo.QualityPresets)
-	}
-	if b, err := json.Marshal(capInfo.QualityPresets); err != nil || string(b) != "[]" {
-		t.Fatalf("quality presets serialize to %s (%v), want []", b, err)
-	}
-}
-
-// TestTriggerDrainDoesNotBlockCaller pins the async-dispatch contract:
-// Ensure runs on request goroutines and the kick drains the whole encode
-// queue (ffmpeg included), so triggerDrain must return without waiting on it.
-func TestTriggerDrainDoesNotBlockCaller(t *testing.T) {
-	m := &ArtifactManager{}
-	started := make(chan struct{})
-	release := make(chan struct{})
-	m.SetKick(func() {
-		close(started)
-		<-release
-	})
-
-	done := make(chan struct{})
-	go func() {
-		m.triggerDrain()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("triggerDrain blocked on the kick; it must dispatch asynchronously")
-	}
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("kick was never invoked")
-	}
-	close(release)
-}
-
 func ptrBool(value bool) *bool { return &value }
+
+// poolHarness feeds drainPool a fixed queue and holds every job until the
+// test releases it, so the test can count how many run at once.
+type poolHarness struct {
+	limit   atomic.Int64
+	mu      sync.Mutex
+	queue   []*Artifact
+	running map[string]chan struct{}
+	started int
+	// claimErr, when set, fails the next claim once.
+	claimErr error
+	// expired, when set, makes every running job claimable again, as a
+	// running row is once its lease lapses.
+	expired bool
+}
+
+func newPoolHarness(jobs, limit int) *poolHarness {
+	h := &poolHarness{running: map[string]chan struct{}{}}
+	h.limit.Store(int64(limit))
+	for i := range jobs {
+		h.queue = append(h.queue, &Artifact{ID: fmt.Sprintf("job-%d", i)})
+	}
+	return h
+}
+
+func (h *poolHarness) claim(_ context.Context, running []string) (*Artifact, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.claimErr; err != nil {
+		h.claimErr = nil
+		return nil, err
+	}
+	if h.expired {
+		for id := range h.running {
+			if !slices.Contains(running, id) {
+				return &Artifact{ID: id}, nil
+			}
+		}
+	}
+	if len(h.queue) == 0 {
+		return nil, ErrNoArtifactJob
+	}
+	a := h.queue[0]
+	h.queue = h.queue[1:]
+	return a, nil
+}
+
+func (h *poolHarness) run(ctx context.Context, a *Artifact) {
+	release := make(chan struct{})
+	h.mu.Lock()
+	h.running[a.ID] = release
+	h.started++
+	h.mu.Unlock()
+	// The test context ends when a failed assertion returns early, so held
+	// jobs exit and the failure is reported instead of a synctest deadlock.
+	select {
+	case <-release:
+	case <-ctx.Done():
+	}
+	h.mu.Lock()
+	delete(h.running, a.ID)
+	h.mu.Unlock()
+}
+
+func (h *poolHarness) enqueue(id string) {
+	h.mu.Lock()
+	h.queue = append(h.queue, &Artifact{ID: id})
+	h.mu.Unlock()
+}
+
+func (h *poolHarness) counts() (running, started int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.running), h.started
+}
+
+func (h *poolHarness) finishOne() {
+	h.mu.Lock()
+	for _, release := range h.running {
+		close(release)
+		break
+	}
+	h.mu.Unlock()
+}
+
+// settle lets the pool's recheck timer fire and every goroutine block again.
+func settle() {
+	time.Sleep(3 * prepareLimitRecheck) //nolint:forbidigo // synctest fake clock: sleeping advances time; nothing waits on the real clock.
+	synctest.Wait()
+}
+
+func (h *poolHarness) start(t *testing.T) chan error {
+	done := make(chan error, 1)
+	go func() {
+		done <- drainPool(t.Context(), func() int { return int(h.limit.Load()) }, prepareLimitRecheck, h.claim, h.run)
+	}()
+	synctest.Wait()
+	return done
+}
+
+func TestDrainPoolAppliesRaisedLimitToRunningQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(6, 1)
+		done := h.start(t)
+		if running, _ := h.counts(); running != 1 {
+			t.Fatalf("running = %d at limit 1, want 1", running)
+		}
+
+		h.limit.Store(4)
+		settle()
+		if running, _ := h.counts(); running != 4 {
+			t.Fatalf("running = %d after raising the limit to 4, want 4", running)
+		}
+
+		for range 6 {
+			h.finishOne()
+			settle()
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("drainPool: %v", err)
+		}
+	})
+}
+
+// A job queued after the queue ran empty, while an earlier job still encodes,
+// takes a free slot at once instead of waiting for that encode to finish.
+func TestDrainPoolClaimsJobQueuedWhileOthersRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(1, 2)
+		done := h.start(t)
+		if running, _ := h.counts(); running != 1 {
+			t.Fatalf("running = %d with one queued job, want 1", running)
+		}
+
+		h.enqueue("late")
+		settle()
+		if running, started := h.counts(); running != 2 || started != 2 {
+			t.Fatalf("after queuing a job beside a running one: running = %d, started = %d; want 2, 2", running, started)
+		}
+
+		for range 2 {
+			h.finishOne()
+			settle()
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("drainPool: %v", err)
+		}
+	})
+}
+
+// A failed claim while a job runs, such as a database blip, doesn't stop the
+// pool claiming: a job queued after it still starts beside the running one.
+func TestDrainPoolRetriesFailedClaimWhileJobsRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(1, 2)
+		done := h.start(t)
+		h.mu.Lock()
+		h.claimErr = errors.New("connection reset")
+		h.mu.Unlock()
+		settle()
+
+		h.enqueue("late")
+		settle()
+		if running, started := h.counts(); running != 2 || started != 2 {
+			t.Fatalf("after a failed claim: running = %d, started = %d; want 2, 2", running, started)
+		}
+
+		for range 2 {
+			h.finishOne()
+			settle()
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("drainPool: %v", err)
+		}
+	})
+}
+
+// A running job whose lease lapsed, as when its heartbeat failed through a
+// database outage, is claimable again. The pool must not claim and start it a
+// second time, which would encode the same output path twice.
+func TestDrainPoolDoesNotReclaimItsRunningJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(1, 2)
+		done := h.start(t)
+		h.mu.Lock()
+		h.expired = true
+		h.mu.Unlock()
+		settle()
+		if running, started := h.counts(); running != 1 || started != 1 {
+			t.Fatalf("after its lease lapsed: running = %d, started = %d; want 1, 1", running, started)
+		}
+
+		h.finishOne()
+		settle()
+		if err := <-done; err != nil {
+			t.Fatalf("drainPool: %v", err)
+		}
+	})
+}
+
+// Shutdown while the queue is empty and a job still runs ends the pool and
+// its worker; synctest fails the test if either goroutine is left behind.
+func TestDrainPoolStopsOnCancelWhileJobsRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(1, 2)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- drainPool(ctx, func() int { return int(h.limit.Load()) }, prepareLimitRecheck, h.claim, h.run)
+		}()
+		settle()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("drainPool after cancel = %v, want context.Canceled", err)
+		}
+		if running, _ := h.counts(); running != 0 {
+			t.Fatalf("running = %d after drainPool returned, want 0", running)
+		}
+	})
+}
+
+func TestDrainPoolStartsNothingAboveLoweredLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPoolHarness(6, 3)
+		done := h.start(t)
+		if running, _ := h.counts(); running != 3 {
+			t.Fatalf("running = %d at limit 3, want 3", running)
+		}
+
+		h.limit.Store(1)
+		settle()
+		// Two of the three running jobs finish: the pool is still at the new
+		// limit, so nothing new may start.
+		for range 2 {
+			h.finishOne()
+			settle()
+		}
+		if running, started := h.counts(); running != 1 || started != 3 {
+			t.Fatalf("after lowering to 1 and two finishing: running = %d, started = %d; want 1, 3", running, started)
+		}
+
+		// The last old job finishes: one new job takes its place.
+		h.finishOne()
+		settle()
+		if running, started := h.counts(); running != 1 || started != 4 {
+			t.Fatalf("after the pool fell below the limit: running = %d, started = %d; want 1, 4", running, started)
+		}
+
+		for range 3 {
+			h.finishOne()
+			settle()
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("drainPool: %v", err)
+		}
+	})
+}

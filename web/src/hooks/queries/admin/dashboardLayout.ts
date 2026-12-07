@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import {
@@ -11,6 +11,7 @@ import {
 import { v2 } from "@/api/v2/request";
 import type { AdminDashboardLayoutDocument, AdminDashboardLayoutResponse } from "@/api/types";
 import { adminKeys } from "../keys";
+import { t } from "@/i18n";
 
 // A single toast id per concern: a burst of failed saves (offline, server
 // down) collapses into one message instead of stacking one per attempt.
@@ -27,6 +28,28 @@ const RESET_TOAST_ID = "admin-dashboard-layout-reset";
  * resurrects the arrangement it just discarded.
  */
 const LAYOUT_MUTATION_SCOPE = { id: "admin-dashboard-layout" } as const;
+
+/**
+ * Saves and resets share one key, so a page can tell that a write it did not
+ * start, such as an Insights card's Add to dashboard, is still on its way.
+ */
+const LAYOUT_MUTATION_KEY = ["admin", "dashboard-layout-write"] as const;
+
+/**
+ * Whether a layout save or reset from any page is still running, the refetch
+ * it triggers included. `running` re-renders the caller when the count
+ * changes; `isRunning` reads the mutation cache when called, for an effect
+ * that runs in the same commit as another page's unmount flush.
+ */
+export function useDashboardLayoutWrites() {
+  const queryClient = useQueryClient();
+  const running = useIsMutating({ mutationKey: LAYOUT_MUTATION_KEY });
+  const isRunning = useCallback(
+    () => queryClient.isMutating({ mutationKey: LAYOUT_MUTATION_KEY }) > 0,
+    [queryClient],
+  );
+  return { running, isRunning };
+}
 
 /** Reads the canonical account layout under the current request authority. */
 export function useAdminDashboardLayout() {
@@ -82,6 +105,7 @@ export function captureDashboardLayoutSave(
 export function useSaveAdminDashboardLayout() {
   const queryClient = useQueryClient();
   const mutation = useMutation({
+    mutationKey: LAYOUT_MUTATION_KEY,
     scope: LAYOUT_MUTATION_SCOPE,
     retry: false,
     mutationFn: async (intent: DashboardLayoutSaveIntent) => {
@@ -90,6 +114,10 @@ export function useSaveAdminDashboardLayout() {
       let etag: string | null = null;
       await v2("PUT /api/v2/admin/dashboard/layout", {
         headers: { "If-Match": intent.etag },
+        // A reload or tab close must not cancel a save the admin is waiting
+        // on: without keepalive the next load adopts the older server layout.
+        // Saves run one at a time and stay far below the 64 KiB keepalive budget.
+        keepalive: true,
         onResponse: (response) => {
           etag = response.headers.get("ETag");
         },
@@ -99,8 +127,7 @@ export function useSaveAdminDashboardLayout() {
       });
       if (!isCapturedProfileAuthorityActive(intent.profileContext))
         throw new StaleApiRequestContextError();
-      if (!etag)
-        throw new Error("Server layout write revision missing; reload before saving again.");
+      if (!etag) throw new Error(t("web.admin.errors.layoutRevisionMissing"));
       return etag;
     },
     onSuccess: (_result, intent) => {
@@ -109,10 +136,9 @@ export function useSaveAdminDashboardLayout() {
     },
     onError: (_error, intent) => {
       if (isCapturedProfileAuthorityActive(intent.profileContext))
-        toast.error(
-          "Server layout save could not be confirmed. Local edits are retained; reload before another server submission.",
-          { id: SAVE_TOAST_ID },
-        );
+        toast.error(t("web.admin.dashboard.hooks.dashboardLayout.saveUnconfirmed"), {
+          id: SAVE_TOAST_ID,
+        });
     },
   });
   const rawMutate = mutation.mutate;
@@ -139,7 +165,7 @@ export function useSaveAdminDashboardLayout() {
       try {
         rawMutate(captureDashboardLayoutSave(layout, etag));
       } catch {
-        toast.error("Select an administrator profile before saving the server layout.", {
+        toast.error(t("web.admin.dashboard.hooks.dashboardLayout.saveSelectProfile"), {
           id: SAVE_TOAST_ID,
         });
       }
@@ -163,6 +189,7 @@ function captureLayoutReset(): ProfileRequestContextSnapshot {
 export function useResetAdminDashboardLayout() {
   const queryClient = useQueryClient();
   const mutation = useMutation({
+    mutationKey: LAYOUT_MUTATION_KEY,
     scope: LAYOUT_MUTATION_SCOPE,
     retry: false,
     mutationFn: async (authority: ProfileRequestContextSnapshot) => {
@@ -179,7 +206,7 @@ export function useResetAdminDashboardLayout() {
     },
     onError: (_error, authority) => {
       if (isCapturedProfileAuthorityActive(authority))
-        toast.error("Server layout reset could not be confirmed. Reload before submitting again.", {
+        toast.error(t("web.admin.dashboard.hooks.dashboardLayout.resetUnconfirmed"), {
           id: RESET_TOAST_ID,
         });
     },
@@ -190,7 +217,7 @@ export function useResetAdminDashboardLayout() {
       try {
         mutation.mutate(captureLayoutReset());
       } catch {
-        toast.error("Select an administrator profile before resetting the server layout.", {
+        toast.error(t("web.admin.dashboard.hooks.dashboardLayout.resetSelectProfile"), {
           id: RESET_TOAST_ID,
         });
       }

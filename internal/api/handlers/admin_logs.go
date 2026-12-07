@@ -5,17 +5,22 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/Silo-Server/silo-server/internal/activitylog"
 	"github.com/Silo-Server/silo-server/internal/logstream"
 	"github.com/Silo-Server/silo-server/internal/opslog"
+	"github.com/Silo-Server/silo-server/internal/wsconn"
 )
+
+const auditFilterAction = "action"
 
 type AdminLogsHandler struct {
 	opsRepo   *opslog.Repo
@@ -25,36 +30,6 @@ type AdminLogsHandler struct {
 
 func NewAdminLogsHandler(opsRepo *opslog.Repo, auditRepo *activitylog.Repo, streamHub *logstream.Hub) *AdminLogsHandler {
 	return &AdminLogsHandler{opsRepo: opsRepo, auditRepo: auditRepo, streamHub: streamHub}
-}
-
-func (h *AdminLogsHandler) HandleListOperationalLogs(w http.ResponseWriter, r *http.Request) {
-	opts, err := parseOperationalLogOptionsFromRequest(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	result, err := h.opsRepo.List(r.Context(), opts)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to query operational logs")
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-func (h *AdminLogsHandler) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	opts, err := parseAuditLogOptionsFromRequest(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	result, err := h.auditRepo.List(r.Context(), opts)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to query audit logs")
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
 }
 
 func parseOperationalLogOptionsFromRequest(r *http.Request) (opslog.ListOptions, error) {
@@ -93,6 +68,30 @@ func parseOperationalLogOptionsFromRequest(r *http.Request) (opslog.ListOptions,
 	return opts, nil
 }
 
+// sameClientIP reports whether a client_ip filter names the address an audit
+// event carries, the way the inet comparison matches stored rows. Both sides
+// are parsed, so text formatting (case, zero compression) and a single-host
+// prefix (/32, /128, as events from older servers carry) don't matter. Values
+// that are not addresses compare as text.
+func sameClientIP(filter, value string) bool {
+	a, aok := parseHostAddress(filter)
+	b, bok := parseHostAddress(value)
+	if aok && bok {
+		return a == b
+	}
+	return filter == value
+}
+
+func parseHostAddress(value string) (netip.Addr, bool) {
+	if addr, err := netip.ParseAddr(value); err == nil {
+		return addr, true
+	}
+	if prefix, err := netip.ParsePrefix(value); err == nil && prefix.IsSingleIP() {
+		return prefix.Addr(), true
+	}
+	return netip.Addr{}, false
+}
+
 func parseAuditLogOptionsFromRequest(r *http.Request) (activitylog.ListOptions, error) {
 	opts := activitylog.ListOptions{
 		Method:            strings.TrimSpace(r.URL.Query().Get("method")),
@@ -103,6 +102,14 @@ func parseAuditLogOptionsFromRequest(r *http.Request) (activitylog.ListOptions, 
 		PlaybackSessionID: strings.TrimSpace(r.URL.Query().Get("playback_session_id")),
 		Cursor:            strings.TrimSpace(r.URL.Query().Get("cursor")),
 		Limit:             parseLimit(r, 100),
+	}
+
+	if opts.ClientIP != "" {
+		normalized, ok := activitylog.NormalizeClientIPFilter(opts.ClientIP)
+		if !ok {
+			return activitylog.ListOptions{}, invalidQueryError("client_ip")
+		}
+		opts.ClientIP = normalized
 	}
 
 	statusCode, err := parseOptionalIntQuery(r, "status_code")
@@ -128,6 +135,32 @@ func parseAuditLogOptionsFromRequest(r *http.Request) (activitylog.ListOptions, 
 		opts.To = to
 	}
 
+	if strings.HasPrefix(r.URL.Path, "/api/v2/") {
+		for _, key := range []string{auditFilterAction, "target_type", "target_id"} {
+			if utf8.RuneCountInString(r.URL.Query().Get(key)) > 64 {
+				return activitylog.ListOptions{}, invalidQueryError(key)
+			}
+		}
+		rawActor := r.URL.Query().Get("actor_user_id")
+		if rawActor != "" {
+			if len(rawActor) > 20 || rawActor[0] < '1' || rawActor[0] > '9' {
+				return activitylog.ListOptions{}, invalidQueryError("actor_user_id")
+			}
+			for _, digit := range rawActor {
+				if digit < '0' || digit > '9' {
+					return activitylog.ListOptions{}, invalidQueryError("actor_user_id")
+				}
+			}
+		}
+		opts.Action = strings.TrimSpace(r.URL.Query().Get(auditFilterAction))
+		opts.TargetType = strings.TrimSpace(r.URL.Query().Get("target_type"))
+		opts.TargetID = strings.TrimSpace(r.URL.Query().Get("target_id"))
+		actor, err := parseOptionalIntQuery(r, "actor_user_id")
+		if err != nil || (actor != nil && *actor <= 0) {
+			return activitylog.ListOptions{}, invalidQueryError("actor_user_id")
+		}
+		opts.ActorUserID = actor
+	}
 	return opts, nil
 }
 
@@ -154,22 +187,6 @@ func parseOptionalIntQuery(r *http.Request, key string) (*int, error) {
 		return nil, invalidQueryError(key)
 	}
 	return &value, nil
-}
-
-// parseClampedIntQuery reads an optional integer query parameter and clamps it
-// into [minValue, maxValue]. An absent or empty parameter yields the clamped
-// fallback; a non-numeric one is a bad request rather than a silent default,
-// so a client typo surfaces instead of quietly returning the wrong window.
-func parseClampedIntQuery(r *http.Request, key string, fallback, minValue, maxValue int) (int, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
-	if raw == "" {
-		return clampQueryInt(fallback, minValue, maxValue), nil
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, invalidQueryError(key)
-	}
-	return clampQueryInt(value, minValue, maxValue), nil
 }
 
 func clampQueryInt(value, minValue, maxValue int) int {
@@ -229,23 +246,6 @@ func (h *AdminLogsHandler) parseStreamRequest(r *http.Request) (logstream.Stream
 	return stream, appOpts, auditOpts, err
 }
 
-func (h *AdminLogsHandler) HandleLogStreamWebSocket(w http.ResponseWriter, r *http.Request) {
-	if h.streamHub == nil {
-		http.Error(w, "log stream unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	stream, _, _, err := h.parseStreamRequest(r)
-	if err != nil {
-		if stream != logstream.StreamApp && stream != logstream.StreamAudit {
-			writeError(w, http.StatusBadRequest, "bad_request", "Invalid stream")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	h.serveLogStream(w, r, wsUpgrader)
-}
-
 // serveLogStream upgrades with the given upgrader and runs the shared stream
 // loop: snapshot, buffered appends newer than the snapshot, then live appends
 // filtered like the list routes and deduplicated by id, with ping/pong
@@ -260,8 +260,11 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-	stopClose := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	// The v2 handshake's recheck and lifetime end the request context with a
+	// cause the closer turns into a close frame; the bridge's has none.
+	closer := newSocketCloser(conn)
+	defer func() { closer.close(context.Cause(r.Context())) }()
+	stopClose := closer.closeWhenDone(r.Context())
 	defer stopClose()
 
 	events, unsubscribe := h.streamHub.Subscribe(func(msg logstream.Message) bool {
@@ -269,6 +272,7 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 	})
 	defer unsubscribe()
 
+	conn.SetReadLimit(wsMaxClientMessageBytes)
 	conn.SetReadDeadline(time.Now().Add(wsPingInterval + wsPongTimeout))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(wsPingInterval + wsPongTimeout))
@@ -278,7 +282,7 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 	go func() {
 		defer close(done)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			if _, _, err := wsconn.ReadMessage(conn, wsMaxClientMessageBytes); err != nil {
 				return
 			}
 		}
@@ -325,7 +329,7 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			seenIDs[entry.ID] = struct{}{}
-			if err := conn.WriteJSON(msg); err != nil {
+			if err := conn.WriteJSON(auditWireMessage(r, msg)); err != nil {
 				return
 			}
 		}
@@ -346,6 +350,11 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 		for _, entry := range result.Entries {
 			seenIDs[entry.ID] = struct{}{}
 		}
+		if !strings.HasPrefix(r.URL.Path, "/api/v2/") {
+			for i := range result.Entries {
+				result.Entries[i] = activitylog.WithoutDetails(result.Entries[i])
+			}
+		}
 		if err := writeSnapshotMessage(conn, stream, result.Entries, result.NextCursor); err != nil {
 			return
 		}
@@ -365,7 +374,7 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			seenIDs[entry.ID] = struct{}{}
-			if err := conn.WriteJSON(msg); err != nil {
+			if err := conn.WriteJSON(auditWireMessage(r, msg)); err != nil {
 				return
 			}
 		}
@@ -404,7 +413,7 @@ func (h *AdminLogsHandler) serveLogStream(w http.ResponseWriter, r *http.Request
 				}
 				seenIDs[entry.ID] = struct{}{}
 			}
-			if err := conn.WriteJSON(msg); err != nil {
+			if err := conn.WriteJSON(auditWireMessage(r, msg)); err != nil {
 				if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
 					return
 				}
@@ -513,6 +522,25 @@ func matchesOperationalLog(opts opslog.ListOptions, entry opslog.EntryRow) bool 
 }
 
 func matchesAuditLog(opts activitylog.ListOptions, entry activitylog.AuditEntry) bool {
+	if opts.Action != "" && entry.Action != opts.Action {
+		return false
+	}
+	if opts.TargetType != "" && entry.TargetType != opts.TargetType {
+		return false
+	}
+	if opts.TargetID != "" && entry.TargetID != opts.TargetID {
+		return false
+	}
+	if opts.ActorUserID != nil {
+		actor := entry.UserID
+		if entry.ImpersonatorUserID != nil {
+			actor = entry.ImpersonatorUserID
+		}
+		if actor == nil || *actor != *opts.ActorUserID {
+			return false
+		}
+	}
+
 	if opts.From != nil && entry.Timestamp.Before(*opts.From) {
 		return false
 	}
@@ -528,7 +556,7 @@ func matchesAuditLog(opts activitylog.ListOptions, entry activitylog.AuditEntry)
 	if opts.PathPrefix != "" && !strings.HasPrefix(entry.Path, opts.PathPrefix) {
 		return false
 	}
-	if opts.ClientIP != "" && entry.ClientIP != opts.ClientIP {
+	if opts.ClientIP != "" && !sameClientIP(opts.ClientIP, entry.ClientIP) {
 		return false
 	}
 	if opts.RequestID != "" && entry.RequestID != opts.RequestID {
@@ -546,4 +574,14 @@ func matchesAuditLog(opts activitylog.ListOptions, entry activitylog.AuditEntry)
 		return false
 	}
 	return true
+}
+
+func auditWireMessage(r *http.Request, msg logstream.Message) logstream.Message {
+	if msg.Stream != logstream.StreamAudit || strings.HasPrefix(r.URL.Path, "/api/v2/") {
+		return msg
+	}
+	if entry, ok := decodeAuditEntry(msg); ok {
+		msg.Entry, _ = json.Marshal(activitylog.WithoutDetails(entry))
+	}
+	return msg
 }

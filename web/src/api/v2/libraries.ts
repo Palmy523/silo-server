@@ -1,3 +1,4 @@
+import { t } from "@/i18n";
 import type {
   AdminJob,
   CreateLibraryRequest,
@@ -6,6 +7,7 @@ import type {
   LibraryMountCheckResponse,
   LibraryMountCheckRoot,
   LibraryProviderChainResponse,
+  LibraryRealtimeMonitoring,
   LibraryRoot,
   LibrarySkippedRoot,
   StaleMediaID,
@@ -31,6 +33,7 @@ type MetadataMatchQueueStatusV2 = components["schemas"]["MetadataMatchQueueStatu
 type ProviderChainLevelV2 = components["schemas"]["ProviderChainLevel"];
 type ProviderChainLevelInputV2 = components["schemas"]["ProviderChainLevelInput"];
 type AdminJobV2 = components["schemas"]["AdminJob"];
+type LibraryRealtimeMonitoringV2 = components["schemas"]["LibraryRealtimeMonitoring"];
 
 export function libraryFromV2(library: LibraryV2): Library {
   return {
@@ -44,7 +47,14 @@ export function libraryFromV2(library: LibraryV2): Library {
     chapter_thumbnails_enabled: library.chapter_thumbnails_enabled,
     chapter_thumbnails_supported: library.chapter_thumbnails_supported,
     intro_detection_enabled: library.intro_detection_enabled,
+    trickplay_enabled: library.trickplay_enabled,
+    trickplay_supported: library.trickplay_supported,
+    box_sets_enabled: library.box_sets_enabled,
+    box_set_min_movies: library.box_set_min_movies,
+    box_sets_in_search: library.box_sets_in_search,
     trailer_kinds: library.trailer_kinds,
+    realtime_monitoring: library.realtime_monitoring,
+    episode_order_provider: library.episode_order_provider,
     sort_order: library.sort_order,
     poster_url: library.poster_url,
     last_scanned_at: library.last_scanned_at ?? null,
@@ -71,7 +81,30 @@ export function libraryCreateToV2(body: CreateLibraryRequest): V2Body<"POST /api
     ...(body.intro_detection_enabled === undefined
       ? {}
       : { intro_detection_enabled: body.intro_detection_enabled }),
+    ...(body.trickplay_enabled === undefined ? {} : { trickplay_enabled: body.trickplay_enabled }),
+    ...(body.box_sets_enabled === undefined ? {} : { box_sets_enabled: body.box_sets_enabled }),
+    ...(body.box_set_min_movies === undefined
+      ? {}
+      : { box_set_min_movies: body.box_set_min_movies }),
+    ...(body.box_sets_in_search === undefined
+      ? {}
+      : { box_sets_in_search: body.box_sets_in_search }),
     ...(body.trailer_kinds === undefined ? {} : { trailer_kinds: body.trailer_kinds }),
+    ...(body.realtime_monitoring === undefined
+      ? {}
+      : { realtime_monitoring: body.realtime_monitoring }),
+  };
+}
+
+export function libraryRealtimeMonitoringFromV2(
+  status: LibraryRealtimeMonitoringV2,
+): LibraryRealtimeMonitoring {
+  return {
+    server_enabled: status.server_enabled,
+    libraries: status.libraries.map((entry) => ({
+      ...entry,
+      library_id: Number(entry.library_id),
+    })),
   };
 }
 
@@ -144,6 +177,7 @@ export function providerChainFromV2(levels: ProviderChainLevelV2[]): LibraryProv
       provider_slug: entry.provider_slug,
       priority: entry.priority,
       enabled: entry.enabled,
+      local: entry.local ?? false,
     }));
   }
   return { levels: mapped };
@@ -191,7 +225,7 @@ export function adminJobFromV2(job: AdminJobV2): AdminJob {
     created_by_user_id: 0,
     request_payload: {},
     result_payload: job.refresh_result ?? job.deletion_result ?? {},
-    message: job.state === "canceling" ? "Cancellation requested" : "",
+    message: job.state === "canceling" ? t("web.common.job.cancellationRequested") : "",
     error_message: job.failure?.detail,
     progress_current: job.progress?.current ?? 0,
     progress_total: job.progress?.total ?? 0,

@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/audiobooks/abs"
-	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/serversettings"
 )
 
+// The token lifetimes are Audiobookshelf 2.38's defaults (TokenManager):
+// clients refresh the access token when it expires.
 const (
 	absJWTSecretKey      = "audiobooks.abs.jwt_secret"
-	absDefaultAccessTTL  = 24 * time.Hour
+	absDefaultAccessTTL  = time.Hour
 	absDefaultRefreshTTL = 30 * 24 * time.Hour
 )
 
@@ -26,7 +28,7 @@ type ABSConfigProvider struct {
 	// JWT secret (a SensitiveSettingKey) rests as ciphertext and is transparently
 	// decrypted here. Typed as the interface so both the raw repo and the
 	// decorator satisfy it.
-	Settings catalog.SettingsStore
+	Settings serversettings.SettingsStore
 
 	// secretCache holds the generated secret so we only hit the DB once per
 	// process lifetime. Protected by mu.
@@ -88,11 +90,13 @@ func (c *ABSConfigProvider) RefreshTTL(_ context.Context) (time.Duration, error)
 
 // StandaloneLoginEnabled reports whether body-creds login is permitted.
 // We default to true; an operator can set "audiobooks.abs.login_disabled"
-// to "true" in server_settings to gate it off.
+// to "true" in server_settings to gate it off. A failed settings read is
+// returned rather than treated as enabled, so the operator's gate cannot be
+// bypassed by a database error.
 func (c *ABSConfigProvider) StandaloneLoginEnabled(ctx context.Context) (bool, error) {
 	disabled, err := c.Settings.Get(ctx, "audiobooks.abs.login_disabled")
 	if err != nil {
-		return true, nil // fail open
+		return false, fmt.Errorf("abs_config: read login_disabled: %w", err)
 	}
 	return disabled != "true", nil
 }

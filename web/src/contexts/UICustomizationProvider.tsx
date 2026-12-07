@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 
 import {
   UICustomizationContext,
@@ -11,6 +11,7 @@ import {
   useSettingsCapabilities,
 } from "@/hooks/queries/settingValues";
 import { SETTING_KEYS } from "@/lib/settingsContract";
+import { setArtworkPosterSize } from "@/lib/artworkWidths";
 import { parseCardPresentation, parsePrimaryMenu, parseShortcuts } from "@/lib/uiCustomization";
 
 const UI_CUSTOMIZATION_KEYS = [
@@ -28,9 +29,13 @@ export function UICustomizationProvider({ children }: { children: ReactNode }) {
     capabilitiesQuery.data,
   );
   const query = useEffectiveSettings({ keys: UI_CUSTOMIZATION_KEYS, enabled: isSupported });
+  // A failed background refetch keeps the last good capabilities answer as
+  // `data` under an error status. That answer still says what the server
+  // supports, so only a missing answer makes the editors unavailable. A failed
+  // settings read still closes them: the editors save whole documents built
+  // from those values.
   const isUnavailable =
-    (!capabilitiesQuery.isLoading &&
-      (capabilitiesQuery.isError || capabilitiesQuery.data === undefined)) ||
+    (!capabilitiesQuery.isLoading && capabilitiesQuery.data === undefined) ||
     (isSupported && !query.isLoading && (query.isError || query.data === undefined));
   // A disabled query may still expose data cached before a server downgrade or
   // reconnect. Ignore it until the connected server proves support.
@@ -70,6 +75,10 @@ export function UICustomizationProvider({ children }: { children: ReactNode }) {
       supportsAtomicShortcuts,
     ],
   );
+
+  // Requests size card artwork for the poster size the cards draw at.
+  const posterSize = value.cardPresentation.poster_size;
+  useEffect(() => setArtworkPosterSize(posterSize), [posterSize]);
 
   return (
     <UICustomizationContext.Provider value={value}>{children}</UICustomizationContext.Provider>

@@ -1,7 +1,15 @@
 import type { CSSProperties } from "react";
 
-// Position on the poster card where a badge group is anchored.
-export const OVERLAY_POSITIONS = ["top-left", "top-right", "bottom-left", "bottom-right"] as const;
+// Position on the poster card where a badge group is anchored: three corners
+// and a rail centred on each side edge. The top-right corner belongs to the
+// watch-status indicator (CardWatchStatus), so no badge is placed there.
+export const OVERLAY_POSITIONS = [
+  "top-left",
+  "bottom-left",
+  "bottom-right",
+  "left-edge",
+  "right-edge",
+] as const;
 export type OverlayPosition = (typeof OVERLAY_POSITIONS)[number];
 
 // Logical groupings used by the settings UI to organize controls.
@@ -14,6 +22,7 @@ export type OverlayId =
   | "resolution"
   | "hdr"
   | "resolution_hdr"
+  | "resolution_hdr_audio"
   | "audio"
   | "audio_channels"
   | "video_codec"
@@ -29,6 +38,7 @@ export type OverlayId =
   | "rating_rt"
   | "rating_rt_audience"
   | "content_rating"
+  | "advisory_age"
   // metadata
   | "year"
   | "runtime"
@@ -37,6 +47,8 @@ export type OverlayId =
   | "network"
   // ribbons (status / awards)
   | "show_status"
+  | "request_status"
+  | "availability"
   | "imdb_top_250"
   | "rt_certified_fresh";
 
@@ -61,6 +73,7 @@ export interface OverlayData {
   rating_rt_critic?: number | null;
   rating_rt_audience?: number | null;
   content_rating?: string;
+  advisory_age?: number | null;
   year?: number | null;
   runtime?: number | null;
   original_language?: string;
@@ -68,8 +81,18 @@ export interface OverlayData {
   network?: string;
   // ribbons
   show_status?: string;
+  // Series: complete released seasons / released seasons.
+  // Season: episodes in the library / known episodes.
+  availability_have?: number | null;
+  availability_total?: number | null;
   imdb_top_250?: number | null;
   rt_certified_fresh?: boolean | null;
+  // request status: only titles outside the library carry these, so library
+  // cards never show the badge.
+  request_status?: string; // badge label: "Downloading 43%", "Out Dec 18"
+  request_status_icon?: OverlayIconId | null;
+  request_status_attention?: boolean; // TMDB lost the title; paints amber
+  request_download_percent?: number | null; // drives the card's download bar
 }
 
 // Per-overlay user configuration. accentColor and showIcon are optional
@@ -79,16 +102,47 @@ export interface OverlayItemConfig {
   position: OverlayPosition;
   accentColor?: string; // hex string e.g. "#f5c518"
   showIcon?: boolean; // undefined = use preset default
+  // Uploaded image refs (see OverlayImage). image takes the icon's place
+  // beside the label; a valueImages entry replaces the whole badge while the
+  // badge's value key (OverlayDef.getValueKey) matches.
+  image?: string;
+  valueImages?: Record<string, string>;
 }
 
-export type PresetId = "minimal" | "classic" | "vibrant" | "pill" | "square";
+export type PresetId = "minimal" | "classic" | "vibrant" | "pill" | "square" | "plate" | "band";
+
+export type OverlayShape = "pill" | "rounded" | "square";
+export type OverlayFontWeight = "regular" | "semibold" | "extrabold";
+
+// Overrides layered on the preset. Each absent field keeps the preset's value.
+export interface OverlayStyle {
+  size?: number; // 0.75–2, scales text, padding and icons
+  shape?: OverlayShape;
+  background?: string; // #RRGGBBAA
+  textColor?: string; // #RRGGBB
+  borderColor?: string; // #RRGGBBAA
+  borderWidth?: number; // 0–3 at the reference card width
+  fontWeight?: OverlayFontWeight;
+  uppercase?: boolean;
+  shadow?: boolean;
+}
 
 // Versioned root document stored under user_settings.card_overlays.
 export interface CardOverlayPrefs {
   version: 2;
   preset: PresetId;
+  style?: OverlayStyle;
   order: OverlayId[]; // empty = use registry order
   items: Record<OverlayId, OverlayItemConfig>;
+}
+
+// An image an administrator uploaded for badges, as getOverlayConfig lists it.
+export interface OverlayImage {
+  ref: string;
+  name: string;
+  url: string;
+  width: number;
+  height: number;
 }
 
 // How a preset paints the accent color when one is set.
@@ -106,6 +160,14 @@ export interface OverlayPreset {
   id: PresetId;
   label: string;
   description: string;
+  // "stack" stacks each corner's badges; "band" draws each edge's badges as
+  // one strip of marks over a scrim.
+  layout: "stack" | "band";
+  // A rating badge with a source mark draws the mark as an accent-coloured
+  // chip ahead of the score instead of one "IMDb 7.8" label.
+  sourceChips: boolean;
+  fontWeight: number;
+  uppercase: boolean;
   badgeClass: string; // Tailwind classes also provide a fixed-size legacy-browser fallback
   badgeStyle: (accentColor: string | undefined) => CSSProperties;
   fontSize: number;
@@ -130,6 +192,8 @@ export interface OverlayDef {
   id: OverlayId;
   category: OverlayCategory;
   label: string;
+  // The label without a "(combined)" qualifier, for use inside a sentence.
+  shortLabel?: string;
   description: string;
   defaultPosition: OverlayPosition;
   defaultEnabled: boolean;
@@ -137,8 +201,27 @@ export interface OverlayDef {
   defaultAccent?: string; // suggested accent color in palette pickers
   iconCapable: boolean; // whether the icon toggle should appear in settings
   availabilityNote?: string; // shown when data source isn't wired up yet
+  // Settings manifest revision whose card-overlays schema first accepts this
+  // id. Absent means every revision does.
+  introducedInManifest?: number;
+  // The rating source a rating badge shows, for a rating an administrator can
+  // hide. Settings offer the badge only while getRatingsCapability lists it.
+  ratingSource?: string;
   getValue: (data: OverlayData) => string | null;
+  // A rating's source mark ("IMDb") and its bare score, for presets that draw
+  // the mark as a chip. Both are set together.
+  sourceMark?: string;
+  getScore?: (data: OverlayData) => string | null;
+  // The key a valueImages entry matches: the value as the API returns it, so
+  // every client matches the same keys. Absent means the badge takes no
+  // per-value images (continuous values such as scores and runtimes).
+  getValueKey?: (data: OverlayData) => string | null;
+  // Value keys the settings UI suggests when assigning per-value images.
+  valueKeySuggestions?: readonly string[];
   getIcon?: (data: OverlayData) => OverlayIconId | null; // dynamic icon by data
+  // Accent by data, used when the viewer has not picked an accent for the
+  // badge; null falls back to defaultAccent.
+  getAccent?: (data: OverlayData) => string | null;
 }
 
 // Typed icon identifiers — every icon used anywhere must be in this union.
@@ -161,13 +244,17 @@ export type OverlayIconId =
   | "volume"
   | "calendar"
   | "globe"
+  | "users"
+  | "download"
+  | "hourglass"
+  | "alert"
+  | "check"
   // brand marks (inline SVG)
   | "hdr10"
   | "hdr"
   | "dolby-vision"
   | "atmos"
-  | "av1"
-  | "tomato";
+  | "av1";
 
 // Wordmark icons render their text as the mark itself (defined in icons.tsx).
 // When a badge's label says the same thing, the renderer suppresses the label

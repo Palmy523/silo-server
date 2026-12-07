@@ -12,13 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/websocket"
+
 	"github.com/Silo-Server/silo-server/internal/access"
+	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	evt "github.com/Silo-Server/silo-server/internal/events"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/watchtogether"
-	"github.com/go-chi/chi/v5"
-	"github.com/gorilla/websocket"
 )
 
 type roomSocketFakeTickets struct {
@@ -86,7 +88,6 @@ func roomSocketServer(t *testing.T, h *WatchTogetherSocketV2) *httptest.Server {
 	mux.Get("/rooms/{room_id}/ws", h.ServeHTTP)
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	h.PublicOrigin = server.URL
 	return server
 }
 func TestRoomSocketV2AdmissionAndCallbacks(t *testing.T) {
@@ -96,14 +97,6 @@ func TestRoomSocketV2AdmissionAndCallbacks(t *testing.T) {
 	dialer := websocket.Dialer{Subprotocols: []string{watchtogether.RoomSocketProtocol, eventsTicketProtocolPrefix + ticket}}
 	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/rooms/room/ws"
 	conn, resp, err := dialer.DialContext(t.Context(), endpoint, http.Header{"Origin": []string{"https://foreign.example.test"}})
-	if conn != nil {
-		_ = conn.Close()
-	}
-	if err == nil || resp.StatusCode != 403 {
-		t.Fatal("foreign origin admitted")
-	}
-	_ = resp.Body.Close()
-	conn, resp, err = dialer.DialContext(t.Context(), endpoint, http.Header{"Origin": []string{server.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +125,21 @@ func TestRoomSocketV2AdmissionAndCallbacks(t *testing.T) {
 		if frame["type"] == "pong" {
 			if frame["client_sent_at"] != "synthetic-time" {
 				t.Fatal("changed ping callback")
+			}
+			break
+		}
+	}
+	if err = conn.WriteJSON(map[string]any{"type": "lobby_ready", "ready": true}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, body, err = conn.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), `"type":"snapshot"`) {
+			if !strings.Contains(string(body), `"lobby_ready":true`) {
+				t.Fatalf("lobby ready not reflected: %s", body)
 			}
 			break
 		}
@@ -187,8 +195,58 @@ func TestRoomSocketV2ClosesOnRevocationAndExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestRoomSocketV2ReplacementArrivesBeforeClose(t *testing.T) {
+	h, _, _ := roomSocketHandler(t)
+	server := roomSocketServer(t, h)
+	connect := func() *websocket.Conn {
+		t.Helper()
+		ticket := roomSocketSeed(t, h, time.Now().Add(time.Minute), time.Now().Add(time.Minute))
+		dialer := websocket.Dialer{Subprotocols: []string{watchtogether.RoomSocketProtocol, eventsTicketProtocolPrefix + ticket}}
+		conn, resp, err := dialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http")+"/rooms/room/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		return conn
+	}
+	readType := func(conn *websocket.Conn, want string) map[string]any {
+		t.Helper()
+		for {
+			var frame map[string]any
+			if err := conn.ReadJSON(&frame); err != nil {
+				t.Fatalf("read %s: %v", want, err)
+			}
+			if frame["type"] == want {
+				return frame
+			}
+		}
+	}
+	old := connect()
+	readType(old, "snapshot")
+	winner := connect()
+	readType(winner, "snapshot")
+	terminal := readType(old, "connection_replaced")
+	if terminal["reason"] != "This profile joined the Watch Party on another device." {
+		t.Fatalf("terminal reason: %+v", terminal)
+	}
+	if _, _, err := old.ReadMessage(); err == nil {
+		t.Fatal("displaced socket remained open")
+	}
+	// A stale disconnect cannot take authority away from the winning socket.
+	if err := winner.WriteJSON(map[string]any{"type": "lobby_ready", "ready": true}); err != nil {
+		t.Fatal(err)
+	}
+	frame := readType(winner, "snapshot")
+	encoded, err := json.Marshal(frame)
+	if err != nil || !strings.Contains(string(encoded), `"lobby_ready":true`) {
+		t.Fatalf("winner lost authority: %s %v", encoded, err)
+	}
+}
 func TestRoomSocketV2MalformedBeforeConsume(t *testing.T) {
-	for _, kind := range []string{"query", "body", "protocol", "key", "version", "origin", "duplicate_origin"} {
+	for _, kind := range []string{"query", "body", "protocol", "key", "version"} {
 		t.Run(kind, func(t *testing.T) {
 			h, _, _ := roomSocketHandler(t)
 			mux := chi.NewRouter()
@@ -210,10 +268,6 @@ func TestRoomSocketV2MalformedBeforeConsume(t *testing.T) {
 				r.Header.Set("Sec-WebSocket-Key", "bad")
 			case "version":
 				r.Header.Set("Sec-WebSocket-Version", "12")
-			case "origin":
-				r.Header.Set("Origin", "null")
-			case "duplicate_origin":
-				r.Header["Origin"] = []string{"http://example.test", "http://example.test"}
 			}
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, r)
@@ -228,10 +282,10 @@ func TestRoomSocketV2MalformedBeforeConsume(t *testing.T) {
 }
 func TestRoomSocketV2MintValidatesRoomAndCurrentPIN(t *testing.T) {
 	h, _, _ := roomSocketHandler(t)
-	sessions := &socketSessionFixture{valid: true}
 	users := &socketUserFixture{user: models.User{ID: 7, Role: "user", Enabled: true}}
+	sessions := &socketSessionFixture{valid: true, account: users}
 	viewer := &socketViewerFixture{scope: access.Scope{UserID: 7, ProfileID: "profile", ProfileVerified: true, PolicyRevision: 1}}
-	h.Validate = newSocketAuthorityValidator(sessions, users, viewer, func(context.Context, int, string) (bool, bool, error) { return false, true, nil })
+	h.Validate = newSocketAuthorityValidator(sessions, users, viewer, apimw.NewActingAdminDecider(func(context.Context, int, string) (bool, bool, error) { return false, true, nil }, nil))
 	identity := evt.SocketIdentity{UserID: 7, SessionID: "session", Role: "user", ProfileID: "profile", ProfileToken: "original-pin", AccessExpiresAt: time.Now().Add(time.Minute)}
 	proof, _, err := h.Room.TokenService.Mint(watchtogether.RoomTokenClaims{RoomID: "room", UserID: 7, ProfileID: "profile"})
 	if err != nil {

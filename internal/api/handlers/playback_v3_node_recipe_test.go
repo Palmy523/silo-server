@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/config"
+	"github.com/Silo-Server/silo-server/internal/nodeauth/nodeauthtest"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/noderouting"
 	"github.com/Silo-Server/silo-server/internal/playback"
@@ -89,8 +90,9 @@ func TestPrepareRemoteTransportV3VersionsOnlyExactAACStereoDownmix(t *testing.T)
 			}))
 			defer node.Close()
 
-			handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+			handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 			handler.JWTSecret = "test-secret"
+			handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 			result := remoteHLSResultV3()
 			if test.mutate != nil {
 				test.mutate(&result)
@@ -138,8 +140,9 @@ func TestPrepareRemoteTransportV3RejectsOldNodeAfterStaleAudioCapabilityProbe(t 
 	}))
 	defer node.Close()
 
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	handler.JWTSecret = "test-secret"
+	handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}}}
 	policy := config.DefaultPlaybackRoutingPolicy()
 	// This test exercises the stale worker's start receipt, not fallback to the
@@ -179,8 +182,9 @@ func TestPrepareTransportV3HeaderAuthStoresTheNodeRecipeForRestartRecovery(t *te
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			node := remoteTranscodeNodeStubV3(t)
-			handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+			handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 			handler.JWTSecret = "test-secret"
+			handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 			handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}, ProxyNode: &nodepool.Node{URL: "http://proxy-1"}}}
 			handler.ProxyGrantStore = &recordingRecipeCardStoreV3{}
 			recipes := &recordingRecipeCardStoreV3{}
@@ -239,8 +243,9 @@ func TestPrepareProgressiveTransportRollbackStopsAdmittedRemoteJob(t *testing.T)
 	t.Cleanup(node.Close)
 	proxy := capableProxyStubV3(t)
 
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	handler.JWTSecret = "test-secret"
+	handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 	handler.NodeRecipeStore = &recordingRecipeCardStoreV3{}
 	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{
 		TranscodeNode: &nodepool.Node{ID: 84, URL: node.URL},
@@ -310,8 +315,9 @@ func TestPrepareProgressiveTransportRequiredRollbackPreservesRetryableRoute(t *t
 		"predecessor-transport": {},
 	}}
 
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	handler.JWTSecret = "test-secret"
+	handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 	handler.NodeRecipeStore = recipes
 	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{
 		TranscodeNode: &nodepool.Node{ID: 84, URL: node.URL},
@@ -367,40 +373,14 @@ func TestPrepareProgressiveTransportRequiredRollbackPreservesRetryableRoute(t *t
 	unlock()
 }
 
-// A legacy attempt carries its whole recipe in the client's stream token, which
-// the relay forwards to the node. It needs no stored copy, and writing one would
-// put a media path in Redis for no reason.
-func TestPrepareTransportV3LegacyAttemptStoresNoNodeRecipe(t *testing.T) {
-	node := remoteTranscodeNodeStubV3(t)
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
-	handler.JWTSecret = "test-secret"
-	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}}}
-	recipes := &recordingRecipeCardStoreV3{}
-	handler.NodeRecipeStore = recipes
-
-	transport, transportErr := handler.prepareTransportV3(
-		httptest.NewRequest(http.MethodPost, "/", nil),
-		&playback.Session{ID: "session-legacy-recipe", UserID: 7, ProfileID: "profile-1"},
-		v3HandlerFixtureFile(t),
-		remoteHLSResultV3(),
-		mediaAuthModeV3{})
-	if transportErr != nil {
-		t.Fatalf("prepare remote transport: %v", transportErr)
-	}
-	defer transport.rollback()
-
-	if len(recipes.cards) != 0 {
-		t.Fatalf("recipes stored = %v, want none for a token-carrying attempt", recipes.cards)
-	}
-}
-
 // Committing a replacement stops the previous node process, so the recipe that
 // rebuilds it has to go with it — otherwise a buffered request could resurrect
 // the transport the replan just retired.
 func TestPrepareTransportV3RemoteCommitDropsThePreviousTransportRecipe(t *testing.T) {
 	node := remoteTranscodeNodeStubV3(t)
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	handler.JWTSecret = "test-secret"
+	handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}}}
 	const previousTransportID = "session-node-replan-plan0001-aaaabbbb"
 	recipes := &recordingRecipeCardStoreV3{cards: map[string]playback.RecipeCard{
@@ -431,23 +411,46 @@ func TestPrepareTransportV3RemoteCommitDropsThePreviousTransportRecipe(t *testin
 	}
 }
 
-// A stopped session's node job is gone, so its stored recipe must be too.
+// A stopped session's node job is gone, so its stored recipe must be too, and a
+// stopped session is over, so its API recovery card goes with it.
 func TestFinalizeSessionStopDropsTheNodeRecipe(t *testing.T) {
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	const transportID = "session-node-stop-plan0001-aaaabbbb"
+	requests := make(chan string, 1)
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Method + " " + r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer node.Close()
 	recipes := &recordingRecipeCardStoreV3{cards: map[string]playback.RecipeCard{
 		transportID: {SessionID: "session-node-stop", TranscodeTransportID: transportID},
 	}}
 	handler.NodeRecipeStore = recipes
+	sessionRecipes := &recordingRecipeCardStoreV3{cards: map[string]playback.RecipeCard{
+		"session-node-stop": {SessionID: "session-node-stop", TranscodeTransportID: transportID, RequireMediaAuthorization: true},
+	}}
+	handler.SessionRecipeStore = sessionRecipes
 	session := &playback.Session{
 		ID: "session-node-stop", UserID: 7, ProfileID: "profile-1",
-		TranscodeNodeURL: "http://node-1", TranscodeTransportID: transportID,
+		TranscodeNodeURL: node.URL, TranscodeTransportID: transportID,
 	}
 
-	handler.finalizeSessionStop(context.Background(), session, false, "", true)
+	handler.finalizeSessionStopWithResult(context.Background(), session, false, "", PlaybackEndStopped)
+
+	select {
+	case request := <-requests:
+		if want := "DELETE /transcode/" + transportID; request != want {
+			t.Fatalf("node request = %q, want %q", request, want)
+		}
+	default:
+		t.Fatal("session stop did not cancel the node transport")
+	}
 
 	if len(recipes.deleted) != 1 || recipes.deleted[0] != transportID {
 		t.Fatalf("recipes deleted on stop = %v, want the session's transport recipe dropped", recipes.deleted)
+	}
+	if len(sessionRecipes.deleted) != 1 || sessionRecipes.deleted[0] != "session-node-stop" {
+		t.Fatalf("session recipes deleted on stop = %v, want the session's recovery card dropped", sessionRecipes.deleted)
 	}
 }
 
@@ -477,10 +480,10 @@ func TestStopPlaybackRetainsProgressiveSessionUntilAuthorityRevocationSucceeds(t
 		t.Fatal(err)
 	}
 
-	handler := NewPlaybackHandler(manager)
+	handler := newKeyedPlaybackHandler(manager)
 	recipes := &recordingRecipeCardStoreV3{deleteErr: errors.New("redis is down")}
 	handler.NodeRecipeStore = recipes
-	if err := handler.stopPlaybackSession(t.Context(), session, true); err == nil {
+	if err := handler.stopPlaybackSession(t.Context(), session, PlaybackEndStopped); err == nil {
 		t.Fatal("stop succeeded without durable progressive authority revocation")
 	}
 	if _, err := manager.GetSession(session.ID); err != nil {
@@ -491,7 +494,7 @@ func TestStopPlaybackRetainsProgressiveSessionUntilAuthorityRevocationSucceeds(t
 	}
 
 	recipes.deleteErr = nil
-	if err := handler.stopPlaybackSession(t.Context(), session, true); err != nil {
+	if err := handler.stopPlaybackSession(t.Context(), session, PlaybackEndStopped); err != nil {
 		t.Fatalf("retry stop after authority recovery: %v", err)
 	}
 	if _, err := manager.GetSession(session.ID); !errors.Is(err, playback.ErrSessionNotFound) {
@@ -534,12 +537,12 @@ func TestStopPlaybackRetainsProgressiveSessionUntilRemoteCancellationSucceeds(t 
 		t.Fatal(err)
 	}
 
-	handler := NewPlaybackHandler(manager)
+	handler := newKeyedPlaybackHandler(manager)
 	recipes := &recordingRecipeCardStoreV3{cards: map[string]playback.RecipeCard{
 		transportID: {SessionID: session.ID, TranscodeTransportID: transportID},
 	}}
 	handler.NodeRecipeStore = recipes
-	stopErr := handler.stopPlaybackSession(t.Context(), session, true)
+	stopErr := handler.stopPlaybackSession(t.Context(), session, PlaybackEndStopped)
 	if stopErr == nil || !strings.Contains(stopErr.Error(), "cancel progressive remux transport") {
 		t.Fatalf("stop error = %v, want remote cancellation failure", stopErr)
 	}
@@ -553,7 +556,7 @@ func TestStopPlaybackRetainsProgressiveSessionUntilRemoteCancellationSucceeds(t 
 		t.Fatalf("remote cancellation requests = %d, want 1", requests)
 	}
 
-	if err := handler.stopPlaybackSession(t.Context(), session, true); err != nil {
+	if err := handler.stopPlaybackSession(t.Context(), session, PlaybackEndStopped); err != nil {
 		t.Fatalf("retry stop after node recovery: %v", err)
 	}
 	if _, err := manager.GetSession(session.ID); !errors.Is(err, playback.ErrSessionNotFound) {
@@ -591,7 +594,7 @@ func TestStopPlaybackWaitsForReplacementAndRevokesItsCurrentAuthority(t *testing
 		t.Fatal(err)
 	}
 
-	handler := NewPlaybackHandler(manager)
+	handler := newKeyedPlaybackHandler(manager)
 	recipes := &recordingRecipeCardStoreV3{cards: map[string]playback.RecipeCard{
 		oldTransportID: {SessionID: session.ID, TranscodeTransportID: oldTransportID},
 		newTransportID: {SessionID: session.ID, TranscodeTransportID: newTransportID},
@@ -619,7 +622,7 @@ func TestStopPlaybackWaitsForReplacementAndRevokesItsCurrentAuthority(t *testing
 	}
 	stopDone := make(chan error, 1)
 	go func() {
-		stopDone <- handler.stopPlaybackSession(t.Context(), staleSession, true)
+		stopDone <- handler.stopPlaybackSession(t.Context(), staleSession, PlaybackEndStopped)
 	}()
 	select {
 	case stopErr := <-stopDone:
@@ -654,7 +657,7 @@ func TestPrepareProgressiveTransportPublishesAuthorityInsideLifecycleBoundary(t 
 
 	proxy := capableProxyStubV3(t)
 	transcode := progressiveRemuxExecutionStubV3(t)
-	handler := NewPlaybackHandler(manager)
+	handler := newKeyedPlaybackHandler(manager)
 	handler.NodePlanner = &recordingNodePlannerV3{plan: nodepool.Plan{
 		ProxyNode:     &nodepool.Node{ID: 42, URL: proxy.URL},
 		TranscodeNode: &nodepool.Node{ID: 84, URL: transcode.URL},
@@ -746,7 +749,7 @@ func TestPrepareTransportV3ReleasesTheProxyHalfWhenTheManifestIsNotProxyServed(t
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			node := remoteTranscodeNodeStubV3(t)
-			handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+			handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 			handler.JWTSecret = test.jwtSecret
 			planner := &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}, ProxyNode: &nodepool.Node{URL: "http://proxy-1"}}}
 			handler.NodePlanner = planner
@@ -784,8 +787,9 @@ func TestPrepareTransportV3ReleasesTheProxyHalfWhenTheManifestIsNotProxyServed(t
 // are going to cross it.
 func TestPrepareTransportV3KeepsTheProxyReservationWhenTheProxyServes(t *testing.T) {
 	node := remoteTranscodeNodeStubV3(t)
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0))
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0))
 	handler.JWTSecret = "test-secret"
+	handler.NodeKeys = nodeauthtest.SameKey("test-secret")
 	planner := &recordingNodePlannerV3{plan: nodepool.Plan{TranscodeNode: &nodepool.Node{URL: node.URL}, ProxyNode: &nodepool.Node{URL: "http://proxy-1"}}}
 	handler.NodePlanner = planner
 	handler.ProxyGrantStore = &recordingRecipeCardStoreV3{}

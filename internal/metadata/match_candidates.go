@@ -27,7 +27,7 @@ type MatchCandidate struct {
 	Title           string            `json:"title"`
 	OriginalTitle   string            `json:"original_title,omitempty"`
 	TitleAliases    []TitleAlias      `json:"aliases,omitempty"`
-	TitleLanguage   string            `json:"title_language,omitempty"`
+	TitleLanguage   string            `json:"title_language,omitempty" doc:"Language of the title as the provider reports it, usually ISO 639-1"`
 	TitleIsFallback bool              `json:"title_is_fallback,omitempty"`
 	MatchedTitle    string            `json:"matched_title,omitempty"`
 	MatchScore      float64           `json:"match_score,omitempty"`
@@ -35,7 +35,7 @@ type MatchCandidate struct {
 	Year            int               `json:"year"`
 	ContentType     string            `json:"content_type"`
 	ProviderIDs     map[string]string `json:"provider_ids"`
-	ImageURL        string            `json:"image_url,omitempty"`
+	ImageURL        string            `json:"image_url,omitempty" doc:"Image for the candidate as the metadata plugin returned it; not validated as a URI"`
 	Overview        string            `json:"overview,omitempty"`
 	Sources         []string          `json:"sources"`
 	AgreementHints  []string          `json:"agreement_hints"`
@@ -137,7 +137,7 @@ func sanitizeProviderIDValue(key, value string) (string, bool) {
 		}
 	case "imdb":
 		value = strings.ToLower(value)
-		if !isValidIMDbProviderID(value) {
+		if !providerid.IsIMDbID(value) {
 			return "", false
 		}
 	}
@@ -155,19 +155,17 @@ func sanitizedMatchHintProviderIDs(hints *MatchHints) *MatchHints {
 	return &sanitized
 }
 
-func isValidIMDbProviderID(value string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if !strings.HasPrefix(value, "tt") {
-		return false
-	}
-	digits := strings.TrimPrefix(value, "tt")
-	return len(digits) >= 7 && len(digits) <= 10 && providerid.IsPositiveDecimal(digits)
-}
-
 const (
 	automaticMatchAcceptanceFloor = 55
-	minimumDetailTieBreakScore    = 20
-	minimumDetailTieBreakGap      = 12
+	// automaticMatchLoneCandidateScore is the score a single candidate needs
+	// when nothing else, such as a matching year or, for a movie, an exact
+	// title (loneExactTitleMovie), corroborates it.
+	automaticMatchLoneCandidateScore = 70
+	// automaticMatchTieWindow is how close two scores must be to count as a
+	// tie; the best candidate needs this lead to win outright.
+	automaticMatchTieWindow    = 15
+	minimumDetailTieBreakScore = 20
+	minimumDetailTieBreakGap   = 12
 )
 
 func duplicateTieBreakWinner(hints *MatchHints, scoredCandidates []scoredMatchCandidate) (*MatchCandidate, bool) {
@@ -179,7 +177,7 @@ func duplicateTieBreakWinner(hints *MatchHints, scoredCandidates []scoredMatchCa
 	contenders := []scoredMatchCandidate{best}
 	for i := 1; i < len(scoredCandidates); i++ {
 		next := scoredCandidates[i]
-		if best.score-next.score >= 15 {
+		if best.score-next.score >= automaticMatchTieWindow {
 			break
 		}
 		if duplicateTieBreakComparable(hints, best.candidate, next.candidate) {
@@ -745,7 +743,7 @@ func topTieGroup(scored []scoredMatchCandidate) []scoredMatchCandidate {
 	}
 	group := []scoredMatchCandidate{scored[0]}
 	for _, c := range scored[1:] {
-		if scored[0].score-c.score < 15 {
+		if scored[0].score-c.score < automaticMatchTieWindow {
 			group = append(group, c)
 		}
 	}
@@ -859,9 +857,24 @@ func absYearDelta(a, b int) int {
 	return b - a
 }
 
+// candidateRejection names the selection rule that turned every candidate
+// down, and the score that rule required when it is a score bar.
+type candidateRejection struct {
+	rule          MatchRejection
+	requiredScore float64
+}
+
 func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate, providerPriority []string) (*MatchCandidate, bool) {
+	winner, ok, _ := selectInitialMatch(hints, candidates, providerPriority)
+	return winner, ok
+}
+
+// selectInitialMatch chooses the automatic winner like
+// selectInitialMatchCandidate and, when it chooses none, reports which rule
+// rejected the candidates so the match queue can explain the failure.
+func selectInitialMatch(hints *MatchHints, candidates []MatchCandidate, providerPriority []string) (*MatchCandidate, bool, candidateRejection) {
 	if len(candidates) == 0 {
-		return nil, false
+		return nil, false, candidateRejection{}
 	}
 
 	scoredCandidates := make([]scoredMatchCandidate, 0, len(candidates))
@@ -876,43 +889,10 @@ func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate,
 		return scoredCandidates[i].score > scoredCandidates[j].score
 	})
 
-	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		// hints can be nil on some callers (scoreMatchCandidate tolerates it).
-		// Guard the debug log so DEBUG-enabled runs don't panic on a nil deref.
-		hintTitle, hintType := "", ""
-		hintYear := 0
-		if hints != nil {
-			hintTitle = hints.Title
-			hintYear = hints.Year
-			hintType = hints.Type
-		}
-		for rank, sc := range scoredCandidates {
-			slog.Debug("match candidate scoring",
-				"hint_title", hintTitle,
-				"hint_year", hintYear,
-				"hint_type", hintType,
-				"rank", rank,
-				"candidate_title", sc.candidate.Title,
-				"candidate_year", sc.candidate.Year,
-				"candidate_type", sc.candidate.ContentType,
-				"sources", strings.Join(sc.candidate.Sources, ","),
-				"provider_ids", fmt.Sprintf("%v", sc.candidate.ProviderIDs),
-				"score", sc.score,
-			)
-		}
-	}
+	logScoredMatchCandidates(hints, scoredCandidates)
 
 	if trustedHintIDsPresent(hints) {
-		// Provider searches can return noisy title-ranked results even for an ID
-		// query. A trusted local ID is decisive, so choose the highest-scored
-		// candidate that actually carries the matching ID instead of requiring
-		// the provider's first result to be correct.
-		for i := range scoredCandidates {
-			if candidateMatchesTrustedIDs(hints, scoredCandidates[i].candidate) {
-				return &scoredCandidates[i].candidate, true
-			}
-		}
-		return nil, false
+		return trustedIDWinner(hints, scoredCandidates)
 	}
 
 	// A title-only local sidecar is useful metadata, but it is not an
@@ -931,12 +911,12 @@ func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate,
 		scoredCandidates = eligible
 	}
 	if len(scoredCandidates) == 0 {
-		return nil, false
+		return nil, false, candidateRejection{}
 	}
 
 	best := scoredCandidates[0]
 	if best.score < automaticMatchAcceptanceFloor {
-		return nil, false
+		return nil, false, candidateRejection{rule: MatchRejectionBelowFloor, requiredScore: automaticMatchAcceptanceFloor}
 	}
 	// A known local year that conflicts with the provider by more than the
 	// tolerated release-date window is negative evidence, not something a high
@@ -945,7 +925,7 @@ func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate,
 	// providers return the same canonical item.
 	if hints != nil && hints.Year != 0 && best.candidate.Year != 0 &&
 		absYearDelta(best.candidate.Year, hints.Year) > 2 {
-		return nil, false
+		return nil, false, candidateRejection{rule: MatchRejectionYearMismatch}
 	}
 	// A search that resolves to a single distinct show (one candidate, or the
 	// same title+year returned once per source) whose year matches the parsed
@@ -967,7 +947,8 @@ func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate,
 			// providers, which candidatesAreSingleDistinctShow already verified) is
 			// strong independent corroboration — it stands in for a missing hint year
 			// (folders without a "(YYYY)"). A lone single-source no-year result is NOT
-			// accepted here and stays subject to the single-candidate >=70 gate.
+			// accepted here; a dated exact-title movie is handled by loneExactTitleMovie
+			// below, and every other lone candidate stays subject to the >=70 gate.
 			multiSourceCorroborated := hints.Year == 0 && distinctSourceCount(topGroup) >= 2
 			// An exact normalized-title match on a sole distinct show is strong
 			// corroboration on its own, even when the folder year is off by a year
@@ -985,26 +966,113 @@ func selectInitialMatchCandidate(hints *MatchHints, candidates []MatchCandidate,
 			// high source/provider score can auto-accept an unrelated same-year result.
 			hintTitleCoherent := titleSimilarity > 0
 			if (hintTitleCoherent && (yearCorroborated || multiSourceCorroborated)) || titleCorroborated {
-				return pickByProviderPriority(topGroup, providerPriority), true
+				return pickByProviderPriority(topGroup, providerPriority), true, candidateRejection{}
 			}
 		}
 	}
 	if len(scoredCandidates) == 1 {
-		if best.score < 70 {
-			return nil, false
+		if loneExactTitleMovie(hints, best.candidate) {
+			winner := best.candidate
+			winner.MatchReasons = append(slices.Clone(winner.MatchReasons), "sole_exact_title")
+			return &winner, true, candidateRejection{}
 		}
-		return &best.candidate, true
+		if best.score < automaticMatchLoneCandidateScore {
+			return nil, false, candidateRejection{rule: MatchRejectionLoneCandidate, requiredScore: automaticMatchLoneCandidateScore}
+		}
+		return &best.candidate, true, candidateRejection{}
 	}
-	if best.score-scoredCandidates[1].score < 15 {
-		if winner, ok := tmdbTVDBTitleConsensusWinner(hints, scoredCandidates); ok {
-			return winner, true
+	if best.score-scoredCandidates[1].score < automaticMatchTieWindow {
+		if winner, ok := tieBreakWinner(hints, scoredCandidates); ok {
+			return winner, true, candidateRejection{}
 		}
-		if winner, ok := duplicateTieBreakWinner(hints, scoredCandidates); ok {
-			return winner, true
-		}
-		return providerOrderExactTieBreakWinner(hints, scoredCandidates)
+		return nil, false, candidateRejection{rule: MatchRejectionAmbiguous}
 	}
-	return &best.candidate, true
+	return &best.candidate, true, candidateRejection{}
+}
+
+// loneExactTitleMovie reports whether the only candidate for a movie folder
+// without a year is a dated provider film with the folder's exact title. A
+// provider's title search is fuzzy, so a single result that carries the exact
+// title is as strong as an exact title that beats weaker results by the tie
+// window, which is already accepted at the same score. Series are left to
+// episode validation.
+func loneExactTitleMovie(hints *MatchHints, candidate MatchCandidate) bool {
+	if hints == nil || hints.Year != 0 || !isMovieTypeAlias(strings.ToLower(strings.TrimSpace(hints.Type))) {
+		return false
+	}
+	if candidate.Year == 0 || !candidateTypeMatchesHint(hints.Type, candidate.ContentType) ||
+		providerIDRichness(candidate.ProviderIDs) == 0 || candidateCorroboratingSourceCount(candidate) == 0 {
+		return false
+	}
+	return loneExactCandidateTitleMatch(hints.Title, candidate)
+}
+
+// loneExactCandidateTitleMatch reports whether hintTitle matches one of the
+// candidate's titles exactly after stripping only bracketed provider year
+// decorations ("(2014)", "[2014]"). Bare trailing years ("Fantasia 2000",
+// "AEW Worlds End 2023") stay part of the title so an undated folder cannot
+// match a year-suffixed sequel or edition.
+func loneExactCandidateTitleMatch(hintTitle string, candidate MatchCandidate) bool {
+	for _, title := range candidateTitles(candidate) {
+		if inferTitleSimilarity(hintTitle, stripCandidateYearSuffix(title, candidate.Year, true), 0) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedIDWinner picks the highest-scored candidate that carries the trusted
+// local ID. Provider searches can return noisy title-ranked results even for
+// an ID query, and a trusted local ID is decisive, so the provider's first
+// result does not have to be the right one.
+func trustedIDWinner(hints *MatchHints, scoredCandidates []scoredMatchCandidate) (*MatchCandidate, bool, candidateRejection) {
+	for i := range scoredCandidates {
+		if candidateMatchesTrustedIDs(hints, scoredCandidates[i].candidate) {
+			return &scoredCandidates[i].candidate, true, candidateRejection{}
+		}
+	}
+	return nil, false, candidateRejection{rule: MatchRejectionTrustedIDMissing}
+}
+
+// tieBreakWinner settles top candidates that scored within the tie window,
+// trying each tie-breaker in order.
+func tieBreakWinner(hints *MatchHints, scoredCandidates []scoredMatchCandidate) (*MatchCandidate, bool) {
+	if winner, ok := tmdbTVDBTitleConsensusWinner(hints, scoredCandidates); ok {
+		return winner, true
+	}
+	if winner, ok := duplicateTieBreakWinner(hints, scoredCandidates); ok {
+		return winner, true
+	}
+	return providerOrderExactTieBreakWinner(hints, scoredCandidates)
+}
+
+func logScoredMatchCandidates(hints *MatchHints, scoredCandidates []scoredMatchCandidate) {
+	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	// hints can be nil on some callers (scoreMatchCandidate tolerates it).
+	// Guard the debug log so DEBUG-enabled runs don't panic on a nil deref.
+	hintTitle, hintType := "", ""
+	hintYear := 0
+	if hints != nil {
+		hintTitle = hints.Title
+		hintYear = hints.Year
+		hintType = hints.Type
+	}
+	for rank, sc := range scoredCandidates {
+		slog.Debug("match candidate scoring",
+			"hint_title", hintTitle,
+			"hint_year", hintYear,
+			"hint_type", hintType,
+			"rank", rank,
+			"candidate_title", sc.candidate.Title,
+			"candidate_year", sc.candidate.Year,
+			"candidate_type", sc.candidate.ContentType,
+			"sources", strings.Join(sc.candidate.Sources, ","),
+			"provider_ids", fmt.Sprintf("%v", sc.candidate.ProviderIDs),
+			"score", sc.score,
+		)
+	}
 }
 
 // tmdbTVDBTitleConsensusWinner resolves a narrow series-only ambiguity when
@@ -1077,7 +1145,7 @@ func providerOrderExactTieBreakWinner(hints *MatchHints, scoredCandidates []scor
 	contenders := []scoredMatchCandidate{best}
 	for i := 1; i < len(scoredCandidates); i++ {
 		next := scoredCandidates[i]
-		if best.score-next.score >= 15 {
+		if best.score-next.score >= automaticMatchTieWindow {
 			break
 		}
 		contenders = append(contenders, next)
@@ -1251,6 +1319,10 @@ func inferTitleSimilarity(left, right string, year int) float64 {
 }
 
 func normalizeCandidateTitleForYear(title string, year int) string {
+	return stripCandidateYearSuffix(title, year, false)
+}
+
+func stripCandidateYearSuffix(title string, year int, bracketedOnly bool) string {
 	normalized := normalizeCandidateTitle(title)
 	if normalized == "" || year == 0 {
 		return normalized
@@ -1264,9 +1336,17 @@ func normalizeCandidateTitleForYear(title string, year int) string {
 	// year to the title string itself ("24 stjerners julikalender (DK) (2026)").
 	// The scanner strips "(YYYY)" from the folder name into a separate year, so
 	// without this the two sides can never compare equal. Only the known year is
-	// stripped, so an unrelated trailing number stays part of the title.
+	// stripped, so an unrelated trailing number stays part of the title. When
+	// bracketedOnly is true, bare trailing years stay part of the title too.
 	last := fields[len(fields)-1]
-	if last != yearText && trimYearDecoration(last) != yearText {
+	trimmed := trimYearDecoration(last)
+	if bracketedOnly {
+		if trimmed == last || trimmed != yearText {
+			return normalized
+		}
+		return strings.Join(fields[:len(fields)-1], " ")
+	}
+	if last != yearText && trimmed != yearText {
 		return normalized
 	}
 	return strings.Join(fields[:len(fields)-1], " ")

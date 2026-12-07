@@ -11,7 +11,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/Silo-Server/silo-server/internal/artworkstore"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
 	"github.com/Silo-Server/silo-server/internal/branding"
 )
 
@@ -28,17 +28,17 @@ func (f *fakeAssetStore) Put(_ context.Context, key string, data []byte) error {
 	f.data[key] = data
 	return nil
 }
-func (f *fakeAssetStore) Get(_ context.Context, key string) (io.ReadCloser, artworkstore.ObjectInfo, error) {
+func (f *fakeAssetStore) Get(_ context.Context, key string) (io.ReadCloser, blobstore.ObjectInfo, error) {
 	if d, ok := f.data[key]; ok {
-		return io.NopCloser(bytes.NewReader(d)), artworkstore.ObjectInfo{Key: key, Size: int64(len(d))}, nil
+		return io.NopCloser(bytes.NewReader(d)), blobstore.ObjectInfo{Key: key, Size: int64(len(d))}, nil
 	}
-	return nil, artworkstore.ObjectInfo{}, artworkstore.ErrNotFound
+	return nil, blobstore.ObjectInfo{}, blobstore.ErrNotFound
 }
-func (f *fakeAssetStore) Stat(_ context.Context, key string) (artworkstore.ObjectInfo, error) {
+func (f *fakeAssetStore) Stat(_ context.Context, key string) (blobstore.ObjectInfo, error) {
 	if d, ok := f.data[key]; ok {
-		return artworkstore.ObjectInfo{Key: key, Size: int64(len(d))}, nil
+		return blobstore.ObjectInfo{Key: key, Size: int64(len(d))}, nil
 	}
-	return artworkstore.ObjectInfo{}, artworkstore.ErrNotFound
+	return blobstore.ObjectInfo{}, blobstore.ErrNotFound
 }
 
 func withBranding(t *testing.T, settings fakeSettings) {
@@ -46,26 +46,12 @@ func withBranding(t *testing.T, settings fakeSettings) {
 	prevFS, prevBranding := WebDistFS, Branding
 	WebDistFS = fstest.MapFS{
 		"index.html": &fstest.MapFile{Data: []byte(
-			`<!doctype html><head><title>Silo</title>` +
-				`<link rel="icon" href="/favicon.ico" sizes="any" /></head><body></body>`)},
+			`<!doctype html><html lang="en" data-theme="midnight-cinema"><head><title>Silo</title>` +
+				`<link rel="icon" href="/favicon.ico" sizes="any" /></head><body></body></html>`)},
 		"favicon.ico": &fstest.MapFile{Data: []byte("STATIC_ICO")},
 	}
 	Branding = branding.NewService(settings, nil) // no S3: text branding only
 	t.Cleanup(func() { WebDistFS, Branding = prevFS, prevBranding })
-}
-
-func TestFrontendInjectsServerNameIntoTitle(t *testing.T) {
-	withBranding(t, fakeSettings{branding.KeyServerName: "Acme Media"})
-	rr := httptest.NewRecorder()
-	FrontendHandler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
-
-	if !strings.Contains(rr.Body.String(), "<title>Acme Media</title>") {
-		t.Fatalf("title not branded: %q", rr.Body.String())
-	}
-	// CSP must still be applied to the templated shell.
-	if rr.Header().Get("Content-Security-Policy") != frontendContentSecurityPolicy {
-		t.Fatalf("CSP missing on branded index.html")
-	}
 }
 
 // TestFrontendShellCacheFollowsBrandingChanges guards the rendered-shell
@@ -80,6 +66,10 @@ func TestFrontendShellCacheFollowsBrandingChanges(t *testing.T) {
 	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/", nil))
 	if !strings.Contains(first.Body.String(), "<title>Acme Media</title>") {
 		t.Fatalf("initial title not branded: %q", first.Body.String())
+	}
+
+	if first.Header().Get("Content-Security-Policy") != frontendContentSecurityPolicy {
+		t.Fatal("CSP missing on branded index.html")
 	}
 
 	// Repeat request with unchanged branding: same ETag (served from cache).
@@ -118,16 +108,6 @@ func TestFrontendServesDynamicManifest(t *testing.T) {
 	}
 }
 
-func TestFrontendFaviconFallsThroughWhenNoCustom(t *testing.T) {
-	withBranding(t, fakeSettings{}) // no custom favicon configured
-	rr := httptest.NewRecorder()
-	FrontendHandler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
-
-	if rr.Body.String() != "STATIC_ICO" {
-		t.Fatalf("expected bundled favicon fallthrough, got %q", rr.Body.String())
-	}
-}
-
 // TestFrontendCustomSvgFaviconIsHardened guards the stored-XSS mitigation: an
 // admin-uploaded SVG favicon must be served with nosniff + a sandboxing CSP so
 // it cannot execute scripts when navigated to directly on the app origin.
@@ -152,5 +132,116 @@ func TestFrontendCustomSvgFaviconIsHardened(t *testing.T) {
 	}
 	if got := rr.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("favicon nosniff = %q", got)
+	}
+}
+
+// TestFrontendManifestRevalidatesAfterRebrand guards #2035: the manifest keeps
+// a stable URL, so it must revalidate on every use and carry a content ETag.
+// With a max-age, browsers kept showing the old name and theme_color for
+// minutes after an admin rebranded the server.
+func TestFrontendManifestRevalidatesAfterRebrand(t *testing.T) {
+	settings := fakeSettings{branding.KeyServerName: "Acme Media"}
+	withBranding(t, settings)
+	handler := FrontendHandler()
+
+	get := func(ifNoneMatch string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/site.webmanifest", nil)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	first := get("")
+	if got := first.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("manifest cache-control = %q, want no-cache", got)
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("manifest response missing ETag")
+	}
+	if rr := get(etag); rr.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match exact: status = %d, want 304", rr.Code)
+	}
+	// A compressing proxy weakens the ETag; weak comparison must still match.
+	if rr := get("W/" + etag); rr.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match weakened: status = %d, want 304", rr.Code)
+	}
+
+	settings[branding.KeyServerName] = "Renamed Media"
+	settings[branding.KeyAccentColor] = "#ec4899"
+	rebranded := get(etag)
+	if rebranded.Code != http.StatusOK {
+		t.Fatalf("revalidation after rebrand: status = %d, want 200", rebranded.Code)
+	}
+	if rebranded.Header().Get("ETag") == etag {
+		t.Fatal("manifest ETag must change when the branding changes")
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rebranded.Body.Bytes(), &m); err != nil {
+		t.Fatalf("manifest not valid JSON: %v", err)
+	}
+	if m["name"] != "Renamed Media" || m["theme_color"] != "#ec4899" {
+		t.Fatalf("rebranded manifest name = %v, theme_color = %v", m["name"], m["theme_color"])
+	}
+}
+
+// TestFrontendCustomFaviconRevalidatesAfterReplace guards #2035 for the bare
+// /favicon.ico path that bookmarks and direct requests use: it must revalidate
+// on every use, so a replaced or removed favicon shows on the next request.
+func TestFrontendCustomFaviconRevalidatesAfterReplace(t *testing.T) {
+	store := &fakeAssetStore{data: map[string][]byte{
+		"branding/favicon/old.png": []byte("OLD_PNG"),
+		"branding/favicon/new.png": []byte("NEW_PNG"),
+	}}
+	settings := fakeSettings{"branding.favicon_ref": "old.png"}
+	prevFS, prevBranding := WebDistFS, Branding
+	WebDistFS = fstest.MapFS{
+		"index.html":  &fstest.MapFile{Data: []byte("<title>Silo</title>")},
+		"favicon.ico": &fstest.MapFile{Data: []byte("STATIC_ICO")},
+	}
+	Branding = branding.NewService(settings, store)
+	t.Cleanup(func() { WebDistFS, Branding = prevFS, prevBranding })
+	handler := FrontendHandler()
+
+	get := func(ifNoneMatch string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	first := get("")
+	if got := first.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("favicon cache-control = %q, want no-cache", got)
+	}
+	etag := first.Header().Get("ETag")
+	if etag != `"old.png"` {
+		t.Fatalf("favicon ETag = %q, want the content ref", etag)
+	}
+	if rr := get(etag); rr.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match unchanged: status = %d, want 304", rr.Code)
+	}
+
+	settings["branding.favicon_ref"] = "new.png"
+	replaced := get(etag)
+	if replaced.Code != http.StatusOK || replaced.Body.String() != "NEW_PNG" {
+		t.Fatalf("after replace: status = %d body = %q, want 200 NEW_PNG", replaced.Code, replaced.Body.String())
+	}
+
+	// Removing the custom favicon falls through to the bundled file, which
+	// already revalidates against its own content ETag.
+	delete(settings, "branding.favicon_ref")
+	removed := get(replaced.Header().Get("ETag"))
+	if removed.Code != http.StatusOK || removed.Body.String() != "STATIC_ICO" {
+		t.Fatalf("after removal: status = %d body = %q, want 200 STATIC_ICO", removed.Code, removed.Body.String())
+	}
+	if got := removed.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("bundled favicon cache-control = %q, want no-cache", got)
 	}
 }

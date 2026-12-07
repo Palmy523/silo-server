@@ -22,22 +22,25 @@ type AdminAccessGroupService interface {
 // AdminAccessGroup is the revision-tracked editor projection. Member counts
 // are list decorations and do not participate in its validator.
 type AdminAccessGroup struct {
-	ID                       ID       `json:"id"`
-	Name                     string   `json:"name"`
-	Description              string   `json:"description"`
-	LibraryIDs               []ID     `json:"library_ids" nullable:"true"`
-	MaxPlaybackQuality       string   `json:"max_playback_quality"`
-	DownloadAllowed          bool     `json:"download_allowed"`
-	DownloadTranscodeAllowed bool     `json:"download_transcode_allowed"`
-	TranscodeAllowed         bool     `json:"transcode_allowed"`
-	AudioTranscodeAllowed    bool     `json:"audio_transcode_allowed"`
-	MaxStreams               int      `json:"max_streams"`
-	MaxTranscodes            int      `json:"max_transcodes"`
-	AllowedPermissions       []string `json:"allowed_permissions" nullable:"true"`
-	RequestsAllowed          bool     `json:"requests_allowed"`
-	IsDefault                bool     `json:"is_default"`
-	CreatedAt                Instant  `json:"created_at"`
-	UpdatedAt                Instant  `json:"updated_at"`
+	ID                         ID       `json:"id"`
+	Name                       string   `json:"name"`
+	Description                string   `json:"description"`
+	LibraryIDs                 []ID     `json:"library_ids" nullable:"true"`
+	MaxPlaybackQuality         string   `json:"max_playback_quality"`
+	DownloadAllowed            bool     `json:"download_allowed"`
+	DownloadTranscodeAllowed   bool     `json:"download_transcode_allowed"`
+	TranscodeAllowed           bool     `json:"transcode_allowed"`
+	AudioTranscodeAllowed      bool     `json:"audio_transcode_allowed"`
+	MaxStreams                 int      `json:"max_streams"`
+	MaxTranscodes              int      `json:"max_transcodes"`
+	MaxRemoteStreamBitrateKbps int      `json:"max_remote_stream_bitrate_kbps" minimum:"0" doc:"Remote per-stream bitrate ceiling in kbps; 0 means unlimited"`
+	MaxLocalStreamBitrateKbps  int      `json:"max_local_stream_bitrate_kbps" minimum:"0" doc:"Local per-stream bitrate ceiling in kbps; 0 means unlimited"`
+	MaxProfiles                int      `json:"max_profiles" minimum:"1" doc:"Household profiles each member account may have, unless the account overrides it"`
+	AllowedPermissions         []string `json:"allowed_permissions" nullable:"true"`
+	RequestsAllowed            bool     `json:"requests_allowed"`
+	IsDefault                  bool     `json:"is_default"`
+	CreatedAt                  Instant  `json:"created_at"`
+	UpdatedAt                  Instant  `json:"updated_at"`
 }
 type AdminAccessGroupListItem struct {
 	AdminAccessGroup
@@ -63,19 +66,22 @@ type AdminAccessGroupIDInput struct {
 
 // Nullable arrays retain the existing unrestricted/default policy semantics.
 type AdminAccessGroupBody struct {
-	Name                     *string   `json:"name,omitempty" minLength:"1"`
-	Description              *string   `json:"description,omitempty"`
-	LibraryIDs               *[]ID     `json:"library_ids,omitempty" nullable:"true"`
-	MaxPlaybackQuality       *string   `json:"max_playback_quality,omitempty"`
-	DownloadAllowed          *bool     `json:"download_allowed,omitempty"`
-	DownloadTranscodeAllowed *bool     `json:"download_transcode_allowed,omitempty"`
-	TranscodeAllowed         *bool     `json:"transcode_allowed,omitempty"`
-	AudioTranscodeAllowed    *bool     `json:"audio_transcode_allowed,omitempty"`
-	MaxStreams               *int      `json:"max_streams,omitempty" minimum:"0"`
-	MaxTranscodes            *int      `json:"max_transcodes,omitempty" minimum:"0"`
-	AllowedPermissions       *[]string `json:"allowed_permissions,omitempty" nullable:"true"`
-	RequestsAllowed          *bool     `json:"requests_allowed,omitempty"`
-	IsDefault                *bool     `json:"is_default,omitempty"`
+	Name                       *string   `json:"name,omitempty" minLength:"1"`
+	Description                *string   `json:"description,omitempty"`
+	LibraryIDs                 *[]ID     `json:"library_ids,omitempty" nullable:"true"`
+	MaxPlaybackQuality         *string   `json:"max_playback_quality,omitempty"`
+	DownloadAllowed            *bool     `json:"download_allowed,omitempty"`
+	DownloadTranscodeAllowed   *bool     `json:"download_transcode_allowed,omitempty"`
+	TranscodeAllowed           *bool     `json:"transcode_allowed,omitempty"`
+	AudioTranscodeAllowed      *bool     `json:"audio_transcode_allowed,omitempty"`
+	MaxStreams                 *int      `json:"max_streams,omitempty" minimum:"0"`
+	MaxTranscodes              *int      `json:"max_transcodes,omitempty" minimum:"0"`
+	MaxRemoteStreamBitrateKbps *int      `json:"max_remote_stream_bitrate_kbps,omitempty" minimum:"0"`
+	MaxLocalStreamBitrateKbps  *int      `json:"max_local_stream_bitrate_kbps,omitempty" minimum:"0"`
+	MaxProfiles                *int      `json:"max_profiles,omitempty" minimum:"1" doc:"Household profiles each member account may have; 5 when a new group omits it"`
+	AllowedPermissions         *[]string `json:"allowed_permissions,omitempty" nullable:"true"`
+	RequestsAllowed            *bool     `json:"requests_allowed,omitempty"`
+	IsDefault                  *bool     `json:"is_default,omitempty"`
 }
 type AdminAccessGroupCreateInput struct {
 	RawBody []byte
@@ -97,7 +103,7 @@ func adminAccessGroupOf(g *access.Group) AdminAccessGroup {
 			ids = append(ids, IDFromInt(int64(id)))
 		}
 	}
-	return AdminAccessGroup{ID: IDFromInt(g.ID), Name: g.Name, Description: g.Description, LibraryIDs: ids, MaxPlaybackQuality: g.MaxPlaybackQuality, DownloadAllowed: g.DownloadAllowed, DownloadTranscodeAllowed: g.DownloadTranscodeAllowed, TranscodeAllowed: g.TranscodeAllowed, AudioTranscodeAllowed: g.AudioTranscodeAllowed, MaxStreams: g.MaxStreams, MaxTranscodes: g.MaxTranscodes, AllowedPermissions: g.AllowedPermissions, RequestsAllowed: g.RequestsAllowed, IsDefault: g.IsDefault, CreatedAt: NewInstant(g.CreatedAt), UpdatedAt: NewInstant(g.UpdatedAt)}
+	return AdminAccessGroup{ID: IDFromInt(g.ID), Name: g.Name, Description: g.Description, LibraryIDs: ids, MaxPlaybackQuality: g.MaxPlaybackQuality, DownloadAllowed: g.DownloadAllowed, DownloadTranscodeAllowed: g.DownloadTranscodeAllowed, TranscodeAllowed: g.TranscodeAllowed, AudioTranscodeAllowed: g.AudioTranscodeAllowed, MaxStreams: g.MaxStreams, MaxTranscodes: g.MaxTranscodes, MaxRemoteStreamBitrateKbps: g.MaxRemoteStreamBitrateKbps, MaxLocalStreamBitrateKbps: g.MaxLocalStreamBitrateKbps, MaxProfiles: g.MaxProfiles, AllowedPermissions: g.AllowedPermissions, RequestsAllowed: g.RequestsAllowed, IsDefault: g.IsDefault, CreatedAt: NewInstant(g.CreatedAt), UpdatedAt: NewInstant(g.UpdatedAt)}
 }
 func groupTag(ctx context.Context, g *access.Group) EntityTag {
 	return RenderETag("admin-access-groups/"+strconv.Itoa(claimsFrom(ctx).UserID)+"/"+profileFrom(ctx), strconv.FormatInt(g.ID, 10), g.Revision)
@@ -105,6 +111,9 @@ func groupTag(ctx context.Context, g *access.Group) EntityTag {
 func groupProblem(ctx context.Context, err error) *Problem {
 	if conflict, ok := errors.AsType[*access.GroupRevisionConflict](err); ok && conflict.Current != nil {
 		return NewProblem(TypePreconditionFailed, "The access group changed; reload before saving.").WithHeader("ETag", groupTag(ctx, conflict.Current).String())
+	}
+	if used, ok := errors.AsType[*access.GroupUsedBySignInError](err); ok {
+		return NewProblem(TypeConflict, "A sign-in provider's group mapping assigns this group ("+strings.Join(used.PluginIDs, ", ")+"). Change its rules and fallback group first.")
 	}
 	switch {
 	case errors.Is(err, access.ErrGroupNotFound):
@@ -222,6 +231,9 @@ func registerAdminAccessGroups(reg *Registry) {
 		if update.Name == nil {
 			return nil, NewProblem(TypeValidationFailed, "Access group name is required.")
 		}
+		if p = reg.rejectUnknownLibraries(ctx, update.LibraryIDs, locationLibraryIDs); p != nil {
+			return nil, p
+		}
 		body := access.CreateGroupInput{Name: *update.Name, DownloadAllowed: true, DownloadTranscodeAllowed: true, TranscodeAllowed: true, AudioTranscodeAllowed: true, RequestsAllowed: true}
 		applyGroupCreate(&body, update)
 		g, err := svc.CreateAdminAccessGroup(ctx, body)
@@ -249,6 +261,11 @@ func registerAdminAccessGroups(reg *Registry) {
 		}
 		guard, p := groupGuard(ctx, in.IfMatch, in.IfNoneMatch, g)
 		if p != nil {
+			return nil, p
+		}
+		// After the guard: an editor opened before a library was deleted holds
+		// the old ETag and gets 412, which tells it to reload.
+		if p = reg.rejectUnknownLibraries(ctx, body.LibraryIDs, locationLibraryIDs); p != nil {
 			return nil, p
 		}
 		g, err = svc.UpdateAdminAccessGroup(ctx, id, body, guard)

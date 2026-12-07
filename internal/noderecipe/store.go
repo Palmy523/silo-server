@@ -26,9 +26,16 @@
 // authorized_media_origins_v1 the plan hands the client a credential-free proxy
 // URL, so the proxy has no token to serve from — central writes the session's
 // recipe here at plan time and the proxy reads it after authenticating the
-// caller's own login session. NewStore and NewProxyGrantStore are the two key
-// spaces. Proxy grants deliberately do not participate in the transcode-node
-// authority generation.
+// caller's own login session. Proxy grants deliberately do not participate in
+// the transcode-node authority generation.
+//
+// A third key space keeps the API's own recovery copy: a session recipe. A
+// header-authenticated session's URLs carry no token, so the API process that
+// started it is the only holder of its recipe, and a restart (or another API
+// replica) would find nothing to rebuild the playback session from. Central
+// writes the committed card under the playback session id and reads it back on
+// a miss, for the session's authenticated owner only. NewStore,
+// NewProxyGrantStore and NewSessionRecipeStore are the three key spaces.
 package noderecipe
 
 import (
@@ -56,6 +63,13 @@ const KeyPrefix = "silo:noderecipe:"
 // node roles, and a lookup in one must never resolve the other's entry.
 const ProxyGrantKeyPrefix = "silo:proxygrant:"
 
+// SessionRecipeKeyPrefix namespaces the API's own recovery copy of a
+// header-authenticated session's recipe: silo:sessionrecipe:<playbackSessionID>.
+// Separate from both other key spaces: a node recipe is keyed by transport id
+// for a node to rebuild ffmpeg, a proxy grant authorizes a proxy to serve, and
+// this one only lets the API rebuild its playback session.
+const SessionRecipeKeyPrefix = "silo:sessionrecipe:"
+
 // nodeAuthorityGenerationKeyPrefix namespaces the per-node Redis timestamp
 // generation that force reload advances to revoke every outstanding node
 // recipe, including a progressive-remux URL with no request yet.
@@ -71,6 +85,11 @@ const nodeAuthorityRecordGenerationKeyPrefix = "silo:noderecipe-authority-record
 // key; the digest lets a current node recognize that the surviving generation
 // belongs to different bytes and validate the overwrite as a legacy write.
 const nodeAuthorityRecordDigestKeyPrefix = "silo:noderecipe-authority-digest:"
+
+// nodeMoveGenerationKeyPrefix holds the highest monotonic move generation
+// accepted for a transport id so a delayed failover write cannot overwrite a
+// newer executor's recipe card.
+const nodeMoveGenerationKeyPrefix = "silo:noderecipe-movegen:"
 
 // DefaultTTL bounds how long a stored recipe survives. It matches the stream
 // token lifetime (playback.MaxTokenTTL, 24h): past it no surviving token could
@@ -109,6 +128,50 @@ redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
 redis.call("SET", KEYS[2], generation, "PX", ARGV[2])
 redis.call("SET", KEYS[4], ARGV[3], "PX", ARGV[2])
 return generation
+`)
+
+// putNodeRecipeIfMoveGenScript atomically checks the monotonic move generation
+// sidecar before updating the recipe card and authority sidecars. Returns 1
+// when written and 0 when a strictly newer move generation already won.
+var putNodeRecipeIfMoveGenScript = redis.NewScript(`
+local cur_gen = tonumber(redis.call("GET", KEYS[5])) or 0
+local new_gen = tonumber(ARGV[4]) or 0
+if new_gen > 0 and new_gen < cur_gen then
+  return 0
+end
+if new_gen > cur_gen then
+  redis.call("SET", KEYS[5], new_gen, "PX", ARGV[2])
+elseif cur_gen > 0 then
+  redis.call("PEXPIRE", KEYS[5], ARGV[2])
+end
+if KEYS[3] ~= "" then
+  local generation = redis.call("GET", KEYS[3])
+  if not generation then
+    generation = "0"
+  end
+  redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+  redis.call("SET", KEYS[2], generation, "PX", ARGV[2])
+  redis.call("SET", KEYS[4], ARGV[3], "PX", ARGV[2])
+else
+  redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+end
+return 1
+`)
+
+// deleteNodeRecipeIfMoveGenScript deletes a recipe card only when moveGen is
+// at least the highest recorded move generation, preventing a slow move to
+// API execution from deleting a newer move onto a transcode node.
+var deleteNodeRecipeIfMoveGenScript = redis.NewScript(`
+local cur_gen = tonumber(redis.call("GET", KEYS[4])) or 0
+local new_gen = tonumber(ARGV[1]) or 0
+if new_gen > 0 and new_gen < cur_gen then
+  return 0
+end
+if new_gen > cur_gen then
+  redis.call("SET", KEYS[4], new_gen, "PX", ARGV[2])
+end
+redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+return 1
 `)
 
 // validateLegacyNodeRecipeScript accepts a record with missing or mismatched
@@ -159,8 +222,8 @@ return now_ms
 `)
 
 // Store is the Redis-backed recipe store shared by central (writer) and the
-// nodes (readers). One instance owns exactly one key prefix; see NewStore and
-// NewProxyGrantStore for the two uses.
+// nodes (readers). One instance owns exactly one key prefix; see NewStore,
+// NewProxyGrantStore and NewSessionRecipeStore for the three uses.
 type Store struct {
 	rdb    *redis.Client
 	prefix string
@@ -179,6 +242,13 @@ func NewStore(rdb *redis.Client, ttl time.Duration) *Store {
 // authenticated the caller. Same nil-safety and TTL as NewStore.
 func NewProxyGrantStore(rdb *redis.Client, ttl time.Duration) *Store {
 	return newStore(rdb, ProxyGrantKeyPrefix, ttl)
+}
+
+// NewSessionRecipeStore wraps a Redis client for the session-recipe key space:
+// the card the API rebuilds a header-authenticated playback session from after
+// a restart. Same nil-safety and TTL as NewStore.
+func NewSessionRecipeStore(rdb *redis.Client, ttl time.Duration) *Store {
+	return newStore(rdb, SessionRecipeKeyPrefix, ttl)
 }
 
 func newStore(rdb *redis.Client, prefix string, ttl time.Duration) *Store {
@@ -223,6 +293,10 @@ func nodeAuthorityRecordDigestKey(sessionID string) string {
 	return nodeAuthorityRecordDigestKeyPrefix + sessionID
 }
 
+func nodeMoveGenerationKey(sessionID string) string {
+	return nodeMoveGenerationKeyPrefix + sessionID
+}
+
 func nodeAuthorityRecordDigest(data []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
@@ -230,15 +304,76 @@ func nodeAuthorityRecordDigest(data []byte) string {
 // Put stores the reconstruction recipe for a remote transcode session. Best
 // effort: a write error is returned for the caller to log, never fatal.
 func (s *Store) Put(ctx context.Context, sessionID string, card playback.RecipeCard) error {
+	if s == nil {
+		return nil
+	}
+	return s.PutTTL(ctx, sessionID, card, s.ttl)
+}
+
+// PutIfMoveGenAtLeast writes card only when card.MoveGeneration is at least
+// the highest move generation previously stored for sessionID. Returns false
+// without overwriting when a strictly newer move already won.
+func (s *Store) PutIfMoveGenAtLeast(ctx context.Context, sessionID string, card playback.RecipeCard) (bool, error) {
+	if s == nil || s.rdb == nil || sessionID == "" {
+		return true, nil
+	}
+	data, err := marshalCard(card)
+	if err != nil {
+		return false, err
+	}
+	ttlMillis := max(s.ttl.Milliseconds(), 1)
+	authorityKey := ""
+	if s.prefix == KeyPrefix {
+		authorityKey = nodeAuthorityGenerationKeyForCard(card)
+	}
+	written, err := putNodeRecipeIfMoveGenScript.Run(ctx, s.rdb, []string{
+		s.key(sessionID),
+		nodeAuthorityRecordGenerationKey(sessionID),
+		authorityKey,
+		nodeAuthorityRecordDigestKey(sessionID),
+		nodeMoveGenerationKey(sessionID),
+	}, data, ttlMillis, nodeAuthorityRecordDigest(data), card.MoveGeneration).Int()
+	if err != nil {
+		return false, err
+	}
+	return written == 1, nil
+}
+
+// DeleteIfMoveGenAtLeast deletes sessionID's stored card only when moveGen is
+// at least the highest move generation previously stored for sessionID.
+func (s *Store) DeleteIfMoveGenAtLeast(ctx context.Context, sessionID string, moveGen int) (bool, error) {
+	if s == nil || s.rdb == nil || sessionID == "" {
+		return true, nil
+	}
+	ttlMillis := max(s.ttl.Milliseconds(), 1)
+	deleted, err := deleteNodeRecipeIfMoveGenScript.Run(ctx, s.rdb, []string{
+		s.key(sessionID),
+		nodeAuthorityRecordGenerationKey(sessionID),
+		nodeAuthorityRecordDigestKey(sessionID),
+		nodeMoveGenerationKey(sessionID),
+	}, moveGen, ttlMillis).Int()
+	if err != nil {
+		return false, err
+	}
+	return deleted == 1, nil
+}
+
+// PutTTL is Put with a record lifetime shorter than the store's. A transport
+// with no session lifecycle, such as a theme conversion, expires with the
+// token that names it instead of waiting for an explicit stop.
+func (s *Store) PutTTL(ctx context.Context, sessionID string, card playback.RecipeCard, ttl time.Duration) error {
 	if s == nil || s.rdb == nil || sessionID == "" {
 		return nil
+	}
+	if ttl <= 0 || ttl > s.ttl {
+		ttl = s.ttl
 	}
 	data, err := marshalCard(card)
 	if err != nil {
 		return err
 	}
 	if authorityKey := nodeAuthorityGenerationKeyForCard(card); s.prefix == KeyPrefix && authorityKey != "" {
-		ttlMillis := max(s.ttl.Milliseconds(), 1)
+		ttlMillis := max(ttl.Milliseconds(), 1)
 		return putNodeRecipeScript.Run(ctx, s.rdb, []string{
 			s.key(sessionID),
 			nodeAuthorityRecordGenerationKey(sessionID),
@@ -246,50 +381,60 @@ func (s *Store) Put(ctx context.Context, sessionID string, card playback.RecipeC
 			nodeAuthorityRecordDigestKey(sessionID),
 		}, data, ttlMillis, nodeAuthorityRecordDigest(data)).Err()
 	}
-	return s.rdb.Set(ctx, s.key(sessionID), data, s.ttl).Err()
+	return s.rdb.Set(ctx, s.key(sessionID), data, ttl).Err()
 }
 
 // Get returns the stored recipe for sessionID. It fails CLOSED — a miss or any
 // error yields (nil, false) — because an absent recipe legitimately means the
 // node cannot reconstruct and should 404, never rebuild from a bad recipe.
 func (s *Store) Get(ctx context.Context, sessionID string) (*playback.RecipeCard, bool) {
+	card, ok, _ := s.Lookup(ctx, sessionID)
+	return card, ok
+}
+
+// Lookup is Get with the read failure kept. A genuine miss, a card that no
+// longer decodes, and one whose node authority was revoked are all (nil, false,
+// nil); an error means Redis could not be read, which a caller that must not
+// mistake an outage for a missing session can answer as retryable.
+func (s *Store) Lookup(ctx context.Context, sessionID string) (*playback.RecipeCard, bool, error) {
 	if s == nil || s.rdb == nil || sessionID == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	data, generation, stamped, err := s.loadStoredCard(ctx, sessionID)
 	if err != nil {
-		if !errors.Is(err, redis.Nil) {
-			slog.WarnContext(ctx, "load node recipe failed", "component", "noderecipe", "key_prefix", s.prefix, "error", err, "playback_session_id", sessionID)
+		if errors.Is(err, redis.Nil) {
+			return nil, false, nil
 		}
-		return nil, false
+		slog.WarnContext(ctx, "load node recipe failed", "component", "noderecipe", "key_prefix", s.prefix, "error", err, "playback_session_id", sessionID)
+		return nil, false, err
 	}
 	card, ok := unmarshalCard(data)
 	if !ok {
 		slog.WarnContext(ctx, "decode node recipe failed", "component", "noderecipe", "key_prefix", s.prefix, "playback_session_id", sessionID)
-		return nil, false
+		return nil, false, nil
 	}
 	if authorityKey := nodeAuthorityGenerationKeyForCard(card); s.prefix == KeyPrefix && authorityKey != "" {
 		if stamped {
 			currentGeneration, generationErr := s.currentNodeAuthorityGeneration(ctx, authorityKey)
 			if generationErr != nil {
 				slog.WarnContext(ctx, "load node authority generation failed", "component", "noderecipe", "error", generationErr, "playback_session_id", sessionID)
-				return nil, false
+				return nil, false, generationErr
 			}
 			if generation != currentGeneration {
-				return nil, false
+				return nil, false, nil
 			}
 		} else {
 			valid, validationErr := s.legacyRecipeIssuedAfterRevocation(ctx, sessionID, data, authorityKey)
 			if validationErr != nil {
 				slog.WarnContext(ctx, "validate legacy node recipe authority failed", "component", "noderecipe", "error", validationErr, "playback_session_id", sessionID)
-				return nil, false
+				return nil, false, validationErr
 			}
 			if !valid {
-				return nil, false
+				return nil, false, nil
 			}
 		}
 	}
-	return &card, true
+	return &card, true, nil
 }
 
 func (s *Store) loadStoredCard(ctx context.Context, sessionID string) ([]byte, int64, bool, error) {
@@ -411,11 +556,78 @@ func (s *Store) Delete(ctx context.Context, sessionID string) error {
 	if s == nil || s.rdb == nil || sessionID == "" {
 		return nil
 	}
+	keys := s.recordKeys(sessionID)
+	if s.prefix == KeyPrefix {
+		keys = append(keys, nodeMoveGenerationKey(sessionID))
+	}
+	return s.rdb.Del(ctx, keys...).Err()
+}
+
+// deleteUnlessMovedAttempts bounds how often DeleteUnlessMoved rereads a
+// record that changed under it.
+const deleteUnlessMovedAttempts = 3
+
+// DeleteUnlessMoved is Delete for a node tearing down its own transport. It
+// leaves the record in place, and reports kept, when the stored card names
+// another node (playback.RecipeExecutor.NamesAnotherNode): the API stores the
+// card of the node a transport moved to under the same id, so a stop the old
+// node runs late must not delete it. The read and the delete form one
+// transaction: a card written between them makes the delete reread it rather
+// than remove it.
+func (s *Store) DeleteUnlessMoved(ctx context.Context, sessionID string, executor playback.RecipeExecutor) (kept bool, err error) {
+	return s.deleteUnless(ctx, sessionID, executor.NamesAnotherNode)
+}
+
+// DeleteUnlessIssuedElsewhere is DeleteUnlessMoved for the core stopping the
+// node at executor.NodeURL: it keeps a card issued for another route
+// (playback.RecipeExecutor.IssuedForAnotherRoute), so a stop on one node,
+// however late, never removes the card of the node the transport runs on now.
+func (s *Store) DeleteUnlessIssuedElsewhere(ctx context.Context, sessionID string, executor playback.RecipeExecutor) (kept bool, err error) {
+	return s.deleteUnless(ctx, sessionID, executor.IssuedForAnotherRoute)
+}
+
+// deleteUnless deletes the record stored under sessionID unless keep reports
+// true for its card, reading and deleting in one transaction.
+func (s *Store) deleteUnless(ctx context.Context, sessionID string, keep func(playback.RecipeCard) bool) (kept bool, err error) {
+	if s == nil || s.rdb == nil || sessionID == "" {
+		return false, nil
+	}
+	keys := s.recordKeys(sessionID)
+	for range deleteUnlessMovedAttempts {
+		kept = false
+		err = s.rdb.Watch(ctx, func(tx *redis.Tx) error {
+			data, err := tx.Get(ctx, keys[0]).Bytes()
+			switch {
+			case errors.Is(err, redis.Nil):
+				// Nothing stored; still clear any sidecars left behind.
+			case err != nil:
+				return err
+			default:
+				if card, ok := unmarshalCard(data); ok && keep(card) {
+					kept = true
+					return nil
+				}
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Del(ctx, keys...)
+				return nil
+			})
+			return err
+		}, keys[0])
+		if !errors.Is(err, redis.TxFailedErr) {
+			return kept, err
+		}
+	}
+	return false, err
+}
+
+// recordKeys lists the keys that make up the record stored under sessionID.
+func (s *Store) recordKeys(sessionID string) []string {
 	keys := []string{s.key(sessionID)}
 	if s.prefix == KeyPrefix {
 		keys = append(keys, nodeAuthorityRecordGenerationKey(sessionID), nodeAuthorityRecordDigestKey(sessionID))
 	}
-	return s.rdb.Del(ctx, keys...).Err()
+	return keys
 }
 
 // RevokeNode invalidates every recipe previously issued for nodeURL. The

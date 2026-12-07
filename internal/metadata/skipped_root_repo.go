@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/pathscope"
 )
 
 const (
@@ -108,6 +109,8 @@ func (r *SkippedRootRepository) Upsert(ctx context.Context, root models.SkippedM
 // 34-episode pack converges on file_count=34 instead of overwriting it with
 // each caller's partial count.
 func (r *SkippedRootRepository) UpsertObservedFile(ctx context.Context, folderID int, rootPath, reason, sampleFilePath string) error {
+	cleanRoot := filepath.Clean(rootPath)
+	lower, upper := pathscope.DescendantRange(cleanRoot)
 	query := `
 		INSERT INTO skipped_media_roots (
 			media_folder_id, root_path, reason, sample_file_path, file_count, first_seen_at, last_seen_at
@@ -118,7 +121,8 @@ func (r *SkippedRootRepository) UpsertObservedFile(ctx context.Context, folderID
 				FROM media_files mf
 				WHERE mf.media_folder_id = $1
 				  AND mf.missing_since IS NULL
-				  AND strpos(mf.file_path, $2 || '/') = 1
+				  AND mf.file_path ~>=~ $5
+				  AND mf.file_path ~<~ $6
 			)),
 			NOW(), NOW())
 		ON CONFLICT (media_folder_id, root_path) DO UPDATE
@@ -127,7 +131,7 @@ func (r *SkippedRootRepository) UpsertObservedFile(ctx context.Context, folderID
 			file_count = EXCLUDED.file_count,
 			last_seen_at = NOW()
 	`
-	_, err := r.pool.Exec(ctx, query, folderID, filepath.Clean(rootPath), reason, sampleFilePath)
+	_, err := r.pool.Exec(ctx, query, folderID, cleanRoot, reason, sampleFilePath, lower, upper)
 	if err != nil {
 		return fmt.Errorf("upserting observed skipped media root: %w", err)
 	}
@@ -213,15 +217,28 @@ func (r *SkippedRootRepository) ListAll(ctx context.Context) ([]*models.SkippedM
 	return scanSkippedRoots(rows)
 }
 
+// skippedRootSearchWhere is the search ListPage and Count share, so a page
+// and its total always agree on which rows match.
+const skippedRootSearchWhere = `$1 = '' OR strpos(lower(root_path), lower($1)) > 0 OR strpos(lower(reason), lower($1)) > 0
+ OR media_folder_id IN (SELECT id FROM media_folders WHERE strpos(lower(name), lower($1)) > 0)`
+
 // ListPage bounds diagnostics in the database and searches before pagination.
 func (r *SkippedRootRepository) ListPage(ctx context.Context, search string, limit, offset int) ([]*models.SkippedMediaRoot, error) {
 	rows, err := r.pool.Query(ctx, `SELECT `+skippedRootColumns+` FROM skipped_media_roots
- WHERE $1 = '' OR strpos(lower(root_path), lower($1)) > 0 OR strpos(lower(reason), lower($1)) > 0
- OR media_folder_id IN (SELECT id FROM media_folders WHERE strpos(lower(name), lower($1)) > 0)
+ WHERE `+skippedRootSearchWhere+`
  ORDER BY last_seen_at DESC, media_folder_id ASC, root_path ASC LIMIT $2 OFFSET $3`, search, limit, max(offset, 0))
 	if err != nil {
 		return nil, fmt.Errorf("listing skipped root page: %w", err)
 	}
 	defer rows.Close()
 	return scanSkippedRoots(rows)
+}
+
+// Count answers how many skipped roots match the search across every page.
+func (r *SkippedRootRepository) Count(ctx context.Context, search string) (int, error) {
+	var total int
+	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM skipped_media_roots WHERE `+skippedRootSearchWhere, search).Scan(&total); err != nil {
+		return 0, fmt.Errorf("counting skipped roots: %w", err)
+	}
+	return total, nil
 }

@@ -5,6 +5,7 @@ import AdminSubtitlesFilters, {
   FILTER_ALL,
 } from "@/components/admin/subtitles/AdminSubtitlesFilters";
 import AdminSubtitlesTable from "@/components/admin/subtitles/AdminSubtitlesTable";
+import { PageHeader } from "@/components/page/PageHeader";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -16,10 +17,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAdminDownloadedSubtitles } from "@/hooks/queries/admin/subtitles";
 import { useAdminUsers } from "@/hooks/queries/admin/users";
+import { formatLocale } from "@/lib/appLocale";
+import { useT } from "@/i18n";
 
 const PAGE_SIZE_OPTIONS = ["25", "50", "100"] as const;
 
 export default function AdminSubtitles() {
+  const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const { data: users = [] } = useAdminUsers();
 
@@ -91,7 +95,7 @@ export default function AdminSubtitles() {
 
   if (subtitlesQuery.isLoading) {
     return (
-      <div className="page-shell space-y-6 py-4 sm:py-6">
+      <div className="space-y-6 pb-4 sm:pb-6">
         <div className="space-y-3">
           <Skeleton className="h-12 w-72 rounded-lg" />
           <Skeleton className="h-5 w-full max-w-xl rounded-lg" />
@@ -106,21 +110,20 @@ export default function AdminSubtitles() {
   }
 
   return (
-    <div className="page-shell space-y-6 py-4 sm:py-6">
-      <div className="page-header gap-5">
-        <div className="space-y-3">
-          <h1 className="page-title text-[clamp(2rem,4vw,3rem)]">Subtitles</h1>
-          <p className="page-subtitle text-sm sm:text-base">
-            Manage stored subtitle files across the library — user uploads and provider downloads.
-          </p>
-        </div>
-      </div>
+    <div className="space-y-6 pb-4 sm:pb-6">
+      <PageHeader
+        title={t("web.admin.subtitles.page.title")}
+        subtitle={t("web.admin.subtitles.page.subtitle")}
+      />
 
       <div className="surface-panel-subtle grid gap-4 rounded-2xl px-4 py-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatBlock label="Total stored" value={total} />
-        <StatBlock label="User uploads" value={uploads} />
-        <StatBlock label="Provider downloads" value={providerDownloads} />
-        <StatBlock label="Languages on page" value={languageCount} />
+        <StatBlock label={t("web.admin.subtitles.stats.totalStored")} value={total} />
+        <StatBlock label={t("web.admin.subtitles.stats.userUploads")} value={uploads} />
+        <StatBlock
+          label={t("web.admin.subtitles.stats.providerDownloads")}
+          value={providerDownloads}
+        />
+        <StatBlock label={t("web.admin.subtitles.stats.languagesOnPage")} value={languageCount} />
       </div>
 
       <AdminSubtitlesFilters
@@ -137,7 +140,9 @@ export default function AdminSubtitles() {
       />
 
       {subtitlesQuery.isError && (
-        <p role="alert">Unable to load subtitles. {subtitlesQuery.error.message}</p>
+        <p role="alert">
+          {t("web.admin.subtitles.page.loadFailed", { error: subtitlesQuery.error.message })}
+        </p>
       )}
 
       <AdminSubtitlesTable
@@ -150,7 +155,10 @@ export default function AdminSubtitles() {
       {(total > 0 || page > 0) && (
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-muted-foreground text-sm">
-            {subtitles.length} subtitles on this page; {total} currently match
+            {t("web.admin.subtitles.page.summary", {
+              count: subtitles.length,
+              total: total,
+            })}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <Select
@@ -166,7 +174,7 @@ export default function AdminSubtitles() {
               <SelectContent>
                 {PAGE_SIZE_OPTIONS.map((size) => (
                   <SelectItem key={size} value={size}>
-                    {size} / page
+                    {t("web.admin.subtitles.page.pageSizeOption", { count: Number(size) })}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -177,9 +185,11 @@ export default function AdminSubtitles() {
               disabled={!canPrev}
               onClick={() => setPagination({ scope, cursors: cursors.slice(0, -1) })}
             >
-              Previous
+              {t("web.admin.subtitles.page.previous")}
             </Button>
-            <span className="text-muted-foreground px-1 text-sm">Page {page + 1}</span>
+            <span className="text-muted-foreground px-1 text-sm">
+              {t("web.admin.subtitles.page.pageNumber", { page: page + 1 })}
+            </span>
             <Button
               type="button"
               variant="outline"
@@ -188,7 +198,7 @@ export default function AdminSubtitles() {
                 if (nextCursor) setPagination({ scope, cursors: [...cursors, nextCursor] });
               }}
             >
-              Next
+              {t("web.admin.subtitles.page.next")}
             </Button>
           </div>
         </div>
@@ -203,7 +213,9 @@ function StatBlock({ label, value }: { label: string; value: number }) {
       <div className="text-muted-foreground text-xs font-medium tracking-[0.18em] uppercase">
         {label}
       </div>
-      <div className="text-2xl font-semibold tracking-tight">{value.toLocaleString()}</div>
+      <div className="text-2xl font-semibold tracking-tight">
+        {value.toLocaleString(formatLocale())}
+      </div>
     </div>
   );
 }

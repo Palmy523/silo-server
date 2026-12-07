@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/fspath"
 	"github.com/Silo-Server/silo-server/internal/librarykind"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/scanner"
+	"github.com/Silo-Server/silo-server/internal/themesongs"
 )
 
 const (
@@ -20,6 +23,30 @@ const (
 	ModeSubtree = "subtree"
 	ModeFile    = "file"
 )
+
+// Triggers recorded for an admin's scan request that names a path, without
+// and with a library ID.
+const (
+	TriggerPath          = "path"
+	TriggerLibraryIDPath = "library_id_path"
+)
+
+// ExplicitPathTrigger reports whether trigger records an admin's scan request
+// that names a path.
+func ExplicitPathTrigger(trigger string) bool {
+	return trigger == TriggerPath || trigger == TriggerLibraryIDPath
+}
+
+// FileScanContext returns the context for running a file scan recorded with
+// trigger. Only an admin's request for the exact path scans a file that the
+// library's ignore files exclude; a scan Silo starts on its own honors them
+// even if they changed after the request was resolved.
+func FileScanContext(ctx context.Context, trigger string) context.Context {
+	if ExplicitPathTrigger(trigger) {
+		return scanner.WithExplicitFileRequest(ctx)
+	}
+	return ctx
+}
 
 type FolderRepository interface {
 	GetByID(ctx context.Context, id int) (*models.MediaFolder, error)
@@ -35,6 +62,11 @@ type Request struct {
 	LibraryID *int
 	Path      string
 	Trigger   string
+	// SidecarFolder resolves a local metadata sidecar (an .nfo document or
+	// sidecar artwork) in a video library to a subtree scan of its folder
+	// instead of rejecting it. File-change sources set it; the scan API does
+	// not.
+	SidecarFolder bool
 }
 
 // Target is a fully-resolved scan request. Folder is always non-nil for
@@ -45,6 +77,18 @@ type Target struct {
 	Mode    string
 	Path    string
 	Trigger string
+}
+
+// EnqueueOutcome reports what enqueueing one Target did: RunID names the scan
+// run the request was created as or coalesced into, and Created is false when
+// a run for the same scope was already queued or running. FollowUp is true when
+// that run was already running: it may have walked the scope before the change,
+// so a follow-up scan of the same scope, queued when it finishes, covers the
+// request instead of RunID.
+type EnqueueOutcome struct {
+	RunID    string
+	Created  bool
+	FollowUp bool
 }
 
 // Reason identifies why a request was rejected, independently of the prose in
@@ -71,6 +115,7 @@ const (
 	ReasonPathAmbiguous         Reason = "path_ambiguous"
 	ReasonNoLibraryMatch        Reason = "no_library_match"
 	ReasonUnsupportedExtension  Reason = "unsupported_extension"
+	ReasonPathIgnored           Reason = "path_ignored"
 )
 
 // Error codes and the messages repeated across more than one rejection site.
@@ -157,7 +202,7 @@ func (r *Resolver) ResolveMissingSubtree(ctx context.Context, subtreePath, trigg
 	if filepath.Clean(cleanPath) == filepath.Clean(matchedRoot) {
 		return nil, &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Subtree path must be below a library root", Reason: ReasonSubtreeOutsideLibrary}
 	}
-	return &Target{Folder: folder, Mode: ModeSubtree, Path: cleanPath, Trigger: normalizeTrigger(trigger)}, nil
+	return &Target{Folder: folder, Mode: ModeSubtree, Path: subtitleFolderScope(cleanPath, matchedRoot, folder.Type), Trigger: normalizeTrigger(trigger)}, nil
 }
 
 // matchEnabledFolder lists the configured libraries and returns the enabled
@@ -180,7 +225,7 @@ func (r *Resolver) matchEnabledFolder(ctx context.Context, cleanPath string) (*m
 
 func normalizeTrigger(trigger string) string {
 	if trigger = strings.TrimSpace(trigger); trigger == "" {
-		return "path"
+		return TriggerPath
 	}
 	return trigger
 }
@@ -188,16 +233,30 @@ func normalizeTrigger(trigger string) string {
 // ResolveVanishedPath resolves a change for a path that no longer exists on
 // disk (a file deleted by an upgrade/replacement, or a removed directory) to a
 // reconciling scan target. Paths with a supported extension for their library
-// map to an exact file scan; paths with a media extension the library type
-// does not support are rejected; remaining paths map to a subtree scan of the
-// path itself. The scoped scan marks vanished files missing so stale versions
-// stop being offered for playback.
+// map to a media-file scan (see mediaFileTarget); paths with a media extension
+// the library type does not support are rejected; remaining paths map to a
+// subtree scan of the path itself. The scoped scan marks vanished files
+// missing so stale versions stop being offered for playback.
 //
 // Two guards keep this from turning transient storage loss into cleanup:
 // the path must actually be gone (a still-existing path is rejected — use
 // Resolve), and the matched library root must still exist on disk so an
 // unmounted share never resolves to a reconciling scan.
 func (r *Resolver) ResolveVanishedPath(ctx context.Context, path, trigger string) (*Target, error) {
+	return r.resolveVanished(ctx, path, trigger, false)
+}
+
+// ResolveVanishedFile is ResolveVanishedPath for a path the caller knows was
+// a file. A file that is neither media nor a sidecar of the library's videos
+// (a tool's temp or backup copy, such as Tdarr's *.partial.old) is rejected
+// with ReasonUnsupportedExtension: no scan catalogs it, and a subtree scan of
+// a file that is gone only fails to read its own root and warns that the
+// scan was partial.
+func (r *Resolver) ResolveVanishedFile(ctx context.Context, path, trigger string) (*Target, error) {
+	return r.resolveVanished(ctx, path, trigger, true)
+}
+
+func (r *Resolver) resolveVanished(ctx context.Context, path, trigger string, file bool) (*Target, error) {
 	if r == nil || r.folders == nil {
 		return nil, &RequestError{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: msgScannerUnavailable, Reason: ReasonScannerUnavailable}
 	}
@@ -205,7 +264,7 @@ func (r *Resolver) ResolveVanishedPath(ctx context.Context, path, trigger string
 	if strings.TrimSpace(path) == "" || cleanPath == "." {
 		return nil, &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: msgPathRequired, Reason: ReasonPathRequired}
 	}
-	if _, err := os.Lstat(cleanPath); err == nil {
+	if _, err := fspath.Lstat(cleanPath); err == nil {
 		return nil, &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Path still exists", Reason: ReasonPathStillExists}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		// Only a confirmed ENOENT counts as vanished. Permission or other
@@ -216,18 +275,28 @@ func (r *Resolver) ResolveVanishedPath(ctx context.Context, path, trigger string
 	if err != nil {
 		return nil, err
 	}
-	if info, statErr := os.Stat(matchedRoot); statErr != nil || !info.IsDir() {
+	if info, statErr := fspath.Stat(matchedRoot); statErr != nil || !info.IsDir() {
 		return nil, &RequestError{Status: http.StatusConflict, Code: codeConflict, Message: "Library root is not available", Reason: ReasonLibraryRootOffline}
 	}
 	trigger = normalizeTrigger(trigger)
 
 	if supportsLibraryMediaFile(cleanPath, folder.Type) {
-		return &Target{Folder: folder, Mode: ModeFile, Path: cleanPath, Trigger: trigger}, nil
+		mode, targetPath, err := mediaFileTarget(cleanPath, matchedRoot, folder.Type)
+		if err != nil {
+			return nil, err
+		}
+		return &Target{Folder: folder, Mode: mode, Path: targetPath, Trigger: trigger}, nil
 	}
 	if supportsMediaFile(cleanPath) {
 		return nil, &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: msgUnsupportedExt, Reason: ReasonUnsupportedExtension}
 	}
-	scope := cleanPath
+	if dir, ok := localSidecarScope(cleanPath, matchedRoot, folder.Type); ok {
+		return &Target{Folder: folder, Mode: ModeSubtree, Path: dir, Trigger: trigger}, nil
+	}
+	if file {
+		return nil, &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: msgUnsupportedExt, Reason: ReasonUnsupportedExtension}
+	}
+	scope := subtitleFolderScope(cleanPath, matchedRoot, folder.Type)
 	if filepath.Clean(scope) == filepath.Clean(matchedRoot) {
 		// A vanished entry directly under the root reconciles via a full
 		// library scan, which keeps the empty-root guard in play.
@@ -296,21 +365,166 @@ func (r *Resolver) resolve(ctx context.Context, req Request, pathFolders []*mode
 	}
 
 	mode, err := ClassifyLibraryPath(cleanPath, matchedRoot, folder.Type)
+	if reqErr, ok := errors.AsType[*RequestError](err); ok && reqErr.Reason == ReasonUnsupportedExtension && req.SidecarFolder {
+		if dir, ok := localSidecarScope(cleanPath, matchedRoot, folder.Type); ok {
+			mode, cleanPath, err = ModeSubtree, dir, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
+	// An admin who names a path asks for that file explicitly, so only the
+	// scans Silo starts on its own honor the library's ignore files here.
+	explicit := trigger == "manual"
 	if trigger == "manual" {
-		trigger = "path"
+		trigger = TriggerPath
 		if req.LibraryID != nil {
-			trigger = "library_id_path"
+			trigger = TriggerLibraryIDPath
 		}
 	}
 
 	targetPath := cleanPath
-	if mode == ModeLibrary {
+	switch mode {
+	case ModeLibrary:
 		targetPath = ""
+	case ModeSubtree:
+		targetPath = subtitleFolderScope(cleanPath, matchedRoot, folder.Type)
+	case ModeFile:
+		mode, targetPath, err = mediaFileTarget(cleanPath, matchedRoot, folder.Type)
+		if err != nil {
+			return nil, err
+		}
+		if mode == ModeFile && !explicit {
+			if err := requireFileNotIgnored(ctx, cleanPath, folder.Paths); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return &Target{Folder: folder, Mode: mode, Path: targetPath, Trigger: trigger}, nil
+}
+
+// requireFileNotIgnored rejects a file target that the library walk would
+// skip. A file scan reads no ignore files, so a watcher or autoscan event for
+// such a file (one in a flat library root, or any audiobook, ebook, or manga
+// file) would import what the next library scan retires again. Directory
+// targets need no check: a subtree scan applies the rules itself.
+//
+// An ignore file that cannot be read lets the file through, as before the
+// check existed. Rejecting it would lose the change for good, since the
+// monitor and autoscan do not retry a rejected path, and a library walk that
+// meets the same unreadable file protects the rows below it instead of
+// retiring them.
+func requireFileNotIgnored(ctx context.Context, path string, libraryRoots []string) error {
+	ignored, err := scanner.FileIgnored(path, libraryRoots)
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "scantrigger: could not read ignore files; scanning the file anyway", "component", "scantrigger",
+			"path", path, "error", err)
+	case ignored:
+		return &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Path is excluded by the library's ignore files", Reason: ReasonPathIgnored}
+	}
+	return nil
+}
+
+// mediaFileTarget widens a video file request to a subtree scan of the file's
+// directory. Automation (Sonarr, Radarr, watchers) reports the one path it
+// knows about, but a release lands as a directory's worth of changes: the
+// replaced version is deleted, sidecars (.nfo, posters, subtitles) are
+// rewritten, and change publishers batch per directory so not every event
+// arrives. Scanning the directory picks all of that up; scanning the exact
+// file leaves the replaced version in the catalog until the next full scan.
+//
+// The widening stops at the library root: a file directly under the root
+// keeps its exact-file scan so a flat library never turns one file event into
+// a full library scan. Audiobook, ebook, and manga files also keep the
+// exact-file scan; their kinds group files differently and the video
+// replacement pattern does not apply to them.
+//
+// The directory may already be gone (a removed movie folder reported through
+// its file). A subtree scan of a missing directory cannot see anything and
+// protects its rows instead of marking them missing, so the exact-file scan,
+// which reconciles a vanished file by path, stays the target in that case.
+// Any other failure to inspect the directory is reported rather than quietly
+// narrowed to the file: a permission error would otherwise skip the directory
+// scan and leave the replaced version and sidecars unreconciled.
+func mediaFileTarget(cleanPath, matchedRoot, folderType string) (string, string, error) {
+	if !scansVideoFiles(folderType) {
+		return ModeFile, cleanPath, nil
+	}
+	if owner, ok := themesongs.OwnerDirectory(cleanPath); ok {
+		if !PathWithinRoot(owner, matchedRoot) {
+			return "", "", &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Theme owner is outside the library", Reason: ReasonPathOutsideLibrary}
+		}
+		// ScanFile reconciles only the theme owner's audio, even at the root.
+		return ModeFile, cleanPath, nil
+	}
+	dir := filepath.Dir(cleanPath)
+	if filepath.Clean(dir) == filepath.Clean(matchedRoot) {
+		return ModeFile, cleanPath, nil
+	}
+	info, err := fspath.Stat(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return ModeFile, cleanPath, nil
+	case errors.Is(err, os.ErrPermission):
+		return "", "", &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Permission denied for path", Reason: ReasonPathPermissionDenied}
+	case err != nil:
+		return "", "", &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: msgPathNotInspectable, Reason: ReasonPathNotInspectable}
+	case !info.IsDir():
+		return "", "", &RequestError{Status: http.StatusBadRequest, Code: codeBadRequest, Message: "Path must be a file or directory", Reason: ReasonPathNotFileOrDir}
+	}
+	return ModeSubtree, dir, nil
+}
+
+// localSidecarScope maps a local metadata sidecar (an .nfo document or sidecar
+// artwork) or a subtitle in a video library to a subtree scan of the directory
+// of the videos it belongs to: the scan lists the directory's sidecars, and
+// metadata re-applies the items there whose sidecars changed. A subtitle in a
+// Subs/ folder belongs to the videos beside that folder. A sidecar directly
+// under the library root is not mapped, so one edit in a flat library never
+// becomes a full library scan; the next library scan picks it up.
+func localSidecarScope(cleanPath, matchedRoot, folderType string) (string, bool) {
+	if !scansVideoFiles(folderType) {
+		return "", false
+	}
+	dir := filepath.Dir(cleanPath)
+	switch {
+	case scanner.IsLocalMetadataSidecar(cleanPath):
+	case scanner.IsSubtitleSidecar(cleanPath):
+		if owner, ok := scanner.SubtitleFolderOwner(dir); ok {
+			dir = owner
+		}
+	default:
+		return "", false
+	}
+	if filepath.Clean(dir) == filepath.Clean(matchedRoot) || !PathWithinRoot(dir, matchedRoot) {
+		return "", false
+	}
+	return dir, true
+}
+
+// subtitleFolderScope widens a subtree scan of a Subs/ or Subtitles/ folder,
+// or of a folder inside one, to the directory of the videos that read it: the
+// subtitle folder holds no video, so scanning it alone changes nothing. The
+// widening stops below the library root, as localSidecarScope does.
+func subtitleFolderScope(dir, matchedRoot, folderType string) string {
+	if !scansVideoFiles(folderType) {
+		return dir
+	}
+	owner, ok := scanner.SubtitleFolderOwner(dir)
+	if !ok || filepath.Clean(owner) == filepath.Clean(matchedRoot) || !PathWithinRoot(owner, matchedRoot) {
+		return dir
+	}
+	return owner
+}
+
+// scansVideoFiles reports whether a library kind is served by the video
+// scanner; it mirrors the default branch of supportsLibraryMediaFile.
+func scansVideoFiles(folderType string) bool {
+	return !librarykind.IsAudiobook(folderType) &&
+		!librarykind.IsEbook(folderType) &&
+		!librarykind.IsManga(folderType) &&
+		!librarykind.IsPodcast(folderType)
 }
 
 func EnqueueAll(ctx context.Context, queue Queuer, targets []Target) error {
@@ -388,7 +602,7 @@ func ClassifyLibraryPath(targetPath, matchedRoot, folderType string) (string, er
 		return ModeLibrary, nil
 	}
 
-	info, err := os.Stat(targetPath)
+	info, err := fspath.Stat(targetPath)
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -420,7 +634,8 @@ func supportsLibraryMediaFile(path, folderType string) bool {
 	case librarykind.IsPodcast(folderType):
 		return false
 	default:
-		return scanner.SupportsVideoFile(path)
+		_, theme := themesongs.OwnerDirectory(path)
+		return scanner.SupportsVideoFile(path) || theme
 	}
 }
 

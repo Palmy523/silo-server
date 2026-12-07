@@ -3,6 +3,7 @@ package access
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Silo-Server/silo-server/internal/models"
@@ -31,32 +32,12 @@ func TestApplyGroupPolicyNoGroupUsesOverridesOverPermissiveDefault(t *testing.T)
 		AudioTranscodeAllowed:    true,
 		MaxStreams:               6,
 		MaxTranscodes:            2,
+		MaxProfiles:              DefaultMaxProfiles,
 		Permissions:              []string{"metadata_curation", "marker_edit", "marker_edit"},
 		RequestsAllowed:          true,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ApplyGroupPolicy(no group) = %#v, want %#v", got, want)
-	}
-}
-
-func TestApplyGroupPolicyUnsetUserInheritsNoGroupDefaults(t *testing.T) {
-	got := ApplyGroupPolicy(&models.User{ID: 1}, nil)
-	want := EffectiveUserPolicy{
-		LibraryIDs:         nil,
-		MaxPlaybackQuality: "",
-		DownloadAllowed:    true,
-		// The no-group default for transcoded downloads is deny: it matches
-		// the pre-inherit column default on users.
-		DownloadTranscodeAllowed: false,
-		TranscodeAllowed:         true,
-		AudioTranscodeAllowed:    true,
-		MaxStreams:               0,
-		MaxTranscodes:            0,
-		Permissions:              nil,
-		RequestsAllowed:          true,
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ApplyGroupPolicy(unset, no group) = %#v, want %#v", got, want)
 	}
 }
 
@@ -323,32 +304,8 @@ func (p failingGroupProvider) GetPolicyForUser(context.Context, int) (*GroupPoli
 	return nil, nil
 }
 
-func TestEffectivePolicyForUserSkipsProviderWhenUngrouped(t *testing.T) {
-	user := &models.User{ID: 3, MaxStreams: ptr(2)}
-	got, err := EffectivePolicyForUser(context.Background(), user, failingGroupProvider{t: t})
-	if err != nil {
-		t.Fatalf("EffectivePolicyForUser() error = %v", err)
-	}
-	if !reflect.DeepEqual(got, ApplyGroupPolicy(user, nil)) {
-		t.Fatalf("EffectivePolicyForUser(ungrouped) = %#v, want the no-group policy %#v", got, ApplyGroupPolicy(user, nil))
-	}
-}
-
-func TestEffectivePolicyForUserQueriesProviderWhenGrouped(t *testing.T) {
-	groupID := int64(11)
-	user := &models.User{ID: 3, AccessGroupID: &groupID}
-	group := &GroupPolicy{ID: groupID, MaxStreams: 2, RequestsAllowed: true}
-	got, err := EffectivePolicyForUser(context.Background(), user, stubGroupProvider{group: group})
-	if err != nil {
-		t.Fatalf("EffectivePolicyForUser() error = %v", err)
-	}
-	if got.MaxStreams != 2 {
-		t.Fatalf("EffectivePolicyForUser(grouped).MaxStreams = %d, want 2", got.MaxStreams)
-	}
-}
-
 // An admin row that still carries a group (written before admins were kept
-// ungrouped) resolves as ungrouped without consulting the provider.
+// ungrouped) resolves to the admin defaults without consulting the provider.
 func TestEffectivePolicyForUserIgnoresGroupOnAdmin(t *testing.T) {
 	groupID := int64(7)
 	user := &models.User{ID: 3, Role: models.RoleAdmin, AccessGroupID: &groupID}
@@ -356,7 +313,85 @@ func TestEffectivePolicyForUserIgnoresGroupOnAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EffectivePolicyForUser() error = %v", err)
 	}
-	if !reflect.DeepEqual(got, ApplyGroupPolicy(user, nil)) {
-		t.Fatalf("EffectivePolicyForUser(admin) = %#v, want the no-group policy %#v", got, ApplyGroupPolicy(user, nil))
+	if want := adminFullAccess(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("EffectivePolicyForUser(admin) = %#v, want full access %#v", got, want)
+	}
+}
+
+func adminFullAccess() EffectiveUserPolicy {
+	return EffectiveUserPolicy{
+		DownloadAllowed:          true,
+		DownloadTranscodeAllowed: true,
+		TranscodeAllowed:         true,
+		AudioTranscodeAllowed:    true,
+		RequestsAllowed:          true,
+		MaxProfiles:              DefaultMaxProfiles,
+	}
+}
+
+// An admin with no overrides has full access, including server-prepared
+// downloads, which the no-group defaults for a regular account deny (#1403).
+func TestApplyGroupPolicyAdminDefaultsToFullAccess(t *testing.T) {
+	admin := &models.User{ID: 1, Role: models.RoleAdmin}
+	if got, want := ApplyGroupPolicy(admin, nil), adminFullAccess(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ApplyGroupPolicy(admin) = %#v, want %#v", got, want)
+	}
+	regular := &models.User{ID: 2, Role: models.RoleUser}
+	if ApplyGroupPolicy(regular, nil).DownloadTranscodeAllowed {
+		t.Fatal("ApplyGroupPolicy(ungrouped regular).DownloadTranscodeAllowed = true, want the no-group default false")
+	}
+}
+
+func TestApplyGroupPolicyAdminOverridesStillRestrict(t *testing.T) {
+	admin := &models.User{ID: 1, Role: models.RoleAdmin, DownloadTranscodeAllowed: ptr(false), MaxStreams: ptr(2)}
+	got := ApplyGroupPolicy(admin, nil)
+	if got.DownloadTranscodeAllowed || got.MaxStreams != 2 {
+		t.Fatalf("ApplyGroupPolicy(restricted admin) = %#v, want the overrides to win", got)
+	}
+}
+
+// TestWiderThan: a restore creates an account only when the policy here
+// grants nothing the backup's did not, so every field's open value
+// (unrestricted libraries, no quality ceiling, 0 caps) counts as wider than
+// any limit, and narrower values never do.
+func TestWiderThan(t *testing.T) {
+	limit := EffectiveUserPolicy{LibraryIDs: []int{1, 2}, MaxPlaybackQuality: "1080p", MaxStreams: 2, MaxTranscodes: 1,
+		MaxRemoteStreamBitrateKbps: 8000, MaxLocalStreamBitrateKbps: 0, MaxProfiles: 3, Permissions: []string{"marker_edit"}, RequestsAllowed: true}
+	cases := []struct {
+		name   string
+		change func(*EffectiveUserPolicy)
+		want   []string
+	}{
+		{"same", func(*EffectiveUserPolicy) {}, nil},
+		{"narrower everywhere", func(p *EffectiveUserPolicy) {
+			p.LibraryIDs, p.MaxStreams, p.MaxTranscodes, p.MaxRemoteStreamBitrateKbps, p.MaxLocalStreamBitrateKbps = []int{}, 1, 1, 4000, 1000
+			p.MaxProfiles, p.Permissions, p.RequestsAllowed = 1, nil, false
+		}, nil},
+		{"libraries unrestricted", func(p *EffectiveUserPolicy) { p.LibraryIDs = nil }, []string{"library_ids"}},
+		{"a library added", func(p *EffectiveUserPolicy) { p.LibraryIDs = []int{1, 3} }, []string{"library_ids"}},
+		{"quality ceiling lifted", func(p *EffectiveUserPolicy) { p.MaxPlaybackQuality = "" }, []string{"max_playback_quality"}},
+		{"quality ceiling raised", func(p *EffectiveUserPolicy) { p.MaxPlaybackQuality = "4K" }, []string{"max_playback_quality"}},
+		{"stream cap lifted", func(p *EffectiveUserPolicy) { p.MaxStreams = 0 }, []string{"max_streams"}},
+		{"bitrate cap raised", func(p *EffectiveUserPolicy) { p.MaxRemoteStreamBitrateKbps = 9000 }, []string{"max_remote_stream_bitrate_kbps"}},
+		{"more profiles", func(p *EffectiveUserPolicy) { p.MaxProfiles = 4 }, []string{"max_profiles"}},
+		{"downloads allowed", func(p *EffectiveUserPolicy) { p.DownloadAllowed = true }, []string{"download_allowed"}},
+		{"a permission added", func(p *EffectiveUserPolicy) { p.Permissions = []string{"marker_edit", "metadata_curation"} }, []string{"permissions"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			policy := limit
+			policy.LibraryIDs = append([]int(nil), limit.LibraryIDs...)
+			c.change(&policy)
+			var fields []string
+			for _, w := range WiderThan(policy, limit) {
+				fields = append(fields, w.Field)
+			}
+			if strings.Join(fields, ",") != strings.Join(c.want, ",") {
+				t.Fatalf("WiderThan = %v, want %v", fields, c.want)
+			}
+		})
+	}
+	if got := WiderThan(EffectiveUserPolicy{LibraryIDs: []int{5}}, EffectiveUserPolicy{}); len(got) != 0 {
+		t.Fatalf("an unrestricted limit has nothing to widen: %+v", got)
 	}
 }

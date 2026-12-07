@@ -8,7 +8,6 @@ import (
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
 	catalogpkg "github.com/Silo-Server/silo-server/internal/catalog"
-	"github.com/Silo-Server/silo-server/internal/imagesize"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
@@ -22,7 +21,7 @@ type WatchDetailInput struct {
 	ID        ID     `path:"id" doc:"A movie, episode, audiobook or ebook; a series is not directly playable" example:"movie:heat-1995"`
 	FileID    ID     `query:"file_id" doc:"Prefer this file when the item has several versions" example:"42"`
 	LibraryID ID     `query:"library_id" doc:"Present the item as a member of this library" example:"1"`
-	ImageSize string `query:"image_size" enum:"small,medium,large,original" doc:"Artwork variant to presign; absent picks each surface's default" example:"medium"`
+	ArtworkQuery
 }
 
 // WatchDetailOutput is the getWatchState response.
@@ -38,8 +37,8 @@ type WatchDetail struct {
 	Title                           string                  `json:"title" example:"Heat"`
 	Year                            int                     `json:"year,omitempty" example:"1995"`
 	Overview                        string                  `json:"overview,omitempty"`
-	Versions                        []WatchFileVersion      `json:"versions" doc:"Every playable file of the item; empty, never null"`
-	PlaybackVariants                []WatchPlaybackVariant  `json:"playback_variants,omitempty" doc:"Logical watch choices, each spanning one or more ordered parts"`
+	Versions                        []WatchFileVersion      `json:"versions" doc:"Every playable file of the item; video versions are ordered in server preference order (highest resolution, then HDR, then file size, with first presentation parts before later parts), while audiobook and ebook versions keep part and file order; empty, never null"`
+	PlaybackVariants                []WatchPlaybackVariant  `json:"playback_variants,omitempty" doc:"Logical watch choices in server recommendation order: explicitly scoped file first, then the viewer's remembered edition, then standard before theatrical before other cuts, then first-part quality. playback_variants[0] is the recommended edition"`
 	Subtitles                       []WatchSubtitle         `json:"subtitles" doc:"Empty, never null"`
 	Intro                           *WatchMarker            `json:"intro,omitempty"`
 	Credits                         *WatchMarker            `json:"credits,omitempty"`
@@ -48,9 +47,11 @@ type WatchDetail struct {
 	UserData                        *WatchUserData          `json:"user_data,omitempty" doc:"The acting profile's progress; absent without a profile or progress"`
 	SeriesID                        string                  `json:"series_id,omitempty" doc:"Owning series of an episode"`
 	SeriesTitle                     string                  `json:"series_title,omitempty"`
+	EpisodeLabels                   string                  `json:"episode_labels,omitempty" enum:"air_date" doc:"The series' episode labels, as on CatalogItem: air_date means show air_date where the season and episode numbers would go; absent or unknown means show the numbers" example:"air_date"`
+	AirDate                         *string                 `json:"air_date,omitempty" format:"date" doc:"An episode's air date, YYYY-MM-DD; sent when episode_labels is air_date"`
 	SeasonNumber                    int                     `json:"season_number,omitempty"`
 	EpisodeNumber                   int                     `json:"episode_number,omitempty"`
-	EffectiveSubtitleLanguage       *string                 `json:"effective_subtitle_language,omitempty" doc:"The subtitle language the profile's preferences resolve to"`
+	EffectiveSubtitleLanguage       *string                 `json:"effective_subtitle_language,omitempty" pattern:"^(?:[a-z]{2,3}(?:-[0-9A-Za-z]{1,8})*|x(?:-[0-9A-Za-z]{1,8})+)?$" doc:"The subtitle language the profile's preferences resolve to: BCP 47 tag; empty when the preference is None"`
 	EffectiveSubtitleMode           *string                 `json:"effective_subtitle_mode,omitempty"`
 	EffectiveShowForcedSubtitles    *bool                   `json:"effective_show_forced_subtitles,omitempty"`
 	EffectiveSubtitleTrackSignature *WatchSubtitleSignature `json:"effective_subtitle_track_signature,omitempty" doc:"The subtitle track the profile last chose on this item"`
@@ -58,13 +59,17 @@ type WatchDetail struct {
 	EffectiveVersionHDR             *bool                   `json:"effective_version_hdr,omitempty"`
 	EffectiveVersionCodecVideo      *string                 `json:"effective_version_codec_video,omitempty"`
 	EffectiveVersionEditionKey      *string                 `json:"effective_version_edition_key,omitempty"`
+	PosterURL                       string                  `json:"poster_url,omitempty" format:"uri-reference" doc:"The item's poster, an episode's still, or a local extra's still (its parent's poster when it has none), sized by image_size; for system media controls"`
+	PosterThumbhash                 string                  `json:"poster_thumbhash,omitempty"`
+	BackdropURL                     string                  `json:"backdrop_url,omitempty" format:"uri-reference" doc:"The item's backdrop, an episode's series backdrop, or an extra's parent backdrop, sized by image_size"`
+	BackdropThumbhash               string                  `json:"backdrop_thumbhash,omitempty"`
 }
 
 // WatchFileVersion is one playable file of the item.
 type WatchFileVersion struct {
 	FileID                   ID                   `json:"file_id" example:"42"`
-	FileName                 string               `json:"file_name,omitempty"`
-	FilePath                 string               `json:"file_path,omitempty" doc:"Only for accounts allowed to see paths"`
+	FileName                 string               `json:"file_name,omitempty" doc:"Absent for viewers without file-path visibility, except on audiobooks and ebooks"`
+	FilePath                 string               `json:"file_path,omitempty" doc:"Absent for viewers without file-path visibility"`
 	Resolution               string               `json:"resolution" example:"1080p"`
 	CodecVideo               string               `json:"codec_video" example:"h264"`
 	CodecAudio               string               `json:"codec_audio" example:"eac3"`
@@ -83,7 +88,7 @@ type WatchFileVersion struct {
 	MultiEpisodeStart        int                  `json:"multi_episode_start,omitempty"`
 	MultiEpisodeEnd          int                  `json:"multi_episode_end,omitempty"`
 	EffectiveAudioTrackIndex *int                 `json:"effective_audio_track_index,omitempty"`
-	EffectiveAudioLanguage   string               `json:"effective_audio_language,omitempty"`
+	EffectiveAudioLanguage   string               `json:"effective_audio_language,omitempty" doc:"Language of the audio track playback will pick (BCP 47, from the file), or the item's original language (normally ISO 639-1) when the preference is original; absent when unknown"`
 	VideoTracks              []WatchVideoTrack    `json:"video_tracks,omitempty"`
 	AudioTracks              []WatchAudioTrack    `json:"audio_tracks,omitempty"`
 	SubtitleTracks           []WatchSubtitleTrack `json:"subtitle_tracks,omitempty"`
@@ -92,6 +97,8 @@ type WatchFileVersion struct {
 	Credits                  *WatchMarker         `json:"credits,omitempty"`
 	Recap                    *WatchMarker         `json:"recap,omitempty"`
 	Preview                  *WatchMarker         `json:"preview,omitempty"`
+	MarkerSegments           []MarkerOccurrence   `json:"marker_segments" doc:"All effective marker occurrences for this file in source-time order; empty, never null"`
+	TrickplayAvailable       bool                 `json:"trickplay_available" doc:"Whether seek-bar previews are published for this file; read them with getWatchTrickplay"`
 }
 
 // WatchVideoTrack is one video stream of a file as the scanner probed it.
@@ -132,7 +139,7 @@ type WatchVideoTrack struct {
 type WatchAudioTrack struct {
 	Title         string `json:"title,omitempty"`
 	EmbeddedTitle string `json:"embedded_title,omitempty"`
-	Language      string `json:"language,omitempty" example:"eng"`
+	Language      string `json:"language,omitempty" doc:"Track language from the file: BCP 47 tag, ISO 639-1 where one exists (en, pt-BR); und when the file marks it undetermined. Older scans may carry an ISO 639-2 code or the file's raw tag" example:"en"`
 	Codec         string `json:"codec,omitempty" example:"eac3"`
 	Profile       string `json:"profile,omitempty"`
 	Layout        string `json:"layout,omitempty"`
@@ -147,7 +154,7 @@ type WatchAudioTrack struct {
 // external.
 type WatchSubtitleTrack struct {
 	Index           int    `json:"index,omitempty"`
-	Language        string `json:"language,omitempty" example:"eng"`
+	Language        string `json:"language,omitempty" doc:"Track language from the file: BCP 47 tag, ISO 639-1 where one exists (en, pt-BR); und when the file marks it undetermined. Older scans may carry an ISO 639-2 code or the file's raw tag; an external track's comes from its file name" example:"en"`
 	Codec           string `json:"codec,omitempty"`
 	Title           string `json:"title,omitempty"`
 	EmbeddedTitle   string `json:"embedded_title,omitempty"`
@@ -156,7 +163,7 @@ type WatchSubtitleTrack struct {
 	Default         bool   `json:"default"`
 	HearingImpaired bool   `json:"hearing_impaired"`
 	External        bool   `json:"external"`
-	FileName        string `json:"file_name,omitempty"`
+	FileName        string `json:"file_name,omitempty" doc:"An external track's file name; absent for viewers without file-path visibility, except on audiobooks and ebooks"`
 }
 
 // WatchChapter is one chapter of a version.
@@ -166,7 +173,7 @@ type WatchChapter struct {
 	StartSeconds       float64 `json:"start_seconds"`
 	EndSeconds         float64 `json:"end_seconds"`
 	Source             string  `json:"source" doc:"Where the chapter came from"`
-	ThumbnailURL       string  `json:"thumbnail_url,omitempty"`
+	ThumbnailURL       string  `json:"thumbnail_url,omitempty" format:"uri-reference"`
 	ThumbnailThumbhash string  `json:"thumbnail_thumbhash,omitempty"`
 }
 
@@ -174,6 +181,19 @@ type WatchChapter struct {
 type WatchMarker struct {
 	StartSeconds float64 `json:"start_seconds" example:"0"`
 	EndSeconds   float64 `json:"end_seconds" example:"90"`
+	// Source is the class of source that produced the range: "scanner" for
+	// local detection, "plugin" or "online" for a marker provider, "manual" for
+	// one a person set. Absent when the file row recorded no source.
+	Source string `json:"source,omitempty" enum:"scanner,online,plugin,s3,manual"`
+	// Provider is the provider that supplied the range — a plugin capability id
+	// such as "introdb", or "built_in" — empty for local detection.
+	Provider string `json:"provider,omitempty"`
+	// Confidence is the source's own rating, 0-1, absent when the marker was
+	// never rated. It is a pointer because an unrated marker is stored as 0, and
+	// a client rendering that as a real "0%" would be inventing a measurement.
+	Confidence *float64 `json:"confidence,omitempty" minimum:"0" maximum:"1"`
+	// Algorithm identifies the detector, e.g. "chromaprint:v4" or "introdb:v4".
+	Algorithm string `json:"algorithm,omitempty"`
 }
 
 // WatchPlaybackVariant is one logical watch choice.
@@ -185,22 +205,22 @@ type WatchPlaybackVariant struct {
 	PresentationGroupKey string                     `json:"presentation_group_key,omitempty"`
 	PartCount            int                        `json:"part_count"`
 	TotalDurationSeconds int                        `json:"total_duration_seconds,omitempty"`
-	DefaultFileID        ID                         `json:"default_file_id,omitempty"`
-	Parts                []WatchPlaybackVariantPart `json:"parts" doc:"Ordered; empty, never null"`
+	DefaultFileID        ID                         `json:"default_file_id,omitempty" doc:"Recommended file_id for this variant (its first part's default_file_id)"`
+	Parts                []WatchPlaybackVariantPart `json:"parts" doc:"Ordered by part_index; empty, never null"`
 }
 
 // WatchPlaybackVariantPart holds the interchangeable versions of one part.
 type WatchPlaybackVariantPart struct {
 	PartIndex            int                `json:"part_index"`
-	DefaultFileID        ID                 `json:"default_file_id,omitempty"`
+	DefaultFileID        ID                 `json:"default_file_id,omitempty" doc:"Recommended file_id for this part (the explicitly scoped file_id when present, else versions[0])"`
 	TotalDurationSeconds int                `json:"total_duration_seconds,omitempty"`
-	Versions             []WatchFileVersion `json:"versions" doc:"Empty, never null"`
+	Versions             []WatchFileVersion `json:"versions" doc:"Video versions ordered in server preference order (highest resolution, then HDR, then file size); audiobook and ebook versions keep part and file order; empty, never null"`
 }
 
 // WatchSubtitle is a subtitle available for the item.
 type WatchSubtitle struct {
 	Source          string `json:"source" doc:"embedded or external" example:"embedded"`
-	Language        string `json:"language" example:"eng"`
+	Language        string `json:"language" doc:"Subtitle language: BCP 47 tag (en, pt-BR), empty when unknown; older rows may carry a legacy value" example:"en"`
 	Codec           string `json:"codec,omitempty"`
 	Forced          bool   `json:"forced"`
 	HearingImpaired bool   `json:"hearing_impaired"`
@@ -228,7 +248,7 @@ type WatchUserData struct {
 // WatchSubtitleSignature identifies a subtitle track independent of index.
 type WatchSubtitleSignature struct {
 	Source          string `json:"source,omitempty"`
-	Language        string `json:"language,omitempty"`
+	Language        string `json:"language,omitempty" doc:"Track language as the client recorded it, normally the track's language (BCP 47); stored as sent"`
 	Codec           string `json:"codec,omitempty"`
 	Label           string `json:"label,omitempty"`
 	Forced          bool   `json:"forced"`
@@ -242,7 +262,7 @@ const (
 
 // WatchedInput names the item to mark.
 type WatchedInput struct {
-	ID ID `path:"id" doc:"A movie, ebook, episode, season or series; a season or series expands to its episodes" example:"movie:heat-1995"`
+	ID ID `path:"id" doc:"A movie, audiobook, ebook, episode, season or series; a season or series expands to its episodes" example:"movie:heat-1995"`
 }
 
 func registerWatch(reg *Registry) {
@@ -252,27 +272,29 @@ func registerWatch(reg *Registry) {
 		Class: ClassProfileScoped,
 		// Profile scoped without a required header, as v1 GET /watch/{id}:
 		// the catalog answer needs only the account's access; the profile,
-		// when declared, adds its progress and preferences.
-		ProfileOptional: true,
-		ServiceBacked:   true,
+		// when declared, adds its progress and preferences. A household
+		// with a limited profile must name one.
+		ProfileOptional:      true,
+		HouseholdProfileGate: true,
+		ServiceBacked:        true,
 	}, reg.getWatchState)
 
 	mark := humaOp(http.MethodPost, Prefix+"/watched/{id}", "markWatched", "watch",
-		"Mark an item watched for the acting profile; a season or series marks every episode. Marking an already watched item is a no-op.")
+		"Mark an item watched for the acting profile; a season or series marks every episode. Marking an already watched item is a no-op, except a movie, episode or audiobook with a resume position from a rewatch: that records another play and clears the position. A season or series mark leaves such episodes alone.")
 	mark.DefaultStatus = http.StatusNoContent
 	Register(reg, Operation{Operation: mark, Class: ClassProfileScoped, ServiceBacked: true, RetrySafety: RetrySafetyNonRetryable}, func(ctx context.Context, in *WatchedInput) (*struct{}, error) {
 		return reg.setWatched(ctx, in, true)
 	})
 
 	unmark := humaOp(http.MethodDelete, Prefix+"/watched/{id}", "unmarkWatched", "watch",
-		"Mark an item unwatched for the acting profile; a season or series clears every episode. The server chooses the history cutoff when this request runs.")
+		"Mark an item unwatched for the acting profile; a season or series clears every episode. Clears the watched state and resume position and keeps watch history. Plays at or before the cutoff the server chooses when this request runs no longer count as watched.")
 	unmark.DefaultStatus = http.StatusNoContent
 	Register(reg, Operation{Operation: unmark, Class: ClassProfileScoped, ServiceBacked: true, RetrySafety: RetrySafetyNonRetryable}, func(ctx context.Context, in *WatchedInput) (*struct{}, error) {
 		return reg.setWatched(ctx, in, false)
 	})
 }
 
-// getWatchState answers the same detail as v1 GET /watch/{id}. A series (not
+// getWatchState accepts an episode under its series' library. A series (not
 // directly playable) is a validation failure naming the path parameter.
 func (reg *Registry) getWatchState(ctx context.Context, in *WatchDetailInput) (*WatchDetailOutput, error) {
 	if reg.deps.Watch == nil {
@@ -282,7 +304,10 @@ func (reg *Registry) getWatchState(ctx context.Context, in *WatchDetailInput) (*
 	if claims == nil {
 		return nil, NewProblem(TypeAuthenticationRequired, "Authentication is required.")
 	}
-	opts := handlers.AccessFilterOptions{DeviceID: handlers.NewDeviceMetadata(in.DeviceID, "", "").DeviceID}
+	opts := handlers.AccessFilterOptions{
+		DeviceID:                    handlers.NewDeviceMetadata(in.DeviceID, "", "").DeviceID,
+		SeriesLibraryCoversEpisodes: true,
+	}
 	if in.FileID != "" {
 		n, err := intOfID(in.FileID)
 		if err != nil || n <= 0 {
@@ -299,26 +324,40 @@ func (reg *Registry) getWatchState(ctx context.Context, in *WatchDetailInput) (*
 		}
 		opts.PresentationLibraryID = &n
 	}
-	if size, err := imagesize.Parse(in.ImageSize); err == nil {
-		opts.ImageSize = size
-	}
+	art := in.Artwork()
+	opts.ImageSize, opts.ImageWidths = art.Size, art.Widths
 	filter, err := reg.deps.Watch.ContextAccessFilter(ctx, opts)
 	if err != nil {
 		return nil, NewProblem(TypeInternalError, "An unexpected error occurred.")
 	}
-	detail, err := reg.deps.Watch.WatchDetail(ctx, claims.UserID, profileFrom(ctx), string(in.ID), filter)
+	detail, err := readWithLibraryFallback(filter, func(f catalogpkg.AccessFilter) (*catalogpkg.WatchDetail, error) {
+		return reg.deps.Watch.WatchDetail(ctx, claims.UserID, profileFrom(ctx), string(in.ID), f)
+	})
 	if err != nil {
-		var apiErr *handlers.APIError
-		if errors.As(err, &apiErr) && apiErr.Code == "invalid_watch_target" {
-			return nil, NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
-				WithErrors(ProblemError{Location: locationPathID, Code: codeInvalid, Detail: apiErr.Message})
-		}
-		return nil, serviceProblem(err)
+		return nil, watchDetailProblem(err)
 	}
 	return &WatchDetailOutput{Body: watchDetailOf(detail)}, nil
 }
 
-// setWatched runs the same command as v1 POST/DELETE /watched/{id}.
+// watchDetailProblem maps a watch detail error to its problem: a target that
+// is not directly playable fails validation of the path.
+func watchDetailProblem(err error) error {
+	return watchTargetProblem(err, locationPathID)
+}
+
+// watchTargetProblem maps a watch-state error to its problem: a target the
+// operation cannot act on fails validation of the path parameter at location.
+func watchTargetProblem(err error, location string) error {
+	if apiErr, ok := errors.AsType[*handlers.APIError](err); ok && apiErr.Code == "invalid_watch_target" {
+		return NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
+			WithErrors(ProblemError{Location: location, Code: codeInvalid, Detail: apiErr.Message})
+	}
+	return serviceProblem(err)
+}
+
+// setWatched runs the same command as v1 POST/DELETE /watched/{id}, except
+// that marking a movie, episode or audiobook watched mid-rewatch records
+// another play.
 func (reg *Registry) setWatched(ctx context.Context, in *WatchedInput, played bool) (*struct{}, error) {
 	if reg.deps.Watch == nil {
 		return nil, unavailable("watch")
@@ -331,7 +370,7 @@ func (reg *Registry) setWatched(ctx context.Context, in *WatchedInput, played bo
 	if err != nil {
 		return nil, NewProblem(TypeInternalError, "An unexpected error occurred.")
 	}
-	if _, err := reg.deps.Watch.SetWatchedState(ctx, userID, profileID, string(in.ID), played, filter); err != nil {
+	if _, err := reg.deps.Watch.SetWatchedState(ctx, userID, profileID, string(in.ID), played, played, filter); err != nil {
 		return nil, serviceProblem(err)
 	}
 	return nil, nil
@@ -354,12 +393,18 @@ func watchDetailOf(d *catalogpkg.WatchDetail) WatchDetail {
 		UserData:                   watchUserDataOf(d.UserData),
 		SeriesID:                   d.SeriesID,
 		SeriesTitle:                d.SeriesTitle,
+		EpisodeLabels:              d.EpisodeLabels,
+		AirDate:                    watchAirDate(d),
 		SeasonNumber:               d.SeasonNumber,
 		EpisodeNumber:              d.EpisodeNumber,
 		EffectiveVersionResolution: d.EffectiveVersionResolution,
 		EffectiveVersionHDR:        d.EffectiveVersionHDR,
 		EffectiveVersionCodecVideo: d.EffectiveVersionCodecVideo,
 		EffectiveVersionEditionKey: d.EffectiveVersionEditionKey,
+		PosterURL:                  d.PosterURL,
+		PosterThumbhash:            d.PosterThumbhash,
+		BackdropURL:                d.BackdropURL,
+		BackdropThumbhash:          d.BackdropThumbhash,
 	}
 	for _, s := range d.Subtitles {
 		out.Subtitles = append(out.Subtitles, WatchSubtitle{Source: s.Source, Language: s.Language, Codec: s.Codec, Forced: s.Forced, HearingImpaired: s.HearingImpaired, Title: s.Title})
@@ -419,6 +464,8 @@ func watchVersionOf(v catalogpkg.FileVersion) WatchFileVersion {
 		Credits:                  watchMarkerOf(v.Credits),
 		Recap:                    watchMarkerOf(v.Recap),
 		Preview:                  watchMarkerOf(v.Preview),
+		MarkerSegments:           markerOccurrences(v.EffectiveMarkerSegments(), v.MarkerPreviews),
+		TrickplayAvailable:       v.Trickplay != nil,
 	}
 	for _, t := range v.VideoTracks {
 		out.VideoTracks = append(out.VideoTracks, watchVideoTrackOf(t))
@@ -470,7 +517,16 @@ func watchMarkerOf(m *catalogpkg.Marker) *WatchMarker {
 	if m == nil {
 		return nil
 	}
-	return &WatchMarker{StartSeconds: m.Start, EndSeconds: m.End}
+	out := &WatchMarker{
+		StartSeconds: m.Start,
+		EndSeconds:   m.End,
+		Source:       m.Source,
+		Provider:     m.Provider,
+		Algorithm:    m.Algorithm,
+	}
+	// Absent, not zero: an unrated marker must not read as a rated 0.
+	out.Confidence = m.Confidence
+	return out
 }
 
 func watchUserDataOf(u *catalogpkg.SeasonUserData) *WatchUserData {
@@ -504,5 +560,15 @@ func optionalIDOfInt(n int) ID {
 type WatchService interface {
 	ContextAccessFilter(ctx context.Context, opts handlers.AccessFilterOptions) (catalogpkg.AccessFilter, error)
 	WatchDetail(ctx context.Context, userID int, profileID, contentID string, filter catalogpkg.AccessFilter) (*catalogpkg.WatchDetail, error)
-	SetWatchedState(ctx context.Context, userID int, profileID, contentID string, played bool, filter catalogpkg.AccessFilter) (handlers.WatchedStateView, error)
+	SetWatchedState(ctx context.Context, userID int, profileID, contentID string, played, recordRewatch bool, filter catalogpkg.AccessFilter) (handlers.WatchedStateView, error)
+	ClearResumePosition(ctx context.Context, userID int, profileID, contentID string, filter catalogpkg.AccessFilter) error
+}
+
+// watchAirDate is the episode's air date, sent only for a date-labeled series:
+// a numbered episode's player shows its numbers.
+func watchAirDate(d *catalogpkg.WatchDetail) *string {
+	if d.EpisodeLabels == "" {
+		return nil
+	}
+	return datePtr(d.AirDate)
 }

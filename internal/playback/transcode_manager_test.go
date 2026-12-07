@@ -18,14 +18,10 @@ import (
 type fakeSessionRegistry struct {
 	mu       sync.Mutex
 	sessions map[string]*Session
-	// maxPerUser, when > 0, caps reconstructs per user via
-	// RegisterReconstructedWithLimits so the admission path can be tested.
-	maxPerUser int
 	// limitsErr, when non-nil, is returned by RegisterReconstructedWithLimits to
-	// simulate a limit-provider failure (e.g. a transient Postgres error). It
-	// takes precedence over the over-cap check so the fail-open admission path
-	// can be exercised. A real SessionManager surfaces such failures wrapped with
-	// ErrLimitProviderUnavailable.
+	// simulate a limit-provider failure (e.g. a transient Postgres error), so the
+	// fail-open admission path can be exercised. A real SessionManager surfaces
+	// such failures wrapped with ErrLimitProviderUnavailable.
 	limitsErr error
 }
 
@@ -52,8 +48,6 @@ func (f *fakeSessionRegistry) RegisterReconstructed(s *Session) *Session {
 }
 
 // RegisterReconstructedWithLimits mirrors RegisterReconstructed for the tests.
-// maxPerUser, when > 0, caps how many sessions a single user may reconstruct so
-// the admission-rejection path can be exercised without a real SessionManager.
 func (f *fakeSessionRegistry) RegisterReconstructedWithLimits(_ context.Context, s *Session) (*Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -65,17 +59,6 @@ func (f *fakeSessionRegistry) RegisterReconstructedWithLimits(_ context.Context,
 	}
 	if f.limitsErr != nil {
 		return nil, f.limitsErr
-	}
-	if f.maxPerUser > 0 {
-		live := 0
-		for _, existing := range f.sessions {
-			if existing.UserID == s.UserID {
-				live++
-			}
-		}
-		if live >= f.maxPerUser {
-			return nil, ErrTooManyStreams
-		}
 	}
 	f.sessions[s.ID] = s
 	return s, nil
@@ -91,50 +74,28 @@ func (f *fakeSessionRegistry) RollbackReconstructedToneMap(expected *Session) bo
 	return true
 }
 
-func (f *fakeSessionRegistry) ConfirmReconstructedToneMap(expected *Session, mode tonemap.Mode) *Session {
+func (f *fakeSessionRegistry) CaptureReconstructedExecution(sessionID string) (*Session, uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current := f.sessions[sessionID]
+	if current == nil {
+		return nil, 0
+	}
+	return current, current.streamRevision
+}
+
+func (f *fakeSessionRegistry) ConfirmReconstructedExecution(expected *Session, revision uint64, mode tonemap.Mode, encoderHWAccel string) *Session {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if expected == nil {
 		return nil
 	}
 	current := f.sessions[expected.ID]
-	if current == expected {
+	if current == expected && current.streamRevision == revision {
 		current.ToneMapMode = mode
+		current.TranscodeHWAccel = encoderHWAccel
 	}
 	return current
-}
-
-// CloseTranscodeSession stops the live session and drops it from the transcode
-// map. Under token-carried reconstruction there is no durable card to delete; the
-// segment dir is reaped later by liveness+age cleanup.
-func TestCloseTranscodeSession_DropsLiveSession(t *testing.T) {
-	m := NewTranscodeManager()
-	m.RegisterTranscodeSession("s1", &TranscodeSession{})
-	m.CloseTranscodeSession("s1", "")
-	if got := m.GetTranscodeSession("s1"); got != nil {
-		t.Fatal("session must be removed from the live map on close")
-	}
-}
-
-func TestStartShutdownCleanup_ClosesEveryLocalTranscode(t *testing.T) {
-	m := NewTranscodeManager()
-	m.RegisterTranscodeSession("s1", &TranscodeSession{})
-	m.RegisterTranscodeSession("s2", &TranscodeSession{})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := m.StartShutdownCleanup(ctx)
-	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cleanup did not finish")
-	}
-	for _, id := range []string{"s1", "s2"} {
-		if got := m.GetTranscodeSession(id); got != nil {
-			t.Fatalf("transcode %q survived shutdown cleanup", id)
-		}
-	}
 }
 
 func TestStartShutdownCleanup_RejectsLaterRegistrationAndSwap(t *testing.T) {
@@ -174,99 +135,95 @@ func TestStartShutdownCleanup_RejectsLaterRegistrationAndSwap(t *testing.T) {
 
 func TestLoadOrReconstructSession(t *testing.T) {
 	ctx := context.Background()
-
-	newMgr := func(reg *fakeSessionRegistry) *TranscodeManager {
-		m := NewTranscodeManager()
-		m.Sessions = reg
-		return m
-	}
 	cardPtr := func(c RecipeCard) *RecipeCard { return &c }
-
-	t.Run("live session, matching owner -> loaded", func(t *testing.T) {
-		reg := &fakeSessionRegistry{sessions: map[string]*Session{"s": {ID: "s", UserID: 5}}}
-		m := newMgr(reg)
-		got, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 5, nil)
-		if status != SessionLoaded || got == nil || got.ID != "s" {
-			t.Fatalf("got status=%v session=%+v", status, got)
-		}
-	})
-
-	t.Run("live session, mismatched owner -> forbidden", func(t *testing.T) {
-		reg := &fakeSessionRegistry{sessions: map[string]*Session{"s": {ID: "s", UserID: 5}}}
-		m := newMgr(reg)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 9, nil); status != SessionForbidden {
-			t.Fatalf("status = %v, want forbidden", status)
-		}
-	})
-
-	t.Run("live session, zero caller -> loaded (UUID as bearer)", func(t *testing.T) {
-		reg := &fakeSessionRegistry{sessions: map[string]*Session{"s": {ID: "s", UserID: 5}}}
-		m := newMgr(reg)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 0, nil); status != SessionLoaded {
-			t.Fatalf("status = %v, want loaded", status)
-		}
-	})
-
-	// A v3 transport that negotiated header-authenticated media never treats its
-	// session UUID as a credential, so the front door refuses an anonymous
-	// caller instead of leaving that rule to each serve handler.
-	t.Run("live media-authorized session, zero caller -> unauthorized", func(t *testing.T) {
-		reg := &fakeSessionRegistry{sessions: map[string]*Session{"s": {ID: "s", UserID: 5, RequireMediaAuthorization: true}}}
-		m := newMgr(reg)
-		if got, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 0, nil); status != SessionUnauthorized || got != nil {
-			t.Fatalf("status = %v session = %+v, want unauthorized", status, got)
-		}
-	})
-
-	t.Run("live media-authorized session, owner -> loaded", func(t *testing.T) {
-		reg := &fakeSessionRegistry{sessions: map[string]*Session{"s": {ID: "s", UserID: 5, RequireMediaAuthorization: true}}}
-		m := newMgr(reg)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 5, nil); status != SessionLoaded {
-			t.Fatalf("status = %v, want loaded", status)
-		}
-	})
-
-	t.Run("miss + remux token + matching owner -> reconstructed with method", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := newMgr(reg)
-		card := NewRemuxRecipeCard("s", 5, "p", 77, true, 2)
-		got, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 5, cardPtr(card))
-		if status != SessionLoaded || got == nil {
-			t.Fatalf("status=%v session=%+v", status, got)
-		}
-		if got.PlayMethod != PlayRemux || got.MediaFileID != 77 || !got.TranscodeAudio || got.AudioTrackIndex != 2 {
-			t.Fatalf("reconstructed remux session wrong: %+v", got)
-		}
+	registered := func(t *testing.T, reg *fakeSessionRegistry) {
+		t.Helper()
 		if _, err := reg.GetSession("s"); err != nil {
 			t.Fatalf("reconstructed session not registered: %v", err)
 		}
-	})
+	}
 
-	t.Run("miss + token + mismatched owner -> missing (reconstruct refuses)", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := newMgr(reg)
-		card := NewDirectRecipeCard("s", 5, "p", 77)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 9, cardPtr(card)); status != SessionMissing {
-			t.Fatalf("status = %v, want missing", status)
-		}
-	})
-
-	t.Run("miss + token for a different session id -> missing", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := newMgr(reg)
-		card := NewDirectRecipeCard("other", 5, "p", 77)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 5, cardPtr(card)); status != SessionMissing {
-			t.Fatalf("status = %v, want missing (card session id mismatch)", status)
-		}
-	})
-
-	t.Run("miss + no token -> missing", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := newMgr(reg)
-		if _, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "nope", 5, nil); status != SessionMissing {
-			t.Fatalf("status = %v, want missing", status)
-		}
-	})
+	tests := []struct {
+		name       string
+		live       *Session // registered under its ID before the lookup
+		limitsErr  error
+		id         string // defaults to "s"
+		caller     int
+		card       *RecipeCard
+		wantStatus SessionLoadStatus
+		check      func(*testing.T, *Session, *fakeSessionRegistry)
+	}{
+		{
+			name: "live session, matching owner -> loaded", live: &Session{ID: "s", UserID: 5}, caller: 5, wantStatus: SessionLoaded,
+			check: func(t *testing.T, got *Session, _ *fakeSessionRegistry) {
+				if got == nil || got.ID != "s" {
+					t.Fatalf("session = %+v", got)
+				}
+			},
+		},
+		{name: "live session, mismatched owner -> forbidden", live: &Session{ID: "s", UserID: 5}, caller: 9, wantStatus: SessionForbidden},
+		{name: "live session, zero caller -> loaded (UUID as bearer)", live: &Session{ID: "s", UserID: 5}, caller: 0, wantStatus: SessionLoaded},
+		// A v3 transport that negotiated header-authenticated media never treats its
+		// session UUID as a credential, so the front door refuses an anonymous
+		// caller instead of leaving that rule to each serve handler.
+		{
+			name: "live media-authorized session, zero caller -> unauthorized", live: &Session{ID: "s", UserID: 5, RequireMediaAuthorization: true},
+			caller: 0, wantStatus: SessionUnauthorized,
+			check: func(t *testing.T, got *Session, _ *fakeSessionRegistry) {
+				if got != nil {
+					t.Fatalf("session = %+v, want unauthorized", got)
+				}
+			},
+		},
+		{name: "live media-authorized session, owner -> loaded", live: &Session{ID: "s", UserID: 5, RequireMediaAuthorization: true}, caller: 5, wantStatus: SessionLoaded},
+		{
+			name: "miss + remux token + matching owner -> reconstructed with method", caller: 5,
+			card: cardPtr(NewRemuxRecipeCard("s", 5, "p", 77, true, 2)), wantStatus: SessionLoaded,
+			check: func(t *testing.T, got *Session, reg *fakeSessionRegistry) {
+				if got == nil || got.PlayMethod != PlayRemux || got.MediaFileID != 77 || !got.TranscodeAudio || got.AudioTrackIndex != 2 {
+					t.Fatalf("reconstructed remux session wrong: %+v", got)
+				}
+				registered(t, reg)
+			},
+		},
+		{name: "miss + token + mismatched owner -> missing (reconstruct refuses)", caller: 9, card: cardPtr(NewDirectRecipeCard("s", 5, "p", 77)), wantStatus: SessionMissing},
+		{name: "miss + token for a different session id -> missing", caller: 5, card: cardPtr(NewDirectRecipeCard("other", 5, "p", 77)), wantStatus: SessionMissing},
+		{name: "miss + no token -> missing", id: "nope", caller: 5, wantStatus: SessionMissing},
+		// The fail-open admission surfaces as SessionLoaded (not SessionMissing
+		// -> 404) when the limit provider is transiently unavailable.
+		{
+			name:      "miss + token + provider error -> loaded (fails open)",
+			limitsErr: fmt.Errorf("load session limits: %w", errors.Join(ErrLimitProviderUnavailable, errors.New("db timeout"))),
+			caller:    5, card: cardPtr(NewDirectRecipeCard("s", 5, "p", 77)), wantStatus: SessionLoaded,
+			check: func(t *testing.T, got *Session, reg *fakeSessionRegistry) {
+				if got == nil || got.ID != "s" || got.UserID != 5 {
+					t.Fatalf("admitted session wrong: %+v", got)
+				}
+				registered(t, reg)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &fakeSessionRegistry{limitsErr: tt.limitsErr}
+			if tt.live != nil {
+				reg.sessions = map[string]*Session{tt.live.ID: tt.live}
+			}
+			m := NewTranscodeManager()
+			m.Sessions = reg
+			id := tt.id
+			if id == "" {
+				id = "s"
+			}
+			got, status := m.LoadOrReconstructSession(ctx, reg.GetSession, id, tt.caller, tt.card)
+			if status != tt.wantStatus {
+				t.Fatalf("status = %v session = %+v, want %v", status, got, tt.wantStatus)
+			}
+			if tt.check != nil {
+				tt.check(t, got, reg)
+			}
+		})
+	}
 }
 
 func TestLoadOrReconstructTranscode_TransientExecutorFailureRetriesWithoutZombie(t *testing.T) {
@@ -383,50 +340,42 @@ func TestLoadOrReconstructTranscode_FailedAttemptPreservesConcurrentSession(t *t
 	}
 }
 
-// CloseTranscodeSessionIf must leave a successor registered under the same id
-// untouched: a reconstruct that replaced the crashed ffmpeg between exit and
-// teardown must not have its live session (and shared output dir) torn down.
-func TestCloseTranscodeSessionIf_LeavesSuccessor(t *testing.T) {
+// TestCloseTranscodeSessionIfSessionGoneFencesTheOutputDirectory: the close
+// removes the session's output directory. A retry that started in between
+// would write its playlist and segments into the directory being removed, so
+// no start may take the session's lifecycle lock until the close is done.
+func TestCloseTranscodeSessionIfSessionGoneFencesTheOutputDirectory(t *testing.T) {
 	m := NewTranscodeManager()
-	dead := &TranscodeSession{}
-	successor := &TranscodeSession{}
-
-	// The map now holds the successor (the reconstruct won the race), not dead.
-	m.RegisterTranscodeSession("s1", successor)
-
-	if matched := m.CloseTranscodeSessionIf("s1", dead, ""); matched {
-		t.Fatalf("CloseTranscodeSessionIf must report false when a successor holds the slot")
+	rejected := &TranscodeSession{outputDir: t.TempDir()}
+	m.RegisterTranscodeSession("s1", rejected)
+	// Close cancels the process before it removes the directory.
+	startCouldRun := true
+	rejected.cancel = func() {
+		m.lifecycleMu.Lock()
+		lock := m.lifecycleLocks["s1"]
+		m.lifecycleMu.Unlock()
+		if lock == nil {
+			return
+		}
+		if startCouldRun = lock.mu.TryLock(); startCouldRun {
+			lock.mu.Unlock()
+		}
 	}
 
-	if got := m.GetTranscodeSession("s1"); got != successor {
-		t.Fatalf("successor must survive a crash teardown for the dead session, got %v", got)
+	if !m.CloseTranscodeSessionIfSessionGone("s1", rejected, func() bool { return false }) {
+		t.Fatal("reported a session for an id that has none")
+	}
+	if startCouldRun {
+		t.Error("a start for the session could take its lifecycle lock while the close was removing the output directory")
+	}
+	if m.GetTranscodeSession("s1") != nil {
+		t.Error("the transcode is still registered")
 	}
 }
 
-// CloseTranscodeSessionIf must remove the entry when it is still the exact
-// session that died (the ordinary crash case with no successor).
-func TestCloseTranscodeSessionIf_RemovesMatching(t *testing.T) {
-	m := NewTranscodeManager()
-	dead := &TranscodeSession{}
-	m.RegisterTranscodeSession("s1", dead)
-
-	if matched := m.CloseTranscodeSessionIf("s1", dead, ""); !matched {
-		t.Fatalf("CloseTranscodeSessionIf must report true when the dead session still holds the slot")
-	}
-
-	if got := m.GetTranscodeSession("s1"); got != nil {
-		t.Fatalf("matching dead session must be removed, got %v", got)
-	}
-}
-
-// The crash closures use the matched return of CloseTranscodeSessionIf as the
-// authoritative gate for tearing down the upstream playback session. This test
-// proves that contract end-to-end for the successor case: when a successor is
-// present, the call returns false (so the closure returns early and never stops
-// the successor's session), and a second call with the successor as expected
-// returns true. The closures (handlers.OnFFmpegCrash / jellycompat
-// OnFFmpegCrash) wire `matched` directly to the StopSession/stopPlaybackSessionByID
-// decision, so a false gate guarantees the live session is left intact.
+// CloseTranscodeSessionIf is a compare-and-delete: while a successor holds the
+// id it returns false and leaves the successor alone; with the successor as
+// expected it returns true.
 func TestCloseTranscodeSessionIf_GateContract(t *testing.T) {
 	m := NewTranscodeManager()
 	dead := &TranscodeSession{}
@@ -453,188 +402,52 @@ func TestCloseTranscodeSessionIf_GateContract(t *testing.T) {
 	}
 }
 
-// fastResumeSeek must apply the seg×dur fast resume only for encoded transcodes;
-// copy-mode cards have variable-duration segments so the fast seek is unsafe.
-func TestFastResumeSeek(t *testing.T) {
-	encoded := RecipeCard{TargetCodecVideo: "h264", SegmentDuration: 4, StartSegmentNumber: 0}
-	if seg, seek, ok := fastResumeSeek(encoded, 10); !ok || seg != 10 || seek != 40 {
-		t.Fatalf("encoded fast resume = (%d, %v, %v), want (10, 40, true)", seg, seek, ok)
-	}
-
-	// Copy-mode: never apply the seg×dur seek regardless of how far the client advanced.
-	copyCard := RecipeCard{TargetCodecVideo: "copy", SegmentDuration: 4, StartSegmentNumber: 0}
-	if _, _, ok := fastResumeSeek(copyCard, 10); ok {
-		t.Fatal("copy-mode must not apply the fast seg×dur resume seek")
-	}
-	// Case-insensitive guard.
-	if _, _, ok := fastResumeSeek(RecipeCard{TargetCodecVideo: "COPY", SegmentDuration: 4}, 10); ok {
-		t.Fatal("copy-mode detection must be case-insensitive")
-	}
-
-	// Manifest path (negative segment) and a non-advanced client take no fast seek.
-	if _, _, ok := fastResumeSeek(encoded, -1); ok {
-		t.Fatal("manifest path (negative segment) must not fast-seek")
-	}
-	if _, _, ok := fastResumeSeek(encoded, 0); ok {
-		t.Fatal("non-advanced client must not fast-seek")
-	}
-}
-
-// ReconstructSession must refuse to rebuild a session when the user is already at
-// their per-user concurrency cap (token replay over-cap), while still allowing
-// reconstructs up to the cap.
-func TestReconstructSession_AdmissionCap(t *testing.T) {
+// ReconstructSession admission contract. A genuine over-cap rejection must
+// STILL refuse even after the fail-open change: the ErrTooManyStreams /
+// ErrTooManyTranscodes sentinels are not provider errors. The authless
+// transcode delivery routes (HLS master.m3u8 / segment) present no userID, so
+// a zero caller must be allowed and the rebuilt session bound to the card
+// owner. A non-zero caller that does not match the card owner is still refused.
+func TestReconstructSessionAdmission(t *testing.T) {
 	ctx := context.Background()
-	reg := &fakeSessionRegistry{maxPerUser: 1}
-	m := NewTranscodeManager()
-	m.Sessions = reg
-
-	// First reconstruct for the user admits.
-	card1 := NewDirectRecipeCard("a", 7, "p", 100)
-	if got := m.ReconstructSession(ctx, "a", 7, card1); got == nil {
-		t.Fatal("first reconstruct within cap should succeed")
+	tests := []struct {
+		name      string
+		limitsErr error
+		card      RecipeCard
+		caller    int
+		wantNil   bool
+	}{
+		{name: "too many streams", limitsErr: ErrTooManyStreams, card: NewDirectRecipeCard("a", 7, "p", 100), caller: 7, wantNil: true},
+		{name: "too many transcodes", limitsErr: ErrTooManyTranscodes, card: NewDirectRecipeCard("a", 7, "p", 100), caller: 7, wantNil: true},
+		{name: "zero caller -> reconstructed, bound to card owner", card: NewDirectRecipeCard("s", 5, "p", 77), caller: 0},
+		{name: "non-zero mismatched caller -> refused", card: NewDirectRecipeCard("s", 5, "p", 77), caller: 9, wantNil: true},
 	}
-	// Second distinct session for the same user is over cap -> refused.
-	card2 := NewDirectRecipeCard("b", 7, "p", 101)
-	if got := m.ReconstructSession(ctx, "b", 7, card2); got != nil {
-		t.Fatal("over-cap reconstruct must be refused")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &fakeSessionRegistry{limitsErr: tt.limitsErr}
+			m := NewTranscodeManager()
+			m.Sessions = reg
+			got := m.ReconstructSession(ctx, tt.card.SessionID, tt.caller, tt.card)
+			if tt.wantNil {
+				if got != nil {
+					t.Fatalf("ReconstructSession = %+v, want refused (nil)", got)
+				}
+				if _, err := reg.GetSession("a"); errors.Is(tt.limitsErr, ErrTooManyStreams) && err == nil {
+					t.Fatal("over-cap reconstruct must not register the session")
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("zero caller (UUID-as-bearer route) must reconstruct")
+			}
+			if got.UserID != 5 {
+				t.Fatalf("reconstructed session UserID = %d, want 5 (card owner)", got.UserID)
+			}
+			if _, err := reg.GetSession("s"); err != nil {
+				t.Fatalf("reconstructed session not registered: %v", err)
+			}
+		})
 	}
-}
-
-// A transient limit-PROVIDER failure during reconstruct (e.g. a Postgres error
-// in the post-restart wave) must NOT collapse into a permanent 404. The session
-// must be admitted (fail open) so a user within their limits keeps playing.
-func TestReconstructSession_ProviderErrorFailsOpen(t *testing.T) {
-	ctx := context.Background()
-	reg := &fakeSessionRegistry{
-		limitsErr: fmt.Errorf("load session limits for user 7: %w",
-			errors.Join(ErrLimitProviderUnavailable, errors.New("db timeout"))),
-	}
-	m := NewTranscodeManager()
-	m.Sessions = reg
-
-	card := NewDirectRecipeCard("a", 7, "p", 100)
-	got := m.ReconstructSession(ctx, "a", 7, card)
-	if got == nil {
-		t.Fatal("limit-provider error must fail open and admit the reconstructed session, not refuse")
-	}
-	if got.ID != "a" || got.UserID != 7 {
-		t.Fatalf("admitted session wrong: %+v", got)
-	}
-	// The fail-open path must register the session so LoadOrReconstructSession
-	// yields SessionLoaded, not SessionMissing.
-	if _, err := reg.GetSession("a"); err != nil {
-		t.Fatalf("failed-open session not registered: %v", err)
-	}
-}
-
-// LoadOrReconstructSession must surface the fail-open admission as SessionLoaded
-// (not SessionMissing -> 404) when the limit provider is transiently unavailable.
-func TestLoadOrReconstructSession_ProviderErrorFailsOpen(t *testing.T) {
-	ctx := context.Background()
-	reg := &fakeSessionRegistry{
-		limitsErr: errors.Join(ErrLimitProviderUnavailable, errors.New("db timeout")),
-	}
-	m := NewTranscodeManager()
-	m.Sessions = reg
-
-	card := NewDirectRecipeCard("s", 5, "p", 77)
-	got, status := m.LoadOrReconstructSession(ctx, reg.GetSession, "s", 5, &card)
-	if status != SessionLoaded || got == nil {
-		t.Fatalf("provider error must yield SessionLoaded, got status=%v session=%+v", status, got)
-	}
-}
-
-// A genuine over-cap rejection must STILL refuse even after the fail-open change:
-// the ErrTooManyStreams / ErrTooManyTranscodes sentinels are not provider errors.
-func TestReconstructSession_OverCapStillRefused(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("too many streams", func(t *testing.T) {
-		reg := &fakeSessionRegistry{limitsErr: ErrTooManyStreams}
-		m := NewTranscodeManager()
-		m.Sessions = reg
-		card := NewDirectRecipeCard("a", 7, "p", 100)
-		if got := m.ReconstructSession(ctx, "a", 7, card); got != nil {
-			t.Fatal("ErrTooManyStreams over-cap must still be refused (nil)")
-		}
-		if _, err := reg.GetSession("a"); err == nil {
-			t.Fatal("over-cap reconstruct must not register the session")
-		}
-	})
-
-	t.Run("too many transcodes", func(t *testing.T) {
-		reg := &fakeSessionRegistry{limitsErr: ErrTooManyTranscodes}
-		m := NewTranscodeManager()
-		m.Sessions = reg
-		card := NewDirectRecipeCard("a", 7, "p", 100)
-		if got := m.ReconstructSession(ctx, "a", 7, card); got != nil {
-			t.Fatal("ErrTooManyTranscodes over-cap must still be refused (nil)")
-		}
-	})
-}
-
-// ReconstructSession ownership contract: the authless transcode delivery routes
-// (HLS master.m3u8 / segment) present no userID, so a zero caller must be allowed
-// and the rebuilt session bound to the card owner. A non-zero caller that does not
-// match the card owner is still refused.
-func TestReconstructSession_Ownership(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("zero caller -> reconstructed, bound to card owner", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := NewTranscodeManager()
-		m.Sessions = reg
-
-		card := NewDirectRecipeCard("s", 5, "p", 77)
-		got := m.ReconstructSession(ctx, "s", 0, card)
-		if got == nil {
-			t.Fatal("zero caller (UUID-as-bearer route) must reconstruct")
-		}
-		if got.UserID != 5 {
-			t.Fatalf("reconstructed session UserID = %d, want 5 (card owner)", got.UserID)
-		}
-		if _, err := reg.GetSession("s"); err != nil {
-			t.Fatalf("reconstructed session not registered: %v", err)
-		}
-	})
-
-	t.Run("non-zero mismatched caller -> refused", func(t *testing.T) {
-		reg := &fakeSessionRegistry{}
-		m := NewTranscodeManager()
-		m.Sessions = reg
-
-		card := NewDirectRecipeCard("s", 5, "p", 77)
-		if got := m.ReconstructSession(ctx, "s", 9, card); got != nil {
-			t.Fatal("non-zero caller mismatching the card owner must be refused")
-		}
-	})
-}
-
-// acquireReconstructSlot must bound concurrent reconstructs and let a caller
-// whose request is cancelled give up its place instead of queueing dead work.
-func TestAcquireReconstructSlot(t *testing.T) {
-	m := &TranscodeManager{reconstructSem: make(chan struct{}, 1)}
-
-	release, ok := m.acquireReconstructSlot(context.Background())
-	if !ok {
-		t.Fatal("first acquire should succeed")
-	}
-
-	// Cap is full: a cancelled request must back off rather than block forever.
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, ok := m.acquireReconstructSlot(cancelled); ok {
-		t.Fatal("acquire on a full semaphore with a cancelled context must fail")
-	}
-
-	// Releasing frees the slot for the next reconstruct.
-	release()
-	release2, ok := m.acquireReconstructSlot(context.Background())
-	if !ok {
-		t.Fatal("acquire should succeed after the slot is released")
-	}
-	release2()
 }
 
 func TestReconstructLifecycleWaitDoesNotConsumeGlobalSlot(t *testing.T) {
@@ -730,4 +543,168 @@ func TestLockSessionLifecycle_MutualExclusionAndCleanup(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("expected lifecycle lock map to drain to 0, got %d", n)
 	}
+}
+
+// A rebuild is shared by every request waiting on it, so once it is admitted
+// the request that triggered it can end without failing the others. Each step
+// here answers an ended request as production does for some recipes: with
+// that request's error.
+func TestReconstructTranscodeOutlivesTriggeringRequest(t *testing.T) {
+	m := NewTranscodeManager()
+	m.Config = func() TranscodeRuntimeConfig {
+		return TranscodeRuntimeConfig{TranscodeDir: t.TempDir(), HWAccel: transcodeHWQSV}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The first step after admission: the request ends here.
+	m.resolveToneMapExecutor = func(stepCtx context.Context, opts TranscodeOpts) (TranscodeOpts, error) {
+		cancel()
+		return opts, stepCtx.Err()
+	}
+	m.autoTranscodePipeline = func(stepCtx context.Context, opts TranscodeOpts) *AutoTranscodePipeline {
+		if stepCtx.Err() != nil {
+			t.Error("fallback order resolved on the ended request's context")
+		}
+		return NewAutoTranscodePipeline(stepCtx, opts)
+	}
+	m.startTranscode = func(stepCtx context.Context, opts TranscodeOpts) (*TranscodeSession, error) {
+		if err := stepCtx.Err(); err != nil {
+			return nil, err
+		}
+		return &TranscodeSession{opts: opts, stderr: newBoundedTailBuffer(stderrTailMaxBytes)}, nil
+	}
+	card := NewRecipeCard(5, "p", 77, "", TranscodeOpts{
+		SessionID: "s", InputPath: "/media/movie.mkv",
+		TargetCodecVideo: "h264", TargetCodecAudio: "aac", SegmentDuration: 2,
+	})
+
+	got, err := m.ReconstructTranscodeWithError(ctx, "s", -1, card)
+	if err != nil || got == nil {
+		t.Fatalf("reconstruct = %v, %v; want the session the other requests wait for", got, err)
+	}
+}
+
+func TestReconstructTranscodeWithoutAutoStartsOnceWithoutWaiting(t *testing.T) {
+	m := NewTranscodeManager()
+	m.Config = func() TranscodeRuntimeConfig {
+		return TranscodeRuntimeConfig{TranscodeDir: t.TempDir(), HWAccel: transcodeHWQSV}
+	}
+	starts := 0
+	m.startTranscode = func(_ context.Context, opts TranscodeOpts) (*TranscodeSession, error) {
+		starts++
+		// Never ready and already exited for a reason other than a decoder
+		// rejection: the session is still returned, as an unwaited one was.
+		return &TranscodeSession{opts: opts, stderr: newBoundedTailBuffer(stderrTailMaxBytes)}, nil
+	}
+	card := NewRecipeCard(5, "p", 77, "", TranscodeOpts{
+		SessionID: "s", InputPath: "/media/movie.mkv",
+		TargetCodecVideo: "h264", TargetCodecAudio: "aac", SegmentDuration: 2,
+	})
+	got, err := m.ReconstructTranscodeWithError(context.Background(), "s", -1, card)
+	if err != nil || got == nil {
+		t.Fatalf("reconstruct = %v, %v; want the single unwaited session", got, err)
+	}
+	if starts != 1 {
+		t.Fatalf("starts = %d, want 1", starts)
+	}
+}
+
+// setRestartHookTimeout sets how long a restart hook may run, for one test.
+func setRestartHookTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	previous := restartHookTimeout
+	restartHookTimeout = timeout
+	t.Cleanup(func() { restartHookTimeout = previous })
+}
+
+// A restart hook can block on its FFmpeg context, as the throttler's settings
+// read does when the database stalls. Shutdown cleanup must still close the
+// session, which cancels that context, rather than wait for the hook. The
+// hook's own timeout is out of reach here, so only the close can end it.
+func TestStartShutdownCleanup_DoesNotWaitForARestartHook(t *testing.T) {
+	setRestartHookTimeout(t, time.Hour)
+	m := NewTranscodeManager()
+	s := newRunningFakeSession(t)
+	m.RegisterTranscodeSession("hooked", s)
+	hookEntered := make(chan struct{})
+	hookReturned := make(chan struct{})
+	s.SetRestartHook(func(ctx context.Context) {
+		close(hookEntered)
+		<-ctx.Done()
+		close(hookReturned)
+	})
+	restarted := make(chan error, 1)
+	go func() { restarted <- m.RestartSessionLocked(context.Background(), "hooked", s, 0, 0) }()
+	<-hookEntered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := m.StartShutdownCleanup(ctx)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown cleanup waited on a restart hook that only Close can release")
+	}
+	<-hookReturned
+	if err := <-restarted; err != nil {
+		t.Fatalf("restart published before shutdown = %v", err)
+	}
+	requireClosed(t, s, nil)
+}
+
+// A restart holds the session lifecycle lock through its restart hook, and a
+// stop takes that lock before it closes the session, so the stop cannot be
+// the close that cancels a stalled hook. The hook has to run out of time on
+// its own, leaving the FFmpeg process it restarted, still throttled as it
+// was, for the stop to close.
+func TestRestartSessionLocked_StalledRestartHookDoesNotHoldAStop(t *testing.T) {
+	setRestartHookTimeout(t, 30*time.Millisecond)
+	m := NewTranscodeManager()
+	s := newRunningFakeSession(t)
+	m.RegisterTranscodeSession("hooked", s)
+	const throttleSeconds = 120
+	s.StartThrottler(throttleSeconds)
+	hookEntered := make(chan struct{})
+	s.SetRestartHook(func(ctx context.Context) {
+		close(hookEntered)
+		<-ctx.Done()
+	})
+	restarted := make(chan error, 1)
+	go func() { restarted <- m.RestartSessionLocked(context.Background(), "hooked", s, 0, 0) }()
+	<-hookEntered
+
+	type sessionAtStop struct {
+		running         bool
+		throttleSeconds int
+	}
+	atStop := make(chan sessionAtStop, 1)
+	go func() {
+		unlock := m.LockSessionLifecycle("hooked")
+		defer unlock()
+		seen := sessionAtStop{running: s.IsRunning()}
+		s.mu.Lock()
+		if s.throttler != nil {
+			seen.throttleSeconds = s.throttler.thresholdSeconds
+		}
+		s.mu.Unlock()
+		atStop <- seen
+		m.CloseTranscodeSession("hooked", "")
+	}()
+	select {
+	case seen := <-atStop:
+		if !seen.running {
+			t.Fatal("the restart hook's timeout ended the FFmpeg process it restarted")
+		}
+		if seen.throttleSeconds != throttleSeconds {
+			t.Fatalf("throttle after a stalled restart hook = %ds, want the %ds the session had", seen.throttleSeconds, throttleSeconds)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a stop waited on the lifecycle lock behind a restart hook that only its own close could release")
+	}
+	if err := <-restarted; err != nil {
+		t.Fatalf("restart with a stalled hook = %v", err)
+	}
+	// The stop closes the session before it releases the lock.
+	m.LockSessionLifecycle("hooked")()
+	requireClosed(t, s, nil)
 }

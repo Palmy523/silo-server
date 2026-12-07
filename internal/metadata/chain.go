@@ -2,13 +2,18 @@ package metadata
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/ratingsources"
 )
 
 // InstallationEnabledChecker answers whether a plugin installation is enabled.
@@ -50,6 +55,9 @@ type ChainEntry struct {
 	ContentLevel         string // "movie", "series", "season", "episode", or "" (legacy)
 	Priority             int
 	Enabled              bool
+	// Local marks a builtin-host provider (the local tier, see local_tier.go).
+	// Reads fill it in; SetChain works it out itself and ignores it.
+	Local bool
 }
 
 // ChainRepository provides operations for the library_provider_chains table.
@@ -67,13 +75,21 @@ func (r *ChainRepository) Pool() *pgxpool.Pool {
 	return r.pool
 }
 
-// SetChain replaces the entire provider chain for a given media folder.
+// SetChain replaces the entire provider chain for a given media folder. Each
+// content level is stored with its builtin (local) entries first, whatever
+// order or priorities the caller sent.
 func (r *ChainRepository) SetChain(ctx context.Context, folderID int, entries []ChainEntry) error {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("beginning chain transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	builtin, err := builtinInstallationIDs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	entries = pinLocalTier(entries, func(e ChainEntry) bool { return builtin[e.PluginInstallationID] })
 
 	_, err = tx.Exec(ctx, "DELETE FROM library_provider_chains WHERE media_folder_id = $1", folderID)
 	if err != nil {
@@ -106,10 +122,12 @@ func (r *ChainRepository) SetChain(ctx context.Context, folderID int, entries []
 // exist, falls back to legacy flat entries (content_level = ”).
 func (r *ChainRepository) GetChain(ctx context.Context, folderID int, contentLevel string) ([]ChainEntry, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT plugin_installation_id, capability_id, capability_type, content_level, priority, enabled
-		 FROM library_provider_chains
-		 WHERE media_folder_id = $1 AND content_level = $2
-		 ORDER BY priority ASC`,
+		`SELECT c.plugin_installation_id, c.capability_id, c.capability_type, c.content_level, c.priority, c.enabled,
+		        COALESCE(pi.kind = 'builtin', false)
+		 FROM library_provider_chains c
+		 LEFT JOIN plugin_installations pi ON pi.id = c.plugin_installation_id
+		 WHERE c.media_folder_id = $1 AND c.content_level = $2
+		 ORDER BY c.priority ASC`,
 		folderID, contentLevel,
 	)
 	if err != nil {
@@ -120,7 +138,7 @@ func (r *ChainRepository) GetChain(ctx context.Context, folderID int, contentLev
 	var entries []ChainEntry
 	for rows.Next() {
 		var e ChainEntry
-		if err := rows.Scan(&e.PluginInstallationID, &e.CapabilityID, &e.CapabilityType, &e.ContentLevel, &e.Priority, &e.Enabled); err != nil {
+		if err := rows.Scan(&e.PluginInstallationID, &e.CapabilityID, &e.CapabilityType, &e.ContentLevel, &e.Priority, &e.Enabled, &e.Local); err != nil {
 			return nil, fmt.Errorf("scanning chain entry: %w", err)
 		}
 		entries = append(entries, e)
@@ -143,10 +161,12 @@ func (r *ChainRepository) GetChain(ctx context.Context, folderID int, contentLev
 // GetAllChainEntries returns every chain entry for a folder, across all content levels.
 func (r *ChainRepository) GetAllChainEntries(ctx context.Context, folderID int) ([]ChainEntry, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT plugin_installation_id, capability_id, capability_type, content_level, priority, enabled
-		 FROM library_provider_chains
-		 WHERE media_folder_id = $1
-		 ORDER BY content_level, priority ASC`,
+		`SELECT c.plugin_installation_id, c.capability_id, c.capability_type, c.content_level, c.priority, c.enabled,
+		        COALESCE(pi.kind = 'builtin', false)
+		 FROM library_provider_chains c
+		 LEFT JOIN plugin_installations pi ON pi.id = c.plugin_installation_id
+		 WHERE c.media_folder_id = $1
+		 ORDER BY c.content_level, c.priority ASC`,
 		folderID,
 	)
 	if err != nil {
@@ -157,7 +177,7 @@ func (r *ChainRepository) GetAllChainEntries(ctx context.Context, folderID int) 
 	var entries []ChainEntry
 	for rows.Next() {
 		var e ChainEntry
-		if err := rows.Scan(&e.PluginInstallationID, &e.CapabilityID, &e.CapabilityType, &e.ContentLevel, &e.Priority, &e.Enabled); err != nil {
+		if err := rows.Scan(&e.PluginInstallationID, &e.CapabilityID, &e.CapabilityType, &e.ContentLevel, &e.Priority, &e.Enabled, &e.Local); err != nil {
 			return nil, fmt.Errorf("scanning chain entry: %w", err)
 		}
 		entries = append(entries, e)
@@ -185,8 +205,58 @@ func (r *ChainRepository) AppendProviderToAllChains(
 	capabilityID string,
 	placement func(contentLevel string) SeedPlacement,
 ) error {
+	return r.AppendProviderToAllChainsChecked(ctx, pluginInstallationID, capabilityID, func(level string) (SeedPlacement, error) {
+		return placement(level), nil
+	})
+}
+
+// AppendProviderToAllChainsChecked is AppendProviderToAllChains with a
+// placement that can fail. Every level's placement is resolved before any
+// chain changes, so a failed lookup writes nothing.
+func (r *ChainRepository) AppendProviderToAllChainsChecked(
+	ctx context.Context,
+	pluginInstallationID int,
+	capabilityID string,
+	placement func(contentLevel string) (SeedPlacement, error),
+) error {
+	return appendProviderToAllChainsChecked(ctx, r.pool, pluginInstallationID, capabilityID, placement)
+}
+
+// ApplyProvisionedMetadataPlacement applies one committed fresh install's
+// defaults on the same transaction that acknowledges its pending placement.
+func ApplyProvisionedMetadataPlacement(ctx context.Context, tx pgx.Tx, pluginInstallationID int) error {
+	rows, err := tx.Query(ctx, `SELECT capability_id, metadata FROM plugin_capabilities
+		WHERE plugin_installation_id = $1 AND capability_type = 'metadata_provider.v1' ORDER BY capability_id`, pluginInstallationID)
+	if err != nil {
+		return err
+	}
+	type provider struct {
+		ID       string
+		Metadata []byte
+	}
+	providers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[provider])
+	if err != nil {
+		return err
+	}
+	for _, provider := range providers {
+		if err := appendProviderToAllChainsChecked(ctx, tx, pluginInstallationID, provider.ID, func(level string) (SeedPlacement, error) {
+			return seedPlacementFrom(provider.Metadata, level), nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type chainPlacementDB interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func appendProviderToAllChainsChecked(ctx context.Context, db chainPlacementDB, pluginInstallationID int, capabilityID string, placement func(string) (SeedPlacement, error)) error {
 	// Find every distinct (folder, level) pair that has chain entries.
-	rows, err := r.pool.Query(ctx,
+	rows, err := db.Query(ctx,
 		`SELECT DISTINCT media_folder_id, content_level
 		 FROM library_provider_chains`)
 	if err != nil {
@@ -209,20 +279,33 @@ func (r *ChainRepository) AppendProviderToAllChains(
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterating chain groups: %w", err)
 	}
+	rows.Close()
+
+	placements := map[string]SeedPlacement{}
+	for _, g := range groups {
+		if _, done := placements[g.contentLevel]; done {
+			continue
+		}
+		p, err := placement(g.contentLevel)
+		if err != nil {
+			return fmt.Errorf("resolving provider placement for %q: %w", g.contentLevel, err)
+		}
+		placements[g.contentLevel] = p
+	}
 
 	for _, g := range groups {
 		// Only attach the provider to levels it actually serves. A single-purpose
 		// provider (e.g. audiobook/ebook/manga metadata, or a sports provider that
 		// only declares series levels) must not clutter every library's chain with
 		// a disabled row for content it cannot handle.
-		p := placement(g.contentLevel)
+		p := placements[g.contentLevel]
 		if !p.SupportsLevel {
 			continue
 		}
 
 		// Check if the provider is already in this chain.
 		var exists bool
-		err := r.pool.QueryRow(ctx,
+		err := db.QueryRow(ctx,
 			`SELECT EXISTS(
 				SELECT 1 FROM library_provider_chains
 				WHERE media_folder_id = $1 AND content_level = $2
@@ -238,7 +321,7 @@ func (r *ChainRepository) AppendProviderToAllChains(
 
 		// Determine priority position (append after the last entry).
 		var maxPriority int
-		err = r.pool.QueryRow(ctx,
+		err = db.QueryRow(ctx,
 			`SELECT COALESCE(MAX(priority), -1)
 			 FROM library_provider_chains
 			 WHERE media_folder_id = $1 AND content_level = $2`,
@@ -254,7 +337,7 @@ func (r *ChainRepository) AppendProviderToAllChains(
 		// established libraries the moment it is installed.
 		enabled := p.DefaultPriority > 0 && p.DefaultEnabled
 
-		_, err = r.pool.Exec(ctx,
+		_, err = db.Exec(ctx,
 			`INSERT INTO library_provider_chains (media_folder_id, plugin_installation_id, capability_id, capability_type, content_level, priority, enabled)
 			 VALUES ($1, $2, $3, 'metadata_provider.v1', $4, $5, $6)
 			 ON CONFLICT DO NOTHING`,
@@ -306,11 +389,16 @@ func ResolveChainWithChecker(
 		return nil, fmt.Errorf("getting chain for folder %d: %w", folderID, err)
 	}
 
-	// Filter to only enabled entries.
+	// Filter to only enabled entries. A local entry the admin switched off
+	// stays off in the fallback below, which would otherwise bring the
+	// default-enabled local tier back.
 	var enabledEntries []ChainEntry
+	localOff := make(map[capabilityKey]bool)
 	for _, e := range chainEntries {
 		if e.Enabled {
 			enabledEntries = append(enabledEntries, e)
+		} else if e.Local {
+			localOff[capabilityKey{e.PluginInstallationID, e.CapabilityID}] = true
 		}
 	}
 	chainEntries = enabledEntries
@@ -319,11 +407,17 @@ func ResolveChainWithChecker(
 		return resolveChainEntries(ctx, chainEntries, resolver, chainRepo.pool, checker), nil
 	}
 
-	providers, err := resolveEnabledProvidersByPriority(ctx, contentLevel, resolver, chainRepo.pool, checker)
+	providers, err := resolveEnabledProvidersByPriority(ctx, contentLevel, resolver, chainRepo.pool, checker, localOff)
 	if err != nil {
 		return nil, err
 	}
 	return providers, nil
+}
+
+// capabilityKey identifies one installation's metadata capability.
+type capabilityKey struct {
+	installationID int
+	capabilityID   string
 }
 
 // CapabilityInfo holds the fields needed to construct a provider from plugin tables.
@@ -331,44 +425,70 @@ type CapabilityInfo struct {
 	PluginInstallationID int
 	CapabilityID         string
 	DisplayName          string
+	// LookupProviderIDs are the provider-ID keys (e.g. "imdb", "tmdb") the
+	// capability declares it can look an item up by, from its manifest's
+	// lookup_provider_ids. See extractLookupProviderIDs.
+	LookupProviderIDs []string
+	// LookupImages reports that the capability also serves artwork by those
+	// keys (lookup_images). See extractLookupImages.
+	LookupImages bool
+	// BulkLookupLimit is how many concurrent lookups the capability can combine
+	// into one upstream request (bulk_lookup_limit), or 0 when it did not opt
+	// into the bulk enrichment pass. See extractBulkLookupLimit.
+	BulkLookupLimit int
+	// RatingSources are the rating sources of its own the capability declares
+	// (rating_sources), beyond Silo's built-in ones. See extractRatingSources.
+	RatingSources []models.RatingSourceDefinition
+	// Builtin marks a builtin-host capability: the local tier, which always
+	// runs ahead of remote providers. See local_tier.go.
+	Builtin bool
+	// defaultEnabled is the capability's default_enabled flag, read by
+	// ListEnabledMetadataCapabilities; capabilities built elsewhere leave it
+	// unset.
+	defaultEnabled bool
 }
 
 // resolveEnabledProviders returns all enabled providers in installation ID order.
 // Used by callers that don't have a content-level context (e.g. person refresh).
+//
+// The capability listing already reads each capability's metadata, filters on
+// the installation's enabled flag and reports builtin installations, so the
+// providers are built from that one query. A failed listing is the only way
+// resolution fails, and it returns the error rather than a partial list.
 func resolveEnabledProviders(
 	ctx context.Context,
 	resolver pluginMetadataResolver,
 	pool *pgxpool.Pool,
-	checker InstallationEnabledChecker,
 ) ([]Provider, error) {
 	caps, err := ListEnabledMetadataCapabilities(ctx, pool)
 	if err != nil {
 		return nil, err
 	}
-	// Exclude capabilities that opt out of default-enable (e.g. the seeded-
-	// disabled built-in NFO provider). Like the chain-less fallback, an
-	// installed-but-off provider must not activate itself through this
-	// content-level-agnostic path (person refresh); only an admin enabling its
-	// chain row does. Absent/unparseable metadata stays eligible (legacy).
 	eligible := make([]CapabilityInfo, 0, len(caps))
 	for _, c := range caps {
-		if !extractDefaultEnabled(lookupCapabilityMetadata(ctx, pool, c.PluginInstallationID, c.CapabilityID)) {
-			continue
+		// Exclude capabilities that opt out of default-enable (a specialist
+		// plugin). Like the chain-less fallback, an installed-but-off provider
+		// must not activate itself through this content-level-agnostic path
+		// (person refresh); only an admin enabling its chain row does.
+		// Absent/unparseable metadata stays eligible (legacy).
+		if c.defaultEnabled {
+			eligible = append(eligible, c)
 		}
-		eligible = append(eligible, c)
 	}
-	return buildProviders(ctx, eligible, resolver, pool, checker), nil
+	return providersFromCapabilities(ctx, eligible, resolver), nil
 }
 
 // resolveEnabledProvidersByPriority returns all enabled providers sorted by
 // their plugin manifest default_priority for the given content level. Providers
 // without a declared priority are placed last (sorted by installation ID as a tiebreaker).
+// Capabilities in exclude are left out.
 func resolveEnabledProvidersByPriority(
 	ctx context.Context,
 	contentLevel string,
 	resolver pluginMetadataResolver,
 	pool *pgxpool.Pool,
 	checker InstallationEnabledChecker,
+	exclude map[capabilityKey]bool,
 ) ([]Provider, error) {
 	caps, err := ListEnabledMetadataCapabilities(ctx, pool)
 	if err != nil {
@@ -386,6 +506,9 @@ func resolveEnabledProvidersByPriority(
 	// single-purpose provider is never invoked for content it does not handle.
 	items := make([]ranked, 0, len(caps))
 	for _, c := range caps {
+		if exclude[capabilityKey{c.PluginInstallationID, c.CapabilityID}] {
+			continue
+		}
 		metadataJSON := lookupCapabilityMetadata(ctx, pool, c.PluginInstallationID, c.CapabilityID)
 		if !providerEligibleForFallback(metadataJSON, contentLevel) {
 			slog.DebugContext(ctx, "skipping metadata provider: not eligible for chain-less fallback", "component", "metadata",
@@ -415,164 +538,18 @@ func resolveEnabledProvidersByPriority(
 	return buildProviders(ctx, sorted, resolver, pool, checker), nil
 }
 
-// providerSupportsLevel reports whether a metadata provider should participate
-// in the chain-less global fallback for contentLevel. A provider that declares
-// a non-empty default_priority map is treated as enumerating the content levels
-// it supports: it is eligible only for levels present in that map with a
-// positive priority. A provider that declares no default_priority makes no
-// claim and stays eligible for every level (legacy behavior), ranked last.
-//
-// This is what keeps a single-purpose provider (e.g. an audiobook metadata
-// provider declaring only {"audiobook": N}) from being pulled into video
-// content levels when a library has no enabled chain entry for that level.
-func providerSupportsLevel(metadataJSON []byte, contentLevel string) bool {
-	levels, declared := declaredPriorityLevels(metadataJSON)
-	if !declared {
-		return true
-	}
-	return levels[contentLevel] > 0
-}
-
-// providerEligibleForFallback reports whether a capability may participate in
-// the chain-less fallback for contentLevel. The fallback runs not only for
-// chain-less libraries but whenever a level's enabled-filter yields zero
-// entries, so a capability that opts out of being enabled by default
-// (default_enabled=false — e.g. the seeded-disabled built-in NFO provider or a
-// specialist plugin) must not activate itself through it. Absent or
-// unparseable metadata defaults to eligible, preserving legacy behavior.
-func providerEligibleForFallback(metadataJSON []byte, contentLevel string) bool {
-	return providerSupportsLevel(metadataJSON, contentLevel) && extractDefaultEnabled(metadataJSON)
-}
-
-// lookupCapabilityMetadata returns the raw plugin_capabilities.metadata JSON for
-// a provider's exact metadata_provider.v1 capability, or nil if absent.
-func lookupCapabilityMetadata(ctx context.Context, pool *pgxpool.Pool, pluginInstallationID int, capabilityID string) []byte {
-	var metadataJSON []byte
-	err := pool.QueryRow(ctx,
-		`SELECT metadata FROM plugin_capabilities
-		 WHERE plugin_installation_id = $1
-		   AND capability_id = $2
-		   AND capability_type = 'metadata_provider.v1'`,
-		pluginInstallationID,
-		capabilityID,
-	).Scan(&metadataJSON)
-	if err != nil {
-		return nil
-	}
-	return metadataJSON
-}
-
-// LookupDefaultPriority queries plugin_capabilities for a provider's declared
-// default_priority at the given content level. Returns 0 if not found.
-func LookupDefaultPriority(ctx context.Context, pool *pgxpool.Pool, pluginInstallationID int, capabilityID, contentLevel string) int {
-	return extractDefaultPriority(lookupCapabilityMetadata(ctx, pool, pluginInstallationID, capabilityID), contentLevel)
-}
-
-// extractDefaultPriority parses the default_priority for a content level from
-// capability metadata JSON.
-func extractDefaultPriority(metadataJSON []byte, contentLevel string) int {
-	levels, _ := declaredPriorityLevels(metadataJSON)
-	if v, ok := levels[contentLevel]; ok && v > 0 {
-		return int(v)
-	}
-	return 0
-}
-
-// extractDefaultEnabled reports whether a provider should be enabled by default
-// when a chain is first seeded for a new library. It defaults to true when the
-// flag is absent or unparseable, so every plugin predating this flag keeps its
-// original seeded-enabled behavior. A specialist provider (e.g. a sports
-// metadata source that should not compete with general providers on every
-// library) sets metadata.default_enabled=false to be seeded installed-but-off,
-// leaving it one click away for users who want it. The flag lives in the same
-// "metadata" envelope as default_priority.
-func extractDefaultEnabled(metadataJSON []byte) bool {
-	var meta map[string]json.RawMessage
-	if err := json.Unmarshal(metadataJSON, &meta); err != nil {
-		return true
-	}
-	raw, ok := meta["default_enabled"]
-	if !ok {
-		if innerRaw, innerOK := meta["metadata"]; innerOK {
-			var inner map[string]json.RawMessage
-			if err := json.Unmarshal(innerRaw, &inner); err == nil {
-				raw, ok = inner["default_enabled"]
-			}
-		}
-	}
-	if !ok {
-		return true
-	}
-	var enabled bool
-	if err := json.Unmarshal(raw, &enabled); err != nil {
-		return true
-	}
-	return enabled
-}
-
-// SeedPlacement captures how a provider's manifest wants it placed when a chain
-// is first seeded for a content level: whether it handles the level at all, its
-// declared priority, and whether it should be enabled by default.
-type SeedPlacement struct {
-	SupportsLevel   bool
-	DefaultPriority int
-	DefaultEnabled  bool
-}
-
-// LookupSeedPlacement resolves a provider's seed placement for one content level
-// from its capability manifest with a single metadata fetch. SupportsLevel uses
-// the same rule as the chain-less fallback (providerSupportsLevel): a provider
-// that enumerates levels is eligible only for the ones it lists; a provider that
-// declares none stays eligible everywhere.
-func LookupSeedPlacement(ctx context.Context, pool *pgxpool.Pool, pluginInstallationID int, capabilityID, contentLevel string) SeedPlacement {
-	md := lookupCapabilityMetadata(ctx, pool, pluginInstallationID, capabilityID)
-	return SeedPlacement{
-		SupportsLevel:   providerSupportsLevel(md, contentLevel),
-		DefaultPriority: extractDefaultPriority(md, contentLevel),
-		DefaultEnabled:  extractDefaultEnabled(md),
-	}
-}
-
-// declaredPriorityLevels parses a capability's default_priority map. The map may
-// sit at the top level or inside a "metadata" envelope (plugin capability
-// metadata wraps plugin-declared fields in a "metadata" sub-object). The second
-// return value is true only when a non-empty map was found, i.e. the provider
-// explicitly enumerates the content levels it supports.
-func declaredPriorityLevels(metadataJSON []byte) (map[string]float64, bool) {
-	var meta map[string]json.RawMessage
-	if err := json.Unmarshal(metadataJSON, &meta); err != nil {
-		return nil, false
-	}
-	dpRaw, ok := meta["default_priority"]
-	if !ok {
-		if innerRaw, innerOK := meta["metadata"]; innerOK {
-			var inner map[string]json.RawMessage
-			if err := json.Unmarshal(innerRaw, &inner); err == nil {
-				dpRaw, ok = inner["default_priority"]
-			}
-		}
-	}
-	if !ok {
-		return nil, false
-	}
-	var dpMap map[string]float64
-	if err := json.Unmarshal(dpRaw, &dpMap); err != nil {
-		return nil, false
-	}
-	return dpMap, len(dpMap) > 0
-}
-
 // ListEnabledMetadataCapabilities returns all metadata_provider.v1 capabilities
 // whose plugin installation is enabled.
 func ListEnabledMetadataCapabilities(ctx context.Context, pool *pgxpool.Pool) ([]CapabilityInfo, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT pc.plugin_installation_id, pc.capability_id,
-		        COALESCE(pc.metadata->>'display_name', pc.capability_id)
+		        COALESCE(NULLIF(pc.metadata->>'display_name', ''), pc.capability_id),
+		        pc.metadata, pi.kind = 'builtin'
 		 FROM plugin_capabilities pc
 		 JOIN plugin_installations pi ON pi.id = pc.plugin_installation_id
 		 WHERE pc.capability_type = 'metadata_provider.v1'
 		   AND pi.enabled = true
-		 ORDER BY pc.plugin_installation_id`)
+		 ORDER BY pc.plugin_installation_id, pc.capability_id`)
 	if err != nil {
 		return nil, fmt.Errorf("listing enabled metadata capabilities: %w", err)
 	}
@@ -581,12 +558,56 @@ func ListEnabledMetadataCapabilities(ctx context.Context, pool *pgxpool.Pool) ([
 	var caps []CapabilityInfo
 	for rows.Next() {
 		var c CapabilityInfo
-		if err := rows.Scan(&c.PluginInstallationID, &c.CapabilityID, &c.DisplayName); err != nil {
+		var metadataJSON []byte
+		if err := rows.Scan(&c.PluginInstallationID, &c.CapabilityID, &c.DisplayName, &metadataJSON, &c.Builtin); err != nil {
 			return nil, fmt.Errorf("scanning capability: %w", err)
+		}
+		c.LookupProviderIDs = extractLookupProviderIDs(metadataJSON)
+		c.LookupImages = extractLookupImages(metadataJSON)
+		c.defaultEnabled = extractDefaultEnabled(metadataJSON)
+		c.BulkLookupLimit = extractBulkLookupLimit(metadataJSON)
+		c.RatingSources = extractRatingSources(metadataJSON)
+		if c.Builtin && len(c.RatingSources) == 0 {
+			c.RatingSources = builtinRatingSources(c.CapabilityID)
 		}
 		caps = append(caps, c)
 	}
 	return caps, rows.Err()
+}
+
+// DeclaredRatingSources lists the rating sources the enabled metadata plugins
+// declare (rating_sources), in installation order and then by capability ID.
+// When two capabilities declare the same source, the first names and scales it,
+// and Provider credits every provider that declares it.
+func DeclaredRatingSources(ctx context.Context, pool *pgxpool.Pool) ([]ratingsources.DeclaredSource, error) {
+	caps, err := ListEnabledMetadataCapabilities(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	var out []ratingsources.DeclaredSource
+	providers := map[string][]string{}
+	for _, c := range caps {
+		for _, definition := range c.RatingSources {
+			if _, dup := providers[definition.Source]; !dup {
+				out = append(out, ratingsources.DeclaredSource{RatingSourceDefinition: definition})
+			}
+			if !slices.Contains(providers[definition.Source], c.DisplayName) {
+				providers[definition.Source] = append(providers[definition.Source], c.DisplayName)
+			}
+		}
+	}
+	for i := range out {
+		out[i].Provider = joinNames(providers[out[i].Source])
+	}
+	return out, nil
+}
+
+// joinNames lists provider names for people: "A", "A and B", "A, B and C".
+func joinNames(names []string) string {
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
 // resolveChainEntries builds Provider instances from explicit chain entries,
@@ -600,18 +621,15 @@ func resolveChainEntries(
 ) []Provider {
 	caps := make([]CapabilityInfo, 0, len(entries))
 	for _, e := range entries {
-		displayName := lookupCapabilityDisplayName(ctx, pool, e.PluginInstallationID, e.CapabilityID)
-		caps = append(caps, CapabilityInfo{
-			PluginInstallationID: e.PluginInstallationID,
-			CapabilityID:         e.CapabilityID,
-			DisplayName:          displayName,
-		})
+		caps = append(caps, lookupCapabilityInfo(ctx, pool, e.PluginInstallationID, e.CapabilityID))
 	}
 	return buildProviders(ctx, caps, resolver, pool, checker)
 }
 
 // buildProviders constructs Provider instances from capability info, skipping
-// providers whose plugin installation is disabled.
+// providers whose plugin installation is disabled. Builtin (local) providers
+// come first, in their given order, then the rest in theirs: the local tier
+// outranks every remote provider whatever its stored priority.
 func buildProviders(
 	ctx context.Context,
 	caps []CapabilityInfo,
@@ -619,7 +637,7 @@ func buildProviders(
 	pool *pgxpool.Pool,
 	checker InstallationEnabledChecker,
 ) []Provider {
-	providers := make([]Provider, 0, len(caps))
+	enabledCaps := make([]CapabilityInfo, 0, len(caps))
 	for _, c := range caps {
 		enabled, err := installationEnabled(ctx, checker, pool, c.PluginInstallationID)
 		if err != nil {
@@ -632,21 +650,33 @@ func buildProviders(
 				"installation_id", c.PluginInstallationID, "capability_id", c.CapabilityID)
 			continue
 		}
+		c.Builtin = installationIsBuiltin(ctx, checker, pool, c.PluginInstallationID)
+		enabledCaps = append(enabledCaps, c)
+	}
+	return providersFromCapabilities(ctx, enabledCaps, resolver)
+}
 
-		// A builtin installation's capabilities resolve to in-process providers
-		// from the builtin registry; everything else is a gRPC plugin provider.
-		if installationIsBuiltin(ctx, checker, pool, c.PluginInstallationID) {
+// providersFromCapabilities constructs a Provider for each capability, which
+// the caller has already checked is enabled, with builtin (local) providers
+// first. A builtin capability resolves to an in-process provider from the
+// builtin registry; everything else is a gRPC plugin provider. A capability
+// that cannot be constructed is logged and skipped.
+func providersFromCapabilities(ctx context.Context, caps []CapabilityInfo, resolver pluginMetadataResolver) []Provider {
+	local := make([]Provider, 0, 1)
+	providers := make([]Provider, 0, len(caps))
+	for _, c := range caps {
+		if c.Builtin {
 			provider, ok := builtinProvider(c.CapabilityID)
 			if !ok {
 				slog.WarnContext(ctx, "skipping builtin metadata provider: no registered constructor", "component", "metadata",
 					"installation_id", c.PluginInstallationID, "capability_id", c.CapabilityID)
 				continue
 			}
-			providers = append(providers, provider)
+			local = append(local, provider)
 			continue
 		}
 
-		provider, err := NewPluginProviderFromCapability(c.PluginInstallationID, c.CapabilityID, c.DisplayName, resolver)
+		provider, err := NewPluginProviderFromCapability(c.PluginInstallationID, c.CapabilityID, c.DisplayName, c.LookupProviderIDs, c.LookupImages, c.RatingSources, resolver)
 		if err != nil {
 			slog.WarnContext(ctx, "skipping metadata provider during chain resolution", "component", "metadata",
 				"installation_id", c.PluginInstallationID,
@@ -657,7 +687,7 @@ func buildProviders(
 		}
 		providers = append(providers, provider)
 	}
-	return providers
+	return append(local, providers...)
 }
 
 // installationKindChecker is an optional extension of InstallationEnabledChecker
@@ -696,17 +726,29 @@ func installationIsBuiltin(ctx context.Context, checker InstallationEnabledCheck
 	return kind == "builtin"
 }
 
-// lookupCapabilityDisplayName retrieves the display name from plugin capability metadata.
-func lookupCapabilityDisplayName(ctx context.Context, pool *pgxpool.Pool, installationID int, capabilityID string) string {
-	var displayName string
+// lookupCapabilityInfo reads the construction fields for one chain entry's
+// metadata_provider.v1 capability in a single query. A missing row falls back
+// to the capability ID as display name and no lookup keys.
+func lookupCapabilityInfo(ctx context.Context, pool *pgxpool.Pool, installationID int, capabilityID string) CapabilityInfo {
+	info := CapabilityInfo{
+		PluginInstallationID: installationID,
+		CapabilityID:         capabilityID,
+		DisplayName:          capabilityID,
+	}
+	var metadataJSON []byte
 	err := pool.QueryRow(ctx,
-		`SELECT COALESCE(metadata->>'display_name', $2)
+		`SELECT COALESCE(NULLIF(metadata->>'display_name', ''), $2), metadata
 		 FROM plugin_capabilities
 		 WHERE plugin_installation_id = $1 AND capability_id = $2 AND capability_type = 'metadata_provider.v1'`,
 		installationID, capabilityID,
-	).Scan(&displayName)
+	).Scan(&info.DisplayName, &metadataJSON)
 	if err != nil {
-		return capabilityID
+		info.DisplayName = capabilityID
+		return info
 	}
-	return displayName
+	info.LookupProviderIDs = extractLookupProviderIDs(metadataJSON)
+	info.LookupImages = extractLookupImages(metadataJSON)
+	info.BulkLookupLimit = extractBulkLookupLimit(metadataJSON)
+	info.RatingSources = extractRatingSources(metadataJSON)
+	return info
 }

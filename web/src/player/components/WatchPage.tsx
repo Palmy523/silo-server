@@ -1,22 +1,29 @@
+import { CircleAlert } from "lucide-react";
+import "@/styles/player-hud.css";
+import { isSourceFallbackReason } from "@/api/v2/watchTogetherSourceFallback";
+import { readWatchTogetherCapabilities } from "@/api/v2/watchTogetherCapabilities";
+import { playbackCapabilitiesV2 } from "../start-v2";
+import { playerV2Origin } from "../player-v2";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { PlayerFileVersion, PlayerPlaybackStateChange, WatchPageProps } from "../types";
 import type { PlaybackRealtimeEventEnvelope } from "../realtime-protocol";
-import type { SubtitleInventoryItemV3 } from "../protocol-v3";
 import { usePlaybackSession } from "../hooks/usePlaybackSession";
+import { useMarkerChangeGuard } from "../hooks/useMarkerChangeGuard";
 import { usePlayerConfig } from "../context/PlayerConfigContext";
+import { resumeVersionForPlan } from "../utils/mediaTimeline";
 import { resolvePlayableSubtitles } from "../utils/playableSubtitles";
 import { patchVersionMarkers, resolveActiveVersionMarkers } from "../utils/watchPageMarkers";
-import {
-  buildSubtitleChoiceRequests,
-  sendSubtitleChoiceRequest,
-} from "../utils/subtitleChoicePersistence";
 import { VideoPlayer } from "./VideoPlayer";
+import { PlayerLoadingCover } from "./PlayerLoadingCover";
 import { fetchWatchDetail } from "@/hooks/queries/items";
+import { useDeferredWatchTrickplay } from "../hooks/useDeferredTrickplayReady";
 import { itemKeys } from "@/hooks/queries/keys";
 import { useWatchPlaybackController } from "@/playback/watchPlaybackContext";
 import { useWatchTogetherRoomConnection } from "../hooks/useWatchTogetherRoomConnection";
+import { useTrackChoicePersistence } from "../hooks/useTrackChoicePersistence";
 import { toast } from "sonner";
+import { useT } from "@/i18n";
 
 function patchChapterThumbnail(
   versions: PlayerFileVersion[],
@@ -27,15 +34,11 @@ function patchChapterThumbnail(
 ): PlayerFileVersion[] {
   let changed = false;
   const nextVersions = versions.map((version) => {
-    if (version.file_id !== fileId || !version.chapters?.length) {
-      return version;
-    }
+    if (version.file_id !== fileId || !version.chapters?.length) return version;
 
     let versionChanged = false;
     const nextChapters = version.chapters.map((chapter) => {
-      if (chapter.index !== chapterIndex) {
-        return chapter;
-      }
+      if (chapter.index !== chapterIndex) return chapter;
       if (
         chapter.thumbnail_url === thumbnailUrl &&
         chapter.thumbnail_thumbhash === thumbnailThumbhash
@@ -61,12 +64,114 @@ function patchChapterThumbnail(
  * WatchPage is the top-level player component.
  * Starts a playback session, then renders the VideoPlayer once the stream is ready.
  */
-export function WatchPage({
+export function WatchPage(props: WatchPageProps) {
+  const config = usePlayerConfig();
+  return props.watchTogetherRoomId ? (
+    <WatchPartyPlaybackGate
+      key={`${playerV2Origin(config)}:${props.watchTogetherRoomId}`}
+      {...props}
+    />
+  ) : (
+    <WatchPagePlayer {...props} />
+  );
+}
+
+// A server that serves rooms but advertises no room socket is current but has
+// no Redis, which the room socket's one-time handshake credentials need. An
+// older server, or a failed read, keeps the generic "needs an update" text.
+async function watchPartyNeedsRedis(): Promise<boolean> {
+  try {
+    const caps = await readWatchTogetherCapabilities();
+    return caps.state === "available" && caps.socket_protocol === "";
+  } catch {
+    return false;
+  }
+}
+
+function WatchPartyPlaybackGate(props: WatchPageProps) {
+  const t = useT();
+  const config = usePlayerConfig();
+  const [status, setStatus] = useState<
+    "checking" | "supported" | "unsupported" | "redisRequired" | "failed"
+  >("checking");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    void playbackCapabilitiesV2(config)
+      .then(async ({ features }) => {
+        if (
+          features.includes("watch_party_coordinator_v1") &&
+          features.includes("fixed_media_file_v1")
+        ) {
+          return "supported" as const;
+        }
+        return (await watchPartyNeedsRedis())
+          ? ("redisRequired" as const)
+          : ("unsupported" as const);
+      })
+      .then((next) => {
+        if (!cancelled) setStatus(next);
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("failed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config, attempt]);
+
+  if (status === "supported") return <WatchPagePlayer {...props} />;
+  return (
+    <div className="hud fixed inset-0 z-50 flex items-center justify-center bg-black px-6">
+      <div className="hud-card flex w-full max-w-md flex-col items-center gap-4 px-8 py-8 text-center">
+        <p className="text-lg font-semibold">
+          {status === "checking"
+            ? t("web.player.watchTogether.checkingSupport")
+            : t("web.player.watchTogether.unavailable")}
+        </p>
+        {status !== "checking" && (
+          <p className="text-sm leading-relaxed text-[var(--hud-ash)]">
+            {status === "unsupported"
+              ? t("web.player.watchTogether.unsupported")
+              : status === "redisRequired"
+                ? t("web.player.watchTogether.redisRequired")
+                : t("web.player.watchTogether.checkFailed")}
+          </p>
+        )}
+        {status === "failed" && (
+          <button
+            type="button"
+            className="hud-primary-btn"
+            onClick={() => {
+              setStatus("checking");
+              setAttempt((value) => value + 1);
+            }}
+          >
+            {t("web.player.watch.tryAgain")}
+          </button>
+        )}
+        <button
+          type="button"
+          className="hud-secondary-btn"
+          onClick={() => {
+            void props.onExit();
+          }}
+        >
+          {t("player.goBack")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function WatchPagePlayer({
   contentId,
   title,
   year,
+  backdrop,
   playbackRequestKey,
   fileId,
+  versionPicked = false,
   libraryId,
   versions,
   playbackVariants = [],
@@ -75,6 +180,7 @@ export function WatchPage({
   forceInitialPosition,
   qualityPreference,
   maxBitrateKbps,
+  networkTier,
   explicitAudioTrackIndex,
   initialSubtitleTrackIndexByFileId,
   initialBitmapSubtitleTrackIndexByFileId,
@@ -82,10 +188,11 @@ export function WatchPage({
   preferredSubtitleTrackSignature,
   subtitleMode,
   showForcedSubtitles,
-  profileLanguage,
   introSkipMode,
+  showMarkerConfidence = false,
+  showMarkerSource = false,
+  bufferingMode = "always",
   autoSkipRecap,
-  autoPlayNextPreview,
   canEditMarkers,
   seriesContext,
   onNavigateEpisode,
@@ -98,16 +205,17 @@ export function WatchPage({
   autoEnterPictureInPicture,
   onPlaybackStateChange,
   onPlaybackTransportReady,
+  seekIntervals,
   onReturnFromPostRoll,
   watchTogetherRoomId,
   watchTogetherRoomToken,
 }: WatchPageProps) {
+  const t = useT();
   const config = usePlayerConfig();
   const queryClient = useQueryClient();
   const playbackController = useWatchPlaybackController();
   const chapterRefreshAttemptsRef = useRef<Set<number>>(new Set());
   const handledSelectionRevisionRef = useRef<number | null>(null);
-  const markerRealtimeReconcileKeyRef = useRef<string | null>(null);
   const [playbackVersions, setPlaybackVersions] = useState(versions);
   const [realtimeConnectionState, setRealtimeConnectionState] = useState<
     "disconnected" | "connecting" | "connected"
@@ -135,7 +243,65 @@ export function WatchPage({
     explicitAudioTrackIndex,
     initialSubtitleTrackIndexByFileId,
     initialBitmapSubtitleTrackIndexByFileId,
+    !watchTogetherRoomId,
+    bufferingMode,
+    versionPicked,
+    networkTier,
   );
+
+  const fallbackHandledRef = useRef<string | null>(null);
+  const [pendingFallbackKey, setPendingFallbackKey] = useState<string | null>(null);
+  const fallbackRoom = watchTogetherConnection.room;
+  const fallbackSource = watchTogetherConnection.fallbackSource;
+  const fallbackReason = session.errorReason;
+  const fallbackKey =
+    watchTogetherRoomId &&
+    watchTogetherRoomToken &&
+    fallbackRoom &&
+    fileId === fallbackRoom.selected_file_id &&
+    isSourceFallbackReason(fallbackReason)
+      ? `${watchTogetherRoomId}:${watchTogetherRoomToken}:${fallbackRoom.selection_revision}:${fileId}:${session.playbackAttemptId}:${fallbackReason}`
+      : null;
+  const fallingBack = fallbackKey !== null && pendingFallbackKey === fallbackKey;
+
+  useEffect(() => {
+    if (
+      !fallbackKey ||
+      fallbackHandledRef.current === fallbackKey ||
+      !fallbackRoom ||
+      !fileId ||
+      !isSourceFallbackReason(fallbackReason) ||
+      !fallbackRoom.members?.some((member) => member.is_self && member.connected) ||
+      watchTogetherConnection.connectionState !== "connected"
+    )
+      return;
+    fallbackHandledRef.current = fallbackKey;
+    setPendingFallbackKey(fallbackKey);
+    void playbackCapabilitiesV2(config)
+      .then((capabilities) => {
+        if (!capabilities.features.includes("watch_party_source_fallback_v1")) return null;
+        return fallbackSource({
+          selectionRevision: fallbackRoom.selection_revision,
+          failedFileId: fileId,
+          reason: fallbackReason,
+        });
+      })
+      .catch(() => {
+        // Keep the original playback refusal if there is no common fallback or
+        // the request fails. A fresh playback attempt can try again.
+      })
+      .finally(() => {
+        setPendingFallbackKey((current) => (current === fallbackKey ? null : current));
+      });
+  }, [
+    config,
+    fallbackKey,
+    fallbackRoom,
+    fallbackReason,
+    fallbackSource,
+    fileId,
+    watchTogetherConnection.connectionState,
+  ]);
 
   const initialSubtitleErrorKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -143,10 +309,15 @@ export function WatchPage({
     const key = `${session.playbackAttemptId}:${session.initialSubtitleError}`;
     if (initialSubtitleErrorKeyRef.current === key) return;
     initialSubtitleErrorKeyRef.current = key;
-    toast.error(session.initialSubtitleErrorTitle ?? "That subtitle track can't be used", {
+    toast.error(session.initialSubtitleErrorTitle ?? t("web.player.watch.subtitleTrackUnusable"), {
       description: session.initialSubtitleError,
     });
-  }, [session.initialSubtitleError, session.initialSubtitleErrorTitle, session.playbackAttemptId]);
+  }, [
+    session.initialSubtitleError,
+    session.initialSubtitleErrorTitle,
+    session.playbackAttemptId,
+    t,
+  ]);
 
   const audioTracks = useMemo(
     () => playbackVersions.find((v) => v.file_id === session.mediaFileId)?.audio_tracks ?? [],
@@ -158,8 +329,8 @@ export function WatchPage({
   );
 
   const handleSwitchVersion = useCallback(
-    (newFileId: number, currentPosition: number) => {
-      session.switchVersion(newFileId, currentPosition);
+    (newFileId: number, currentPosition: number, onAdopt?: (planRevision?: number) => void) => {
+      session.switchVersion(newFileId, currentPosition, onAdopt);
     },
     [session],
   );
@@ -168,68 +339,111 @@ export function WatchPage({
     () => playbackVersions.find((version) => version.file_id === session.mediaFileId),
     [playbackVersions, session.mediaFileId],
   );
+  const resumeVersion = resumeVersionForPlan(
+    playbackVersions,
+    session.plan?.requested_media_file_id,
+    activePlaybackVersion,
+    session.versionPinned(),
+  );
+  const trickplayAvailable = activePlaybackVersion?.trickplay_available === true;
+  const {
+    query: trickplayQuery,
+    trickplay,
+    markReady: markTrickplayReady,
+  } = useDeferredWatchTrickplay(
+    contentId,
+    session.mediaFileId ?? undefined,
+    session.sessionId,
+    trickplayAvailable,
+  );
+  const refetchTrickplay = trickplayQuery.refetch;
+  const lastTrickplayRefresh = useRef<{ fileId: number | null; at: number } | null>(null);
+  const trickplayRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    lastTrickplayRefresh.current = null;
+    return () => {
+      if (trickplayRefreshTimer.current !== null) clearTimeout(trickplayRefreshTimer.current);
+      trickplayRefreshTimer.current = null;
+    };
+  }, [session.mediaFileId, trickplayAvailable]);
+  useEffect(() => {
+    // The query owns retry and polling delays after a manifest request fails.
+    if (trickplayQuery.isError && trickplayRefreshTimer.current !== null) {
+      clearTimeout(trickplayRefreshTimer.current);
+      trickplayRefreshTimer.current = null;
+    }
+  }, [trickplayQuery.isError]);
+  const handleTrickplayError = useCallback(() => {
+    if (trickplayQuery.isError) return;
+    const now = Date.now();
+    const previous = lastTrickplayRefresh.current;
+    const refresh = () => {
+      trickplayRefreshTimer.current = null;
+      lastTrickplayRefresh.current = { fileId: session.mediaFileId, at: Date.now() };
+      void refetchTrickplay({ cancelRefetch: false });
+    };
+    if (previous?.fileId === session.mediaFileId && now - previous.at < 60_000) {
+      if (trickplayRefreshTimer.current === null) {
+        trickplayRefreshTimer.current = setTimeout(refresh, 60_000 - (now - previous.at));
+      }
+      return;
+    }
+    if (trickplayRefreshTimer.current !== null) clearTimeout(trickplayRefreshTimer.current);
+    refresh();
+  }, [refetchTrickplay, session.mediaFileId, trickplayQuery.isError]);
 
+  const versionPinned = session.versionPinned;
   const handleEnded = useCallback(() => {
+    const version = resumeVersion ?? activePlaybackVersion;
     onEnded?.({
       positionSeconds: session.durationSeconds ?? 0,
       durationSeconds: session.durationSeconds ?? undefined,
-      lastFileId: session.mediaFileId,
-      lastResolution: activePlaybackVersion?.resolution,
-      lastHDR: activePlaybackVersion?.hdr,
-      lastCodecVideo: activePlaybackVersion?.codec_video,
-      lastEditionKey: activePlaybackVersion?.edition_key,
+      lastFileId: resumeVersion?.file_id ?? session.mediaFileId,
+      lastResolution: version?.resolution,
+      lastHDR: version?.hdr,
+      lastCodecVideo: version?.codec_video,
+      lastEditionKey: version?.edition_key,
+      versionPinned: versionPinned(),
     });
-  }, [activePlaybackVersion, onEnded, session.durationSeconds, session.mediaFileId]);
+  }, [
+    activePlaybackVersion,
+    onEnded,
+    resumeVersion,
+    session.durationSeconds,
+    session.mediaFileId,
+    versionPinned,
+  ]);
 
+  const { saveAudioChoice, saveSubtitleChoice } = useTrackChoicePersistence({
+    seriesId: seriesContext?.seriesId ?? contentId,
+    audioTracks,
+    subtitleTracks: playableSubtitles,
+  });
+  // A viewer's audio pick from the player menu: switch now, save for the series.
   const handleSwitchAudio = useCallback(
     (index: number, currentPosition: number) => {
       session.switchAudioTrack(index, currentPosition);
+      saveAudioChoice(index);
     },
-    [session],
+    [saveAudioChoice, session],
   );
 
   const updatePlaybackState = session.updatePlaybackState;
   const handlePlaybackStateChange = useCallback(
     (state: PlayerPlaybackStateChange) => {
+      if (state.playing) markTrickplayReady();
       updatePlaybackState(state.currentTime, state.playing);
       onPlaybackStateChange?.(state);
     },
-    [onPlaybackStateChange, updatePlaybackState],
-  );
-
-  /**
-   * Persists an in-player subtitle choice for the whole series.
-   *
-   * buildSubtitleChoiceRequests decides what a pick is worth storing and
-   * where; this only issues the requests. They are independent on purpose: a
-   * failed settings write must not cost the user the track they picked, and a
-   * failed track write must not cost them the language, so each is best effort
-   * on its own rather than one composite request that half-applies.
-   */
-  const handleSubtitleChanged = useCallback(
-    (index: number | null, inventoryTrack?: SubtitleInventoryItemV3) => {
-      const requests = buildSubtitleChoiceRequests({
-        seriesId: seriesContext?.seriesId ?? contentId,
-        index,
-        tracks: playableSubtitles,
-        inventoryTrack,
-        showForcedSubtitles,
-      });
-      for (const request of requests) {
-        void sendSubtitleChoiceRequest(config, request).catch(() => {
-          // Best effort.
-        });
-      }
-    },
-    [config, seriesContext, contentId, playableSubtitles, showForcedSubtitles],
+    [markTrickplayReady, onPlaybackStateChange, updatePlaybackState],
   );
 
   useEffect(() => {
     chapterRefreshAttemptsRef.current.clear();
-    markerRealtimeReconcileKeyRef.current = null;
   }, [contentId, playbackRequestKey]);
 
   useEffect(() => {
+    if (watchTogetherConnection.replacementReason) return;
     const room = watchTogetherConnection.room;
     if (!watchTogetherRoomId || !watchTogetherRoomToken || !room) {
       handledSelectionRevisionRef.current = null;
@@ -252,20 +466,25 @@ export function WatchPage({
     }
 
     handledSelectionRevisionRef.current = room.selection_revision;
-    playbackController.startPlayback({
-      contentId: room.selected_content_id,
-      fileId: room.selected_file_id,
-      libraryId: room.selected_library_id,
-      roomId: watchTogetherRoomId,
-      roomToken: watchTogetherRoomToken,
-      restart: true,
-    });
+    // The room changed its selection; this viewer did not press Play.
+    playbackController.startPlayback(
+      {
+        contentId: room.selected_content_id,
+        fileId: room.selected_file_id,
+        libraryId: room.selected_library_id,
+        roomId: watchTogetherRoomId,
+        roomToken: watchTogetherRoomToken,
+        restart: true,
+      },
+      "automatic",
+    );
   }, [
     contentId,
     fileId,
     libraryId,
     playbackController,
     watchTogetherConnection.room,
+    watchTogetherConnection.replacementReason,
     watchTogetherRoomId,
     watchTogetherRoomToken,
   ]);
@@ -278,7 +497,8 @@ export function WatchPage({
     const activeVersion = playbackVersions.find(
       (version) => version.file_id === session.mediaFileId,
     );
-    if (!activeVersion || (activeVersion.chapters?.length ?? 0) > 0) {
+    // Only refetch when chapter data is absent (explicit [] means none exist).
+    if (!activeVersion || activeVersion.chapters != null) {
       return;
     }
 
@@ -287,11 +507,17 @@ export function WatchPage({
     }
     chapterRefreshAttemptsRef.current.add(session.mediaFileId);
 
-    void queryClient.fetchQuery({
-      queryKey: itemKeys.watchDetail(contentId, fileId, libraryId),
-      queryFn: () => fetchWatchDetail(contentId, fileId, libraryId),
-      staleTime: 0,
-    });
+    void queryClient
+      .fetchQuery({
+        queryKey: itemKeys.watchDetail(contentId, fileId, libraryId),
+        queryFn: () => fetchWatchDetail(contentId, fileId, libraryId),
+        staleTime: 0,
+      })
+      .catch(() => {
+        // The result arrives through the versions prop. A failed read leaves
+        // the chapters as they are. A read that a marker change restarted
+        // rejects here only if this call joined it; its replacement still runs.
+      });
   }, [
     contentId,
     fileId,
@@ -304,53 +530,46 @@ export function WatchPage({
     playbackVersions,
   ]);
 
-  useEffect(() => {
-    if (
-      realtimeConnectionState !== "connected" ||
-      !session.sessionId ||
-      !session.mediaFileId ||
-      session.loading ||
-      session.replacing
-    ) {
-      return;
-    }
-
-    const activeFileId = session.mediaFileId;
-    const reconcileKey = `${session.sessionId}:${activeFileId}`;
-    if (markerRealtimeReconcileKeyRef.current === reconcileKey) {
-      return;
-    }
-    markerRealtimeReconcileKeyRef.current = reconcileKey;
-
-    let cancelled = false;
-    void queryClient
-      .fetchQuery({
-        queryKey: itemKeys.watchDetail(contentId, activeFileId, libraryId),
-        queryFn: () => fetchWatchDetail(contentId, activeFileId, libraryId),
-        staleTime: 0,
-      })
-      .then((detail) => {
-        if (!cancelled) {
-          setPlaybackVersions(detail.versions);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
+  const applyMarkerChange = useMarkerChangeGuard({
     contentId,
+    fileId,
     libraryId,
-    queryClient,
-    realtimeConnectionState,
-    session.loading,
-    session.mediaFileId,
-    session.replacing,
-    session.sessionId,
-  ]);
+    versions,
+    setPlaybackVersions,
+    connected: realtimeConnectionState === "connected",
+    sessionId: session.sessionId,
+    activeFileId: session.mediaFileId,
+    busy: session.loading || session.replacing,
+  });
 
   const handleRealtimeEvent = useCallback(
     (event: PlaybackRealtimeEventEnvelope) => {
+      if (event.name === "marker_thumbnail_ready") {
+        const image = event.payload;
+        if (image.file_id !== session.mediaFileId || image.session_id !== session.sessionId) return;
+        setPlaybackVersions((current) =>
+          current.map((version) =>
+            version.file_id !== image.file_id
+              ? version
+              : {
+                  ...version,
+                  marker_segments: version.marker_segments?.map((marker) =>
+                    marker.kind === image.kind &&
+                    marker.start_seconds === image.start_seconds &&
+                    marker.end_seconds === image.end_seconds
+                      ? {
+                          ...marker,
+                          thumbnail_url: image.thumbnail_url,
+                          thumbnail_thumbhash: image.thumbnail_thumbhash,
+                          thumbnail_capture_seconds: image.thumbnail_capture_seconds,
+                        }
+                      : marker,
+                  ),
+                },
+          ),
+        );
+        return;
+      }
       if (event.name === "chapter_thumbnail_ready") {
         const { file_id, chapter_index, thumbnail_url, thumbnail_thumbhash } = event.payload;
         if (file_id !== session.mediaFileId) {
@@ -379,41 +598,68 @@ export function WatchPage({
         credits: nextCredits,
         recap: nextRecap,
         preview: nextPreview,
+        marker_segments: nextSegments,
       } = event.payload;
       if (file_id !== session.mediaFileId) {
         return;
       }
 
-      setPlaybackVersions((current) =>
-        patchVersionMarkers(current, file_id, nextIntro, nextCredits, nextRecap, nextPreview),
+      applyMarkerChange((current) =>
+        patchVersionMarkers(
+          current,
+          file_id,
+          nextIntro,
+          nextCredits,
+          nextRecap,
+          nextPreview,
+          nextSegments,
+        ),
       );
     },
-    [session.mediaFileId],
+    [applyMarkerChange, session.mediaFileId, session.sessionId],
   );
 
   // The plan is the player's contract: without one there is no transport, no
   // timeline and no track inventory to render against.
   if (!session.plan || !session.streamUrl || !session.sessionId) {
-    if (session.loading) {
+    if (session.loading || fallingBack) {
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black">
-          <div className="flex flex-col items-center gap-3">
-            <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/20 border-t-white" />
-            <span className="text-sm text-white/60">Loading player...</span>
-          </div>
-        </div>
+        <PlayerLoadingCover
+          backdrop={backdrop}
+          label={
+            fallingBack
+              ? t("web.player.watch.findingCompatibleVersion")
+              : t("web.player.watch.loadingPlayer")
+          }
+          className="fixed inset-0 z-50"
+        >
+          {fallingBack ? (
+            <span className="text-sm text-[var(--hud-ash)]">
+              {t("web.player.watch.findingCompatibleVersion")}
+            </span>
+          ) : null}
+        </PlayerLoadingCover>
       );
     }
 
     return (
-      <div className="bg-background fixed inset-0 z-50 flex items-center justify-center px-6">
-        <div className="surface-panel-subtle flex max-w-md flex-col items-center gap-4 rounded-[1.8rem] px-8 py-8 text-center">
-          <div className="space-y-2">
-            <p className="text-base font-semibold text-white">
-              {session.errorTitle ?? "Playback unavailable"}
+      <div className="hud fixed inset-0 z-50 flex items-center justify-center bg-black bg-[radial-gradient(ellipse_at_center,rgb(255_255_255/0.06),transparent_60%)] px-6">
+        <div
+          role="alert"
+          className="hud-card flex w-full max-w-lg flex-col items-center gap-6 px-10 py-10 text-center"
+        >
+          <span
+            aria-hidden="true"
+            className="flex size-14 items-center justify-center rounded-full bg-white/[0.08] text-[var(--hud-lamp)]"
+          >
+            <CircleAlert className="size-7" strokeWidth={1.75} />
+          </span>
+          <div className="space-y-2.5">
+            <p className="text-xl font-semibold tracking-tight">
+              {session.errorTitle ?? t("web.player.watch.playbackUnavailable")}
             </p>
-            <p className="text-sm text-white/60">
-              {session.error ?? "Silo could not start playback."}
+            <p className="text-[0.9375rem] leading-relaxed text-[var(--hud-ash)]">
+              {session.error ?? t("web.player.watch.startFailed")}
             </p>
           </div>
           <button
@@ -421,9 +667,9 @@ export function WatchPage({
               void onExit();
             }}
             type="button"
-            className="rounded-[0.95rem] bg-white/10 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-white/20"
+            className="hud-primary-btn min-h-12 px-7"
           >
-            Go Back
+            {t("player.goBack")}
           </button>
         </div>
       </div>
@@ -447,45 +693,74 @@ export function WatchPage({
     <VideoPlayer
       title={title}
       year={year}
+      backdrop={backdrop}
       streamUrl={session.streamUrl}
       plan={session.plan}
       planRevision={session.planRevision}
+      browserEngine={session.browserEngine}
+      nativeOriginalSupport={session.nativeOriginalSupport}
       shouldAutoPlay={session.shouldAutoPlay}
       replanning={session.replanning}
-      replanError={session.error}
+      replacing={session.replacing}
+      replanError={fallingBack ? null : session.error}
       replanErrorTitle={session.errorTitle}
       sessionId={session.sessionId}
       selectedVersion={selectedVersion}
+      resumeVersion={resumeVersion}
       versions={playbackVersions}
       activeFileId={session.mediaFileId}
       chapters={activeChapters}
-      onSwitchVersion={handleSwitchVersion}
+      trickplay={trickplay}
+      trickplayUpdatedAt={trickplayQuery.dataUpdatedAt}
+      onTrickplayError={handleTrickplayError}
+      onSwitchVersion={watchTogetherRoomId ? undefined : handleSwitchVersion}
       subtitleUrls={playableSubtitles}
       initialPosition={session.initialPosition}
       onQualitySelect={session.changeQuality}
       onSubtitleTrackChange={session.changeSubtitleTrack}
       onPlanFailure={session.recoverFromFailure}
+      onConnectionLost={session.recoverConnection}
+      onRetryConnection={session.retryConnection}
+      connectionStatus={session.connectionStatus}
+      connectionErrorTitle={session.connectionErrorTitle}
+      connectionEndReason={session.connectionEndReason}
+      connectionError={session.connectionError}
       onPlanInvalidated={session.invalidatePlan}
       onReanchorSeek={session.reanchorSeek}
+      onSeek={session.reportSeek}
       onApplySubtitleTrack={session.applySubtitleTrack}
       preferredSubtitleLanguage={preferredSubtitleLanguage}
       preferredSubtitleTrackSignature={preferredSubtitleTrackSignature}
       subtitleMode={session.initialSubtitleError ? "off" : subtitleMode}
       showForcedSubtitles={session.initialSubtitleError ? false : showForcedSubtitles}
-      profileLanguage={profileLanguage}
       intro={activeMarkers.intro}
       introSkipMode={introSkipMode}
+      showMarkerConfidence={showMarkerConfidence}
+      showMarkerSource={showMarkerSource}
+      bufferingMode={bufferingMode}
+      bandwidthCapKbps={maxBitrateKbps}
+      networkTierRevision={session.networkTierRevision}
+      bufferingTitleId={contentId}
+      playbackAttemptId={session.playbackAttemptId}
+      onKeptEstimate={session.setKeptEstimate}
+      onBufferingSummary={(plan, summary, pageEnding) =>
+        session.reportEvent("plan_summary", {
+          adoptionId: plan.adoption_id,
+          diagnostics: { ...summary },
+          keepalive: pageEnding,
+        })
+      }
       credits={activeMarkers.credits}
       recap={activeMarkers.recap}
       autoSkipRecap={autoSkipRecap}
       preview={activeMarkers.preview}
-      autoPlayNextPreview={autoPlayNextPreview}
+      markerSegments={selectedVersion?.marker_segments}
       canEditMarkers={canEditMarkers}
-      onMarkersEdited={(fileId, markers) =>
-        setPlaybackVersions((current) =>
+      onMarkersEdited={(editedFileId, markers) =>
+        applyMarkerChange((current) =>
           patchVersionMarkers(
             current,
-            fileId,
+            editedFileId,
             markers.intro,
             markers.credits,
             markers.recap,
@@ -504,6 +779,8 @@ export function WatchPage({
       autoEnterPictureInPicture={autoEnterPictureInPicture}
       onPlaybackStateChange={handlePlaybackStateChange}
       onPlaybackTransportReady={onPlaybackTransportReady}
+      seekIntervals={seekIntervals}
+      onFirstFrame={session.reportFirstFrame}
       onRealtimeEvent={handleRealtimeEvent}
       onRealtimeConnectionStateChange={setRealtimeConnectionState}
       onExit={onExit}
@@ -513,7 +790,7 @@ export function WatchPage({
       audioTracks={audioTracks}
       activeAudioIndex={session.audioTrackIndex}
       onAudioSelect={handleSwitchAudio}
-      onSubtitleChanged={handleSubtitleChanged}
+      onSubtitleChanged={saveSubtitleChoice}
       onReturnFromPostRoll={onReturnFromPostRoll}
       watchTogetherRoomId={watchTogetherRoomId}
       watchTogetherConnection={watchTogetherConnection}

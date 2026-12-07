@@ -3,7 +3,6 @@ package notifications
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -33,23 +32,6 @@ type Cursor struct {
 func (c Cursor) Encode() string {
 	raw := c.CreatedAt.UTC().Format(time.RFC3339Nano) + "|" + c.ID
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
-}
-
-// DecodeCursor parses an opaque cursor produced by Encode.
-func DecodeCursor(encoded string) (Cursor, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return Cursor{}, errors.New("invalid cursor")
-	}
-	parts := strings.SplitN(string(raw), "|", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return Cursor{}, errors.New("invalid cursor")
-	}
-	createdAt, err := time.Parse(time.RFC3339Nano, parts[0])
-	if err != nil {
-		return Cursor{}, errors.New("invalid cursor")
-	}
-	return Cursor{CreatedAt: createdAt, ID: parts[1]}, nil
 }
 
 // deliveryRowSelect joins display metadata so clients can render a row
@@ -165,11 +147,33 @@ func (r *DeliveryRepository) BulkInsert(ctx context.Context, tx pgx.Tx, deliveri
 	return inserted, nil
 }
 
+// HasRequestFulfilled reports whether the account's profile already has a
+// request.fulfilled delivery for requestID: the key of the at-most-once
+// index notification_deliveries_account_profile_request_key. The type is a
+// literal so the planner can use that partial index.
+func (r *DeliveryRepository) HasRequestFulfilled(ctx context.Context, userID int, profileID, requestID string) (bool, error) {
+	var exists bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM notification_deliveries
+			WHERE type = '`+DeliveryTypeRequestFulfilled+`'
+			  AND user_id = $1 AND profile_id = $2 AND reason_flags->>'request_id' = $3)`,
+		userID, profileID, requestID).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check request.fulfilled delivery: %w", err)
+	}
+	return exists, nil
+}
+
 // LockInboxProfiles orders the per-profile writer locks held until commit.
 // Callers issuing multiple BulkInsert calls in one transaction must lock their
 // complete recipient union first. The insert trigger then assigns timestamps
 // strictly above the preceding committed delivery for each profile.
 func (r *DeliveryRepository) LockInboxProfiles(ctx context.Context, tx pgx.Tx, profileIDs []string) error {
+	return lockInboxProfiles(ctx, tx, profileIDs)
+}
+
+func lockInboxProfiles(ctx context.Context, tx pgx.Tx, profileIDs []string) error {
 	profiles := slices.Clone(profileIDs)
 	slices.Sort(profiles)
 	for _, profile := range slices.Compact(profiles) {
@@ -183,39 +187,17 @@ func (r *DeliveryRepository) LockInboxProfiles(ctx context.Context, tx pgx.Tx, p
 	return nil
 }
 
-// ListInbox returns inbox rows newest-first for the profile.
-func (r *DeliveryRepository) ListInbox(ctx context.Context, profileID string, unreadOnly bool, limit int, before *Cursor) ([]DeliveryRow, error) {
-	conditions := []string{"d.profile_id = $1"}
-	args := []any{profileID}
-	if unreadOnly {
-		conditions = append(conditions, "d.read_at IS NULL")
-	}
-	if before != nil {
-		args = append(args, before.CreatedAt, before.ID)
-		conditions = append(conditions, fmt.Sprintf("(d.created_at, d.id) < ($%d, $%d)", len(args)-1, len(args)))
-	}
-	args = append(args, limit)
-	query := deliveryRowSelect +
-		" WHERE " + strings.Join(conditions, " AND ") +
-		fmt.Sprintf(" ORDER BY d.created_at DESC, d.id DESC LIMIT $%d", len(args))
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list inbox: %w", err)
-	}
-	return scanDeliveryRows(rows)
-}
-
 // ListSync returns rows ascending from the cursor for forward sync (the
 // mobile wake-fetch endpoint). A nil cursor returns the most recent page
 // (still ascending) so first-time callers get a cursor to persist.
-func (r *DeliveryRepository) ListSync(ctx context.Context, profileID string, since *Cursor, limit int) ([]DeliveryRow, error) {
+func (r *DeliveryRepository) ListSync(ctx context.Context, userID int, profileID string, since *Cursor, limit int) ([]DeliveryRow, error) {
 	if since != nil {
 		rows, err := r.pool.Query(ctx,
 			deliveryRowSelect+`
-			WHERE d.profile_id = $1 AND (d.created_at, d.id) > ($2, $3)
+			WHERE d.user_id = $1 AND d.profile_id = $2 AND (d.created_at, d.id) > ($3, $4)
 			ORDER BY d.created_at ASC, d.id ASC
-			LIMIT $4`,
-			profileID, since.CreatedAt, since.ID, limit)
+			LIMIT $5`,
+			userID, profileID, since.CreatedAt, since.ID, limit)
 		if err != nil {
 			return nil, fmt.Errorf("list sync: %w", err)
 		}
@@ -224,11 +206,11 @@ func (r *DeliveryRepository) ListSync(ctx context.Context, profileID string, sin
 	// No cursor: most recent page, returned in ascending order.
 	rows, err := r.pool.Query(ctx, `
 		SELECT * FROM (`+deliveryRowSelect+`
-			WHERE d.profile_id = $1
+			WHERE d.user_id = $1 AND d.profile_id = $2
 			ORDER BY d.created_at DESC, d.id DESC
-			LIMIT $2
+			LIMIT $3
 		) recent ORDER BY recent.created_at ASC, recent.id ASC`,
-		profileID, limit)
+		userID, profileID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list sync: %w", err)
 	}
@@ -236,9 +218,9 @@ func (r *DeliveryRepository) ListSync(ctx context.Context, profileID string, sin
 }
 
 // GetByID returns one delivery scoped to the profile; (nil, nil) when absent.
-func (r *DeliveryRepository) GetByID(ctx context.Context, profileID, id string) (*DeliveryRow, error) {
+func (r *DeliveryRepository) GetByID(ctx context.Context, userID int, profileID, id string) (*DeliveryRow, error) {
 	rows, err := r.pool.Query(ctx,
-		deliveryRowSelect+` WHERE d.profile_id = $1 AND d.id = $2`, profileID, id)
+		deliveryRowSelect+` WHERE d.user_id = $1 AND d.profile_id = $2 AND d.id = $3`, userID, profileID, id)
 	if err != nil {
 		return nil, fmt.Errorf("get delivery: %w", err)
 	}
@@ -331,10 +313,10 @@ func (r *DeliveryRepository) HasTransactionalForUserSince(ctx context.Context, u
 // watermark, ascending. A non-zero until excludes rows created at or after it
 // (digest window upper edge). Runs inside the channel worker's claim
 // transaction so the rows read are the rows the advanced watermark covers.
-func (r *DeliveryRepository) ListForProfileSince(ctx context.Context, tx pgx.Tx, profileID string, since Cursor, until time.Time, limit int) ([]DeliveryRow, error) {
+func (r *DeliveryRepository) ListForProfileSince(ctx context.Context, tx pgx.Tx, userID int, profileID string, since Cursor, until time.Time, limit int) ([]DeliveryRow, error) {
 	query := deliveryRowSelect + `
-		WHERE d.profile_id = $1 AND (d.created_at, d.id) > ($2, $3)`
-	args := []any{profileID, since.CreatedAt, since.ID}
+		WHERE d.user_id = $1 AND d.profile_id = $2 AND (d.created_at, d.id) > ($3, $4)`
+	args := []any{userID, profileID, since.CreatedAt, since.ID}
 	if !until.IsZero() {
 		args = append(args, until)
 		query += fmt.Sprintf(" AND d.created_at < $%d", len(args))
@@ -351,14 +333,14 @@ func (r *DeliveryRepository) ListForProfileSince(ctx context.Context, tx pgx.Tx,
 // HasForProfileSince reports whether the profile has any delivery newer than
 // the given watermark. Cheap pre-check (index-only) so account-channel sweeps
 // do not open a claim transaction for idle profiles every pass.
-func (r *DeliveryRepository) HasForProfileSince(ctx context.Context, profileID string, since Cursor) (bool, error) {
+func (r *DeliveryRepository) HasForProfileSince(ctx context.Context, userID int, profileID string, since Cursor) (bool, error) {
 	var exists bool
 	err := r.pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM notification_deliveries
-			WHERE profile_id = $1 AND (created_at, id) > ($2, $3)
+			WHERE user_id = $1 AND profile_id = $2 AND (created_at, id) > ($3, $4)
 		)`,
-		profileID, since.CreatedAt, since.ID,
+		userID, profileID, since.CreatedAt, since.ID,
 	).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check profile deliveries since watermark: %w", err)
@@ -369,14 +351,14 @@ func (r *DeliveryRepository) HasForProfileSince(ctx context.Context, profileID s
 // HasTransactionalForProfileSince reports whether the profile has any
 // transactional delivery (digest-bypassing request-status notice; see
 // transactionalDeliveryTypes) newer than the given watermark.
-func (r *DeliveryRepository) HasTransactionalForProfileSince(ctx context.Context, profileID string, since Cursor) (bool, error) {
+func (r *DeliveryRepository) HasTransactionalForProfileSince(ctx context.Context, userID int, profileID string, since Cursor) (bool, error) {
 	var exists bool
 	err := r.pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM notification_deliveries
-			WHERE profile_id = $1 AND (created_at, id) > ($2, $3) AND type = ANY($4)
+			WHERE user_id = $1 AND profile_id = $2 AND (created_at, id) > ($3, $4) AND type = ANY($5)
 		)`,
-		profileID, since.CreatedAt, since.ID, transactionalDeliveryTypes,
+		userID, profileID, since.CreatedAt, since.ID, transactionalDeliveryTypes,
 	).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("check profile transactional deliveries since watermark: %w", err)
@@ -385,13 +367,13 @@ func (r *DeliveryRepository) HasTransactionalForProfileSince(ctx context.Context
 }
 
 // RecentUnread returns the newest unread rows for the websocket snapshot.
-func (r *DeliveryRepository) RecentUnread(ctx context.Context, profileID string, limit int) ([]DeliveryRow, error) {
+func (r *DeliveryRepository) RecentUnread(ctx context.Context, userID int, profileID string, limit int) ([]DeliveryRow, error) {
 	rows, err := r.pool.Query(ctx,
 		deliveryRowSelect+`
-		WHERE d.profile_id = $1 AND d.read_at IS NULL
+		WHERE d.user_id = $1 AND d.profile_id = $2 AND d.read_at IS NULL
 		ORDER BY d.created_at DESC, d.id DESC
-		LIMIT $2`,
-		profileID, limit)
+		LIMIT $3`,
+		userID, profileID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("recent unread: %w", err)
 	}
@@ -399,23 +381,23 @@ func (r *DeliveryRepository) RecentUnread(ctx context.Context, profileID string,
 }
 
 // UnreadCount returns the unread badge count for the profile.
-func (r *DeliveryRepository) UnreadCount(ctx context.Context, profileID string) (int, error) {
+func (r *DeliveryRepository) UnreadCount(ctx context.Context, userID int, profileID string) (int, error) {
 	var count int
 	err := r.pool.QueryRow(ctx,
-		`SELECT count(*) FROM notification_deliveries WHERE profile_id = $1 AND read_at IS NULL`,
-		profileID,
+		`SELECT count(*) FROM notification_deliveries WHERE user_id = $1 AND profile_id = $2 AND read_at IS NULL`,
+		userID, profileID,
 	).Scan(&count)
 	return count, err
 }
 
 // MarkRead marks one delivery read. Idempotent; reports whether the row
 // transitioned from unread to read.
-func (r *DeliveryRepository) MarkRead(ctx context.Context, profileID, id string) (bool, error) {
+func (r *DeliveryRepository) MarkRead(ctx context.Context, userID int, profileID, id string) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE notification_deliveries
 		SET read_at = now()
-		WHERE profile_id = $1 AND id = $2 AND read_at IS NULL`,
-		profileID, id)
+		WHERE user_id = $1 AND profile_id = $2 AND id = $3 AND read_at IS NULL`,
+		userID, profileID, id)
 	if err != nil {
 		return false, err
 	}
@@ -424,45 +406,70 @@ func (r *DeliveryRepository) MarkRead(ctx context.Context, profileID, id string)
 
 // Exists reports whether a delivery belongs to the profile (used to make
 // mark-read idempotent without leaking other profiles' IDs).
-func (r *DeliveryRepository) Exists(ctx context.Context, profileID, id string) (bool, error) {
+func (r *DeliveryRepository) Exists(ctx context.Context, userID int, profileID, id string) (bool, error) {
 	var exists bool
 	err := r.pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM notification_deliveries WHERE profile_id = $1 AND id = $2)`,
-		profileID, id,
+		`SELECT EXISTS (SELECT 1 FROM notification_deliveries WHERE user_id = $1 AND profile_id = $2 AND id = $3)`,
+		userID, profileID, id,
 	).Scan(&exists)
 	return exists, err
 }
 
-// MarkAllRead marks every unread delivery read for the profile.
-func (r *DeliveryRepository) MarkAllRead(ctx context.Context, profileID string) (int64, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE notification_deliveries
-		SET read_at = now()
-		WHERE profile_id = $1 AND read_at IS NULL`,
-		profileID)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}
-
 // DeleteAllForProfile removes every delivery for a deleted profile (profiles
 // may live outside Postgres, so no cascade).
-func (r *DeliveryRepository) DeleteAllForProfile(ctx context.Context, profileID string) error {
+func (r *DeliveryRepository) DeleteAllForProfile(ctx context.Context, userID int, profileID string) error {
 	_, err := r.pool.Exec(ctx,
-		`DELETE FROM notification_deliveries WHERE profile_id = $1`, profileID)
+		`DELETE FROM notification_deliveries WHERE user_id = $1 AND profile_id = $2`, userID, profileID)
 	return err
 }
+
+// retentionClaimGrace is how long after a retry falls due DeleteOld still
+// keeps its delivery, so the retry sweep can claim it first. It also bounds
+// how long an unclaimed retry holds the row when the sweep has stopped, such
+// as while that channel is turned off.
+const retentionClaimGrace = time.Hour
+
+// unfinishedAttemptGuards keeps DeleteOld from cascading away an attempt that
+// can still run, in each table of per-destination attempts.
+var unfinishedAttemptGuards = func() string {
+	var b strings.Builder
+	for _, table := range []string{
+		"webhook_delivery_attempts",
+		"plugin_destination_delivery_attempts",
+		"push_delivery_attempts",
+		"web_push_delivery_attempts",
+	} {
+		b.WriteString(`
+		  AND NOT EXISTS (SELECT 1 FROM ` + table + ` a
+		                  WHERE a.notification_delivery_id = d.id AND a.outcome IN ('pending', 'retrying')
+		                    AND ((a.outcome = 'retrying' AND a.next_retry_at > now() - $5::interval) OR d.created_at > now() - $4::interval))`)
+	}
+	return b.String()
+}()
 
 // DeleteOld applies retention: rows read longer ago than readCutoff, unread
 // rows created before unreadCutoff. Read rows age from read_at, not
 // created_at — an old notification read today starts a fresh read window.
-func (r *DeliveryRepository) DeleteOld(ctx context.Context, readCutoff, unreadCutoff time.Time) (int64, error) {
+// A watchlist.available row created at or after arrivalCutoff, the fanout
+// staleness horizon, is kept whatever the retention settings: it is what
+// stops a later episode inside the horizon from telling the profile again.
+// A row with a webhook, plugin destination, mobile push, or web push attempt
+// still to finish is kept, since its deletion would cascade to the attempt:
+// always while the attempt is claimed or scheduled (retrying with
+// next_retry_at ahead, which covers a live claim lease and a long
+// Retry-After) or fell due less than retentionClaimGrace ago, and while it waits otherwise for as long as the row is
+// younger than pluginAttemptMaxAge, past which a plugin attempt is finished
+// without a send. The bound lets the row go when an attempt is stranded, such
+// as while webhooks are turned off. Every sender caps how far it schedules a
+// retry, so a scheduled attempt holds its row only for a bounded time.
+func (r *DeliveryRepository) DeleteOld(ctx context.Context, readCutoff, unreadCutoff, arrivalCutoff time.Time) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
-		DELETE FROM notification_deliveries
-		WHERE (read_at IS NOT NULL AND read_at < $1)
-		   OR (read_at IS NULL AND created_at < $2)`,
-		readCutoff, unreadCutoff)
+		DELETE FROM notification_deliveries d
+		WHERE ((d.read_at IS NOT NULL AND d.read_at < $1)
+		       OR (d.read_at IS NULL AND d.created_at < $2))
+		  AND NOT (d.type = '`+DeliveryTypeWatchlistAvailable+`' AND d.created_at >= $3)`+
+		unfinishedAttemptGuards,
+		readCutoff, unreadCutoff, arrivalCutoff, pluginAttemptMaxAge, retentionClaimGrace)
 	if err != nil {
 		return 0, err
 	}

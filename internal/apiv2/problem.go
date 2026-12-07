@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
+	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/danielgtaylor/huma/v2"
 	chimw "github.com/go-chi/chi/v5/middleware"
 )
@@ -18,7 +19,75 @@ import (
 // problem `type` URI lives under. The final path segment of a type URI is the
 // machine-readable problem identifier (docs/architecture/api-contract.md,
 // "Problem Details").
-const ProblemTypeOrigin = "https://siloserver.org/docs/api/v2/problems/"
+const (
+	ProblemTypeOrigin     = "https://siloserver.org/docs/api/v2/problems/"
+	codeUnsupportedSource = "unsupported_source"
+)
+
+// External sign-in problem types (docs/architecture/external-sign-in.md).
+// account_required: the provider admitted the person, but the server has no
+// account for them and does not create one.
+var (
+	TypeNotPermitted            = ProblemType{"not_permitted", http.StatusForbidden, "Not permitted"}
+	TypeAccountRequired         = ProblemType{"account_required", http.StatusForbidden, "Account required"}
+	TypeLocalLoginDisabled      = ProblemType{"local_login_disabled", http.StatusForbidden, "Local password sign-in disabled"}
+	TypeProviderPasswordExpired = ProblemType{"password_expired", http.StatusForbidden, "Password expired"}
+	TypeEmailInUse              = ProblemType{"email_in_use", http.StatusConflict, "Email in use"}
+	TypeIdentityLinkedElsewhere = ProblemType{"identity_linked_elsewhere", http.StatusConflict, "Identity linked elsewhere"}
+	TypeProviderAlreadyEnabled  = ProblemType{"provider_already_enabled", http.StatusConflict, "Provider already enabled"}
+	TypeBreakGlassRequired      = ProblemType{"break_glass_required", http.StatusConflict, "Break-glass account required"}
+	TypeLastSignInMethod        = ProblemType{"last_sign_in_method", http.StatusConflict, "Last sign-in method"}
+	TypeProviderUnavailable     = ProblemType{"provider_unavailable", http.StatusServiceUnavailable, "Provider unavailable"}
+	// Directory linking (linkAccountIdentityWithCredentials) refusals.
+	TypeAccountDisabled       = ProblemType{"account_disabled", http.StatusForbidden, "Account disabled"}
+	TypeLocalPasswordRequired = ProblemType{"local_password_required", http.StatusConflict, "Local password required"}
+	TypeAlreadyLinked         = ProblemType{"already_linked", http.StatusConflict, "Already linked"}
+	// TypeNetworkIdentityRequired: a network identity sign-in or link came
+	// in on another address than the provider's overlay listener, so there
+	// is no overlay peer to sign in.
+	TypeNetworkIdentityRequired = ProblemType{"network_identity_required", http.StatusForbidden, "Network identity required"}
+	// TypeInvalidGrant is an OAuth completion code redeemed with a PKCE
+	// verifier that does not fit it (RFC 6749 invalid_grant).
+	TypeInvalidGrant = ProblemType{"invalid_grant", http.StatusBadRequest, "Invalid grant"}
+)
+
+// TypeSignInProviderRequired: local password sign-in cannot be turned off
+// while no OIDC or LDAP sign-in provider is on, since only break-glass
+// admins could still sign in.
+var TypeSignInProviderRequired = ProblemType{"sign_in_provider_required", http.StatusConflict, "Sign-in provider required"}
+
+// TypePreparedFileExpired: a finished download's prepared file was cleaned up
+// from the server. The client keeps its copy and calls prepareDownloadAgain
+// before fetching the file again.
+var TypePreparedFileExpired = ProblemType{"prepared_file_expired", http.StatusConflict, "Prepared file expired"}
+
+// TypeDeviceBindingMismatch: a poll of a device sign-in request started with
+// a session binding did not carry the secret the binding was made from
+// (docs/architecture/device-login.md, "Session binding").
+var TypeDeviceBindingMismatch = ProblemType{"device_binding_mismatch", http.StatusForbidden, "Device binding mismatch"}
+
+// TypeRestoreSetChanged: a restore request carries a digest the backup's
+// restore set no longer has; preview the backup again.
+var TypeRestoreSetChanged = ProblemType{"restore_set_changed", http.StatusConflict, "Restore set changed"}
+
+// TypeBackupUnauthenticated: this server cannot authenticate the backup's
+// manifest (another SECRET_KEY, or a build that did not record what checking
+// it needs), so it reads the backup only with the admin's confirmation
+// (accept_unauthenticated).
+var TypeBackupUnauthenticated = ProblemType{"backup_unauthenticated", http.StatusConflict, "Backup not authenticated"}
+
+// TypeNodeDeploymentManaged: the API servers' deployment configuration
+// (SILO_TRANSCODE_NODES) owns this transcode node, so its key cannot be issued
+// and its row cannot be deleted here. Remove it from that configuration and
+// restart the API servers first.
+var TypeNodeDeploymentManaged = ProblemType{"node_deployment_managed", http.StatusConflict, "Node managed by deployment configuration"}
+
+// The two enrollment refusals that need their own client behavior: show the
+// device limit, or make a new node key and enroll again.
+var (
+	TypeDirectDeviceLimit     = ProblemType{"direct_device_limit", http.StatusConflict, "Direct device limit"}
+	TypeDirectNodeKeyConflict = ProblemType{"direct_node_key_conflict", http.StatusConflict, "Direct node key conflict"}
+)
 
 // ProblemType is one entry of the shared problem catalog.
 type ProblemType struct {
@@ -38,8 +107,16 @@ func (t ProblemType) URI() string { return ProblemTypeOrigin + t.ID }
 var (
 	TypePlaybackInstallationChanged = ProblemType{"installation_changed", http.StatusConflict, "Playback installation changed"}
 	TypePlaybackSessionEnded        = ProblemType{"playback_session_ended", http.StatusGone, "Playback session ended"}
+	// TypePlaybackSessionPausedTimeout is the end of a session the server
+	// stopped after it stayed paused too long, for a client that advertised
+	// paused_timeout_v1; it leaves the player with its own notice.
+	TypePlaybackSessionPausedTimeout = ProblemType{handlers.PlaybackCodeSessionPausedTimeout, http.StatusGone, "Playback session paused too long"}
+	// TypePlaybackTransportSuperseded: a media request from a playlist whose
+	// transport a replan replaced. The session lives on; play the current plan.
+	TypePlaybackTransportSuperseded = ProblemType{playback.TransportSupersededCode, http.StatusNotFound, "Playback transport superseded"}
 	TypePlaybackProgressConflict    = ProblemType{handlers.PlaybackCodeProgressConflict, http.StatusConflict, "Playback progress conflict"}
 	TypeDeviceLoginExpired          = ProblemType{"device_login_expired", http.StatusGone, "Device login expired"}
+	TypeUnsupportedSource           = ProblemType{codeUnsupportedSource, http.StatusGone, "Unsupported source"}
 	TypeSyncResetRequired           = ProblemType{"sync_reset_required", http.StatusConflict, "Progress reset required"}
 	TypeSnapshotRequestConflict     = ProblemType{"snapshot_request_conflict", http.StatusConflict, "Snapshot request conflict"}
 	TypeProgressSnapshotTooLarge    = ProblemType{"progress_snapshot_too_large", http.StatusRequestEntityTooLarge, "Progress snapshot too large"}
@@ -49,8 +126,11 @@ var (
 	TypeAuthenticationRequired                        = ProblemType{"authentication_required", http.StatusUnauthorized, "Authentication required"}
 	TypeInvalidToken                                  = ProblemType{"invalid_token", http.StatusUnauthorized, "Invalid token"}
 	TypeSessionExpired                                = ProblemType{"session_expired", http.StatusUnauthorized, "Session expired"}
+	TypeTokenRefreshRequired                          = ProblemType{"token_refresh_required", http.StatusUnauthorized, "Token refresh required"}
 	TypePermissionDenied                              = ProblemType{"permission_denied", http.StatusForbidden, "Permission denied"}
 	TypeProfileVerificationRequired                   = ProblemType{"profile_verification_required", http.StatusForbidden, "Profile verification required"}
+	TypePushInstallationKeyMismatch                   = ProblemType{"push_installation_key_mismatch", http.StatusForbidden, "Push installation key mismatch"}
+	TypePasswordChangeRequired                        = ProblemType{"password_change_required", http.StatusForbidden, "Password change required"}
 	TypeNotFound                                      = ProblemType{"not_found", http.StatusNotFound, "Not found"}
 	TypeMethodNotAllowed                              = ProblemType{"method_not_allowed", http.StatusMethodNotAllowed, "Method not allowed"}
 	TypeNotAcceptable                                 = ProblemType{"not_acceptable", http.StatusNotAcceptable, "Not acceptable"}
@@ -71,7 +151,7 @@ var (
 	TypeCapabilityUnsupported                         = ProblemType{"capability_unsupported", http.StatusNotImplemented, "Capability unsupported"}
 	TypeDependencyUnavailable                         = ProblemType{"dependency_unavailable", http.StatusServiceUnavailable, "Dependency unavailable"}
 	TypeClientUpgradeRequired                         = ProblemType{"client_upgrade_required", http.StatusGone, "Client upgrade required"}
-	catalog                                           = []ProblemType{TypeRangeNotSatisfiable, TypeDeviceLoginExpired, TypeMalformedRequest, TypeInvalidCursor, TypeAuthenticationRequired, TypeInvalidToken, TypeSessionExpired, TypePermissionDenied, TypeProfileVerificationRequired, TypeNotFound, TypeMethodNotAllowed, TypeNotAcceptable, TypeRequestTimeout, TypeConflict, TypeIdempotencyConflict, TypeJobNotCancelable, TypeCapabilityDisabled, TypeCapabilityNotConfigured, TypePreconditionFailed, TypePayloadTooLarge, TypeUnsupportedMediaType, TypeValidationFailed, TypePreconditionRequired, TypeRateLimited, TypeInternalError, TypeCapabilityUnsupported, TypeDependencyUnavailable, TypeClientUpgradeRequired, TypeSyncResetRequired, TypeSnapshotRequestConflict, TypeProgressSnapshotTooLarge, TypePlaybackInstallationChanged, TypePlaybackSessionEnded, TypePlaybackProgressConflict}
+	catalog                                           = []ProblemType{TypeRangeNotSatisfiable, TypeDeviceLoginExpired, TypeUnsupportedSource, TypeMalformedRequest, TypeInvalidCursor, TypeAuthenticationRequired, TypeInvalidToken, TypeSessionExpired, TypePermissionDenied, TypeProfileVerificationRequired, TypePushInstallationKeyMismatch, TypeNotFound, TypeMethodNotAllowed, TypeNotAcceptable, TypeRequestTimeout, TypeConflict, TypeIdempotencyConflict, TypeJobNotCancelable, TypeCapabilityDisabled, TypeCapabilityNotConfigured, TypePreconditionFailed, TypePayloadTooLarge, TypeUnsupportedMediaType, TypeValidationFailed, TypePreconditionRequired, TypeRateLimited, TypeInternalError, TypeCapabilityUnsupported, TypeDependencyUnavailable, TypeClientUpgradeRequired, TypeSyncResetRequired, TypeSnapshotRequestConflict, TypeProgressSnapshotTooLarge, TypePlaybackInstallationChanged, TypePlaybackSessionEnded, TypePlaybackSessionPausedTimeout, TypePlaybackTransportSuperseded, TypePlaybackProgressConflict, TypePasswordChangeRequired, TypeNotPermitted, TypeAccountRequired, TypeLocalLoginDisabled, TypeProviderPasswordExpired, TypeEmailInUse, TypeIdentityLinkedElsewhere, TypeProviderAlreadyEnabled, TypeBreakGlassRequired, TypeLastSignInMethod, TypeProviderUnavailable, TypeInvalidGrant, TypeAccountDisabled, TypeLocalPasswordRequired, TypeAlreadyLinked, TypeTokenRefreshRequired, TypeNetworkIdentityRequired, TypePreparedFileExpired, TypeDeviceBindingMismatch, TypeRestoreSetChanged, TypeBackupUnauthenticated, TypeNodeDeploymentManaged, TypeUploadLimitReached, TypeSignInProviderRequired, TypeDirectDeviceLimit, TypeDirectNodeKeyConflict}
 	defaultTypeByStatus                               = map[int]ProblemType{}
 	problemContentType                                = "application/problem+json"
 	_                               error             = (*Problem)(nil)
@@ -122,6 +202,10 @@ type Problem struct {
 	headers http.Header
 }
 
+// validationSummary is the detail of a validation failure whose reasons are
+// only in its field errors.
+const validationSummary = "The request did not pass validation; see errors."
+
 // NewProblem builds an application problem of type t.
 func NewProblem(t ProblemType, detail string) *Problem {
 	return &Problem{Type: t.URI(), Title: t.Title, Status: t.Status, Detail: detail}
@@ -131,6 +215,15 @@ func NewProblem(t ProblemType, detail string) *Problem {
 func (p *Problem) WithErrors(errs ...ProblemError) *Problem {
 	p.Errors = append(p.Errors, errs...)
 	return p
+}
+
+// promoteSoleFieldDetail gives a validation failure that says only "see
+// errors" its one field error's reason as the detail, so a client that shows
+// the detail (as English clients do) tells the user what to fix.
+func (p *Problem) promoteSoleFieldDetail() {
+	if p.Detail == validationSummary && len(p.Errors) == 1 && p.Errors[0].Detail != "" {
+		p.Detail = p.Errors[0].Detail
+	}
 }
 
 // WithHeader adds a response header (Retry-After, Location, ...).
@@ -304,7 +397,7 @@ func humaStatusType(status int, msg string) ProblemType {
 func humaDetail(t ProblemType, msg string, bodyLimit int64) string {
 	switch t.ID {
 	case TypeValidationFailed.ID:
-		return "The request did not pass validation; see errors."
+		return validationSummary
 	case TypeMalformedRequest.ID:
 		return "The request could not be parsed."
 	case TypeNotAcceptable.ID:
@@ -327,17 +420,44 @@ func humaDetail(t ProblemType, msg string, bodyLimit int64) string {
 // Error codes carried in Problem.errors[].code. They are contract values
 // (docs/architecture/api-contract.md, "Problem Details"); add, never rename.
 const (
-	codeInvalid          = "invalid"
-	codeInvalidType      = "invalid_type"
-	codeInvalidEnum      = "invalid_enum"
-	codeRequired         = "required"
-	codeOutOfRange       = "out_of_range"
+	codeInvalid     = "invalid"
+	codeInvalidType = "invalid_type"
+	codeInvalidEnum = "invalid_enum"
+	codeRequired    = "required"
+	codeOutOfRange  = "out_of_range"
+	// codeDuplicate: the value, such as a name, is already taken by another
+	// item of the same kind.
+	codeDuplicate        = "duplicate"
 	codeUnknownField     = "unknown_field"
 	codeUnknownParameter = "unknown_parameter"
 	codeMalformedJSON    = "malformed_json"
 	codeMalformedForm    = "malformed_form"
+	// codeManagedByEnvironment refuses a change owned by an environment declaration.
+	codeManagedByEnvironment = "managed_by_environment"
+	// A new password the server's password policy refused, by the rule it
+	// broke (auth.PasswordPolicy.Check).
+	codePasswordTooShort       = "password_too_short"
+	codePasswordTooLong        = "password_too_long"
+	codePasswordNeedsUppercase = "password_needs_uppercase"
+	codePasswordNeedsSpecial   = "password_needs_special"
+	// codeReorderedSeries refuses a change to one season or episode that
+	// only the whole series can take, because it uses its own episode order.
+	codeReorderedSeries = "reordered_series"
+	// Title-allowance refusals (internal/api/handlers/title_allowances.go):
+	// the profile has no rating or advisory-age limit to make an exception
+	// to; the profile cannot reach the title's library; the item is not a
+	// movie or series; the collection is not a manual one the acting primary
+	// profile created, so it cannot be allowed as it changes.
+	codeNoMaturityLimits  = "no_maturity_limits"
+	codeNoLibraryAccess   = "no_library_access"
+	codeNotATitle         = "not_a_title"
+	codeCollectionNotLive = "collection_not_live"
 
-	locationBody = "body"
+	locationBody     = "body"
+	locationBodyFile = "body.file"
+
+	// The detail of a required image upload's missing file part.
+	detailImageFileRequired = "an image file is required"
 )
 
 // validationCode maps Huma's validation messages onto stable codes. A message
@@ -362,12 +482,17 @@ func validationCode(msg string) string {
 	return codeInvalid
 }
 
-// validationLocation lifts the property a "required" message names into the
-// location, so a missing body.name is reported at body.name like every other
-// field-level failure rather than at its parent.
+// msgExpectedURI opens Huma's message for a uri or uri-reference value that
+// does not parse; the rest is the parser's error, which quotes the value.
+const msgExpectedURI = "expected string to be RFC 3986 uri: "
+
 // validationDetail keeps Huma's message except where it echoes the rejected
-// value: a multipart part's media type is restated without it.
+// value: a multipart part's media type is restated without it, and a URL
+// that does not parse, which can carry a token, loses the parser's quote of it.
 func validationDetail(msg string) string {
+	if strings.HasPrefix(msg, msgExpectedURI) {
+		return strings.TrimSuffix(msgExpectedURI, ": ")
+	}
 	if strings.HasPrefix(msg, "Invalid mime type: ") {
 		if _, want, ok := strings.Cut(msg, ", expected "); ok {
 			return "expected a part of media type " + strings.ReplaceAll(want, ",", ", ")
@@ -376,13 +501,25 @@ func validationDetail(msg string) string {
 	return msg
 }
 
+// validationLocation lifts the property a "required" message names into the
+// location, so a missing body.name is reported at body.name like every other
+// field-level failure rather than at its parent.
 func validationLocation(d *huma.ErrorDetail) string {
+	location := d.Location
+	// Huma validates a multipart text field at form.<name>; the contract's
+	// grammar puts it under the body, like a file part.
+	if location == "form" || strings.HasPrefix(location, "form.") {
+		location = locationBody + strings.TrimPrefix(location, "form")
+	}
 	const prefix = "expected required property "
 	if strings.HasPrefix(d.Message, prefix) {
 		name := strings.TrimSuffix(strings.TrimPrefix(d.Message, prefix), " to be present")
 		if name != "" && !strings.ContainsAny(name, " .[") {
-			return d.Location + "." + name
+			return location + "." + name
 		}
+	}
+	if location != d.Location {
+		return location
 	}
 	// A multipart part the form decoder refused is reported at the bare part
 	// name; the contract's grammar puts it under the body.
@@ -434,6 +571,7 @@ func problemTransformer(ctx huma.Context, _ string, v any) (any, error) {
 	if p.Instance == "" {
 		p.Instance = requestInstance(requestIDFrom(ctx.Context()))
 	}
+	p.promoteSoleFieldDetail()
 	noteProblem(ctx.Context(), p)
 	return p, nil
 }
@@ -444,6 +582,7 @@ func writeProblem(w http.ResponseWriter, r *http.Request, p *Problem) {
 	if p.Instance == "" {
 		p.Instance = requestInstance(requestIDFrom(r.Context()))
 	}
+	p.promoteSoleFieldDetail()
 	noteProblem(r.Context(), p)
 	h := w.Header()
 	for name, values := range p.GetHeaders() {

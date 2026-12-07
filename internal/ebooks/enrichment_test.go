@@ -4,313 +4,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Silo-Server/silo-server/internal/bookid"
+	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/metadata"
 	"github.com/Silo-Server/silo-server/internal/models"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func TestEbookContentType(t *testing.T) {
-	if got := ebookContentType(); got != "ebook" {
-		t.Fatalf("ebookContentType() = %q, want ebook", got)
-	}
-}
-
-func TestNewEnricherPreservesNilProviderIDRepository(t *testing.T) {
-	e := NewEnricher(nil, nil, nil, nil, nil, nil)
-	if e.providerIDs != nil {
-		t.Fatal("providerIDs is a non-nil typed interface for a nil repository")
-	}
-}
-
-func TestFilterEbookPeopleKeepsAuthorsOnly(t *testing.T) {
-	people := []models.ItemPerson{
-		{Person: models.Person{Name: "Author One"}, Kind: models.PersonKindAuthor, SortOrder: 7},
-		{Person: models.Person{Name: "Narrator One"}, Kind: models.PersonKindNarrator, SortOrder: 8},
-		{Person: models.Person{Name: "Writer One"}, Kind: models.PersonKindWriter, SortOrder: 9},
-		{Person: models.Person{Name: "Author Two"}, Kind: models.PersonKindAuthor, SortOrder: 10},
-	}
-
-	got := filterEbookPeople(people)
-
-	if len(got) != 2 {
-		t.Fatalf("filtered people len = %d, want 2: %+v", len(got), got)
-	}
-	for i, p := range got {
-		if p.Kind != models.PersonKindAuthor {
-			t.Fatalf("filtered[%d].Kind = %v, want author", i, p.Kind)
-		}
-		if p.SortOrder != i {
-			t.Fatalf("filtered[%d].SortOrder = %d, want %d", i, p.SortOrder, i)
-		}
-	}
-	if got[0].Person.Name != "Author One" || got[1].Person.Name != "Author Two" {
-		t.Fatalf("filtered author order = %+v", got)
-	}
-}
-
-func TestEbookEnrichWorkersFromEnv(t *testing.T) {
-	t.Setenv("SILO_EBOOK_ENRICH_WORKERS", "12")
-	if got := ebookEnrichWorkers(); got != 12 {
-		t.Fatalf("ebookEnrichWorkers() = %d, want 12", got)
-	}
-
-	t.Setenv("SILO_EBOOK_ENRICH_WORKERS", "0")
-	if got := ebookEnrichWorkers(); got != defaultEnrichWorkers {
-		t.Fatalf("ebookEnrichWorkers() with zero = %d, want default %d", got, defaultEnrichWorkers)
-	}
-
-	t.Setenv("SILO_EBOOK_ENRICH_WORKERS", "5000")
-	if got := ebookEnrichWorkers(); got != 5000 {
-		t.Fatalf("ebookEnrichWorkers() = %d, want 5000", got)
-	}
-
-	t.Setenv("SILO_EBOOK_ENRICH_WORKERS", "9999")
-	if got := ebookEnrichWorkers(); got != maxEnrichWorkers {
-		t.Fatalf("ebookEnrichWorkers() capped = %d, want %d", got, maxEnrichWorkers)
-	}
-}
-
-func TestEnricherRunFansOut(t *testing.T) {
-	const wantWorkers = 4
-	const itemCount = 16
-
-	items := make([]enrichmentItemRow, itemCount)
-	for i := range items {
-		items[i] = enrichmentItemRow{ContentID: "test", Title: "t"}
-	}
-
-	var inFlight int32
-	var maxInFlight int32
-	var signaled int32
-	var wg sync.WaitGroup
-	wg.Add(wantWorkers)
-	gate := make(chan struct{})
-
-	enrich := func(ctx context.Context, item enrichmentItemRow) error {
-		cur := atomic.AddInt32(&inFlight, 1)
-		defer atomic.AddInt32(&inFlight, -1)
-		for {
-			prev := atomic.LoadInt32(&maxInFlight)
-			if cur <= prev || atomic.CompareAndSwapInt32(&maxInFlight, prev, cur) {
-				break
-			}
-		}
-		if atomic.AddInt32(&signaled, 1) <= wantWorkers {
-			wg.Done()
-		}
-		select {
-		case <-gate:
-		case <-time.After(2 * time.Second):
-		}
-		return nil
-	}
-
-	go func() {
-		wg.Wait()
-		close(gate)
-	}()
-
-	e := &Enricher{workers: wantWorkers, batchSize: itemCount}
-	e.runBatch(context.Background(), items, enrich, nil)
-
-	if got := atomic.LoadInt32(&maxInFlight); got < wantWorkers {
-		t.Errorf("max in-flight = %d, want >= %d", got, wantWorkers)
-	}
-}
-
-func TestRunBatchRecordsFailuresForFailedItemsOnly(t *testing.T) {
-	items := []enrichmentItemRow{
-		{ContentID: "ok-1"},
-		{ContentID: "bad-1"},
-		{ContentID: "ok-2"},
-		{ContentID: "bad-2"},
-	}
-
-	enrich := func(_ context.Context, item enrichmentItemRow) error {
-		if strings.HasPrefix(item.ContentID, "bad") {
-			return errors.New("provider exploded")
-		}
-		return nil
-	}
-
-	var mu sync.Mutex
-	var recorded []string
-	record := func(_ context.Context, item enrichmentItemRow) {
-		mu.Lock()
-		defer mu.Unlock()
-		recorded = append(recorded, item.ContentID)
-	}
-
-	e := &Enricher{workers: 2, batchSize: len(items)}
-	enriched := e.runBatch(context.Background(), items, enrich, record)
-
-	if enriched != 2 {
-		t.Fatalf("enriched = %d, want 2", enriched)
-	}
-	sort.Strings(recorded)
-	if strings.Join(recorded, ",") != "bad-1,bad-2" {
-		t.Fatalf("recorded failures = %v, want exactly the failing items", recorded)
-	}
-}
-
-func TestRunBatchSkipsFailureRecordingOnCancellation(t *testing.T) {
-	items := []enrichmentItemRow{{ContentID: "cancelled-1"}}
-
-	enrich := func(context.Context, enrichmentItemRow) error {
-		return fmt.Errorf("search aborted: %w", context.Canceled)
-	}
-
-	var recorded int32
-	record := func(context.Context, enrichmentItemRow) {
-		atomic.AddInt32(&recorded, 1)
-	}
-
-	e := &Enricher{workers: 1, batchSize: len(items)}
-	if enriched := e.runBatch(context.Background(), items, enrich, record); enriched != 0 {
-		t.Fatalf("enriched = %d, want 0", enriched)
-	}
-	if got := atomic.LoadInt32(&recorded); got != 0 {
-		t.Fatalf("failure recordings = %d, want 0: cancellation must not count against the cap", got)
-	}
-}
-
-func TestEnrichmentQueriesKeepEbookAndAudiobookMetadataSeparate(t *testing.T) {
-	if !strings.Contains(enqueueEnrichmentJobQuery, "mi.type = 'ebook'") {
-		t.Fatalf("enqueue query must target ebooks:\n%s", enqueueEnrichmentJobQuery)
-	}
-	if !strings.Contains(enqueueEnrichmentJobQuery, "NOT EXISTS") ||
-		!strings.Contains(enqueueEnrichmentJobQuery, "manga_chapters") ||
-		!strings.Contains(enqueueEnrichmentJobQuery, "chapter_content_id") {
-		t.Fatalf("enqueue query must exclude manga chapters:\n%s", enqueueEnrichmentJobQuery)
-	}
-	if strings.Contains(loadEnrichmentItemsQuery, "narrator") ||
-		strings.Contains(loadEnrichmentItemsQuery, "asin") {
-		t.Fatalf("ebook load query must not introduce audiobook-only fields:\n%s", loadEnrichmentItemsQuery)
-	}
-	if !strings.Contains(loadEnrichmentItemsQuery, "ip.kind = 7") {
-		t.Fatalf("ebook load query must load author credits only:\n%s", loadEnrichmentItemsQuery)
-	}
-	for _, field := range []string{"locked_fields", "backdrop_path", "logo_path"} {
-		if !strings.Contains(loadEnrichmentItemsQuery, field) {
-			t.Fatalf("ebook load query must load %s for protection decisions:\n%s", field, loadEnrichmentItemsQuery)
-		}
-	}
-}
-
-func TestEnricherRunTransitionsClaimedJobsByOutcome(t *testing.T) {
-	queue := &fakeEnrichmentQueue{
-		jobs: []EnrichmentJob{
-			{ContentID: "success", Token: "success-token", Attempts: 1},
-			{ContentID: "no-match", Token: "no-match-token", Attempts: 1},
-			{ContentID: "skipped", Token: "skipped-token", Attempts: 1},
-			{ContentID: "failed", Token: "failed-token", Attempts: 3},
-		},
-	}
-	items := []enrichmentItemRow{
-		{ContentID: "success"},
-		{ContentID: "no-match"},
-		{ContentID: "skipped"},
-		{ContentID: "failed"},
-	}
-	e := &Enricher{
+// newRunEnricher builds an Enricher that claims every queued job in one batch,
+// loads items as the claimed rows, and enriches each row with enrich.
+func newRunEnricher(queue *fakeEnrichmentQueue, workers int, items []enrichmentItemRow, enrich func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error)) *Enricher {
+	return &Enricher{
 		queue:     queue,
-		batchSize: len(items),
-		workers:   2,
+		batchSize: len(queue.jobs),
+		workers:   workers,
 		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
 			return items, nil
 		},
-		enrichClaimedItemFn: func(_ context.Context, item enrichmentItemRow) (EnrichmentOutcome, error) {
-			switch item.ContentID {
-			case "success":
-				return EnrichmentOutcomeSuccess, nil
-			case "no-match":
-				return EnrichmentOutcomeNoMatch, nil
-			case "skipped":
-				return EnrichmentOutcomeSkipped, nil
-			default:
-				return "", errors.New("provider unavailable")
-			}
-		},
-	}
-
-	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	want := EnrichmentRunResult{Claimed: 4, Enriched: 1, NoMatch: 1, Failed: 1, Deferred: 1}
-	if result != want {
-		t.Fatalf("Run() result = %+v, want %+v", result, want)
-	}
-	if queue.claimCalls != 1 {
-		t.Fatalf("claim calls = %d, want 1", queue.claimCalls)
-	}
-	if queue.claimLimit != e.workers || queue.leaseDuration <= 0 {
-		t.Fatalf("claim args: limit=%d lease=%s", queue.claimLimit, queue.leaseDuration)
-	}
-	for contentID, want := range map[string]EnrichmentOutcome{
-		"success":  EnrichmentOutcomeSuccess,
-		"no-match": EnrichmentOutcomeNoMatch,
-		"skipped":  EnrichmentOutcomeSkipped,
-	} {
-		if got := queue.completed[contentID]; got != want {
-			t.Fatalf("completed[%q] = %q, want %q", contentID, got, want)
-		}
-	}
-	if got := queue.failed["failed"]; got != EnrichmentErrorTransient {
-		t.Fatalf("failed class = %q, want transient", got)
-	}
-	for contentID, job := range queue.transitionedJobs {
-		if job.Token != contentID+"-token" {
-			t.Fatalf("transition for %q used token %q", contentID, job.Token)
-		}
-	}
-}
-
-func TestEnricherRunCountsRateLimitedFailureAsDeferred(t *testing.T) {
-	const retryAfter = 45 * time.Minute
-	limited, err := status.New(codes.ResourceExhausted, "provider quota exhausted").WithDetails(
-		&errdetails.RetryInfo{RetryDelay: durationpb.New(retryAfter)},
-	)
-	if err != nil {
-		t.Fatalf("attach retry info: %v", err)
-	}
-	queue := &fakeEnrichmentQueue{
-		jobs: []EnrichmentJob{{ContentID: "rate-limited", Token: "token", Attempts: 1}},
-	}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 1,
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "rate-limited"}}, nil
-		},
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return "", limited.Err()
-		},
-	}
-
-	result, runErr := e.Run(context.Background(), EnrichmentScopeIncremental)
-	if runErr != nil {
-		t.Fatalf("Run() error = %v", runErr)
-	}
-	if result.Failed != 0 || result.Deferred != 1 {
-		t.Fatalf("Run() result = %+v, want one deferred and no failures", result)
-	}
-	if got := queue.failed["rate-limited"]; got != EnrichmentErrorRateLimited {
-		t.Fatalf("failure class = %q, want rate_limited", got)
-	}
-	if got := queue.retryAfter["rate-limited"]; got != retryAfter {
-		t.Fatalf("retry after = %s, want %s", got, retryAfter)
+		enrichClaimedItemFn: enrich,
 	}
 }
 
@@ -323,18 +45,10 @@ func TestEnricherRunReleasesEveryLeaseOnCancellation(t *testing.T) {
 		},
 	}
 	items := []enrichmentItemRow{{ContentID: "first"}, {ContentID: "second"}}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: len(items),
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return items, nil
-		},
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			cancel()
-			return "", context.Canceled
-		},
-	}
+	e := newRunEnricher(queue, 1, items, func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
+		cancel()
+		return "", context.Canceled
+	})
 
 	_, err := e.Run(ctx, EnrichmentScopeIncremental)
 	if !errors.Is(err, context.Canceled) {
@@ -359,17 +73,9 @@ func TestEnricherRunReleasesLeaseWhenCompletionLosesContext(t *testing.T) {
 		completeCancel: cancel,
 		completeErr:    context.Canceled,
 	}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 1,
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "success"}}, nil
-		},
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return EnrichmentOutcomeSuccess, nil
-		},
-	}
+	e := newRunEnricher(queue, 1, []enrichmentItemRow{{ContentID: "success"}}, func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
+		return EnrichmentOutcomeSuccess, nil
+	})
 
 	_, err := e.Run(ctx, EnrichmentScopeIncremental)
 	if !errors.Is(err, context.Canceled) {
@@ -383,94 +89,15 @@ func TestEnricherRunReleasesLeaseWhenCompletionLosesContext(t *testing.T) {
 	}
 }
 
-func TestEnricherRunDiscardsClaimedRowsThatAreNoLongerEligible(t *testing.T) {
-	queue := &fakeEnrichmentQueue{
-		jobs: []EnrichmentJob{
-			{ContentID: "became-manga", Token: "manga-token", Attempts: 1},
-			{ContentID: "folderless", Token: "folderless-token", Attempts: 1},
-		},
-	}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 2,
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "folderless", FolderID: 0}}, nil
-		},
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return EnrichmentOutcomeSkipped, nil
-		},
-	}
-
-	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if got := strings.Join(queue.discarded, ","); got != "became-manga" {
-		t.Fatalf("discarded = %q, want became-manga", got)
-	}
-	if got := queue.completed["folderless"]; got != EnrichmentOutcomeSkipped {
-		t.Fatalf("folderless outcome = %q, want skipped", got)
-	}
-	if len(queue.released) != 0 {
-		t.Fatalf("ineligible rows were released back into immediate churn: %v", queue.released)
-	}
-	if result.Discarded != 1 {
-		t.Fatalf("Discarded = %d, want 1", result.Discarded)
-	}
-	if result.Deferred != 1 {
-		t.Fatalf("Deferred = %d, want 1 (the skipped completion only); a discarded row is terminal, not deferred for retry", result.Deferred)
-	}
-}
-
-func TestEnricherRunCountsUpstreamCancellationAsTransientFailure(t *testing.T) {
-	queue := &fakeEnrichmentQueue{
-		jobs: []EnrichmentJob{{ContentID: "cancel-happy", Token: "cancel-token", Attempts: 1}},
-	}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 1,
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "cancel-happy"}}, nil
-		},
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return "", context.Canceled
-		},
-	}
-
-	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if got := queue.failed["cancel-happy"]; got != EnrichmentErrorTransient {
-		t.Fatalf("failure class = %q, want transient", got)
-	}
-	if result.Failed != 1 {
-		t.Fatalf("Failed = %d, want 1; an uncounted claim blinds the no-progress circuit breaker", result.Failed)
-	}
-	if len(queue.released) != 0 {
-		t.Fatalf("provider-canceled work was released into immediate reclaim churn: %v", queue.released)
-	}
-}
-
 func TestEnricherRunBoundsEachItemBelowTheLease(t *testing.T) {
 	queue := &fakeEnrichmentQueue{
 		jobs: []EnrichmentJob{{ContentID: "slow", Token: "slow-token", Attempts: 1}},
 	}
-	e := &Enricher{
-		queue:       queue,
-		batchSize:   1,
-		workers:     1,
-		itemTimeout: 20 * time.Millisecond,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "slow"}}, nil
-		},
-		enrichClaimedItemFn: func(ctx context.Context, _ enrichmentItemRow) (EnrichmentOutcome, error) {
-			<-ctx.Done()
-			return "", ctx.Err()
-		},
-	}
+	e := newRunEnricher(queue, 1, []enrichmentItemRow{{ContentID: "slow"}}, func(ctx context.Context, _ enrichmentItemRow) (EnrichmentOutcome, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+	e.itemTimeout = 20 * time.Millisecond
 
 	started := time.Now()
 	if _, err := e.Run(context.Background(), EnrichmentScopeIncremental); err != nil {
@@ -487,79 +114,6 @@ func TestEnricherRunBoundsEachItemBelowTheLease(t *testing.T) {
 	}
 	if defaultEnrichmentItemTimeout >= defaultEnrichmentLease/2 {
 		t.Fatalf("default item timeout %s is not materially shorter than lease %s", defaultEnrichmentItemTimeout, defaultEnrichmentLease)
-	}
-}
-
-func TestEnricherRunClaimsAtMostOneJobPerWorker(t *testing.T) {
-	queue := &fakeEnrichmentQueue{}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 50,
-		workers:   4,
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return EnrichmentOutcomeSuccess, nil
-		},
-	}
-
-	if _, err := e.Run(context.Background(), EnrichmentScopeIncremental); err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if queue.claimLimit != 4 {
-		t.Fatalf("claim limit = %d, want worker count 4", queue.claimLimit)
-	}
-	if queue.leaseDuration != defaultEnrichmentLease {
-		t.Fatalf("lease duration = %s, want %s", queue.leaseDuration, defaultEnrichmentLease)
-	}
-}
-
-func TestEnricherRunInjectsExactClaimOwnershipCheck(t *testing.T) {
-	queue := &fakeEnrichmentQueue{
-		jobs:          []EnrichmentJob{{ContentID: "lost", Token: "exact-token", Attempts: 1}},
-		claimCheckErr: ErrEnrichmentLeaseLost,
-		failErr:       ErrEnrichmentLeaseLost,
-	}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 1,
-		workers:   1,
-		loadClaimedItemsFn: func(context.Context, []EnrichmentJob) ([]enrichmentItemRow, error) {
-			return []enrichmentItemRow{{ContentID: "lost"}}, nil
-		},
-		enrichClaimedItemFn: func(ctx context.Context, _ enrichmentItemRow) (EnrichmentOutcome, error) {
-			return "", requireEnrichmentClaim(ctx)
-		},
-	}
-
-	if _, err := e.Run(context.Background(), EnrichmentScopeIncremental); err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if queue.claimCheckCalls != 1 {
-		t.Fatalf("claim checks = %d, want 1", queue.claimCheckCalls)
-	}
-	if got := queue.transitionedJobs["lost"].Token; got != "exact-token" {
-		t.Fatalf("ownership check token = %q, want exact-token", got)
-	}
-	if len(queue.completed) != 0 {
-		t.Fatalf("lost claim completed: %v", queue.completed)
-	}
-}
-
-func TestEnrichItemSkipsItemWithoutLibraryFolder(t *testing.T) {
-	// Membership rows are inserted after the item upsert, so a scan-window
-	// race can claim an item before its folder link exists. The item must be
-	// skipped (retried next sweep), never stamped or counted as a failure.
-	e := &Enricher{}
-	err := e.enrichItem(context.Background(), enrichmentItemRow{ContentID: "no-folder", Title: "t"})
-	if !errors.Is(err, errEnrichmentSkipped) {
-		t.Fatalf("enrichItem error = %v, want errEnrichmentSkipped", err)
-	}
-}
-
-func TestEnrichWithProvidersSkipsWhenNoProvidersConfigured(t *testing.T) {
-	e := &Enricher{}
-	err := e.enrichWithProviders(context.Background(), enrichmentItemRow{ContentID: "c1", FolderID: 7}, nil)
-	if !errors.Is(err, errEnrichmentSkipped) {
-		t.Fatalf("enrichWithProviders error = %v, want errEnrichmentSkipped", err)
 	}
 }
 
@@ -604,85 +158,6 @@ func TestEnrichWithProvidersRejectsLostLeaseBeforePersistence(t *testing.T) {
 				t.Fatalf("claim ownership checks = %d, want 1", checks)
 			}
 		})
-	}
-}
-
-func TestEnrichWithProvidersReturnsFailureWhenAllProvidersError(t *testing.T) {
-	providerErr := errors.New("provider exploded")
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{slug: "p1", searchErr: providerErr, getErr: providerErr},
-		&fakeEbookMetadataProvider{slug: "p2", searchErr: providerErr, getErr: providerErr},
-	}
-
-	e := &Enricher{}
-	err := e.enrichWithProviders(context.Background(), enrichmentItemRow{ContentID: "c1", FolderID: 7, Title: "t"}, providers)
-	if err == nil {
-		t.Fatal("enrichWithProviders = nil, want error so the failure cap engages instead of stamping")
-	}
-	if errors.Is(err, errEnrichmentSkipped) {
-		t.Fatalf("enrichWithProviders error = %v, want a recordable failure, not a skip", err)
-	}
-	if !errors.Is(err, providerErr) {
-		t.Fatalf("enrichWithProviders error = %v, want wrapped provider error", err)
-	}
-}
-
-func TestEnrichWithProvidersStampsWhenProvidersAnswerWithNoMatch(t *testing.T) {
-	// Providers reachable, genuinely nothing found: nil means the no-match
-	// path ran and the item was stamped so it is not re-claimed every sweep.
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{slug: "p1"},
-	}
-
-	e := &Enricher{}
-	err := e.enrichWithProviders(context.Background(), enrichmentItemRow{ContentID: "c1", FolderID: 7, Title: "t"}, providers)
-	if err != nil {
-		t.Fatalf("enrichWithProviders = %v, want nil for a genuine no-match", err)
-	}
-}
-
-func TestEnrichWithProvidersReturnsContextErrorOverProviderFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{slug: "p1", searchErr: ctx.Err(), getErr: ctx.Err()},
-	}
-
-	e := &Enricher{}
-	err := e.enrichWithProviders(ctx, enrichmentItemRow{ContentID: "c1", FolderID: 7}, providers)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("enrichWithProviders error = %v, want context.Canceled so cancellation never counts against the cap", err)
-	}
-}
-
-func TestCollectEbookMetadataAccumulatesProviderErrors(t *testing.T) {
-	searchErr := errors.New("search down")
-	getErr := errors.New("metadata down")
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{slug: "broken", searchErr: searchErr, getErr: getErr},
-		&fakeEbookMetadataProvider{
-			slug:    "working",
-			results: []metadata.SearchResult{{Name: "t", ProviderIDs: map[string]string{"openlibrary": "OL1M"}}},
-			result:  &metadata.MetadataResult{HasMetadata: true, Overview: "found"},
-		},
-	}
-
-	accumulator, ids, errs, authorMismatch := collectEbookMetadata(context.Background(), enrichmentItemRow{ContentID: "c1", Title: "t"}, providers, nil)
-
-	if len(errs) != 2 || !errors.Is(errs[0], searchErr) || !errors.Is(errs[1], getErr) {
-		t.Fatalf("provider errors = %v, want both broken-provider errors", errs)
-	}
-	if authorMismatch {
-		t.Fatal("metadata without a positive author contradiction was rejected")
-	}
-	if accumulator.Overview != "found" {
-		t.Fatalf("accumulator overview = %q, want metadata from the working provider", accumulator.Overview)
-	}
-	if !accumulator.HasMetadata {
-		t.Fatal("accumulator HasMetadata = false after a provider returned metadata")
-	}
-	if ids["openlibrary"] != "OL1M" {
-		t.Fatalf("accumulated IDs = %v, want search-result openlibrary ID", ids)
 	}
 }
 
@@ -765,108 +240,6 @@ func (f *fakeProviderIDOwner) FindContentIDByProviderIDs(_ context.Context, ids 
 	return "", nil
 }
 
-func TestCollectEbookMetadataSkipsProviderIDOwnedByAnotherItem(t *testing.T) {
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{
-			slug:    "bookinfo",
-			results: []metadata.SearchResult{{Name: "t", ProviderIDs: map[string]string{"bookinfo": "40817436"}}},
-			result:  &metadata.MetadataResult{HasMetadata: true, Overview: "book one"},
-		},
-	}
-	owner := &fakeProviderIDOwner{ownerByID: map[string]string{"40817436": "other-book"}}
-
-	_, ids, errs, _ := collectEbookMetadata(context.Background(), enrichmentItemRow{ContentID: "c2", Title: "t"}, providers, owner)
-
-	if len(errs) != 0 {
-		t.Fatalf("unexpected provider errors: %v", errs)
-	}
-	if _, ok := ids["bookinfo"]; ok {
-		t.Fatalf("provider id owned by another item was claimed: %v", ids)
-	}
-}
-
-func TestCollectEbookMetadataSurfacesOwnershipCheckError(t *testing.T) {
-	checkErr := errors.New("db down")
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{
-			slug:    "bookinfo",
-			results: []metadata.SearchResult{{Name: "t", ProviderIDs: map[string]string{"bookinfo": "40817436"}}},
-		},
-	}
-	owner := &fakeProviderIDOwner{err: checkErr}
-
-	_, ids, errs, _ := collectEbookMetadata(context.Background(), enrichmentItemRow{ContentID: "c2", Title: "t"}, providers, owner)
-
-	if len(errs) != 1 || !errors.Is(errs[0], checkErr) {
-		t.Fatalf("provider errors = %v, want the ownership-check error", errs)
-	}
-	if _, ok := ids["bookinfo"]; ok {
-		t.Fatalf("provider id claimed despite failed ownership check: %v", ids)
-	}
-}
-
-func TestCollectEbookMetadataDoesNotReintroduceOwnedCrossID(t *testing.T) {
-	providers := []metadata.Provider{
-		&fakeEbookMetadataProvider{
-			slug: "bookinfo",
-			results: []metadata.SearchResult{{
-				Name: "t",
-				ProviderIDs: map[string]string{
-					"bookinfo":    "owned-id",
-					"openlibrary": "free-id",
-				},
-			}},
-			result: &metadata.MetadataResult{
-				HasMetadata: true,
-				Overview:    "usable metadata",
-				ProviderIDs: map[string]string{
-					"bookinfo":    "owned-id",
-					"openlibrary": "free-id",
-				},
-			},
-		},
-	}
-	owner := &fakeProviderIDOwner{ownerByID: map[string]string{"owned-id": "other-book"}}
-
-	accumulator, ids, errs, authorMismatch := collectEbookMetadata(
-		context.Background(),
-		enrichmentItemRow{ContentID: "this-book", Title: "t"},
-		providers,
-		owner,
-	)
-
-	if len(errs) != 0 || authorMismatch {
-		t.Fatalf("collect errors = %v, authorMismatch = %v", errs, authorMismatch)
-	}
-	if accumulator.Overview != "usable metadata" || ids["openlibrary"] != "free-id" {
-		t.Fatalf("usable metadata/identity was lost: accumulator=%+v ids=%v", accumulator, ids)
-	}
-	if _, exists := ids["bookinfo"]; exists {
-		t.Fatalf("metadata response reintroduced an owned cross-ID: %v", ids)
-	}
-}
-
-func TestRunBatchDoesNotRecordFailuresForSkippedItems(t *testing.T) {
-	items := []enrichmentItemRow{{ContentID: "skipped-1"}}
-
-	enrich := func(context.Context, enrichmentItemRow) error {
-		return fmt.Errorf("%w: no providers", errEnrichmentSkipped)
-	}
-
-	var recorded int32
-	record := func(context.Context, enrichmentItemRow) {
-		atomic.AddInt32(&recorded, 1)
-	}
-
-	e := &Enricher{workers: 1, batchSize: len(items)}
-	if enriched := e.runBatch(context.Background(), items, enrich, record); enriched != 0 {
-		t.Fatalf("enriched = %d, want 0", enriched)
-	}
-	if got := atomic.LoadInt32(&recorded); got != 0 {
-		t.Fatalf("failure recordings = %d, want 0: skips must not count against the cap", got)
-	}
-}
-
 func TestMergeEbookAuthorCreditsPreservesOtherPeopleKinds(t *testing.T) {
 	existing := []models.ItemPerson{
 		{Person: models.Person{ID: 10, Name: "Old Author"}, Kind: models.PersonKindAuthor, SortOrder: 0},
@@ -887,283 +260,6 @@ func TestMergeEbookAuthorCreditsPreservesOtherPeopleKinds(t *testing.T) {
 	}
 	if got[1].Person.ID != 40 || got[1].Kind != models.PersonKindAuthor || got[1].SortOrder != 1 {
 		t.Fatalf("provider author credit = %+v", got[1])
-	}
-}
-
-func TestCacheRemotePosterCachesProviderURL(t *testing.T) {
-	cacher := &fakeEbookImageCacher{}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://example.test/book.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 1 {
-		t.Fatalf("CacheImage calls = %d, want 1", cacher.calls)
-	}
-	if cacher.req.ProviderID != ebookMetadataImageProviderID {
-		t.Fatalf("ProviderID = %q, want %q", cacher.req.ProviderID, ebookMetadataImageProviderID)
-	}
-	if cacher.req.ContentType != "ebooks" || cacher.req.ContentID != "content-1" {
-		t.Fatalf("cache target = %q/%q", cacher.req.ContentType, cacher.req.ContentID)
-	}
-	if result.PosterPath != "ebook-metadata/ebooks/content-1/poster/original.webp" {
-		t.Fatalf("PosterPath = %q", result.PosterPath)
-	}
-	if result.PosterThumbhash != "thumb" {
-		t.Fatalf("PosterThumbhash = %q", result.PosterThumbhash)
-	}
-}
-
-func TestCacheRemotePosterSkipsNilCacher(t *testing.T) {
-	e := &Enricher{}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://example.test/book.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if result.PosterPath != "https://example.test/book.jpg" {
-		t.Fatalf("PosterPath = %q, want provider URL preserved", result.PosterPath)
-	}
-}
-
-func TestCacheRemotePosterSkipsTypedNilCacher(t *testing.T) {
-	var cacher *fakeEbookImageCacher
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://example.test/book.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if result.PosterPath != "https://example.test/book.jpg" {
-		t.Fatalf("PosterPath = %q, want provider URL preserved", result.PosterPath)
-	}
-}
-
-func TestCacheRemotePosterSkipsAlreadyCachedPath(t *testing.T) {
-	cacher := &fakeEbookImageCacher{}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "local/ebooks/content-1/poster/original.webp",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 0 {
-		t.Fatalf("CacheImage calls = %d, want 0", cacher.calls)
-	}
-	if result.PosterPath != "local/ebooks/content-1/poster/original.webp" {
-		t.Fatalf("PosterPath = %q", result.PosterPath)
-	}
-}
-
-func TestCacheRemotePosterPreservesProviderURLOnCacheError(t *testing.T) {
-	cacher := &fakeEbookImageCacher{err: errors.New("cache failed")}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://example.test/book.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 1 {
-		t.Fatalf("CacheImage calls = %d, want 1", cacher.calls)
-	}
-	if result.PosterPath != "https://example.test/book.jpg" {
-		t.Fatalf("PosterPath = %q, want provider URL preserved", result.PosterPath)
-	}
-}
-
-func TestCacheRemotePosterPreservesProviderURLOnNilCacheResult(t *testing.T) {
-	cacher := &fakeEbookImageCacher{returnNil: true}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://example.test/book.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 1 {
-		t.Fatalf("CacheImage calls = %d, want 1", cacher.calls)
-	}
-	if result.PosterPath != "https://example.test/book.jpg" {
-		t.Fatalf("PosterPath = %q, want provider URL preserved", result.PosterPath)
-	}
-}
-
-func TestMergeEnrichmentProviderIDsKeepsExistingIDs(t *testing.T) {
-	dst := &metadata.MetadataResult{ProviderIDs: map[string]string{"isbn": "9780306406157"}}
-	src := &metadata.MetadataResult{ProviderIDs: map[string]string{"isbn": "new", "openlibrary": "OL1M", "empty": ""}}
-
-	mergeEnrichmentProviderIDs(dst, src)
-
-	if got := dst.ProviderIDs["isbn"]; got != "9780306406157" {
-		t.Fatalf("isbn = %q, want original", got)
-	}
-	if got := dst.ProviderIDs["openlibrary"]; got != "OL1M" {
-		t.Fatalf("openlibrary = %q, want OL1M", got)
-	}
-	if _, exists := dst.ProviderIDs["empty"]; exists {
-		t.Fatal("empty provider ID should not be merged")
-	}
-}
-
-func TestMergeEnrichmentProviderIDsDropsAsinIDs(t *testing.T) {
-	dst := &metadata.MetadataResult{ProviderIDs: map[string]string{"isbn": "9780306406157"}}
-	src := &metadata.MetadataResult{
-		ProviderIDs: map[string]string{
-			"ASIN":         "B00TEST",
-			"audible_asin": "B00AUDIO",
-			"openlibrary":  "OL1M",
-		},
-	}
-
-	mergeEnrichmentProviderIDs(dst, src)
-
-	if _, exists := dst.ProviderIDs["ASIN"]; exists {
-		t.Fatal("ASIN provider ID should not be merged for ebooks")
-	}
-	if _, exists := dst.ProviderIDs["audible_asin"]; exists {
-		t.Fatal("audible_asin provider ID should not be merged for ebooks")
-	}
-	if got := dst.ProviderIDs["openlibrary"]; got != "OL1M" {
-		t.Fatalf("openlibrary = %q, want OL1M", got)
-	}
-}
-
-func TestBuildEbookSearchQueryUsesFilteredScannerISBN(t *testing.T) {
-	item := enrichmentItemRow{
-		Title:    "Tagged Ebook",
-		Year:     2024,
-		Language: "en",
-		ProviderIDs: map[string]string{
-			" ISBN ":       " 9780306406157 ",
-			"ASIN":         "B00TEST",
-			"audible_asin": "B00AUDIO",
-		},
-	}
-
-	query, ids := buildEbookSearchQuery(item)
-
-	if query.Title != "Tagged Ebook" || query.Year != 2024 || query.Language != "en" || query.ContentType != "ebook" {
-		t.Fatalf("query basics = %+v", query)
-	}
-	if got := query.ProviderIDs["isbn"]; got != "9780306406157" {
-		t.Fatalf("query isbn = %q, want scanner ISBN", got)
-	}
-	if _, exists := query.ProviderIDs["ASIN"]; exists {
-		t.Fatal("query should not include ASIN for ebooks")
-	}
-	if got := ids["isbn"]; got != "9780306406157" {
-		t.Fatalf("accumulated isbn = %q, want scanner ISBN", got)
-	}
-}
-
-func TestFilterEbookProviderIDsDropsAsinAliases(t *testing.T) {
-	got := filterEbookProviderIDs(map[string]string{
-		"ASIN":           "B00TEST",
-		"audibleASIN":    "B00AUDIO",
-		"audible-asin":   "B00AUDIO2",
-		"audible_asin":   "B00AUDIO3",
-		" ISBN ":         " 9780306406157 ",
-		" OpenLibraryID": " OL1M ",
-	})
-
-	if got["asin"] != "" || got["audibleasin"] != "" || got["audible-asin"] != "" || got["audible_asin"] != "" {
-		t.Fatalf("ASIN aliases should be filtered, got %+v", got)
-	}
-	if got["isbn"] != "9780306406157" || got["openlibraryid"] != "OL1M" {
-		t.Fatalf("filtered IDs = %+v, want ISBN and OpenLibraryID only", got)
-	}
-}
-
-func TestBuildEbookMetadataRequestCarriesAccumulatedISBN(t *testing.T) {
-	req := buildEbookMetadataRequest(map[string]string{
-		" ISBN ":      " 9780306406157 ",
-		"openlibrary": "OL1M",
-	}, "fr")
-
-	if req.ContentType != "ebook" || req.Language != "fr" {
-		t.Fatalf("request basics = %+v", req)
-	}
-	if got := req.ProviderIDs["isbn"]; got != "9780306406157" {
-		t.Fatalf("request isbn = %q, want normalized key/value", got)
-	}
-	if got := req.ProviderIDs["openlibrary"]; got != "OL1M" {
-		t.Fatalf("request openlibrary = %q, want OL1M", got)
-	}
-}
-
-type fakeEbookProviderIDRepository struct {
-	rows       map[string][]*models.MediaItemProviderID
-	err        error
-	replaceErr error
-	calls      [][]string
-}
-
-func (f *fakeEbookProviderIDRepository) GetByContentIDs(
-	_ context.Context,
-	contentIDs []string,
-) (map[string][]*models.MediaItemProviderID, error) {
-	f.calls = append(f.calls, append([]string(nil), contentIDs...))
-	return f.rows, f.err
-}
-
-func (f *fakeEbookProviderIDRepository) ReplaceByContentID(context.Context, string, map[string]string) error {
-	return f.replaceErr
-}
-
-func (f *fakeEbookProviderIDRepository) FindContentIDByProviderIDs(
-	context.Context,
-	map[string]string,
-	string,
-	string,
-) (string, error) {
-	return "", nil
-}
-
-func TestPersistReturnsProviderIDFailure(t *testing.T) {
-	replaceErr := errors.New("provider identity already belongs to another item")
-	e := &Enricher{providerIDs: &fakeEbookProviderIDRepository{replaceErr: replaceErr}}
-	ctx := withEnrichmentClaimCheck(context.Background(), func(context.Context) error { return nil })
-
-	err := e.persist(ctx, "ebook-1", map[string]string{"isbn": "9780306406157"}, &metadata.MetadataResult{
-		HasMetadata: true,
-		Overview:    "remote overview",
-	})
-
-	if !errors.Is(err, replaceErr) {
-		t.Fatalf("persist error = %v, want provider-ID failure %v", err, replaceErr)
-	}
-}
-
-func TestEnricherLoadsProviderIDsInOneBatchAndSurfacesErrors(t *testing.T) {
-	repo := &fakeEbookProviderIDRepository{
-		rows: map[string][]*models.MediaItemProviderID{
-			"ebook-1": {
-				{ContentID: "ebook-1", ItemType: "ebook", Provider: "isbn", ProviderID: "9781982173456"},
-			},
-		},
-	}
-	e := &Enricher{providerIDs: repo}
-	items := []enrichmentItemRow{{ContentID: "ebook-1"}, {ContentID: "ebook-2"}}
-
-	if err := e.loadProviderIDs(context.Background(), []string{"ebook-1", "ebook-2"}, items); err != nil {
-		t.Fatalf("loadProviderIDs() error = %v", err)
-	}
-	if len(repo.calls) != 1 || strings.Join(repo.calls[0], ",") != "ebook-1,ebook-2" {
-		t.Fatalf("GetByContentIDs() calls = %#v, want one batch", repo.calls)
-	}
-	if got := items[0].ProviderIDs["isbn"]; got != "9781982173456" {
-		t.Fatalf("items[0].ProviderIDs[isbn] = %q", got)
-	}
-
-	repo.err = errors.New("provider IDs unavailable")
-	if err := e.loadProviderIDs(context.Background(), []string{"ebook-1"}, items[:1]); err == nil {
-		t.Fatal("loadProviderIDs() error = nil, want repository error")
 	}
 }
 
@@ -1201,22 +297,6 @@ func TestPreserveDurableEbookLocalMetadataAcrossRefreshes(t *testing.T) {
 	}
 	if result.ProviderIDs["isbn"] != "9780306406157" {
 		t.Fatalf("provider identity was discarded: %v", result.ProviderIDs)
-	}
-}
-
-func TestPreserveEbookMetadataAllowsProviderOwnedRefreshReplacement(t *testing.T) {
-	result := &metadata.MetadataResult{
-		HasMetadata: true,
-		Year:        2022,
-		Overview:    "Corrected remote description",
-	}
-
-	preserveEbookLocalMetadata(enrichmentItemRow{
-		Status: "matched",
-	}, result)
-
-	if result.Year != 2022 || result.Overview != "Corrected remote description" {
-		t.Fatalf("controlled refresh fields were suppressed: %+v", result)
 	}
 }
 
@@ -1286,26 +366,230 @@ func TestPreserveEbookMetadataHonorsGenericLockedFields(t *testing.T) {
 	}
 }
 
-func TestPreserveEbookLocalPosterAllowsProviderOwnedReplacement(t *testing.T) {
-	for _, current := range []string{
-		"",
-		"https://provider.test/old.jpg",
-		"ebook-metadata/ebooks/book/poster/original.webp",
+func TestEnricherRunTransitionsClaimedJobsByOutcome(t *testing.T) {
+	queue := &fakeEnrichmentQueue{
+		jobs: []EnrichmentJob{
+			{ContentID: "success", Token: "success-token", Attempts: 1},
+			{ContentID: "no-match", Token: "no-match-token", Attempts: 1},
+			{ContentID: "skipped", Token: "skipped-token", Attempts: 1},
+			{ContentID: "failed", Token: "failed-token", Attempts: 3},
+		},
+	}
+	items := []enrichmentItemRow{
+		{ContentID: "success"},
+		{ContentID: "no-match"},
+		{ContentID: "skipped"},
+		{ContentID: "failed"},
+	}
+	e := newRunEnricher(queue, 2, items, func(_ context.Context, item enrichmentItemRow) (EnrichmentOutcome, error) {
+		switch item.ContentID {
+		case "success":
+			return EnrichmentOutcomeSuccess, nil
+		case "no-match":
+			return EnrichmentOutcomeNoMatch, nil
+		case "skipped":
+			return EnrichmentOutcomeSkipped, nil
+		default:
+			return "", errors.New("provider unavailable")
+		}
+	})
+
+	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := EnrichmentRunResult{Claimed: 4, Enriched: 1, NoMatch: 1, Failed: 1, Deferred: 1}
+	if result != want {
+		t.Fatalf("Run() result = %+v, want %+v", result, want)
+	}
+	if queue.claimCalls != 1 {
+		t.Fatalf("claim calls = %d, want 1", queue.claimCalls)
+	}
+	if queue.claimLimit != e.workers || queue.leaseDuration <= 0 {
+		t.Fatalf("claim args: limit=%d lease=%s", queue.claimLimit, queue.leaseDuration)
+	}
+	for contentID, want := range map[string]EnrichmentOutcome{
+		"success":  EnrichmentOutcomeSuccess,
+		"no-match": EnrichmentOutcomeNoMatch,
+		"skipped":  EnrichmentOutcomeSkipped,
 	} {
-		result := &metadata.MetadataResult{
-			HasMetadata:     true,
-			PosterPath:      "https://provider.test/new.jpg",
-			PosterThumbhash: "new-thumb",
+		if got := queue.completed[contentID]; got != want {
+			t.Fatalf("completed[%q] = %q, want %q", contentID, got, want)
 		}
-
-		preserveEbookLocalMetadata(enrichmentItemRow{
-			Status:     "matched",
-			PosterPath: current,
-		}, result)
-
-		if result.PosterPath == "" || result.PosterThumbhash == "" {
-			t.Fatalf("provider-owned poster %q was not replaceable: %+v", current, result)
+	}
+	if got := queue.failed["failed"]; got != EnrichmentErrorTransient {
+		t.Fatalf("failed class = %q, want transient", got)
+	}
+	for contentID, job := range queue.transitionedJobs {
+		if job.Token != contentID+"-token" {
+			t.Fatalf("transition for %q used token %q", contentID, job.Token)
 		}
+	}
+}
+
+func TestEnricherRunCountsUpstreamCancellationAsTransientFailure(t *testing.T) {
+	queue := &fakeEnrichmentQueue{
+		jobs: []EnrichmentJob{{ContentID: "cancel-happy", Token: "cancel-token", Attempts: 1}},
+	}
+	e := newRunEnricher(queue, 1, []enrichmentItemRow{{ContentID: "cancel-happy"}}, func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
+		return "", context.Canceled
+	})
+
+	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got := queue.failed["cancel-happy"]; got != EnrichmentErrorTransient {
+		t.Fatalf("failure class = %q, want transient", got)
+	}
+	if result.Failed != 1 {
+		t.Fatalf("Failed = %d, want 1; an uncounted claim blinds the no-progress circuit breaker", result.Failed)
+	}
+	if len(queue.released) != 0 {
+		t.Fatalf("provider-canceled work was released into immediate reclaim churn: %v", queue.released)
+	}
+}
+
+func TestEnricherRunDiscardsClaimedRowsThatAreNoLongerEligible(t *testing.T) {
+	queue := &fakeEnrichmentQueue{
+		jobs: []EnrichmentJob{
+			{ContentID: "became-manga", Token: "manga-token", Attempts: 1},
+			{ContentID: "folderless", Token: "folderless-token", Attempts: 1},
+		},
+	}
+	e := newRunEnricher(queue, 1, []enrichmentItemRow{{ContentID: "folderless", FolderID: 0}}, func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
+		return EnrichmentOutcomeSkipped, nil
+	})
+
+	result, err := e.Run(context.Background(), EnrichmentScopeIncremental)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got := strings.Join(queue.discarded, ","); got != "became-manga" {
+		t.Fatalf("discarded = %q, want became-manga", got)
+	}
+	if got := queue.completed["folderless"]; got != EnrichmentOutcomeSkipped {
+		t.Fatalf("folderless outcome = %q, want skipped", got)
+	}
+	if len(queue.released) != 0 {
+		t.Fatalf("ineligible rows were released back into immediate churn: %v", queue.released)
+	}
+	if result.Discarded != 1 {
+		t.Fatalf("Discarded = %d, want 1", result.Discarded)
+	}
+	if result.Deferred != 1 {
+		t.Fatalf("Deferred = %d, want 1 (the skipped completion only); a discarded row is terminal, not deferred for retry", result.Deferred)
+	}
+}
+
+func TestEnricherRunInjectsExactClaimOwnershipCheck(t *testing.T) {
+	queue := &fakeEnrichmentQueue{
+		jobs:          []EnrichmentJob{{ContentID: "lost", Token: "exact-token", Attempts: 1}},
+		claimCheckErr: ErrEnrichmentLeaseLost,
+		failErr:       ErrEnrichmentLeaseLost,
+	}
+	e := newRunEnricher(queue, 1, []enrichmentItemRow{{ContentID: "lost"}}, func(ctx context.Context, _ enrichmentItemRow) (EnrichmentOutcome, error) {
+		return "", requireEnrichmentClaim(ctx)
+	})
+
+	if _, err := e.Run(context.Background(), EnrichmentScopeIncremental); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if queue.claimCheckCalls != 1 {
+		t.Fatalf("claim checks = %d, want 1", queue.claimCheckCalls)
+	}
+	if got := queue.transitionedJobs["lost"].Token; got != "exact-token" {
+		t.Fatalf("ownership check token = %q, want exact-token", got)
+	}
+	if len(queue.completed) != 0 {
+		t.Fatalf("lost claim completed: %v", queue.completed)
+	}
+}
+
+func TestEnrichWithProvidersReturnsFailureWhenAllProvidersError(t *testing.T) {
+	providerErr := errors.New("provider exploded")
+	providers := []metadata.Provider{
+		&fakeEbookMetadataProvider{slug: "p1", searchErr: providerErr, getErr: providerErr},
+		&fakeEbookMetadataProvider{slug: "p2", searchErr: providerErr, getErr: providerErr},
+	}
+
+	e := &Enricher{}
+	_, err := e.enrichWithProvidersOutcome(context.Background(), enrichmentItemRow{ContentID: "c1", FolderID: 7, Title: "t"}, providers)
+	if err == nil {
+		t.Fatal("enrichWithProviders = nil, want error so the failure cap engages instead of stamping")
+	}
+	if !errors.Is(err, providerErr) {
+		t.Fatalf("enrichWithProviders error = %v, want wrapped provider error", err)
+	}
+}
+
+type fakeEbookProviderIDRepository struct {
+	rows       map[string][]*models.MediaItemProviderID
+	err        error
+	replaceErr error
+	calls      [][]string
+}
+
+func (f *fakeEbookProviderIDRepository) GetByContentIDs(
+	_ context.Context,
+	contentIDs []string,
+) (map[string][]*models.MediaItemProviderID, error) {
+	f.calls = append(f.calls, append([]string(nil), contentIDs...))
+	return f.rows, f.err
+}
+
+func (f *fakeEbookProviderIDRepository) ReplaceByContentIDWithWorkClaims(context.Context, string, map[string]string, []bookid.WorkClaims) error {
+	return f.replaceErr
+}
+
+func (f *fakeEbookProviderIDRepository) FindContentIDByProviderIDs(
+	context.Context,
+	map[string]string,
+	string,
+	string,
+) (string, error) {
+	return "", nil
+}
+
+func TestPersistReturnsProviderIDFailure(t *testing.T) {
+	replaceErr := errors.New("provider identity already belongs to another item")
+	e := &Enricher{providerIDs: &fakeEbookProviderIDRepository{replaceErr: replaceErr}}
+	ctx := withEnrichmentClaimCheck(context.Background(), func(context.Context) error { return nil })
+
+	err := e.persist(ctx, "ebook-1", map[string]string{"isbn": "9780306406157"}, &metadata.MetadataResult{
+		HasMetadata: true,
+		Overview:    "remote overview",
+	})
+
+	if !errors.Is(err, replaceErr) {
+		t.Fatalf("persist error = %v, want provider-ID failure %v", err, replaceErr)
+	}
+}
+
+func TestEnricherLoadsProviderIDsInOneBatchAndSurfacesErrors(t *testing.T) {
+	repo := &fakeEbookProviderIDRepository{
+		rows: map[string][]*models.MediaItemProviderID{
+			"ebook-1": {
+				{ContentID: "ebook-1", ItemType: "ebook", Provider: "isbn", ProviderID: "9781982173456"},
+			},
+		},
+	}
+	e := &Enricher{providerIDs: repo}
+	items := []enrichmentItemRow{{ContentID: "ebook-1"}, {ContentID: "ebook-2"}}
+
+	if err := e.loadProviderIDs(context.Background(), []string{"ebook-1", "ebook-2"}, items); err != nil {
+		t.Fatalf("loadProviderIDs() error = %v", err)
+	}
+	if len(repo.calls) != 1 || strings.Join(repo.calls[0], ",") != "ebook-1,ebook-2" {
+		t.Fatalf("GetByContentIDs() calls = %#v, want one batch", repo.calls)
+	}
+	if got := items[0].ProviderIDs["isbn"]; got != "9781982173456" {
+		t.Fatalf("items[0].ProviderIDs[isbn] = %q", got)
+	}
+
+	repo.err = errors.New("provider IDs unavailable")
+	if err := e.loadProviderIDs(context.Background(), []string{"ebook-1"}, items[:1]); err == nil {
+		t.Fatal("loadProviderIDs() error = nil, want repository error")
 	}
 }
 
@@ -1325,29 +609,6 @@ func (f *fakeEbookMetadataProvider) Search(context.Context, metadata.SearchQuery
 }
 func (f *fakeEbookMetadataProvider) GetMetadata(context.Context, metadata.MetadataRequest) (*metadata.MetadataResult, error) {
 	return f.result, f.getErr
-}
-
-type fakeEbookImageCacher struct {
-	calls     int
-	req       metadata.CacheImageRequest
-	err       error
-	returnNil bool
-}
-
-func (f *fakeEbookImageCacher) CacheImage(_ context.Context, req metadata.CacheImageRequest) (*metadata.CacheImageResult, error) {
-	f.calls++
-	f.req = req
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.returnNil {
-		return nil, nil
-	}
-	return &metadata.CacheImageResult{
-		BasePath:  req.ProviderID + "/" + req.ContentType + "/" + req.ContentID + "/poster",
-		Thumbhash: "thumb",
-		Ext:       ".webp",
-	}, nil
 }
 
 type fakeEnrichmentQueue struct {
@@ -1453,141 +714,6 @@ func (f *fakeEnrichmentQueue) CheckClaim(_ context.Context, job EnrichmentJob) e
 	return f.claimCheckErr
 }
 
-func TestEnricherRunLimitedEnforcesClaimLimitBelowWorkerCount(t *testing.T) {
-	queue := &fakeEnrichmentQueue{}
-	e := &Enricher{
-		queue:     queue,
-		batchSize: 50,
-		workers:   50,
-		enrichClaimedItemFn: func(context.Context, enrichmentItemRow) (EnrichmentOutcome, error) {
-			return EnrichmentOutcomeSuccess, nil
-		},
-	}
-
-	if _, err := e.RunLimited(context.Background(), EnrichmentScopeLegacy, 3); err != nil {
-		t.Fatalf("RunLimited() error = %v", err)
-	}
-	if queue.claimLimit != 3 {
-		t.Fatalf("claim limit = %d, want hard caller cap 3", queue.claimLimit)
-	}
-	if queue.readyCountCalls != 0 {
-		t.Fatalf("per-batch exact ready counts = %d, want 0", queue.readyCountCalls)
-	}
-	if queue.hasReadyCalls != 1 {
-		t.Fatalf("bounded has-ready checks = %d, want 1", queue.hasReadyCalls)
-	}
-}
-
-// A locally complete ebook is the one terminal outcome that consults no
-// provider, so it is also the one path that used to skip the status
-// promotion entirely. Without it the item keeps media_items.status =
-// 'pending' forever and the library page reports a fully described book as
-// unmatched.
-func TestEnrichClaimedItemPromotesLocallyCompleteItem(t *testing.T) {
-	var promoted []string
-	e := &Enricher{
-		markMatchedLocallyFn: func(_ context.Context, contentID string) error {
-			promoted = append(promoted, contentID)
-			return nil
-		},
-	}
-
-	outcome, err := e.enrichClaimedItem(context.Background(), locallyCompleteEbookRow())
-	if err != nil {
-		t.Fatalf("enrichClaimedItem() error = %v", err)
-	}
-	if outcome != EnrichmentOutcomeSuccess {
-		t.Fatalf("outcome = %q, want %q", outcome, EnrichmentOutcomeSuccess)
-	}
-	if len(promoted) != 1 || promoted[0] != "ebook-local-1" {
-		t.Fatalf("promoted content ids = %v, want [ebook-local-1]", promoted)
-	}
-}
-
-// A failed promotion must not be reported as a clean success: the queue would
-// park the row with a refresh horizon and the item would stay 'pending'.
-func TestEnrichClaimedItemSurfacesPromotionFailure(t *testing.T) {
-	e := &Enricher{
-		markMatchedLocallyFn: func(context.Context, string) error {
-			return errors.New("promotion failed")
-		},
-	}
-
-	outcome, err := e.enrichClaimedItem(context.Background(), locallyCompleteEbookRow())
-	if err == nil {
-		t.Fatalf("promotion failure was swallowed, outcome = %q", outcome)
-	}
-	if outcome == EnrichmentOutcomeSuccess {
-		t.Fatal("failed promotion reported as success")
-	}
-}
-
-// The promotion deliberately leaves last_refreshed untouched: it gates the
-// admin quick-refresh sweep, and no provider was consulted here, so these
-// items must stay eligible for a later refresh.
-func TestMarkEbookMatchedLocallyQueryLeavesLastRefreshedAlone(t *testing.T) {
-	for _, want := range []string{
-		"status = CASE WHEN status = 'pending' THEN 'matched' ELSE status END",
-		"matched_at = COALESCE(matched_at, $1)",
-	} {
-		if !strings.Contains(markEbookMatchedLocallyQuery, want) {
-			t.Fatalf("query missing %q:\n%s", want, markEbookMatchedLocallyQuery)
-		}
-	}
-	if strings.Contains(markEbookMatchedLocallyQuery, "last_refreshed") {
-		t.Fatalf("promotion must not stamp last_refreshed:\n%s", markEbookMatchedLocallyQuery)
-	}
-}
-
-func locallyCompleteEbookRow() enrichmentItemRow {
-	return enrichmentItemRow{
-		ContentID:  "ebook-local-1",
-		FolderID:   7,
-		Title:      "A Book",
-		Author:     "An Author",
-		Overview:   "A useful description.",
-		PosterPath: "/library/A Book/cover.jpg",
-		Status:     "pending",
-	}
-}
-
-func TestEbookHasCompleteLocalMetadata(t *testing.T) {
-	complete := enrichmentItemRow{
-		Title:      "A Book",
-		Author:     "An Author",
-		Overview:   "A useful description.",
-		PosterPath: "/library/A Book/cover.jpg",
-	}
-	if !ebookHasCompleteLocalMetadata(complete) {
-		t.Fatal("complete embedded metadata was not recognized")
-	}
-	if missing := ebookMissingMetadataFields(complete); len(missing) != 0 {
-		t.Fatalf("complete embedded metadata missing fields = %v", missing)
-	}
-
-	for name, tc := range map[string]struct {
-		field  string
-		mutate func(*enrichmentItemRow)
-	}{
-		"title":       {field: "title", mutate: func(item *enrichmentItemRow) { item.Title = "" }},
-		"author":      {field: "author", mutate: func(item *enrichmentItemRow) { item.Author = "" }},
-		"description": {field: "description", mutate: func(item *enrichmentItemRow) { item.Overview = "" }},
-		"cover":       {field: "cover", mutate: func(item *enrichmentItemRow) { item.PosterPath = "" }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			item := complete
-			tc.mutate(&item)
-			if ebookHasCompleteLocalMetadata(item) {
-				t.Fatalf("metadata missing %s was treated as complete", name)
-			}
-			missing := ebookMissingMetadataFields(item)
-			if len(missing) != 1 || missing[0] != tc.field {
-				t.Fatalf("missing fields = %v, want [%s]", missing, tc.field)
-			}
-		})
-	}
-}
-
 func (f *fakeEnrichmentQueue) recordTransition(job EnrichmentJob) {
 	if f.transitionedJobs == nil {
 		f.transitionedJobs = make(map[string]EnrichmentJob)
@@ -1595,53 +721,118 @@ func (f *fakeEnrichmentQueue) recordTransition(job EnrichmentJob) {
 	f.transitionedJobs[job.ContentID] = job
 }
 
-func TestCleanEbookSearchTitle(t *testing.T) {
-	cases := []struct {
-		title, author, want string
+// An item with no author has no author check after GetMetadata, so a partial
+// title match alone must not give it another book's metadata (#4154).
+func TestEbookWithoutAnAuthorNeedsTheWholeTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name, author, candidate string
+		matched                 bool
 	}{
-		{"Exit Strategy_ The Murderbot Di - Martha Wells", "Martha Wells", "Exit Strategy The Murderbot Di"},
-		{"LTB.067_-_Micky_Maus_Superstar", "", "LTB.067 - Micky Maus Superstar"},
-		{"Club Dark Lace_ Complete Dark Lace", "", "Club Dark Lace Complete Dark Lace"},
-		{"All of Us - A. F. Carter", "a. f. carter", "All of Us"},
-		// A " - <token>" that is not the trailing author must be preserved.
-		{"Alice - Bob and Carol", "Bob", "Alice - Bob and Carol"},
-		{"Plain Title", "Some Author", "Plain Title"},
-		{"  spaced   out  ", "", "spaced out"},
-		// Series/volume markers are dropped: they are retail furniture that no
-		// provider catalog indexes, so carrying them into the query matched
-		// nothing. Volumes are told apart after the search instead, by
-		// metadata.BestMatch scoring against the raw title.
-		{"Just One Night (The Raven Brothers Book 4)", "", "Just One Night"},
-		{"Mistborn (The Mistborn Saga #1)", "", "Mistborn"},
-		// Two volumes of one series now issue the same query. That is the point:
-		// the query finds the work, and the volume check rejects the wrong book.
-		{"The Wheel of Time (Book 1)", "", "The Wheel of Time"},
-		{"The Wheel of Time (Book 2)", "", "The Wheel of Time"},
-		// Stacked markers peel rather than leaving a stray group behind.
-		{"Just One Night (The Raven Brothers Book 4) (2019)", "", "Just One Night"},
-		// A marker word without volume syntax is a title, not furniture: "book"
-		// alone must not condemn the parenthetical.
-		{"Markus Zusak Reader (The Book Thief)", "", "Markus Zusak Reader (The Book Thief)"},
-		{"Anthology (Complete Series)", "", "Anthology (Complete Series)"},
-		{"White Out [Badlands Thriller]", "", "White Out [Badlands Thriller]"},
-		{"Salem's Lot (2019)", "", "Salem's Lot"},
-		{"Title (A Story of 1969)", "", "Title (A Story of 1969)"},
-		{"The Hobbit (Illustrated)", "", "The Hobbit (Illustrated)"},
-		// Retail edition suffixes are furniture too: providers index the work,
-		// not the storefront's packaging of it.
-		{"White Fang (AmazonClassics Edition)", "", "White Fang"},
-		{"Treasure Island (AmazonClassics Edition)", "", "Treasure Island"},
-		{"Frankenstein (Penguin Classics)", "", "Frankenstein"},
-		{"The Shell Game (Kindle Single)", "", "The Shell Game"},
-		{"Ordinary Grace (A Novel)", "", "Ordinary Grace"},
-		// ...but only as a suffix category, not a keyword hunt: an edition
-		// word mid-parenthetical is a title.
-		{"Rules (First Edition Club)", "", "Rules (First Edition Club)"},
-		{"Exit Strategy_ Murderbot Di - Martha Wells (Book 4)", "Martha Wells", "Exit Strategy Murderbot Di"},
+		{name: "a one-word prefix", candidate: "Raw"},
+		{name: "the same title", candidate: "Raw Stream", matched: true},
+		{name: "a one-word prefix with an author", author: "Someone", candidate: "Raw", matched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := []metadata.Provider{&fakeEbookMetadataProvider{
+				slug:    "openlibrary",
+				results: []metadata.SearchResult{{Name: tc.candidate, ProviderIDs: map[string]string{"openlibrary": "1"}}},
+			}}
+			// The admitted provider IDs are what GetMetadata fetches by.
+			_, ids, _, _ := collectEbookMetadata(context.Background(), enrichmentItemRow{
+				ContentID: "c1", Title: "Raw Stream", Author: tc.author,
+			}, providers, nil)
+			if matched := ids["openlibrary"] == "1"; matched != tc.matched {
+				t.Fatalf("%q for \"Raw Stream\" (author %q): matched = %v, want %v", tc.candidate, tc.author, matched, tc.matched)
+			}
+		})
 	}
-	for _, tc := range cases {
-		if got := cleanEbookSearchTitle(tc.title, tc.author); got != tc.want {
-			t.Errorf("cleanEbookSearchTitle(%q,%q)=%q want %q", tc.title, tc.author, got, tc.want)
+}
+
+// A no-author ebook whose title carries a year the search drops is matched
+// against the title it was searched with: "Dune (2019)" is searched as "Dune"
+// and must accept "Dune", while a longer work still fails the title check.
+func TestEbookWithoutAnAuthorMatchesTheSearchedTitle(t *testing.T) {
+	for _, tc := range []struct {
+		candidate string
+		matched   bool
+	}{
+		{candidate: "Dune", matched: true},
+		{candidate: "Dune Messiah"},
+	} {
+		t.Run(tc.candidate, func(t *testing.T) {
+			providers := []metadata.Provider{&fakeEbookMetadataProvider{
+				slug:    "openlibrary",
+				results: []metadata.SearchResult{{Name: tc.candidate, ProviderIDs: map[string]string{"openlibrary": "1"}}},
+			}}
+			_, ids, _, _ := collectEbookMetadata(context.Background(), enrichmentItemRow{ContentID: "c1", Title: "Dune (2019)"}, providers, nil)
+			if matched := ids["openlibrary"] == "1"; matched != tc.matched {
+				t.Fatalf("%q for \"Dune (2019)\": matched = %v, want %v", tc.candidate, matched, tc.matched)
+			}
+		})
+	}
+}
+
+// Two editions of one book enriched apart both keep the work id their record
+// claims, stored with its evidence and source, beside their own ISBN. A
+// record admission rejects contributes no claim.
+func TestEbookEnrichmentStoresWorkClaimsDB(t *testing.T) {
+	dsn := os.Getenv("SILO_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SILO_TEST_DATABASE_URL is not set")
+	}
+	ctx := withEnrichmentClaimCheck(t.Context(), func(context.Context) error { return nil })
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	e := &Enricher{pool: pool, itemRepo: catalog.NewItemRepository(pool), providerIDs: catalog.NewProviderIDRepository(pool)}
+	work := "OL" + strings.ToUpper(uuid.NewString()[:6]) + "W"
+
+	for i := range 2 {
+		contentID := "ebook-work-" + uuid.NewString()
+		isbn := fmt.Sprintf("979%010d", time.Now().UnixNano()%10_000_000_000+int64(i))
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO media_items (content_id, type, title, status, genres) VALUES ($1, 'ebook', 'Book', '', '{}'::text[])`, contentID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM media_items WHERE content_id = $1`, contentID)
+		})
+		claims := func(source, key, value string) []bookid.WorkClaims {
+			return []bookid.WorkClaims{{Source: source, Claims: []bookid.WorkClaim{{Provider: key, ProviderID: value, Evidence: bookid.EvidenceISBN}}}}
+		}
+		providers := []metadata.Provider{
+			&fakeEbookMetadataProvider{slug: "books-metadata", result: &metadata.MetadataResult{
+				HasMetadata: true, Overview: "Overview",
+				ProviderIDs: map[string]string{"isbn": isbn},
+				WorkClaims:  claims("books-metadata", bookid.KeyOpenLibraryWork, work),
+			}},
+			// Names another edition's ISBN, so admission rejects the record.
+			&fakeEbookMetadataProvider{slug: "other", result: &metadata.MetadataResult{
+				HasMetadata: true,
+				ProviderIDs: map[string]string{"isbn": "9780306406157"},
+				WorkClaims:  claims("other", bookid.KeyHardcover, "9"),
+			}},
+		}
+		item := enrichmentItemRow{ContentID: contentID, Title: "Book", ProviderIDs: map[string]string{"isbn": isbn}}
+		if outcome, err := e.enrichWithProvidersOutcome(ctx, item, providers); err != nil || outcome != EnrichmentOutcomeSuccess {
+			t.Fatalf("enrich edition %d = %q, %v", i, outcome, err)
+		}
+		var got []string
+		rows, err := pool.Query(ctx, `
+			SELECT 'work:' || provider || '=' || provider_id || '/' || evidence || '/' || source FROM media_item_work_ids WHERE content_id = $1
+			UNION ALL
+			SELECT 'id:' || provider || '=' || provider_id FROM media_item_provider_ids WHERE content_id = $1
+			ORDER BY 1`, contentID)
+		if err == nil {
+			got, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"id:isbn=" + isbn, "work:openlibrary_work=" + work + "/isbn/books-metadata"}; !slices.Equal(got, want) {
+			t.Fatalf("edition %d rows = %q, want %q", i, got, want)
 		}
 	}
 }

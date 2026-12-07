@@ -7,6 +7,7 @@ package watchlist
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -29,8 +30,7 @@ type listEventDispatcher interface {
 // maintainerStore is the narrow slice of the user store the maintainer needs.
 type maintainerStore interface {
 	RemoveWatchedFromWatchlist(ctx context.Context, profileID string) (bool, error)
-	InWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error)
-	RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) error
+	RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error)
 }
 
 // Maintainer removes a fully-watched movie from a profile's watchlist when its
@@ -101,26 +101,23 @@ func (m *Maintainer) process(ctx context.Context, userID int, profileID string, 
 	if err != nil {
 		return err
 	}
+	// A failed removal does not stop the others: nothing reports a movie
+	// again once it is watched.
+	var errs []error
 	for _, item := range items {
-		if item == nil || item.Type != "movie" {
+		if item == nil || item.Type != mediaTypeMovie {
 			continue
 		}
 		if err := m.removeFromWatchlist(ctx, store, userID, profileID, item); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (m *Maintainer) removeFromWatchlist(ctx context.Context, store maintainerStore, userID int, profileID string, item *models.MediaItem) error {
-	in, err := store.InWatchlist(ctx, profileID, item.ContentID)
-	if err != nil {
-		return err
-	}
-	if !in {
-		return nil
-	}
-	if err := store.RemoveFromWatchlist(ctx, profileID, item.ContentID); err != nil {
+	removed, err := store.RemoveFromWatchlist(ctx, profileID, item.ContentID)
+	if err != nil || !removed {
 		return err
 	}
 	m.dispatchRemoval(ctx, userID, profileID, item)

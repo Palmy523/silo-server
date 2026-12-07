@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,8 +26,9 @@ type MetadataTargetLibraryResolver interface {
 type PermissionMiddleware struct {
 	users        PermissionUserLoader
 	libraries    MetadataTargetLibraryResolver
-	checkPrimary PrimaryProfileChecker      // nil disables the acting-admin profile policy
-	groups       access.GroupPolicyProvider // nil means "no access groups"
+	checkPrimary PrimaryProfileChecker       // nil disables the acting-admin profile policy
+	household    HouseholdProfileRequirement // nil disables the profile-less acting-admin check
+	groups       access.GroupPolicyProvider  // nil means "no access groups"
 }
 
 // NewPermissionMiddleware creates the legacy permission middleware. The
@@ -37,13 +39,14 @@ func NewPermissionMiddleware(
 	users PermissionUserLoader,
 	libraries MetadataTargetLibraryResolver,
 	checkPrimary PrimaryProfileChecker,
+	household HouseholdProfileRequirement,
 	groups ...access.GroupPolicyProvider,
 ) *PermissionMiddleware {
 	var groupProvider access.GroupPolicyProvider
 	if len(groups) > 0 {
 		groupProvider = groups[0]
 	}
-	return &PermissionMiddleware{users: users, libraries: libraries, checkPrimary: checkPrimary, groups: groupProvider}
+	return &PermissionMiddleware{users: users, libraries: libraries, checkPrimary: checkPrimary, household: household, groups: groupProvider}
 }
 
 // RequireMetadataCurationForItem allows acting admins or users with
@@ -54,54 +57,16 @@ func NewPermissionMiddleware(
 // explicitly-assigned-permission bar as everyone else.
 func (m *PermissionMiddleware) RequireMetadataCurationForItem(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		claims := GetClaims(r.Context())
-		if claims == nil {
-			writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
+		curator, ok := m.authorizeCurator(w, r, true)
+		if !ok {
 			return
 		}
-		if claims.Role == "admin" {
-			var checkPrimary PrimaryProfileChecker
-			if m != nil {
-				checkPrimary = m.checkPrimary
-			}
-			actingAdmin, err := actingAdminAllowed(r, claims.UserID, checkPrimary)
-			if err != nil {
-				writePermissionError(w, http.StatusInternalServerError, "internal_error", "Failed to verify active profile")
-				return
-			}
-			if actingAdmin {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
-		if m == nil || m.users == nil || m.libraries == nil {
-			writeForbidden(w, "Metadata curation permission required")
+		if curator.actingAdmin {
+			next.ServeHTTP(w, r.WithContext(access.WithMetadataCurationAuthorizer(r.Context(), func(ctx context.Context, _ []int) error { return ctx.Err() })))
 			return
 		}
-
 		contentID := chi.URLParam(r, "id")
-		if contentID == "" {
-			writePermissionErrorReason(w, http.StatusBadRequest, "bad_request", itemIDRequiredMsg, ReasonItemIDRequired)
-			return
-		}
-
-		user, err := m.users.GetByID(r.Context(), claims.UserID)
-		if err != nil || user == nil || !user.Enabled {
-			writeForbidden(w, "Metadata curation permission required")
-			return
-		}
-		hasPermission := auth.HasEffectivePermission(user, auth.PermissionMetadataCuration)
-		if claims.Role == "admin" {
-			// Reached only when the admin bypass was refused (non-primary
-			// profile declared): the role-derived grant does not apply, only
-			// an explicitly assigned permission does.
-			hasPermission = auth.HasAssignedPermission(user, auth.PermissionMetadataCuration)
-		}
-		if !hasPermission {
-			writeForbidden(w, "Metadata curation permission required")
-			return
-		}
-
+		effective := curator.effective
 		targetLibraries, err := m.libraries.ResolveMetadataTargetLibraryIDs(r.Context(), contentID)
 		if err != nil {
 			writePermissionError(w, http.StatusInternalServerError, "internal_error", "Failed to resolve item libraries")
@@ -111,26 +76,77 @@ func (m *PermissionMiddleware) RequireMetadataCurationForItem(next http.Handler)
 			writePermissionError(w, http.StatusNotFound, "not_found", "Item not found")
 			return
 		}
-		// Resolve through the inherit/override policy so an account that
-		// inherits its group's library list is held to that list. A failed
-		// lookup fails closed, matching the PDP-backed gate.
-		effective, err := access.EffectivePolicyForUser(r.Context(), user, m.groups)
-		if err != nil {
-			writeForbidden(w, "Metadata curation permission required")
-			return
-		}
 		if !metadataTargetWithinUserLibraries(effective.LibraryIDs, targetLibraries) {
 			writeForbidden(w, "Item is outside your assigned libraries")
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		scope := access.MetadataCurationScope{LibraryIDs: slices.Clone(effective.LibraryIDs)}
+		ctx := access.WithMetadataCurationScope(r.Context(), scope)
+		next.ServeHTTP(w, r.WithContext(access.WithMetadataCurationAuthorizer(ctx, scope.Authorizer())))
 	})
 }
 
-// RequireMarkerEdit is the legacy marker-write gate: admins pass by role,
-// everyone else needs the marker_edit permission on their account. Proxy/test
-// wiring only — production takes the PDP-backed gate.
+// authorizeCurator admits an acting admin or an account holding
+// metadata_curation, before any library check; see the policy-backed twin.
+func (m *PermissionMiddleware) authorizeCurator(w http.ResponseWriter, r *http.Request, needItem bool) (curatorCheck, bool) {
+	claims := GetClaims(r.Context())
+	if claims == nil {
+		writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
+		return curatorCheck{}, false
+	}
+	if claims.Role == models.RoleAdmin {
+		var checkPrimary PrimaryProfileChecker
+		var household HouseholdProfileRequirement
+		if m != nil {
+			checkPrimary, household = m.checkPrimary, m.household
+		}
+		actingAdmin, err := actingAdminAllowed(r, claims, checkPrimary, household)
+		if err != nil {
+			writePermissionError(w, http.StatusInternalServerError, "internal_error", "Failed to verify active profile")
+			return curatorCheck{}, false
+		}
+		if actingAdmin {
+			return curatorCheck{actingAdmin: true}, true
+		}
+	}
+	if m == nil || m.users == nil || needItem && m.libraries == nil {
+		writeForbidden(w, "Metadata curation permission required")
+		return curatorCheck{}, false
+	}
+
+	if needItem && chi.URLParam(r, "id") == "" {
+		writePermissionErrorReason(w, http.StatusBadRequest, "bad_request", itemIDRequiredMsg, ReasonItemIDRequired)
+		return curatorCheck{}, false
+	}
+
+	user, err := m.users.GetByID(r.Context(), claims.UserID)
+	if err != nil || user == nil || !user.Enabled {
+		writeForbidden(w, "Metadata curation permission required")
+		return curatorCheck{}, false
+	}
+	// Resolve through the inherit/override policy so the access group's
+	// permission mask and inherited library list apply. A failed lookup
+	// fails closed, matching the PDP-backed gate. An admin reaching this
+	// point was refused the acting-admin bypass (non-primary profile
+	// declared, or no profile on a household that requires one), so only
+	// an explicitly assigned permission counts (groups never mask admins).
+	effective, err := access.EffectivePolicyForUser(r.Context(), user, m.groups)
+	if err != nil || !slices.Contains(auth.PolicyPermissions(effective), string(auth.PermissionMetadataCuration)) {
+		writeForbidden(w, "Metadata curation permission required")
+		return curatorCheck{}, false
+	}
+	return curatorCheck{user: user, effective: effective}, true
+}
+
+// RequireMetadataCurationLibraries is the legacy twin of the policy-backed
+// listing gate.
+func (m *PermissionMiddleware) RequireMetadataCurationLibraries(next http.Handler) http.Handler {
+	return curationLibrariesGate(m.authorizeCurator, next)
+}
+
+// RequireMarkerEdit allows an acting admin or an enabled account with an
+// explicit, group-allowed marker_edit grant. Production uses the PDP gate.
 func (m *PermissionMiddleware) RequireMarkerEdit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := GetClaims(r.Context())
@@ -138,16 +154,28 @@ func (m *PermissionMiddleware) RequireMarkerEdit(next http.Handler) http.Handler
 			writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
 			return
 		}
-		if claims.Role == "admin" {
-			next.ServeHTTP(w, r)
-			return
-		}
 		if m == nil || m.users == nil {
 			writeForbidden(w, "Marker editing permission required")
 			return
 		}
 		user, err := m.users.GetByID(r.Context(), claims.UserID)
-		if err != nil || user == nil || !auth.HasEffectivePermission(user, auth.PermissionMarkerEdit) {
+		if err != nil || user == nil || !user.Enabled {
+			writeForbidden(w, "Marker editing permission required")
+			return
+		}
+		if claims.Role == models.RoleAdmin {
+			actingAdmin, err := actingAdminAllowed(r, claims, m.checkPrimary, m.household)
+			if err != nil {
+				writePermissionError(w, http.StatusInternalServerError, "internal_error", "Failed to verify active profile")
+				return
+			}
+			if actingAdmin {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		effective, err := access.EffectivePolicyForUser(r.Context(), user, m.groups)
+		if err != nil || !slices.Contains(auth.PolicyPermissions(effective), string(auth.PermissionMarkerEdit)) {
 			writeForbidden(w, "Marker editing permission required")
 			return
 		}

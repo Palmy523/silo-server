@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Silo-Server/silo-server/internal/access"
 )
 
 // CalendarEvent represents a single calendar entry — a movie release,
@@ -26,7 +28,16 @@ type CalendarEvent struct {
 	PosterThumbhash string
 	IsPremiere      bool
 	IsFinale        bool
+	// HomeRelease names the release a movie is listed on: HomeReleaseDigital
+	// or HomeReleasePhysical. Empty for episodes and seasons.
+	HomeRelease string
 }
+
+// The home releases a movie can be listed on.
+const (
+	HomeReleaseDigital  = "digital"
+	HomeReleasePhysical = "physical"
+)
 
 // CalendarFilter holds the parameters for a calendar query.
 type CalendarFilter struct {
@@ -35,7 +46,8 @@ type CalendarFilter struct {
 	LibraryID          *int
 	AllowedLibraryIDs  []int
 	DisabledLibraryIDs []int
-	MaxContentRating   string
+	// MaturityLimits mirrors AccessFilter.MaturityLimits.
+	access.MaturityLimits
 
 	// RestrictByIDs limits results to items whose movie content_id (movies) or
 	// series_id (episodes / season premieres) is in RestrictToIDs. When
@@ -77,7 +89,7 @@ func (r *CalendarRepository) ListEvents(ctx context.Context, f CalendarFilter) (
 			&ev.ContentID, &ev.Type, &ev.Title, &episodeTitle, &seriesID,
 			&seasonNum, &episodeNum, &ev.AirDate, &ev.AirTime, &ev.AirTimezone,
 			&ev.PosterPath, &ev.PosterThumbhash,
-			&ev.IsPremiere, &ev.IsFinale,
+			&ev.IsPremiere, &ev.IsFinale, &ev.HomeRelease,
 		); err != nil {
 			return nil, fmt.Errorf("scanning calendar row: %w", err)
 		}
@@ -130,6 +142,7 @@ func (r *CalendarRepository) buildListEventsQuery(f CalendarFilter) (string, []a
        SELECT e.series_id, e.season_number, MAX(e.episode_number) AS max_episode_number
        FROM episodes e
        JOIN episode_seasons es ON es.series_id = e.series_id AND es.season_number = e.season_number
+       WHERE NOT e.unlisted
        GROUP BY e.series_id, e.season_number
      ),
      filtered_seasons AS (%s),
@@ -137,12 +150,12 @@ func (r *CalendarRepository) buildListEventsQuery(f CalendarFilter) (string, []a
        SELECT DISTINCT e.series_id, e.season_number
        FROM episodes e
        JOIN filtered_seasons fs ON fs.series_id = e.series_id AND fs.season_number = e.season_number
-       WHERE e.episode_number = 1 AND e.air_date IS NOT NULL
+       WHERE e.episode_number = 1 AND e.air_date IS NOT NULL AND `+episodeShownSQL("e")+`
      )
 SELECT content_id, type, title, episode_title, series_id,
        season_number, episode_number, air_date, air_time, air_timezone,
        poster_path, poster_thumbhash,
-       is_premiere, is_finale
+       is_premiere, is_finale, home_release
 FROM (
 %s UNION ALL %s UNION ALL %s
 ) combined
@@ -152,10 +165,18 @@ FROM (
 	return query, args
 }
 
+// movieCalendarDateExpr is the day a movie is listed on: its first home
+// release, digital or physical. A theatrical release never reaches a media
+// server, so release_date is not a candidate, and a movie with no home
+// release yet is not listed. LEAST skips a NULL, so a movie with only one of
+// the two dates is listed on that one. The expression matches
+// idx_media_items_movie_home_release_date.
+const movieCalendarDateExpr = "LEAST(mi.digital_release_date, mi.physical_release_date)"
+
 func (r *CalendarRepository) buildMovieBranch(startArg, endArg, restrictArg int, f CalendarFilter, args *[]any, argIdx *int) string {
 	conditions := []string{
 		"mi.type = 'movie'",
-		fmt.Sprintf("mi.release_date BETWEEN $%d::date AND $%d::date", startArg, endArg),
+		fmt.Sprintf("%s BETWEEN $%d::date AND $%d::date", movieCalendarDateExpr, startArg, endArg),
 	}
 	r.appendLibraryExistsClauses("mi.content_id", f, &conditions, args, argIdx)
 	r.appendContentRatingClause("mi", f, &conditions, args, argIdx)
@@ -164,17 +185,19 @@ func (r *CalendarRepository) buildMovieBranch(startArg, endArg, restrictArg int,
 	return fmt.Sprintf(`SELECT mi.content_id, 'movie'::text AS type,
        mi.title, NULL::text AS episode_title, NULL::text AS series_id,
        NULL::int AS season_number, NULL::int AS episode_number,
-       mi.release_date AS air_date, NULL::text AS air_time, NULL::text AS air_timezone,
+       %[1]s AS air_date, NULL::text AS air_time, NULL::text AS air_timezone,
        mi.poster_path, mi.poster_thumbhash,
-       FALSE AS is_premiere, FALSE AS is_finale
+       FALSE AS is_premiere, FALSE AS is_finale,
+       CASE WHEN mi.digital_release_date = %[1]s THEN '%[3]s' ELSE '%[4]s' END AS home_release
 FROM media_items mi
-WHERE %s`, strings.Join(conditions, " AND "))
+WHERE %[2]s`, movieCalendarDateExpr, strings.Join(conditions, " AND "), HomeReleaseDigital, HomeReleasePhysical)
 }
 
 func (r *CalendarRepository) buildFilteredEpisodesCTE(startArg, endArg, restrictArg int, f CalendarFilter, args *[]any, argIdx *int) string {
 	conditions := []string{
 		fmt.Sprintf("e.air_date BETWEEN $%d::date AND $%d::date", startArg, endArg),
 		"e.season_number > 0", // exclude specials
+		episodeShownSQL("e"),
 	}
 	r.appendLibraryExistsClauses("e.series_id", f, &conditions, args, argIdx)
 	r.appendContentRatingClause("mi", f, &conditions, args, argIdx)
@@ -196,7 +219,8 @@ func (r *CalendarRepository) buildEpisodeBranch() string {
        fe.air_date, fe.air_time, fe.air_timezone,
        fe.poster_path, fe.poster_thumbhash,
        (fe.episode_number = 1) AS is_premiere,
-       (fe.episode_number = sf.max_episode_number) AS is_finale
+       COALESCE(fe.episode_number = sf.max_episode_number, FALSE) AS is_finale,
+       ''::text AS home_release
 FROM filtered_episodes fe
 LEFT JOIN season_finales sf ON sf.series_id = fe.series_id AND sf.season_number = fe.season_number`
 }
@@ -205,6 +229,7 @@ func (r *CalendarRepository) buildFilteredSeasonsCTE(startArg, endArg, restrictA
 	conditions := []string{
 		fmt.Sprintf("s.air_date BETWEEN $%d::date AND $%d::date", startArg, endArg),
 		"s.season_number > 0", // exclude specials
+		"(NOT EXISTS (SELECT 1 FROM episodes e WHERE e.series_id = s.series_id AND e.season_number = s.season_number) OR EXISTS (SELECT 1 FROM episodes e WHERE e.series_id = s.series_id AND e.season_number = s.season_number AND " + episodeShownSQL("e") + "))",
 	}
 	r.appendLibraryExistsClauses("s.series_id", f, &conditions, args, argIdx)
 	r.appendContentRatingClause("mi", f, &conditions, args, argIdx)
@@ -225,17 +250,18 @@ func (r *CalendarRepository) buildSeasonBranch() string {
        fs.season_number, NULL::int AS episode_number,
        fs.air_date, fs.air_time, fs.air_timezone,
        fs.poster_path, fs.poster_thumbhash,
-       TRUE AS is_premiere, FALSE AS is_finale
+       TRUE AS is_premiere, FALSE AS is_finale, ''::text AS home_release
 FROM filtered_seasons fs
 LEFT JOIN episode_one_with_air_date e1
        ON e1.series_id = fs.series_id AND e1.season_number = fs.season_number
 WHERE e1.series_id IS NULL`
 }
 
-// appendContentRatingClause adds content rating ceiling enforcement.
+// appendContentRatingClause adds the viewer's maturity limits: the content
+// rating ceiling and the advisory-age limit.
 func (r *CalendarRepository) appendContentRatingClause(miAlias string, f CalendarFilter, conditions *[]string, args *[]any, argIdx *int) {
-	if f.MaxContentRating != "" {
-		applyAccessFilter(miAlias, AccessFilter{MaxContentRating: f.MaxContentRating}, conditions, args, argIdx)
+	if f.Active() {
+		applyAccessFilter(miAlias, AccessFilter{MaturityLimits: f.MaturityLimits}, conditions, args, argIdx)
 	}
 }
 
@@ -244,18 +270,10 @@ func (r *CalendarRepository) appendContentRatingClause(miAlias string, f Calenda
 // belongs to multiple libraries, eliminating the need for DISTINCT.
 func (r *CalendarRepository) appendLibraryExistsClauses(contentIDExpr string, f CalendarFilter, conditions *[]string, args *[]any, argIdx *int) {
 	if f.LibraryID != nil {
-		if f.AllowedLibraryIDs != nil {
-			allowed := false
-			for _, id := range f.AllowedLibraryIDs {
-				if id == *f.LibraryID {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				*conditions = append(*conditions, "1 = 0")
-				return
-			}
+		libraryAccess := AccessFilter{AllowedLibraryIDs: f.AllowedLibraryIDs, DisabledLibraryIDs: f.DisabledLibraryIDs}
+		if _, none := libraryAccess.LibraryScope([]int{*f.LibraryID}); none {
+			*conditions = append(*conditions, "1 = 0")
+			return
 		}
 
 		*conditions = append(*conditions, fmt.Sprintf(

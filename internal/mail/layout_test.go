@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -24,25 +25,37 @@ func TestRenderLayoutEscapesAndPlacesContent(t *testing.T) {
 	if !strings.Contains(out, `<span id="footer-marker">fine print</span>`) {
 		t.Fatalf("footer HTML not passed through:\n%s", out)
 	}
-	if !strings.Contains(out, "SILO") {
-		t.Fatalf("wordmark missing:\n%s", out)
+	if !strings.Contains(out, `src="cid:silo-logo"`) || !strings.Contains(out, `alt="Silo"`) {
+		t.Fatalf("default logo missing:\n%s", out)
 	}
 }
 
-// Some emails must render fully link-free when no external URL is configured;
-// the shell itself must therefore never contribute one.
-func TestRenderLayoutAddsNoLinks(t *testing.T) {
-	out := RenderLayout(LayoutOptions{Title: "Hello", BodyHTML: "<p>hi</p>"})
-	if strings.Contains(out, "href=") {
-		t.Fatalf("layout shell added a link:\n%s", out)
-	}
-	if strings.Contains(out, "<h1") && strings.Contains(RenderLayout(LayoutOptions{BodyHTML: "x"}), "<h1") {
-		t.Fatalf("empty title should not render an <h1>")
+// The button keeps the accent as stored and draws a label that reads on it:
+// white on a dark accent, the dark label on a light one, and on mid-tones,
+// where both fall under 4.5:1, black.
+func TestEmailButtonLabelReadsOnAccent(t *testing.T) {
+	for _, accent := range []string{"#4f46e5", "#f59e0b", "#8b5cf6", "#777777", "#7d7d7d"} {
+		out := EmailButton(Brand{AccentColor: accent}, "Sign in", "https://example.com/")
+		background := regexp.MustCompile(`bgcolor="(#[0-9a-f]{6})"`).FindStringSubmatch(out)
+		label := regexp.MustCompile(`;color:(#[0-9a-f]{6});`).FindStringSubmatch(out)
+		if background == nil || label == nil {
+			t.Fatalf("%s: button colors missing: %s", accent, out)
+		}
+		if background[1] != accent {
+			t.Errorf("%s: button drawn on %s, want the accent as stored", accent, background[1])
+		}
+		lighter, darker := relativeLuminance(background[1]), relativeLuminance(label[1])
+		if lighter < darker {
+			lighter, darker = darker, lighter
+		}
+		if ratio := (lighter + 0.05) / (darker + 0.05); ratio < 4.5 {
+			t.Errorf("%s: label %s on %s reads at %.2f:1, want at least 4.5:1", accent, label[1], background[1], ratio)
+		}
 	}
 }
 
 func TestEmailButtonEscapes(t *testing.T) {
-	out := EmailButton(`Click "here" <now>`, `https://example.com/?a=1&b=<2>`)
+	out := EmailButton(Brand{}, `Click "here" <now>`, `https://example.com/?a=1&b=<2>`)
 	if !strings.Contains(out, `href="https://example.com/?a=1&amp;b=&lt;2&gt;"`) {
 		t.Fatalf("href not escaped: %s", out)
 	}

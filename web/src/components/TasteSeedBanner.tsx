@@ -3,7 +3,8 @@ import { Link } from "react-router";
 import { Sparkles, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
-import { useFavorites } from "@/hooks/queries/favorites";
+import { useT } from "@/i18n";
+import { useHasFavorites } from "@/hooks/queries/favorites";
 import {
   isTasteSeedBannerDismissed,
   isTasteSeedDismissed,
@@ -24,12 +25,13 @@ import {
  * profile.
  */
 export default function TasteSeedBanner() {
+  const t = useT();
   const { profile } = useAuth();
-  const { data: favorites, isPending } = useFavorites();
+  const { data: hasFavorites, isPending } = useHasFavorites();
   const [hidden, setHidden] = useState(false);
 
   if (!profile || isPending) return null;
-  if ((favorites?.length ?? 0) > 0) return null;
+  if (hasFavorites) return null;
   if (!isTasteSeedDismissed(profile.id)) return null;
   if (isTasteSeedBannerDismissed(profile.id) || hidden) return null;
 
@@ -45,19 +47,21 @@ export default function TasteSeedBanner() {
           <Sparkles className="h-5 w-5" aria-hidden="true" />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold sm:text-base">Personalize your home</p>
+          <p className="text-sm font-semibold sm:text-base">
+            {t("web.home.tasteSeed.bannerTitle")}
+          </p>
           <p className="text-muted-foreground text-xs sm:text-sm">
-            Pick a few titles you love and we'll tailor your recommendations.
+            {t("web.home.tasteSeed.bannerBody")}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Button asChild size="sm">
-            <Link to="/taste-seed?from=settings">Personalize</Link>
+            <Link to="/taste-seed?from=settings">{t("web.home.tasteSeed.bannerAction")}</Link>
           </Button>
           <button
             type="button"
             onClick={handleDismiss}
-            aria-label="Dismiss personalization prompt"
+            aria-label={t("web.home.tasteSeed.bannerDismiss")}
             className="text-muted-foreground hover:text-foreground inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors"
           >
             <X className="h-4 w-4" />

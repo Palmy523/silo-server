@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	netmail "net/mail"
 	"strings"
 	"time"
 
@@ -60,54 +59,6 @@ func (s *System) SetPublicURL(url string) {
 	}
 }
 
-// RequestEmailAddress starts custom-address verification for the profile: it
-// validates and stores the pending address, then emails it a single-use
-// confirmation link. Notifications keep flowing to the previous destination
-// until the new address is verified. Child profiles are refused — a session
-// acting as a child profile must not be able to route the household's
-// viewing activity to an arbitrary address.
-func (s *System) RequestEmailAddress(ctx context.Context, userID int, profileID, address string) error {
-	if s == nil || s.EmailPrefs == nil {
-		return ErrEmailInvalidAddress
-	}
-	parsed, err := netmail.ParseAddress(strings.TrimSpace(address))
-	if err != nil || parsed.Address != strings.TrimSpace(address) {
-		return ErrEmailInvalidAddress
-	}
-	address = parsed.Address
-	profile := s.lookupProfile(ctx, userID, profileID)
-	if profile == nil || profile.IsChild {
-		return ErrEmailChildProfile
-	}
-	linkBase := s.emailLinkBase(ctx)
-	if linkBase == "" {
-		return ErrEmailNoLinkBase
-	}
-
-	token, tokenHash, err := newEmailToken()
-	if err != nil {
-		return err
-	}
-	expiresAt := time.Now().Add(emailVerifyTTL)
-	if err := s.EmailPrefs.RequestPendingAddress(ctx, userID, profileID, address,
-		tokenHash, expiresAt); err != nil {
-		return err
-	}
-
-	verifyURL := linkBase + "/api/v2/notifications/email/verify?token=" + token
-	content := composeVerificationEmail(profile.Name, verifyURL)
-	err = s.mailSender.Send(ctx, mail.Message{
-		To:       []string{address},
-		Subject:  content.Subject,
-		TextBody: content.Text,
-		HTMLBody: content.HTML,
-	})
-	if err != nil {
-		return fmt.Errorf("send verification email: %w", err)
-	}
-	return nil
-}
-
 // ClearEmailAddress removes the profile's verified address (and any
 // in-flight verification), which also switches the channel off — there is no
 // fallback destination. Restricted to non-child profiles like setting one,
@@ -119,7 +70,7 @@ func (s *System) ClearEmailAddress(ctx context.Context, userID int, profileID st
 	if s.profileIsChild(ctx, userID, profileID) {
 		return ErrEmailChildProfile
 	}
-	return s.EmailPrefs.ClearCustomAddress(ctx, profileID)
+	return s.EmailPrefs.ClearCustomAddress(ctx, userID, profileID)
 }
 
 // VerifyEmailToken consumes a verification token from a clicked link,
@@ -141,7 +92,7 @@ func (s *System) UnsubscribeEmail(ctx context.Context, token string) (ok bool, e
 }
 
 // composeVerificationEmail renders the address-confirmation message.
-func composeVerificationEmail(profileName, verifyURL string) emailContent {
+func composeVerificationEmail(brand mail.Brand, profileName, verifyURL string) emailContent {
 	who := "your profile"
 	if profileName != "" {
 		who = "the profile “" + profileName + "”"
@@ -157,7 +108,7 @@ func composeVerificationEmail(profileName, verifyURL string) emailContent {
 	body.WriteString(mail.EmailParagraph(fmt.Sprintf(
 		"This address was entered as the notification destination for %s on a Silo server.", who)))
 	body.WriteString(mail.EmailParagraph("To confirm and start receiving notifications here:"))
-	body.WriteString(mail.EmailButton("Confirm this address", verifyURL))
+	body.WriteString(mail.EmailButton(brand, "Confirm this address", verifyURL))
 	body.WriteString(fmt.Sprintf(
 		`<p style="margin:20px 0 0;font:400 12px/1.7 %s;color:%s;">Or paste this link into your browser:<br>`+
 			`<span style="font:400 12px/1.7 %s;word-break:break-all;">%s</span></p>`,
@@ -167,6 +118,7 @@ func composeVerificationEmail(profileName, verifyURL string) emailContent {
 		Subject: "Confirm your Silo notification address",
 		Text:    text,
 		HTML: mail.RenderLayout(mail.LayoutOptions{
+			Brand:      brand,
 			Preheader:  "Confirm this address to start receiving Silo notifications.",
 			Title:      "Confirm your notification address",
 			BodyHTML:   body.String(),

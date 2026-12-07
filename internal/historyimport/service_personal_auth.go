@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+
+	"github.com/Silo-Server/silo-server/internal/netguard"
 )
 
 // preparePersonalRun performs upstream exchanges without holding database locks.
@@ -34,15 +37,22 @@ func (s *Service) preparePersonalRun(ctx context.Context, userID int, input Crea
 			if baseURL == "" {
 				return out, fmt.Errorf("%w: selected server has no usable address", ErrInvalidInput)
 			}
-			auth, err = s.emby.ConnectExchange(ctx, baseURL, session.ConnectUserID, selected.AccessKey)
+			// Emby Connect lists whatever addresses the account's server
+			// reports, so they are the user's input like a typed address.
+			serverCtx, err := s.localNetwork.CheckServerURL(ctx, userID, baseURL)
 			if err != nil {
 				return out, err
+			}
+			auth, err = s.emby.ConnectExchange(serverCtx, baseURL, session.ConnectUserID, selected.AccessKey)
+			if err != nil {
+				return out, tagUnreachable(err)
 			}
 			out.ConnectSession = session
 			out.SelectedServerID = selected.ID
 		case ConnectionModePredefined:
-			if input.SourceID <= 0 || input.Username == "" || input.Password == "" {
-				return out, fmt.Errorf("%w: source and user credentials are required", ErrInvalidInput)
+			// Emby accounts may have no password, so only the username is required.
+			if input.SourceID <= 0 || strings.TrimSpace(input.Username) == "" {
+				return out, fmt.Errorf("%w: choose a server and enter the Emby username", ErrInvalidInput)
 			}
 			source, err := s.repo.GetSourceByID(ctx, input.SourceID)
 			if err != nil {
@@ -54,27 +64,61 @@ func (s *Service) preparePersonalRun(ctx context.Context, userID int, input Crea
 			if source.SourceType != SourceTypeEmby {
 				return out, fmt.Errorf("%w: source is not an Emby server", ErrInvalidInput)
 			}
-			auth, err = s.emby.AuthenticateServerUser(ctx, source.BaseURL, input.Username, input.Password)
+			// An admin configured this server, so it may be on the local network.
+			auth, err = s.emby.AuthenticateServerUser(netguard.WithPrivateAccess(ctx), source.BaseURL, input.Username, input.Password)
 			if err != nil {
-				return out, err
+				return out, tagUnreachable(err)
 			}
 			out.SourceID = source.ID
 			out.SourceRevision = source.Revision
+		case ConnectionModeCustom:
+			// Emby accounts may have no password, so only the server URL and username are required.
+			serverURL := strings.TrimSpace(input.ServerURL)
+			username := strings.TrimSpace(input.Username)
+			if username == "" {
+				return out, fmt.Errorf("%w: enter the Emby username", ErrInvalidInput)
+			}
+			if err := validateServerURL("Emby server URL", serverURL); err != nil {
+				return out, err
+			}
+			serverCtx, err := s.localNetwork.CheckServerURL(ctx, userID, serverURL)
+			if err != nil {
+				return out, err
+			}
+			auth, err = s.emby.AuthenticateServerUser(serverCtx, serverURL, username, input.Password)
+			if err != nil {
+				return out, tagUnreachable(err)
+			}
 		default:
 			return out, fmt.Errorf("%w: invalid connection mode", ErrInvalidInput)
 		}
 		out.Credentials = personalRunCredentials{BaseURL: auth.BaseURL, ExternalUserID: auth.UserID, ServerToken: auth.AccessToken}
 	case SourceTypeJellyfin:
-		if input.JellyfinBaseURL == "" || input.JellyfinUsername == "" || input.JellyfinPassword == "" {
+		if strings.TrimSpace(input.ServerURL) != "" {
+			return out, fmt.Errorf("%w: emby_base_url is only supported for Emby imports", ErrInvalidInput)
+		}
+		baseURL := strings.TrimSpace(input.JellyfinBaseURL)
+		username := strings.TrimSpace(input.JellyfinUsername)
+		if baseURL == "" || username == "" || input.JellyfinPassword == "" {
 			return out, fmt.Errorf("%w: Jellyfin address and credentials are required", ErrInvalidInput)
 		}
-		auth, err := s.jellyfin.AuthenticateServerUser(ctx, input.JellyfinBaseURL, input.JellyfinUsername, input.JellyfinPassword)
+		if err := validateServerURL("Jellyfin server URL", baseURL); err != nil {
+			return out, err
+		}
+		serverCtx, err := s.localNetwork.CheckServerURL(ctx, userID, baseURL)
 		if err != nil {
 			return out, err
+		}
+		auth, err := s.jellyfin.AuthenticateServerUser(serverCtx, baseURL, username, input.JellyfinPassword)
+		if err != nil {
+			return out, tagUnreachable(err)
 		}
 		out.ConnectionMode = ConnectionModeCustom
 		out.Credentials = personalRunCredentials{BaseURL: auth.BaseURL, ExternalUserID: auth.UserID, ServerToken: auth.AccessToken}
 	case SourceTypePlex:
+		if strings.TrimSpace(input.ServerURL) != "" {
+			return out, fmt.Errorf("%w: emby_base_url is only supported for Emby imports", ErrInvalidInput)
+		}
 		out.ConnectionMode = ConnectionModePlexOAuth
 		switch {
 		case input.PlexSessionID != "":
@@ -90,18 +134,31 @@ func (s *Service) preparePersonalRun(ctx context.Context, userID int, input Crea
 				return out, fmt.Errorf("%w: selected server is not in the Plex session", ErrInvalidInput)
 			}
 			selected := session.Servers[index]
-			baseURL := firstNonEmpty(selected.RemoteURL, selected.LocalURL)
-			if baseURL == "" {
+			candidates := plexSessionCandidates(selected)
+			if len(candidates) == 0 {
 				return out, fmt.Errorf("%w: selected Plex server has no usable address", ErrInvalidInput)
+			}
+			// plex.tv lists whatever addresses the account's server reports.
+			candidates, err = s.allowedPlexCandidates(ctx, userID, candidates)
+			if err != nil {
+				return out, err
 			}
 			out.PlexSession = session
 			out.SelectedServerID = selected.ClientIdentifier
-			out.Credentials = personalRunCredentials{BaseURL: baseURL, ServerToken: selected.AccessToken, AccountToken: session.AuthToken}
-		case input.PlexBaseURL != "":
+			out.Credentials = plexRunCredentials(candidates, selected.AccessToken, session.AuthToken)
+		case input.PlexBaseURL != "" || len(plexBaseURLCandidates("", input.PlexBaseURLs, 1)) > 0:
 			if input.PlexToken == "" {
 				return out, fmt.Errorf("%w: Plex token is required", ErrInvalidInput)
 			}
-			out.Credentials = personalRunCredentials{BaseURL: input.PlexBaseURL, ServerToken: input.PlexToken, AccountToken: firstNonEmpty(input.PlexAccountToken, input.PlexToken)}
+			candidates := plexSecureBaseURLCandidates(input.PlexBaseURL, input.PlexBaseURLs)
+			if len(candidates) == 0 {
+				return out, fmt.Errorf("%w: Plex server address is required", ErrInvalidInput)
+			}
+			candidates, err := s.allowedPlexCandidates(ctx, userID, candidates)
+			if err != nil {
+				return out, err
+			}
+			out.Credentials = plexRunCredentials(candidates, input.PlexToken, firstNonEmpty(input.PlexAccountToken, input.PlexToken))
 		case input.SourceID > 0:
 			if input.PlexToken == "" {
 				return out, fmt.Errorf("%w: Plex token is required", ErrInvalidInput)

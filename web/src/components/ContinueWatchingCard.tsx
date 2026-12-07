@@ -1,8 +1,10 @@
 import ViewTransitionLink from "@/components/ViewTransitionLink";
+import { AIR_DATE_TITLE_SEPARATOR, episodeAirDateLabel } from "@/lib/episodeCardLabels";
 import { BookOpen, Play } from "lucide-react";
-import { useCallback, useRef } from "react";
+import { Children, memo, useCallback, useRef, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import type { ItemDetail, SectionItem } from "@/api/types";
+import { homeDismissalForCard } from "@/hooks/queries/homeDismissals";
 import type { ProgressListEntry } from "@/hooks/queries/progress";
 import MediaItemMenu from "@/components/MediaItemMenu";
 import CardOverlays from "@/components/overlays/CardOverlays";
@@ -12,10 +14,19 @@ import { upcomingBadgeClass, upcomingBadgeLabel } from "@/lib/upcomingEventPrese
 import { useWatchPlaybackController } from "@/playback/watchPlaybackContext";
 import { parseWatchHref } from "@/pages/watchRouteHelpers";
 import { buildItemHref, buildMediaPlayHref, isVideoWatchHref } from "@/lib/mediaNavigation";
+import { type EpisodeSpoilerPrefs, useEpisodeSpoilerPrefs } from "@/hooks/useEpisodeSpoilerPrefs";
 import { useUICustomization } from "@/hooks/useUICustomization";
-import { carouselCardWidthClasses } from "@/lib/uiCustomization";
+import {
+  carouselCardWidthClasses,
+  squareCarouselCardWidthClasses,
+  WIDE_CAROUSEL_CARD_WIDTH_CLASSES,
+} from "@/lib/uiCustomization";
 import CardPlayOverlay from "@/components/CardPlayOverlay";
 import type { CardQuickActionMode } from "@/lib/cardQuickActions";
+import { isEpisodeStill, isEpisodeUnwatched, SPOILER_IMAGE_CLASS } from "@/lib/episodeSpoilers";
+import { cn } from "@/lib/utils";
+import { useAppLanguage, useT } from "@/i18n";
+import WatchProgressBar from "@/components/WatchProgressBar";
 
 type ContinueWatchingCardProps = (
   | {
@@ -33,9 +44,36 @@ type ContinueWatchingCardProps = (
   quickActionMode?: CardQuickActionMode;
   libraryId?: number;
   variant?: "wide" | "poster";
+  /**
+   * The card is in the first row and on screen at first paint: its artwork
+   * loads eagerly at high fetch priority.
+   */
+  priority?: boolean;
+};
+
+type ContinueWatchingCardViewProps = ContinueWatchingCardProps & {
+  spoilerPrefs: EpisodeSpoilerPrefs;
 };
 
 export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
+  const spoilerPrefs = useEpisodeSpoilerPrefs();
+  return <ContinueWatchingCardView {...props} spoilerPrefs={spoilerPrefs} />;
+}
+
+/**
+ * A Continue Watching card whose spoiler preferences come from its row, so a
+ * row of cards shares one settings lookup instead of one per card.
+ */
+export const ContinueWatchingRowCard = memo(function ContinueWatchingRowCard(
+  props: ContinueWatchingCardViewProps,
+) {
+  return <ContinueWatchingCardView {...props} />;
+});
+
+function ContinueWatchingCardView({ spoilerPrefs, ...props }: ContinueWatchingCardViewProps) {
+  const t = useT();
+  // The audiobook time left and the badge come from plain helpers; follow language changes.
+  useAppLanguage();
   const location = useLocation();
   const playbackController = useWatchPlaybackController();
   const { cardPresentation } = useUICustomization();
@@ -58,6 +96,12 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
           seriesTitle: props.sectionItem.series_title,
           seasonNumber: props.sectionItem.season_number,
           episodeNumber: props.sectionItem.episode_number,
+          airDateLabel: episodeAirDateLabel(
+            props.sectionItem.episode_labels,
+            props.sectionItem.air_date,
+          ),
+          backdropIsStill: props.sectionItem.backdrop_is_episode_still,
+          posterIsStill: props.sectionItem.poster_is_episode_still,
           backdropUrl: props.sectionItem.backdrop_url,
           posterUrl: props.sectionItem.poster_url,
           positionSeconds: props.sectionItem.position_seconds ?? 0,
@@ -80,6 +124,9 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
           seriesTitle: props.detail.series_title,
           seasonNumber: props.detail.season_number,
           episodeNumber: props.detail.episode_number,
+          airDateLabel: episodeAirDateLabel(props.detail.episode_labels, props.detail.air_date),
+          backdropIsStill: props.detail.backdrop_is_episode_still ?? false,
+          posterIsStill: props.detail.poster_is_episode_still ?? props.detail.type === "episode",
           backdropUrl: props.detail.backdrop_url,
           posterUrl: props.detail.poster_url,
           positionSeconds: props.progress.position_seconds,
@@ -90,23 +137,7 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
   const isNextUp = "sectionItem" in props && props.sectionItem?.item_source === "next_up";
   const dismissAction =
     "sectionItem" in props && props.sectionItem
-      ? props.sectionItem.item_source === "next_up"
-        ? props.sectionItem.series_id
-          ? {
-              itemId: props.sectionItem.content_id,
-              surface: "next_up" as const,
-              mediaType: props.sectionItem.type,
-              seriesId: props.sectionItem.series_id,
-            }
-          : undefined
-        : props.sectionItem.progress_updated_at
-          ? {
-              itemId: props.sectionItem.content_id,
-              surface: "continue_watching" as const,
-              mediaType: props.sectionItem.type,
-              progressUpdatedAt: props.sectionItem.progress_updated_at,
-            }
-          : undefined
+      ? homeDismissalForCard(props.sectionItem)
       : {
           itemId: props.detail.content_id,
           surface: "continue_watching" as const,
@@ -125,7 +156,7 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
   const isMangaChapter = card.type === "ebook" && !!card.seriesId && !!card.seriesTitle;
   const headingIsSeries = (hasEpisodeMeta && !!card.seriesTitle) || isMangaChapter;
   const heading = headingIsSeries ? card.seriesTitle : card.title;
-  const playTitle = heading ?? card.title ?? "item";
+  const playTitle = heading ?? card.title ?? t("web.home.continueWatching.fallbackTitle");
   // The heading shows the series title for episodes, so it should navigate to
   // the series page; everything else heads to the item's own page.
   const headingHref =
@@ -135,15 +166,32 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
   // Detail-page link target for the card's image and meta lines: manga
   // chapters head to the series page like the heading does.
   const detailHref = isMangaChapter ? headingHref : card.itemHref;
-  const episodeLabel = hasEpisodeMeta
-    ? `Season ${card.seasonNumber} Episode ${card.episodeNumber}`
-    : null;
-  const episodeMeta = hasEpisodeMeta
-    ? card.seriesTitle && card.title
-      ? `${episodeLabel} • ${card.title}`
-      : episodeLabel
+  const episodeNumbers = { season: card.seasonNumber, episode: card.episodeNumber };
+  // The episode or chapter title is cut in its own box, in its own direction,
+  // so an English title after Arabic words keeps its start.
+  const episodeTitle = card.title ? (
+    <span dir="auto" className="bidi-text max-w-max grow basis-[2.5em] truncate">
+      {card.title}
+    </span>
+  ) : null;
+  // Typed as ReactNode so Children.map below accepts the date-and-title array.
+  const episodeMeta: ReactNode = hasEpisodeMeta
+    ? card.airDateLabel
+      ? // A date-labeled series (sports): the game's date replaces its
+        // synthetic season and episode numbers. The parts are an array, not a
+        // fragment, because Children.map below doesn't look inside a fragment
+        // and the date would lose its own non-shrinking box.
+        card.title && card.seriesTitle
+        ? [`${card.airDateLabel}${AIR_DATE_TITLE_SEPARATOR}`, episodeTitle]
+        : card.airDateLabel
+      : card.seriesTitle && card.title
+        ? t("web.home.continueWatching.episodeLabelWithTitle", {
+            ...episodeNumbers,
+            title: episodeTitle,
+          })
+        : t("web.home.continueWatching.episodeLabel", episodeNumbers)
     : isMangaChapter
-      ? card.title
+      ? episodeTitle
       : null;
   const premiereBadge =
     "sectionItem" in props && props.sectionItem
@@ -152,13 +200,17 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
   const timeLeftLabel = isNextUp
     ? premiereBadge
       ? null
-      : "Next Episode"
+      : t("web.home.continueWatching.nextEpisode")
     : card.type === "ebook"
-      ? `${Math.round(Math.min(Math.max(progressPercent, 0), 100))}% read`
+      ? t("web.home.continueWatching.percentRead", {
+          percent: Math.round(Math.min(Math.max(progressPercent, 0), 100)),
+        })
       : card.durationSeconds > 0
         ? card.type === "audiobook"
           ? formatListeningTimeLeft(card.positionSeconds, card.durationSeconds)
-          : `${Math.round((card.durationSeconds - card.positionSeconds) / 60)} min left`
+          : t("web.home.continueWatching.minutesLeft", {
+              minutes: Math.round((card.durationSeconds - card.positionSeconds) / 60),
+            })
         : "\u00A0";
   const handleWatchClick = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>) => {
@@ -183,13 +235,16 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
       }
 
       event.preventDefault();
-      playbackController.startPlayback({
-        contentId: parsed.contentId,
-        fileId: parsed.fileId,
-        libraryId: parsed.libraryId,
-        restart: parsed.restart,
-        returnHref: `${location.pathname}${location.search}`,
-      });
+      playbackController.startPlayback(
+        {
+          contentId: parsed.contentId,
+          fileId: parsed.fileId,
+          libraryId: parsed.libraryId,
+          restart: parsed.restart,
+          returnHref: `${location.pathname}${location.search}`,
+        },
+        "viewer",
+      );
     },
     [card.watchHref, location.pathname, location.search, playbackController],
   );
@@ -198,10 +253,10 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
   const isPoster = variant === "poster";
   const playableContentId = card.contentId ?? "";
   const containerWidth = isPoster
-    ? carouselCardWidthClasses(cardPresentation.poster_size)
-    : "w-[260px] shrink-0 sm:w-[315px]";
-  const showCaption = cardPresentation.caption !== "artwork";
-  const showMetadata = cardPresentation.caption === "title_metadata";
+    ? card.type === "audiobook"
+      ? squareCarouselCardWidthClasses(cardPresentation.poster_size)
+      : carouselCardWidthClasses(cardPresentation.poster_size)
+    : WIDE_CAROUSEL_CARD_WIDTH_CLASSES;
   // Audiobook covers are square (Audible-style); use 1:1 for the poster
   // variant so they don't get top/bottom-cropped into a 2:3 frame.
   const imageAspect = isPoster
@@ -210,43 +265,42 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
       : "aspect-[2/3]"
     : "aspect-video";
   const isSectionEpisode = "sectionItem" in props && props.sectionItem?.type === "episode";
-  // Episodes store the horizontal still in poster_url (see
-  // episode_catalog_source.go); wide-variant movies/series/seasons need the
-  // backdrop for the 16:9 card. Poster variant always wants the vertical
-  // poster, except section-episode payloads which use poster_url for the
-  // vertical season/series artwork and backdrop_url for the episode still.
-  const imagePrimary = isPoster
-    ? card.posterUrl
-    : isSectionEpisode
-      ? card.backdropUrl
-      : card.type === "episode"
-        ? card.posterUrl
-        : card.backdropUrl;
-  const imageFallback = isPoster
-    ? card.backdropUrl
-    : isSectionEpisode
-      ? card.posterUrl
-      : card.type === "episode"
-        ? card.backdropUrl
-        : card.posterUrl;
+  // Episode detail uses poster_url for its still; section cards prefer the backdrop.
+  const preferPoster = isPoster || (!isSectionEpisode && card.type === "episode");
+  const imagePrimary = preferPoster ? card.posterUrl : card.backdropUrl;
+  const imageFallback = preferPoster ? card.backdropUrl : card.posterUrl;
   const imageSrc = imagePrimary || imageFallback;
+  const selectedPoster = imagePrimary ? preferPoster : !preferPoster;
+  const selectedIsStill = selectedPoster ? card.posterIsStill : card.backdropIsStill;
+  const hideImage =
+    spoilerPrefs.hideImages &&
+    card.type === "episode" &&
+    isEpisodeStill(selectedIsStill) &&
+    isEpisodeUnwatched({
+      played: (props.sectionItem ?? props.detail)?.user_state?.played,
+      position_seconds: card.positionSeconds,
+    });
 
   return (
     <div ref={cardRef} className={`media-card-longpress group/card ${containerWidth}`}>
       <div className="group/media relative">
-        <ViewTransitionLink to={detailHref} className="block">
+        <ViewTransitionLink to={detailHref} prefetchOn="intent" className="block">
           <div className={`media-card-image relative ${imageAspect} overflow-hidden rounded-xl`}>
             {imageSrc ? (
               <img
                 src={imageSrc}
                 alt={heading}
-                className="h-full w-full object-cover transition-transform duration-300 group-hover/media:scale-105"
-                loading="lazy"
+                className={cn(
+                  "h-full w-full object-cover transition-transform duration-300",
+                  hideImage ? SPOILER_IMAGE_CLASS : "group-hover/media:scale-105",
+                )}
+                loading={props.priority ? "eager" : "lazy"}
+                fetchPriority={props.priority ? "high" : undefined}
                 decoding="async"
               />
             ) : (
               <div className="text-muted-foreground bg-surface flex h-full w-full items-center justify-center text-sm">
-                No Image
+                {t("web.home.continueWatching.noImage")}
               </div>
             )}
 
@@ -262,19 +316,7 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
             {/* Hover dim behind the play button */}
             <div className="media-card-hover-dim absolute inset-0 bg-black/0 transition-colors duration-150" />
 
-            {/* Progress bar — inset pill so a full bar doesn't read as a
-                stray edge along the artwork */}
-            {showProgressBar && (
-              <div className="absolute inset-x-2.5 bottom-2 h-[3px] overflow-hidden rounded-full bg-black/40">
-                <div
-                  className="h-full rounded-full transition-all duration-300"
-                  style={{
-                    width: `${Math.min(progressPercent, 100)}%`,
-                    background: "var(--primary)",
-                  }}
-                />
-              </div>
-            )}
+            {showProgressBar && <WatchProgressBar percent={progressPercent} animate />}
           </div>
         </ViewTransitionLink>
         {isPoster && playableContentId && isVideoWatchHref(card.watchHref) ? (
@@ -288,12 +330,18 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
           <ViewTransitionLink
             to={card.watchHref}
             onClick={handleWatchClick}
-            aria-label={`${card.type === "ebook" ? "Read" : "Play"} ${heading}`}
+            aria-label={t(
+              card.type === "ebook"
+                ? "web.home.continueWatching.readTitle"
+                : "web.home.continueWatching.playTitle",
+              { title: String(heading) },
+            )}
             className="media-card-play-trigger bg-primary text-primary-foreground absolute top-1/2 left-1/2 flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full shadow-lg transition-all duration-200 hover:scale-110 hover:shadow-xl hover:brightness-110 active:scale-95"
           >
             {card.type === "ebook" ? (
               <BookOpen className="h-5 w-5" />
             ) : (
+              // eslint-disable-next-line silo/no-physical-direction -- centres the play triangle, which doesn't mirror
               <Play className="ml-0.5 h-5 w-5" fill="currentColor" />
             )}
           </ViewTransitionLink>
@@ -318,6 +366,7 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
           showFavoriteShortcut={false}
           dismissAction={dismissAction}
           hasPartialProgress={hasPartialProgress}
+          hasResumePosition={card.positionSeconds > 0}
           quickActionMode={props.quickActionMode ?? "none"}
           longPressRef={cardRef}
           itemTitle={heading}
@@ -325,48 +374,59 @@ export default function ContinueWatchingCard(props: ContinueWatchingCardProps) {
       </div>
 
       {/* Info */}
-      {showCaption ? (
-        <div className="px-0.5 pt-2.5">
+      <div className="px-0.5 pt-2.5">
+        <ViewTransitionLink
+          to={headingHref}
+          dir="auto"
+          className="bidi-text block truncate text-[0.8125rem] font-semibold hover:underline"
+        >
+          {heading}
+        </ViewTransitionLink>
+        {episodeMeta && (
           <ViewTransitionLink
-            to={headingHref}
-            className="block truncate text-[13px] font-semibold hover:underline"
+            to={isMangaChapter ? card.watchHref : card.itemHref}
+            className="text-muted-foreground flex flex-wrap overflow-hidden text-xs hover:underline"
           >
-            {heading}
-          </ViewTransitionLink>
-          {showMetadata && episodeMeta && (
-            <ViewTransitionLink
-              to={isMangaChapter ? card.watchHref : card.itemHref}
-              className="text-muted-foreground block truncate text-xs hover:underline"
-            >
-              {episodeMeta}
-            </ViewTransitionLink>
-          )}
-          {showMetadata && (timeLeftLabel || premiereBadge) && (
-            <div className="flex items-center gap-1.5">
-              {timeLeftLabel &&
-                (timeLeftLabel === "\u00A0" ? (
-                  <div className="text-muted-foreground text-xs">{timeLeftLabel}</div>
-                ) : (
-                  <ViewTransitionLink
-                    to={isMangaChapter ? card.watchHref : card.itemHref}
-                    className="text-muted-foreground block w-fit truncate text-xs hover:underline"
-                  >
-                    {timeLeftLabel}
-                  </ViewTransitionLink>
-                ))}
-              {premiereBadge && (
-                <span
-                  className={`inline-flex shrink-0 rounded-full border px-2 py-0.5 text-[10px] leading-none font-semibold tracking-wide uppercase backdrop-blur-sm ${upcomingBadgeClass(
-                    premiereBadge,
-                  )}`}
-                >
-                  {upcomingBadgeLabel(premiereBadge)}
+            {/* The words around the title keep their width and are cut only
+                when they alone fill the line. The title takes what's left, up
+                to its own width, and moves to a second line when not even its
+                first letter and "…" fit. pre keeps the space before it. */}
+            {Children.map(episodeMeta, (part) =>
+              typeof part === "string" ? (
+                <span className="max-w-full shrink-0 overflow-hidden text-ellipsis whitespace-pre">
+                  {part}
                 </span>
-              )}
-            </div>
-          )}
-        </div>
-      ) : null}
+              ) : (
+                part
+              ),
+            )}
+          </ViewTransitionLink>
+        )}
+        {(timeLeftLabel || premiereBadge) && (
+          <div className="flex items-center gap-1.5">
+            {timeLeftLabel &&
+              (timeLeftLabel === "\u00A0" ? (
+                <div className="text-muted-foreground text-xs">{timeLeftLabel}</div>
+              ) : (
+                <ViewTransitionLink
+                  to={isMangaChapter ? card.watchHref : card.itemHref}
+                  className="text-muted-foreground block w-fit truncate text-xs hover:underline"
+                >
+                  {timeLeftLabel}
+                </ViewTransitionLink>
+              ))}
+            {premiereBadge && (
+              <span
+                className={`inline-flex shrink-0 rounded-full border px-2 py-0.5 text-[0.625rem] leading-none font-semibold tracking-wide uppercase backdrop-blur-sm ${upcomingBadgeClass(
+                  premiereBadge,
+                )}`}
+              >
+                {upcomingBadgeLabel(premiereBadge)}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

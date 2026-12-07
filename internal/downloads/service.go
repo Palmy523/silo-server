@@ -5,22 +5,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/access"
+	"github.com/Silo-Server/silo-server/internal/artworkurl"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/config"
 	"github.com/Silo-Server/silo-server/internal/downloadprepare"
+	"github.com/Silo-Server/silo-server/internal/fspath"
 	"github.com/Silo-Server/silo-server/internal/idgen"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/Silo-Server/silo-server/internal/scanner"
+	"github.com/Silo-Server/silo-server/internal/subtitles"
+	"github.com/Silo-Server/silo-server/internal/transcodeproxy"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 // FileResolver looks up media files by various keys.
@@ -51,11 +61,18 @@ type UserResolver interface {
 // ItemAccessChecker checks library/content-rating access.
 type ItemAccessChecker interface {
 	EnsureAccessible(ctx context.Context, contentID string, filter catalog.AccessFilter) error
+	// EnsureAccessibleIDs is the batch form: the IDs the filter admits map to true.
+	EnsureAccessibleIDs(ctx context.Context, contentIDs []string, filter catalog.AccessFilter) (map[string]bool, error)
 }
 
 // SettingsReader loads all server settings as a flat map.
 type SettingsReader interface {
 	GetAll(ctx context.Context) (map[string]string, error)
+}
+
+// ProgressStores resolves the per-user store holding watch progress.
+type ProgressStores interface {
+	ForUser(ctx context.Context, userID int) (userstore.UserStore, error)
 }
 
 const configCacheTTL = 30 * time.Second
@@ -66,6 +83,7 @@ type Capability struct {
 	Enabled              bool
 	DownloadAllowed      bool
 	QualityPresets       []string
+	QualityOptions       []QualityOption
 	TranscodeEnabled     bool
 	TranscodeUserAllowed bool
 	// SeasonDownload reports whether per-season series downloads are available;
@@ -114,10 +132,16 @@ type Service struct {
 	settings      SettingsReader
 
 	// Offline-manifest dependencies (Phase 2); nil until SetOfflineDeps wires them.
-	manifest       *ManifestBuilder
-	subtitleSource SubtitleSource
-	artworkSource  ManifestSource
-	httpClient     *http.Client
+	manifest         *ManifestBuilder
+	markerPopulation MarkerPopulationService
+	subtitleSource   SubtitleSource
+	artworkSource    ManifestSource
+	httpClient       *http.Client
+	artworkStore     blobstore.Store
+	artworkSigner    *artworkurl.Signer
+	artworkRepair    ArtworkRepairer
+	subtitleCache    *playback.SubtitleCache
+	externalTimings  subtitles.ExternalTimingLookup
 
 	// Prepare-to-file pipeline (Phase 3); nil until SetArtifactManager wires it.
 	artifacts *ArtifactManager
@@ -125,10 +149,27 @@ type Service struct {
 	// Series-monitoring subscriptions (auto-download); nil until SetSubscriptions
 	// wires the repo, in which case the subscription endpoints report unavailable.
 	subRepo *SubscriptionRepository
+	// progressStores lets delete_watched monitors skip finished episodes; nil
+	// until SetProgressStores wires it, in which case no episode is skipped.
+	progressStores ProgressStores
 
 	cfgMu       sync.RWMutex
 	cfg         config.DownloadConfig
 	cfgLoadedAt time.Time
+}
+
+// SetSubtitleCache shares the streaming subtitle cache with embedded subtitle
+// sidecars. Nil disables caching.
+func (s *Service) SetSubtitleCache(cache *playback.SubtitleCache) { s.subtitleCache = cache }
+
+// SetExternalTimings applies sidecar timing corrections to offline sidecar
+// subtitles and their manifest revisions. Nil serves sidecars as they are on
+// disk.
+func (s *Service) SetExternalTimings(timings subtitles.ExternalTimingLookup) {
+	s.externalTimings = timings
+	if s.manifest != nil {
+		s.manifest.externalTimings = timings
+	}
 }
 
 // SetOfflineDeps wires the offline-manifest dependencies (catalog detail for
@@ -146,10 +187,33 @@ func (s *Service) SetOfflineDeps(detail ManifestSource, subs SubtitleSource, cli
 		}
 		return s.artifacts.repo.GetByID(ctx, id)
 	})
-	if client == nil {
-		client = http.DefaultClient
-	}
+	s.manifest.MarkerPopulation = s.markerPopulation
+	s.manifest.externalTimings = s.externalTimings
+	// A nil client leaves artwork fetches on artworkClient and its timeout.
 	s.httpClient = client
+}
+
+// ArtworkRepairer queues regeneration of cached artwork missing from the store.
+type ArtworkRepairer interface {
+	EnqueueArtworkRepair(ctx context.Context, keys []string, priority int) (int, error)
+}
+
+// SetArtworkStore lets artwork for offline downloads be read from local
+// artwork storage. That storage resolves images to signed routes on this
+// server, which the service reads from the store instead of over HTTP. A
+// missing revisioned image is queued on repair, as the signed route does; a
+// nil repair skips that.
+func (s *Service) SetArtworkStore(store blobstore.Store, signer *artworkurl.Signer, repair ArtworkRepairer) {
+	s.artworkStore = store
+	s.artworkSigner = signer
+	s.artworkRepair = repair
+}
+
+func (s *Service) SetMarkerPopulation(population MarkerPopulationService) {
+	s.markerPopulation = population
+	if s.manifest != nil {
+		s.manifest.MarkerPopulation = population
+	}
 }
 
 // SetArtifactManager wires the prepare-to-file pipeline. When unset, remux/
@@ -162,6 +226,12 @@ func (s *Service) SetArtifactManager(m *ArtifactManager) {
 // When unset, the subscription endpoints report unavailable.
 func (s *Service) SetSubscriptions(subRepo *SubscriptionRepository) {
 	s.subRepo = subRepo
+}
+
+// SetProgressStores wires the per-user watch-progress stores that
+// delete_watched monitors read to skip episodes the profile has finished.
+func (s *Service) SetProgressStores(stores ProgressStores) {
+	s.progressStores = stores
 }
 
 // SetGroupPolicyProvider wires access-group policy composition into download
@@ -288,11 +358,13 @@ func (s *Service) Capability(ctx context.Context, userID int) (Capability, error
 		TranscodeEnabled:     cfg.TranscodeEnabled,
 		TranscodeUserAllowed: policyUser.Policy.DownloadTranscodeAllowed,
 	}
+	policyCeiling := ""
 	if s.actionDecider != nil {
-		c.QualityPresets = s.policyPresetsFor(ctx, policyUser, cfg, s.artifacts != nil)
+		c.QualityPresets, policyCeiling = s.policyPresetsFor(ctx, policyUser, cfg, s.artifacts != nil)
 	} else {
 		c.QualityPresets = s.policy.PresetsFor(policyUser, cfg, s.artifacts != nil)
 	}
+	c.QualityOptions = qualityOptionsFor(c.QualityPresets, cfg, policyUser, policyCeiling)
 	if len(c.QualityPresets) > 0 {
 		// Per-season download is always available when downloads are enabled;
 		// auto-download monitoring additionally requires the subscription repo.
@@ -319,6 +391,11 @@ func (s *Service) effectiveDownloadUser(ctx context.Context, user *models.User) 
 // CreateRequest holds the parameters for creating a download. A non-empty
 // DeviceID makes it a managed device-library entry; empty is ephemeral/web.
 type CreateRequest struct {
+	// VersionFromHistory picks the default version from the profile's watch
+	// history (see versionPreference) when no FileID is named. Native
+	// requests set it; the frozen v1 bridge keeps the highest-resolution
+	// default, so a repeated v1 series request never swaps downloaded files.
+	VersionFromHistory bool
 	// ExpectedRevision is native optimistic creation/replacement authority: zero
 	// requires an absent managed entry; positive values identify the chosen row.
 	// Nil preserves the frozen bridge behavior.
@@ -340,22 +417,36 @@ type CreateRequest struct {
 	// Caps describes the requesting device's decode capability; used to decide
 	// whether original can be delivered directly or needs a compatibility artifact.
 	Caps playback.ClientCapabilities
+	// BulkQuality lets a managed season/series batch request a bitrate preset,
+	// resolved per episode. Native requests set it; the frozen v1 bridge keeps
+	// batches original-only.
+	BulkQuality bool
+	// VersionTemplateFileID names an episode file of the series whose version
+	// every episode of a season/series batch follows (see templatePreference).
+	// Only native requests set it; the v1 bridge's FileID stays ignored on
+	// batches.
+	VersionTemplateFileID int
 }
 
-// Create creates a download for a single item (movie or episode). For
-// public `original` it registers an idempotent managed entry or queues an
-// ephemeral row unless compatibility requires a prepared artifact. Bitrate
-// qualities always prepare a transcode artifact before the row becomes ready.
+// Create creates a download for a single item (movie or episode). When the
+// source is served as-is — `original`, or a bitrate preset the source already
+// fits — it registers an idempotent managed entry or queues an ephemeral row;
+// otherwise it prepares a remux or transcode artifact before the row becomes
+// ready.
 func (s *Service) Create(ctx context.Context, userID int, req CreateRequest, filter catalog.AccessFilter) (*Download, error) {
 	cfg, user, err := s.downloadConfigForUser(ctx, userID, req.DeviceID)
 	if err != nil {
 		return nil, err
 	}
-	file, err := s.resolveFile(ctx, req)
+	file, err := s.resolveFile(ctx, userID, req, filter)
 	if err != nil {
 		return nil, err
 	}
-	if req.StrictIdentity && (file.ContentID != req.ContentID || (req.EpisodeID != "" && file.EpisodeID != req.EpisodeID)) {
+	// A lookup by episode also returns a multi-episode file linked to an
+	// earlier episode of its range. That file serves the requested episode,
+	// and its download is registered under the file's first episode, as a
+	// season download registers it.
+	if req.StrictIdentity && (file.ContentID != req.ContentID || (req.EpisodeID != "" && req.FileID > 0 && file.EpisodeID != req.EpisodeID)) {
 		return nil, catalog.ErrItemNotFound
 	}
 	if err := s.itemAccess.EnsureAccessible(ctx, file.ContentID, filter); err != nil {
@@ -367,7 +458,12 @@ func (s *Service) Create(ctx context.Context, userID int, req CreateRequest, fil
 		return nil, err
 	}
 	if decision.RequiresArtifact {
-		return s.createArtifactDownload(ctx, userID, req, file, decision)
+		d, err := s.createArtifactDownload(ctx, userID, req, file, decision)
+		if err != nil {
+			return nil, err
+		}
+		s.forgetMonitorDeletes(ctx, userID, req, file.ContentID, file.EpisodeID)
+		return d, nil
 	}
 
 	if req.DeviceID != "" {
@@ -375,6 +471,7 @@ func (s *Service) Create(ctx context.Context, userID int, req CreateRequest, fil
 		if err != nil {
 			return nil, err
 		}
+		s.forgetMonitorDeletes(ctx, userID, req, file.ContentID, file.EpisodeID)
 		return rows[0], nil
 	}
 
@@ -397,8 +494,8 @@ func (s *Service) Create(ctx context.Context, userID int, req CreateRequest, fil
 			Kind:             KindQueued,
 			Status:           StatusQueued,
 			Format:           FormatOriginal,
-			Quality:          QualityOriginal,
-			EffectiveQuality: QualityOriginal,
+			Quality:          decision.RequestedQuality,
+			EffectiveQuality: decision.EffectiveQuality,
 			Revision:         1,
 			FileSize:         file.FileSize,
 			CreatedAt:        now,
@@ -422,8 +519,8 @@ func (s *Service) createArtifactDownload(ctx context.Context, userID int, req Cr
 		return nil, ErrProfileRequired
 	}
 
-	// Resolve any existing managed entry first: replacing one doesn't add a
-	// row, so it stays quota-exempt and needs no quota lock.
+	// Resolve any existing managed entry first: replacing one updates it in
+	// place instead of creating a download.
 	var existing *Download
 	if managed {
 		ex, err := s.repo.GetManagedEntry(ctx, userID, req.ProfileID, req.DeviceID, file.ContentID, file.EpisodeID)
@@ -440,22 +537,60 @@ func (s *Service) createArtifactDownload(ctx context.Context, userID int, req Cr
 		}
 	}
 	if existing != nil {
-		artifact, err := s.artifacts.Ensure(ctx, file, decision.DeliveryFormat, decision.PrepareTarget)
+		// Capability discovery can probe remote nodes, so it runs before the
+		// quota lock.
+		target, err := s.artifacts.resolveToneMapTarget(ctx, file, decision.PrepareTarget)
 		if err != nil {
 			return nil, err
 		}
-		status, size := artifactRowStatus(artifact, file)
-		replacement := buildManagedDownload(userID, req.ProfileID, req.DeviceID, managedItem{file: file, contentID: file.ContentID, episodeID: file.EpisodeID}, decision, "", status, size, artifact.ID)
-		return s.reuseOrReplaceManaged(ctx, existing, replacement, req.ExpectedRevision, req.ExpectedDownloadID)
+		var d *Download
+		err = s.repo.WithUserQuotaLock(ctx, userID, func(ctx context.Context) error {
+			// Another request may have replaced the entry while this one
+			// waited. Check the guard against the entry as it is now, before
+			// anything is counted or an encode is queued.
+			current, err := s.repo.GetManagedEntry(ctx, userID, req.ProfileID, req.DeviceID, file.ContentID, file.EpisodeID)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if err := checkManagedCreateRevision(current, req.ExpectedRevision, req.ExpectedDownloadID); err != nil {
+				return err
+			}
+			if current == nil {
+				return ErrNotFound
+			}
+			// A replacement whose prepared file is not ready leaves the entry
+			// preparing, whatever its status is now, so it takes a concurrent
+			// slot and the entry is left out of the active count, as on a
+			// season page. It creates no download, so the period quota does
+			// not apply.
+			if !s.artifacts.readyArtifact(ctx, file, decision.DeliveryFormat, target) {
+				if err := s.limiter.CheckCounts(ctx, userID, 1, 0, current.ID); err != nil {
+					return err
+				}
+			}
+			artifact, err := s.artifacts.ensureResolved(ctx, file, decision.DeliveryFormat, target)
+			if err != nil {
+				return err
+			}
+			status, size := artifactRowStatus(artifact, file)
+			replacement := buildManagedDownload(userID, req.ProfileID, req.DeviceID, managedItem{file: file, contentID: file.ContentID, episodeID: file.EpisodeID}, decision, "", status, size, artifact.ID)
+			d, err = s.reuseOrReplaceManaged(ctx, current, replacement, req.ExpectedRevision, req.ExpectedDownloadID)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return s.confirmArtifactLink(ctx, d), nil
 	}
 
 	resolvedTarget := decision.PrepareTarget
 	toneMapPreResolved := preparedTargetRequiresToneMap(file, resolvedTarget)
 	if toneMapPreResolved {
-		// A quick, non-authoritative quota check avoids expensive capability work
-		// for requests that are already over quota. The check is repeated under the
-		// advisory lock below to retain the concurrency guarantee.
-		if err := s.limiter.Check(ctx, userID, 1); err != nil {
+		// A quick, non-authoritative period check avoids expensive capability
+		// work for requests that are already over quota. Whether the entry
+		// takes a concurrent slot depends on the resolved target, so that is
+		// checked under the advisory lock below.
+		if err := s.limiter.CheckCounts(ctx, userID, 0, 1); err != nil {
 			return nil, err
 		}
 		var err error
@@ -471,7 +606,14 @@ func (s *Service) createArtifactDownload(ctx context.Context, userID int, req Cr
 	// creation so a rejected request cannot leave an encode job behind.
 	var d *Download
 	err := s.repo.WithUserQuotaLock(ctx, userID, func(ctx context.Context) error {
-		if err := s.limiter.Check(ctx, userID, 1); err != nil {
+		// The new entry takes a concurrent slot only when it starts
+		// preparing; one whose prepared file is already ready registers
+		// ready and counts only toward the period quota.
+		activating := 1
+		if s.artifacts.readyArtifact(ctx, file, decision.DeliveryFormat, resolvedTarget) {
+			activating = 0
+		}
+		if err := s.limiter.CheckCounts(ctx, userID, activating, 1); err != nil {
 			return err
 		}
 		var artifact *Artifact
@@ -520,7 +662,7 @@ func (s *Service) createArtifactDownload(ctx context.Context, userID int, req Cr
 			d.DeviceID = req.DeviceID
 		}
 		if err := s.repo.Create(ctx, d); err != nil {
-			if managed {
+			if managed && !errors.Is(err, errFileNotRegistrable) {
 				if existing, gerr := s.repo.GetManagedEntry(ctx, userID, req.ProfileID, req.DeviceID, file.ContentID, file.EpisodeID); gerr == nil {
 					replacement := buildManagedDownload(userID, req.ProfileID, req.DeviceID, managedItem{file: file, contentID: file.ContentID, episodeID: file.EpisodeID}, decision, "", status, size, artifact.ID)
 					row, rerr := s.reuseOrReplaceManaged(ctx, existing, replacement, req.ExpectedRevision, req.ExpectedDownloadID)
@@ -538,7 +680,41 @@ func (s *Service) createArtifactDownload(ctx context.Context, userID int, req Cr
 	if err != nil {
 		return nil, err
 	}
-	return d, nil
+	// Ensure read the artifact before this row existed. Recovery may have
+	// requeued it since; return the reconciled row.
+	return s.confirmArtifactLink(ctx, d), nil
+}
+
+// confirmArtifactLink reconciles a committed create with missing-output
+// recovery. The create has already succeeded, so a failed check is logged
+// and the caller's row returned: reporting an error would invite a retry
+// that duplicates the download or conflicts on its revision.
+func (s *Service) confirmArtifactLink(ctx context.Context, d *Download) *Download {
+	confirmed, requeued, err := s.repo.ConfirmArtifactLink(ctx, d)
+	if err != nil {
+		slog.WarnContext(ctx, "confirming download artifact link failed", "component", "downloads", "download_id", d.ID, "artifact_id", d.ArtifactID, "error", err)
+		confirmed = d
+	}
+	if requeued {
+		s.artifacts.triggerDrain()
+	}
+	// A new download joining a job still being prepared changes that job's
+	// requester list; the job itself emits nothing when it is only reused.
+	s.notifyPreparationRequesters(ctx, confirmed)
+	return confirmed
+}
+
+// notifyPreparationRequesters tells admin listeners that the downloads waiting
+// on d's preparation job changed. Rows linked to a ready artifact are not in
+// the preparation list, so they need no event.
+func (s *Service) notifyPreparationRequesters(ctx context.Context, d *Download) {
+	if s.artifacts == nil || d == nil || d.ArtifactID == "" {
+		return
+	}
+	if d.Status != StatusPreparing && d.Status != StatusFailed {
+		return
+	}
+	s.artifacts.notifyPreparationChanged(ctx, d.ArtifactID)
 }
 
 // artifactRowStatus maps an ensured artifact to the download row status and
@@ -579,10 +755,11 @@ func (s *Service) createSeriesScoped(ctx context.Context, userID int, req Create
 	if err != nil {
 		return nil, "", nil, err
 	}
-	decision, err := s.resolveBulkQuality(req.Quality, user, cfg)
+	quality, err := bulkQuality(req)
 	if err != nil {
 		return nil, "", nil, err
 	}
+	decision := originalDecision()
 
 	item, err := s.itemRepo.GetByID(ctx, req.ContentID)
 	if err != nil {
@@ -594,15 +771,39 @@ func (s *Service) createSeriesScoped(ctx context.Context, userID int, req Create
 	if err := s.itemAccess.EnsureAccessible(ctx, req.ContentID, filter); err != nil {
 		return nil, "", nil, err
 	}
+	var template *models.MediaFile
+	if req.VersionTemplateFileID > 0 {
+		template, err = s.resolveFile(ctx, userID, CreateRequest{FileID: req.VersionTemplateFileID}, filter)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		// The template must be a file of this series in a library the viewer
+		// can open. The quality ceiling is left out: a preset can still bring
+		// a larger version under it.
+		libraries := filter
+		libraries.MaxPlaybackQuality = ""
+		if template.ContentID != req.ContentID || template.EpisodeID == "" || !catalog.FileAllowedByAccess(template, libraries) {
+			return nil, "", nil, catalog.ErrItemNotFound
+		}
+	}
 
 	episodes, err := listEpisodes(ctx)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("listing episodes: %w", err)
 	}
 
-	items, skipped, err := s.episodeItemsWithSkipped(ctx, req.ContentID, episodes)
+	items, skipped, err := s.episodeItemsWithSkipped(ctx, userID, req.historyProfile(), req.ContentID, episodes, template, filter)
 	if err != nil {
 		return nil, "", nil, err
+	}
+	decisions := uniformDecisions(decision, len(items))
+	if quality != QualityOriginal {
+		var unavailable []SkippedDownload
+		items, decisions, unavailable, err = s.resolveItemDecisions(ctx, quality, user, cfg, req.Caps, req.DeviceID, items, false)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		skipped = append(skipped, unavailable...)
 	}
 	if len(items) == 0 {
 		if req.BatchID != "" {
@@ -620,10 +821,15 @@ func (s *Service) createSeriesScoped(ctx context.Context, userID int, req Create
 	}
 
 	if req.DeviceID != "" {
-		rows, err := s.ensureManaged(ctx, userID, req, items, decision, batchID)
+		rows, err := s.ensureManagedDecisions(ctx, userID, req, items, decisions, batchID)
 		if err != nil {
 			return nil, "", nil, err
 		}
+		episodeIDs := make([]string, len(items))
+		for i, it := range items {
+			episodeIDs[i] = it.episodeID
+		}
+		s.forgetMonitorDeletes(ctx, userID, req, req.ContentID, episodeIDs...)
 		return rows, batchID, skipped, nil
 	}
 
@@ -663,16 +869,19 @@ func (s *Service) createSeriesScoped(ctx context.Context, userID int, req Create
 	return dls, batchID, skipped, nil
 }
 
-// episodeItems resolves the best downloadable file per episode into managedItems,
-// skipping episodes that have no file. It batches the file lookup into one query
-// (not one per episode) and preserves episode order. Shared by series/season
-// downloads and subscription backfill so file selection stays identical.
-func (s *Service) episodeItems(ctx context.Context, seriesID string, episodes []*models.Episode) ([]managedItem, error) {
-	items, _, err := s.episodeItemsWithSkipped(ctx, seriesID, episodes)
+// episodeItems resolves the profile's preferred downloadable file per episode
+// (see versionPreference) into managedItems, skipping episodes that have no
+// file. It batches the file lookup into one query (not one per episode) and
+// preserves episode order. Shared by series/season downloads and subscription
+// backfill so file selection stays identical.
+func (s *Service) episodeItems(ctx context.Context, userID int, profileID, seriesID string, episodes []*models.Episode, filter catalog.AccessFilter) ([]managedItem, error) {
+	items, _, err := s.episodeItemsWithSkipped(ctx, userID, profileID, seriesID, episodes, nil, filter)
 	return items, err
 }
 
-func (s *Service) episodeItemsWithSkipped(ctx context.Context, seriesID string, episodes []*models.Episode) ([]managedItem, []SkippedDownload, error) {
+// episodeItemsWithSkipped picks a file per episode: the version closest to
+// template when one is set, otherwise the profile's watch-history preference.
+func (s *Service) episodeItemsWithSkipped(ctx context.Context, userID int, profileID, seriesID string, episodes []*models.Episode, template *models.MediaFile, filter catalog.AccessFilter) ([]managedItem, []SkippedDownload, error) {
 	if len(episodes) == 0 {
 		return nil, nil, nil
 	}
@@ -684,15 +893,39 @@ func (s *Service) episodeItemsWithSkipped(ctx context.Context, seriesID string, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving files for %d episodes: %w", len(episodes), err)
 	}
+	var pref versionPreference
+	if template != nil {
+		pref = templatePreference(template)
+	} else {
+		for _, files := range filesByEpisode {
+			if len(files) > 1 {
+				pref = s.loadVersionPreference(ctx, userID, profileID, seriesID, episodeIDs)
+				break
+			}
+		}
+	}
 	items := make([]managedItem, 0, len(episodes))
 	skipped := make([]SkippedDownload, 0)
+	queued := make(map[int]bool, len(episodes))
 	for _, ep := range episodes {
 		files := filesByEpisode[ep.ContentID]
 		if len(files) == 0 {
 			skipped = append(skipped, SkippedDownload{EpisodeID: ep.ContentID, Reason: "no_file"})
 			continue
 		}
-		items = append(items, managedItem{file: pickBestFile(files), contentID: seriesID, episodeID: ep.ContentID})
+		file := pref.pick(ep.ContentID, allowedCandidates(files, filter))
+		episodeID := ep.ContentID
+		// A multi-episode file serves each episode it spans; download it once,
+		// keyed on its first episode, so a later page of the same batch finds
+		// the entry an earlier page registered.
+		if file != nil && file.MultiEpisodeEnd > file.MultiEpisodeStart {
+			if queued[file.ID] {
+				continue
+			}
+			queued[file.ID] = true
+			episodeID = file.EpisodeID
+		}
+		items = append(items, managedItem{file: file, contentID: seriesID, episodeID: episodeID})
 	}
 	return items, skipped, nil
 }
@@ -705,12 +938,35 @@ type managedItem struct {
 	episodeID string
 }
 
+// forgetMonitorDeletes clears the device's monitor exclusions for episodes of
+// seriesID it just downloaded explicitly (see Repository.DeleteManaged). It is
+// best-effort: the download already exists, and a leftover exclusion matters
+// only if the row later disappears without a delete, for example when a file
+// upgrade removes it by cascade.
+func (s *Service) forgetMonitorDeletes(ctx context.Context, userID int, req CreateRequest, seriesID string, episodeIDs ...string) {
+	if req.DeviceID == "" || len(episodeIDs) == 0 || episodeIDs[0] == "" {
+		return // ephemeral rows and movies have no monitor
+	}
+	if err := s.repo.ClearMonitorExclusions(ctx, userID, req.ProfileID, req.DeviceID, seriesID, episodeIDs); err != nil {
+		slog.WarnContext(ctx, "download monitor exclusions not cleared", "component", "downloads", "series_id", seriesID, "error", err)
+	}
+}
+
 // ensureManaged idempotently registers managed entries for the given items,
 // preserving input order. New entries consume quota; existing entries are reused
 // when the target is unchanged, revived when terminal, or replaced when the file
 // or quality target changed. The device is upserted into user_devices so the
 // composite FK holds. Original entries are created ready-to-serve.
 func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateRequest, items []managedItem, decision QualityDecision, batchID string) ([]*Download, error) {
+	return s.ensureManagedDecisions(ctx, userID, req, items, uniformDecisions(decision, len(items)), batchID)
+}
+
+// ensureManagedDecisions is ensureManaged with one resolved decision per item.
+// An item whose decision needs a prepared file links to its artifact and
+// starts preparing until the artifact is ready. New items' artifacts are
+// ensured inside the quota lock, after the limiter check, so a batch the
+// limiter refuses queues no encode job.
+func (s *Service) ensureManagedDecisions(ctx context.Context, userID int, req CreateRequest, items []managedItem, decisions []QualityDecision, batchID string) ([]*Download, error) {
 	if req.ProfileID == "" {
 		return nil, ErrProfileRequired
 	}
@@ -728,6 +984,32 @@ func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateReque
 	}
 	results := make([]*Download, len(items))
 	var newIdx []int
+	type replacement struct {
+		i          int
+		existing   *Download
+		expected   *int
+		expectedID string
+	}
+	// Replacing an entry with a prepared file can add an active download, so
+	// those replacements run under the quota lock with the new entries.
+	var prepared []replacement
+	replace := func(ctx context.Context, r replacement) error {
+		// A stale guard is refused before an encode is queued for it.
+		if err := checkManagedCreateRevision(r.existing, r.expected, r.expectedID); err != nil {
+			return err
+		}
+		status, size, artifactID, err := s.managedRowSource(ctx, items[r.i], decisions[r.i])
+		if err != nil {
+			return err
+		}
+		d := buildManagedDownload(userID, req.ProfileID, req.DeviceID, items[r.i], decisions[r.i], batchID, status, size, artifactID)
+		row, err := s.reuseOrReplaceManaged(ctx, r.existing, d, r.expected, r.expectedID)
+		if err != nil {
+			return err
+		}
+		results[r.i] = row
+		return nil
+	}
 	for i, it := range items {
 		if ex, ok := existing[keys[i]]; ok {
 			expected := req.ExpectedRevision
@@ -741,12 +1023,15 @@ func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateReque
 				expected = new(entry.Revision)
 				expectedID = entry.ID
 			}
-			replacement := buildManagedDownload(userID, req.ProfileID, req.DeviceID, it, decision, batchID, StatusReady, it.file.FileSize, "")
-			row, err := s.reuseOrReplaceManaged(ctx, ex, replacement, expected, expectedID)
-			if err != nil {
+			r := replacement{i: i, existing: ex, expected: expected, expectedID: expectedID}
+			if decisions[i].RequiresArtifact {
+				prepared = append(prepared, r)
+				continue
+			}
+			if err := replace(ctx, r); err != nil {
 				return nil, err
 			}
-			results[i] = row
+			results[i] = s.confirmIfLinked(ctx, results[i])
 			continue
 		}
 		expected := req.ExpectedRevision
@@ -760,23 +1045,85 @@ func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateReque
 		}
 		newIdx = append(newIdx, i)
 	}
-	if len(newIdx) == 0 {
+	if len(newIdx) == 0 && len(prepared) == 0 {
 		return results, nil
 	}
 	var inserted []*Download
 	if err := s.repo.WithUserQuotaLock(ctx, userID, func(ctx context.Context) error {
-		if err := s.limiter.Check(ctx, userID, len(newIdx)); err != nil {
+		// Only entries that start preparing count as active. Original
+		// entries, and prepared ones whose file is already ready, register
+		// ready and the app queues their transfers, so a season larger than
+		// the concurrent cap still registers.
+		activating := 0
+		for _, i := range newIdx {
+			d := decisions[i]
+			if d.RequiresArtifact && !s.artifacts.readyArtifact(ctx, items[i].file, d.DeliveryFormat, d.PrepareTarget) {
+				activating++
+			}
+		}
+		// Another request may have replaced an entry while this one waited.
+		// Check each guard against the entry as it is now, before anything
+		// is counted or an encode is queued, and replace that row.
+		preparedKeys := make([]ManagedEntryKey, len(prepared))
+		for k, r := range prepared {
+			preparedKeys[k] = keys[r.i]
+		}
+		current, err := s.repo.GetManagedEntriesByKeys(ctx, userID, req.ProfileID, req.DeviceID, preparedKeys)
+		if err != nil {
 			return err
+		}
+		for k, r := range prepared {
+			cur := current[keys[r.i]]
+			if err := checkManagedCreateRevision(cur, r.expected, r.expectedID); err != nil {
+				return err
+			}
+			if cur == nil {
+				return ErrNotFound
+			}
+			prepared[k].existing = cur
+		}
+		// A replacement whose prepared file is not ready leaves its entry
+		// preparing, whatever the entry's status is now. Count it as activating
+		// and leave the entry out of the active count, so a conversion that
+		// finishes meanwhile, which takes no lock, cannot hide its slot. A
+		// replacement to a ready file registers ready and takes no slot.
+		var startsPreparing []string
+		for _, r := range prepared {
+			d := decisions[r.i]
+			if !s.artifacts.readyArtifact(ctx, items[r.i].file, d.DeliveryFormat, d.PrepareTarget) {
+				activating++
+				startsPreparing = append(startsPreparing, r.existing.ID)
+			}
+		}
+		// A replacement updates its entry in place: it can become active but
+		// creates no download, so only new entries count toward the period.
+		if err := s.limiter.CheckCounts(ctx, userID, activating, len(newIdx), startsPreparing...); err != nil {
+			return err
+		}
+		for _, r := range prepared {
+			if err := replace(ctx, r); err != nil {
+				return err
+			}
+		}
+		if len(newIdx) == 0 {
+			return nil
 		}
 		toInsert := make([]*Download, 0, len(newIdx))
 		for _, i := range newIdx {
-			d, err := buildManagedOriginal(userID, req.ProfileID, req.DeviceID, items[i], decision, batchID)
+			status, size, artifactID, err := s.managedRowSource(ctx, items[i], decisions[i])
+			if err != nil {
+				return err
+			}
+			d, err := buildManagedEntry(userID, req.ProfileID, req.DeviceID, items[i], decisions[i], batchID, status, size, artifactID)
 			if err != nil {
 				return err
 			}
 			toInsert = append(toInsert, d)
 		}
-		rows, err := s.repo.CreateManagedEntriesBatch(ctx, toInsert)
+		// One request registers its entries together: a file that left its
+		// title since it was resolved fails the request without registering
+		// the others, as a file deleted meanwhile failed the insert.
+		rows, err := s.repo.CreateManagedEntriesAllOrNothing(ctx, toInsert)
 		if err != nil {
 			return err
 		}
@@ -785,18 +1132,26 @@ func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateReque
 	}); err != nil {
 		return nil, err
 	}
+	for _, r := range prepared {
+		results[r.i] = s.confirmIfLinked(ctx, results[r.i])
+	}
 	byKey := make(map[ManagedEntryKey]*Download, len(inserted))
 	for _, d := range inserted {
 		byKey[ManagedEntryKey{ContentID: d.ContentID, EpisodeID: d.EpisodeID}] = d
 	}
 	for _, i := range newIdx {
 		if row, ok := byKey[keys[i]]; ok {
-			results[i] = row
+			results[i] = s.confirmIfLinked(ctx, row)
 			continue
 		}
 		// A concurrent create won this identity between the fetch and the
-		// batch insert (ON CONFLICT skipped it); return the winning row.
+		// batch insert (ON CONFLICT skipped it); return the winning row. With
+		// no winner, the insert wrote nothing because a file of the request
+		// went missing or left its title.
 		row, err := s.repo.GetManagedEntry(ctx, userID, req.ProfileID, req.DeviceID, items[i].contentID, items[i].episodeID)
+		if errors.Is(err, ErrNotFound) {
+			return nil, errFileNotRegistrable
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -813,11 +1168,17 @@ func (s *Service) ensureManaged(ctx context.Context, userID int, req CreateReque
 // with a fresh ID. Shared by the interactive series flow and subscription
 // backfill so every original row is built the same.
 func buildManagedOriginal(userID int, profileID, deviceID string, it managedItem, decision QualityDecision, batchID string) (*Download, error) {
+	return buildManagedEntry(userID, profileID, deviceID, it, decision, batchID, StatusReady, it.file.FileSize, "")
+}
+
+// buildManagedEntry constructs a new managed entry with a fresh ID, linked to
+// artifactID when the decision prepared one.
+func buildManagedEntry(userID int, profileID, deviceID string, it managedItem, decision QualityDecision, batchID, status string, fileSize int64, artifactID string) (*Download, error) {
 	id, err := idgen.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("generating download ID: %w", err)
 	}
-	d := buildManagedDownload(userID, profileID, deviceID, it, decision, batchID, StatusReady, it.file.FileSize, "")
+	d := buildManagedDownload(userID, profileID, deviceID, it, decision, batchID, status, fileSize, artifactID)
 	d.ID = id
 	d.CreatedAt = time.Now()
 	d.UpdatedAt = d.CreatedAt
@@ -880,6 +1241,10 @@ func (s *Service) reuseOrReplaceManaged(ctx context.Context, existing, replaceme
 		return existing, nil
 	}
 	row, err := s.repo.ReplaceManagedEntry(ctx, existing, replacement)
+	if err == nil && row.ArtifactID != existing.ArtifactID {
+		// A new quality leaves the old job without this download.
+		s.artifacts.stopAbandonedPreparations(ctx, existing)
+	}
 	// The shared CAS returns a concurrent winner after losing the update. Native
 	// creation must not report that winner as successful replacement of our target.
 	if err == nil && expected != nil && (row.ID != existing.ID || row.Revision != existing.Revision+1 || !sameManagedTarget(row, replacement)) {
@@ -907,50 +1272,30 @@ func sameManagedTarget(a, b *Download) bool {
 		a.FileSize == b.FileSize
 }
 
-// registerManagedItems idempotently registers each item as a ready original
-// managed entry for (userID, profileID, deviceID) with one batched fetch and
-// one batched insert, skipping items that already exist. The device row must
-// already exist (composite FK). Unlike the interactive ensureManaged path it
-// does NOT consume the QuantityLimiter — the subscription is the
-// authorization. Returns only the NEWLY registered rows: the sync response's
-// "registered" count is documented as new episodes, so a steady-state sync
-// must report 0, not the full in-scope set.
-func registerManagedItems(ctx context.Context, repo managedRegistrationRepository, userID int, profileID, deviceID string, items []managedItem, batchID string) ([]*Download, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-	keys := make([]ManagedEntryKey, len(items))
-	for i, it := range items {
-		keys[i] = ManagedEntryKey{ContentID: it.contentID, EpisodeID: it.episodeID}
-	}
-	existing, err := repo.GetManagedEntriesByKeys(ctx, userID, profileID, deviceID, keys)
-	if err != nil {
-		return nil, err
-	}
-	toInsert := make([]*Download, 0, len(items))
-	for i, it := range items {
-		if _, ok := existing[keys[i]]; ok {
-			continue
-		}
-		d, err := buildManagedOriginal(userID, profileID, deviceID, it, originalDecision(), batchID)
-		if err != nil {
-			return nil, err
-		}
-		toInsert = append(toInsert, d)
-	}
-	return repo.CreateManagedEntriesBatch(ctx, toInsert)
-}
-
 // List returns the calling device's managed entries, or the user's
-// ephemeral/account-level rows when no device header is present.
-func (s *Service) List(ctx context.Context, userID int, profileID, deviceID string) ([]*Download, error) {
+// ephemeral/account-level rows when no device header is present, leaving out
+// the account-level rows whose item the requesting profile may not open.
+func (s *Service) List(ctx context.Context, userID int, profileID, deviceID string, filter catalog.AccessFilter) ([]*Download, error) {
 	if deviceID != "" {
 		if profileID == "" {
 			return nil, ErrProfileRequired
 		}
 		return s.repo.ListManaged(ctx, userID, profileID, deviceID)
 	}
-	return s.repo.ListEphemeral(ctx, userID)
+	rows, err := s.repo.ListEphemeral(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return s.accessibleRows(ctx, rows, filter)
+}
+
+// CheckDownloadAllowed reports whether userID may download originals now,
+// before any file is chosen: ErrFeatureDisabled or ErrDownloadNotAllowed when
+// not. It is the check ResolveDirectFile starts with, for surfaces that
+// advertise or hand out downloads without serving one themselves.
+func (s *Service) CheckDownloadAllowed(ctx context.Context, userID int) error {
+	_, _, err := s.downloadConfigForUser(ctx, userID, "")
+	return err
 }
 
 // ServeDirect validates permissions and serves a file directly for browser
@@ -961,13 +1306,13 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 		return err
 	}
 	notifyServeAuthorized(ctx, *target)
-	return s.serveLocalFile(ctx, w, r, target.Path, userID)
+	return s.serveLocalFile(ctx, w, r, target.Path, s.AttachmentName(ctx, target), userID)
 }
 
 // ResolveDirectFile authorizes a browser-style original download without
 // writing response bytes. It is used by the API before minting a proxy token.
 func (s *Service) ResolveDirectFile(ctx context.Context, userID, fileID int, format string, filter catalog.AccessFilter) (*FileTarget, error) {
-	cfg, _, err := s.downloadConfigForUser(ctx, userID, "")
+	cfg, user, err := s.downloadConfigForUser(ctx, userID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -987,13 +1332,24 @@ func (s *Service) ResolveDirectFile(ctx context.Context, userID, fileID int, for
 	if !catalog.FileAllowedByAccess(file, filter) {
 		return nil, catalog.ErrItemNotFound
 	}
+	// The original goes out unchanged, so the policy's download quality
+	// ceiling, which a custom override can narrow, must admit its resolution,
+	// as for a managed original. This route offers no other quality, so an
+	// over-ceiling original is a policy refusal.
+	if err := s.policy.ensureServedQualityAllowed(ctx, user, cfg, s.artifacts != nil, file, ""); err != nil {
+		if errors.Is(err, ErrQualityUnavailable) {
+			return nil, fmt.Errorf("original is above the download quality ceiling: %w", ErrDownloadNotAllowed)
+		}
+		return nil, err
+	}
 	return &FileTarget{Path: file.FilePath, MediaFileID: file.ID, ProxyEligible: proxyDeliveryAllowed(cfg)}, nil
 }
 
 // ServeFile serves a download's file. Managed entries (device header present)
-// authorize on (user, profile, device) and re-check per-profile content access
-// before serving; ephemeral rows keep today's queued→downloading→completed
-// behavior. The ephemeral path never serves a managed row, and vice versa.
+// authorize on (user, profile, device); ephemeral rows authorize on the
+// account and keep the queued→downloading→completed lifecycle. Both re-check
+// the requesting profile's content access before serving. The ephemeral path
+// never serves a managed row, and vice versa.
 func (s *Service) ServeFile(ctx context.Context, w http.ResponseWriter, r *http.Request, userID int, profileID, deviceID, downloadID string, filter catalog.AccessFilter) error {
 	if deviceID != "" {
 		target, err := s.ResolveManagedFile(ctx, userID, profileID, deviceID, downloadID, filter)
@@ -1016,6 +1372,12 @@ func (s *Service) ServeFile(ctx context.Context, w http.ResponseWriter, r *http.
 	if dl.UserID != userID || dl.IsManaged() {
 		return ErrNotFound // don't reveal existence; ephemeral path never serves managed rows
 	}
+	// Account-level rows are shared by every profile on the account, so the
+	// requesting profile's content scope (library and maturity) must admit
+	// the item before any status change or bytes.
+	if err := s.itemAccess.EnsureAccessible(ctx, dl.ContentID, filter); err != nil {
+		return err
+	}
 	if dl.Status == StatusCancelled || dl.Status == StatusFailed {
 		return fmt.Errorf("download is %s: %w", dl.Status, ErrDownloadNotActive)
 	}
@@ -1023,9 +1385,12 @@ func (s *Service) ServeFile(ctx context.Context, w http.ResponseWriter, r *http.
 	if dl.Status == StatusPreparing {
 		return fmt.Errorf("download is preparing: %w", ErrDownloadNotActive)
 	}
+	// A HEAD probe sends no bytes, so it leaves the row alone: it neither
+	// starts a transfer nor renews or fails one.
+	probe := r.Method == http.MethodHead
 	// Atomically transition queued → downloading for original rows. Artifact
 	// (remux/transcode) rows are already ready by the time bytes are served.
-	if dl.Format == FormatOriginal && dl.Status == StatusQueued {
+	if dl.Format == FormatOriginal && dl.Status == StatusQueued && !probe {
 		if err := s.repo.TransitionStatus(ctx, dl.ID, StatusQueued, StatusDownloading, 0, nil); err != nil {
 			if errors.Is(err, ErrStatusConflict) {
 				return fmt.Errorf("download already in progress: %w", ErrDownloadNotActive)
@@ -1033,21 +1398,94 @@ func (s *Service) ServeFile(ctx context.Context, w http.ResponseWriter, r *http.
 			slog.WarnContext(ctx, "failed to transition download to downloading", "component", "downloads", "download_id", dl.ID, "error", err)
 		}
 	}
+	if dl.Format == FormatOriginal && dl.Status == StatusDownloading && !probe {
+		if err := s.continueTransfer(ctx, dl.ID); err != nil {
+			return err
+		}
+	}
 
-	if err := s.serveDownloadBytes(ctx, w, r, dl, userID, filter); err != nil {
-		if dl.Format == FormatOriginal {
-			if updateErr := s.repo.UpdateStatus(ctx, dl.ID, StatusFailed, 0, nil); updateErr != nil {
+	stopRenewing := func() {}
+	if !probe {
+		stopRenewing = s.renewTransferLease(ctx, dl)
+	}
+	response := &observedDownloadResponse{ResponseWriter: w}
+	err = s.serveDownloadBytes(ctx, response, r, dl, userID, filter)
+	stopRenewing()
+	if err != nil {
+		if dl.Format == FormatOriginal && !probe {
+			failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			updateErr := s.repo.TransitionStatus(failureCtx, dl.ID, StatusDownloading, StatusFailed, 0, nil)
+			cancel()
+			if updateErr != nil && !errors.Is(updateErr, ErrStatusConflict) {
 				slog.ErrorContext(ctx, "failed to mark download as failed", "component", "downloads", "download_id", dl.ID, "error", updateErr)
 			}
 		}
 		return err
 	}
+	// A HEAD, a partial range or a bodyless answer (304, 416) proves nothing
+	// was downloaded; the row stays as it is until a response delivers the
+	// whole file.
+	if !response.deliveredWholeFile(r) {
+		return nil
+	}
 
+	// The client may hang up as soon as it has the last byte; the file was
+	// still delivered, so the row is finalized after the request ends.
+	completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	now := time.Now()
-	if err := s.repo.UpdateStatus(ctx, dl.ID, StatusCompleted, dl.FileSize, &now); err != nil {
+	if err := s.repo.UpdateStatus(completionCtx, dl.ID, StatusCompleted, dl.FileSize, &now); err != nil {
 		slog.ErrorContext(ctx, "failed to mark download as completed", "component", "downloads", "download_id", dl.ID, "error", err)
 	}
 	return nil
+}
+
+// continueTransfer admits another request for an account-level row that is
+// already transferring only while its lease holds. Renewing the lease is the
+// check, so two requests racing on a lapsed row both see it lapse. A transfer
+// whose lease lapsed died with the process serving it; like a transfer that
+// stops in-process, it fails and isn't served again, and the client starts a
+// new download, which the concurrent limit admits.
+func (s *Service) continueTransfer(ctx context.Context, id string) error {
+	live, err := s.repo.RenewTransferLease(ctx, id)
+	if err != nil || live {
+		return err
+	}
+	if _, err := s.repo.FailLapsedTransfer(ctx, id); err != nil {
+		return err
+	}
+	return fmt.Errorf("download transfer is no longer active: %w", ErrDownloadNotActive)
+}
+
+// renewTransferLease keeps an account-level original row's concurrent slot
+// while this process serves its bytes (see transferLease), and returns the
+// function that stops renewing. A transfer that dies with the process stops
+// renewing with it, so its slot frees on every node without a startup reset.
+func (s *Service) renewTransferLease(ctx context.Context, dl *Download) (stop func()) {
+	if dl.Format != FormatOriginal {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(transferLeaseRenewal)
+		defer ticker.Stop()
+		for {
+			if _, err := s.repo.RenewTransferLease(ctx, dl.ID); err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "failed to renew download transfer lease", "component", "downloads", "download_id", dl.ID, "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // ResolveManagedFile authorizes a managed entry on (user, profile, device),
@@ -1074,7 +1512,29 @@ func (s *Service) ResolveManagedFile(ctx context.Context, userID int, profileID,
 		return nil, err
 	}
 	proxyEligible := proxyDeliveryAllowed(cfg)
-	return s.resolveDownloadBytesTarget(ctx, dl, filter, proxyEligible, proxyEligible)
+	target, err := s.resolveDownloadBytesTarget(ctx, dl, filter, proxyEligible, proxyEligible)
+	if err != nil {
+		return nil, err
+	}
+	// Only a request that will be served counts as seeing the device.
+	s.recordFileRequestAddress(ctx, dl)
+	return target, nil
+}
+
+// recordFileRequestAddress records where an authorized file request came
+// from as the entry's last_client_ip. Every delivery path authorizes here on
+// the API server, including the one that redirects the bytes to a node, so the
+// address is the device's as the trusted proxies resolve it, never a node's.
+// It writes only when staleLastClientIP says so: range requests from the
+// same address cost no write. A failed write never fails the transfer.
+func (s *Service) recordFileRequestAddress(ctx context.Context, dl *Download) {
+	ip := clientAddress(ctx)
+	if !staleLastClientIP(dl, ip, time.Now()) {
+		return
+	}
+	if err := s.repo.RecordLastClientIP(ctx, dl.ID, ip); err != nil && ctx.Err() == nil {
+		slog.WarnContext(ctx, "failed to record a download's client address", "component", "downloads", "download_id", dl.ID, "error", err)
+	}
 }
 
 // PatchStatus lets a client confirm a managed entry's local state
@@ -1097,14 +1557,22 @@ func (s *Service) PatchStatus(ctx context.Context, userID int, profileID, device
 }
 
 // Delete removes a managed entry (authorized on user, profile, device) or
-// cancels/deletes an ephemeral row. Each path is scoped to its own row mode so
-// neither can touch the other's rows.
-func (s *Service) Delete(ctx context.Context, userID int, profileID, deviceID, downloadID string) error {
+// cancels/deletes an ephemeral row the requesting profile may open. Each path
+// is scoped to its own row mode so neither can touch the other's rows.
+func (s *Service) Delete(ctx context.Context, userID int, profileID, deviceID, downloadID string, filter catalog.AccessFilter) error {
 	if deviceID != "" {
 		if profileID == "" {
 			return ErrProfileRequired
 		}
-		return s.repo.DeleteManaged(ctx, downloadID, userID, profileID, deviceID)
+		// Read first only to tell admin listeners which preparation lost a
+		// requester; DeleteManaged remains the authorization and the write.
+		before, _ := s.repo.GetByID(ctx, downloadID)
+		if err := s.repo.DeleteManaged(ctx, downloadID, userID, profileID, deviceID); err != nil {
+			return err
+		}
+		s.notifyPreparationRequesters(ctx, before)
+		s.artifacts.stopAbandonedPreparations(ctx, before)
+		return nil
 	}
 
 	dl, err := s.repo.GetByID(ctx, downloadID)
@@ -1114,23 +1582,40 @@ func (s *Service) Delete(ctx context.Context, userID int, profileID, deviceID, d
 	if dl.UserID != userID || dl.IsManaged() {
 		return ErrNotFound
 	}
+	// Account-level rows are shared by every profile on the account, so only
+	// a profile whose content scope admits the item may cancel or remove one.
+	// A refusal answers as a missing row does.
+	if err := s.itemAccess.EnsureAccessible(ctx, dl.ContentID, filter); err != nil {
+		if errors.Is(err, catalog.ErrItemNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
 	switch dl.Status {
 	case StatusQueued, StatusDownloading:
-		return s.repo.CancelByID(ctx, downloadID, userID)
+		err = s.repo.CancelByID(ctx, downloadID, userID)
 	default:
-		return s.repo.Delete(ctx, downloadID, userID)
+		err = s.repo.Delete(ctx, downloadID, userID)
 	}
+	if err == nil {
+		s.notifyPreparationRequesters(ctx, dl)
+		s.artifacts.stopAbandonedPreparations(ctx, dl)
+	}
+	return err
 }
 
-func (s *Service) resolveBulkQuality(requested string, _ *PolicyUser, _ config.DownloadConfig) (QualityDecision, error) {
-	quality := normalizeQuality(requested)
+// bulkQuality validates a season/series request's quality. Only a native
+// managed batch may ask for a bitrate preset; ephemeral and v1 batches stay
+// original-only.
+func bulkQuality(req CreateRequest) (string, error) {
+	quality := normalizeQuality(req.Quality)
 	if !ValidQuality(quality) {
-		return QualityDecision{}, ErrInvalidQuality
+		return "", ErrInvalidQuality
 	}
-	if quality != QualityOriginal {
-		return QualityDecision{}, ErrBulkQualityUnavailable
+	if quality != QualityOriginal && (!req.BulkQuality || req.DeviceID == "") {
+		return "", ErrBulkQualityUnavailable
 	}
-	return originalDecision(), nil
+	return quality, nil
 }
 
 func originalDecision() QualityDecision {
@@ -1152,7 +1637,9 @@ func translateFileLookupError(err error) error {
 	return fmt.Errorf("loading media file: %w", err)
 }
 
-func (s *Service) resolveFile(ctx context.Context, req CreateRequest) (*models.MediaFile, error) {
+// resolveFile returns the requested file, or the profile's preferred version
+// of the movie or episode when the request names none (see versionPreference).
+func (s *Service) resolveFile(ctx context.Context, userID int, req CreateRequest, filter catalog.AccessFilter) (*models.MediaFile, error) {
 	if req.FileID > 0 {
 		file, err := s.fileRepo.GetByID(ctx, req.FileID)
 		if err != nil {
@@ -1166,7 +1653,9 @@ func (s *Service) resolveFile(ctx context.Context, req CreateRequest) (*models.M
 
 	var files []*models.MediaFile
 	var err error
+	itemID, seriesID := req.ContentID, ""
 	if req.EpisodeID != "" {
+		itemID, seriesID = req.EpisodeID, req.ContentID
 		files, err = s.fileRepo.GetByEpisodeID(ctx, req.EpisodeID)
 	} else {
 		files, err = s.fileRepo.GetByContentID(ctx, req.ContentID)
@@ -1177,8 +1666,20 @@ func (s *Service) resolveFile(ctx context.Context, req CreateRequest) (*models.M
 	if len(files) == 0 {
 		return nil, catalog.ErrItemNotFound
 	}
+	files = allowedCandidates(files, filter)
+	if len(files) == 1 {
+		return files[0], nil
+	}
+	return s.loadVersionPreference(ctx, userID, req.historyProfile(), seriesID, []string{itemID}).pick(itemID, files), nil
+}
 
-	return pickBestFile(files), nil
+// historyProfile is the profile whose watch history picks a default version,
+// or "" for the highest-resolution default.
+func (r CreateRequest) historyProfile() string {
+	if !r.VersionFromHistory {
+		return ""
+	}
+	return r.ProfileID
 }
 
 // serveDownloadBytes serves the bytes for a download row: the prepared artifact
@@ -1210,6 +1711,12 @@ func (s *Service) resolveDownloadBytesTarget(ctx context.Context, dl *Download, 
 		artifact, err := s.artifacts.Ready(ctx, dl.ArtifactID)
 		if err != nil {
 			return nil, err
+		}
+		// An artifact is prepared from one file row. A download the scanner
+		// parked on a retitle's stand-in still names the artifact of the row
+		// it left, which now belongs to another title, so it is not served.
+		if artifact.MediaFileID != dl.MediaFileID {
+			return nil, catalog.ErrItemNotFound
 		}
 		// The quality ceiling applies to what is actually served — the prepared
 		// artifact's resolution, not the source's (a 720p transcode of a 4K
@@ -1248,15 +1755,17 @@ func (s *Service) resolveDownloadBytesTarget(ctx context.Context, dl *Download, 
 	return &FileTarget{Path: file.FilePath, DownloadID: dl.ID, MediaFileID: file.ID, ProxyEligible: sourceProxyEligible}, nil
 }
 
-// Download bandwidth settings are aggregate guarantees enforced by the API
-// process. Until proxy nodes share a distributed limiter, keep capped transfers
-// local rather than silently multiplying the configured limit per proxy node.
+// Capped transfers remain on the API egress path until proxy capability
+// negotiation can prove every selected worker shares the cluster byte budget.
+// This preserves correctness during rolling upgrades with older workers.
 func proxyDeliveryAllowed(cfg config.DownloadConfig) bool {
 	return cfg.ServerBandwidthBPS <= 0 && cfg.UserBandwidthBPS <= 0
 }
 
-func (s *Service) serveLocalFile(ctx context.Context, w http.ResponseWriter, r *http.Request, path string, userID int) error {
-	f, err := os.Open(path)
+// serveLocalFile serves the file at path, saved as name (the file's own name
+// when name is empty).
+func (s *Service) serveLocalFile(ctx context.Context, w http.ResponseWriter, r *http.Request, path, name string, userID int) error {
+	f, err := fspath.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return catalog.ErrItemNotFound
@@ -1270,21 +1779,130 @@ func (s *Service) serveLocalFile(ctx context.Context, w http.ResponseWriter, r *
 		return fmt.Errorf("stat file: %w", err)
 	}
 
-	w.Header().Set("Content-Disposition", attachmentDisposition(path))
+	etag, err := serveEntityTag(ctx, f, stat)
+	if err != nil {
+		// A file whose tag cannot be computed is still served: only the
+		// validator is lost. The structured log never carries the media path.
+		cause := err
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+			cause = pathErr.Err
+		}
+		slog.WarnContext(ctx, "download entity tag failed", "component", "downloads", "error", cause)
+		etag = ""
+	}
+
+	if name == "" {
+		name = path
+	}
+	w.Header().Set("Content-Disposition", attachmentDisposition(name))
 	w.Header().Set("Content-Type", playback.MimeFromExtension(path))
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 
 	var reader io.ReadSeeker = f
 	if s.bandwidth != nil {
 		reader = s.bandwidth.ThrottledReader(ctx, f, userID)
 	}
 
-	http.ServeContent(w, r, stat.Name(), stat.ModTime(), reader)
+	observed := &observedDownloadReader{ReadSeeker: reader}
+	response := &observedDownloadResponse{ResponseWriter: w}
+	http.ServeContent(response, r, stat.Name(), stat.ModTime(), observed)
+	if transferErr := errors.Join(observed.readError(), response.err); transferErr != nil {
+		return fmt.Errorf("%w: serving download: %w", ErrResponseCommitted, transferErr)
+	}
+	if r.Method != http.MethodHead && (response.status == http.StatusOK || response.status == http.StatusPartialContent) && response.expected >= 0 && response.written < response.expected {
+		return fmt.Errorf("%w: serving download: %w", ErrResponseCommitted, io.ErrUnexpectedEOF)
+	}
 	return nil
 }
 
+// ServeContent does not return its copy error. Retain it so an interrupted
+// transfer cannot be reported as completed or have a JSON error appended.
+type observedDownloadReader struct {
+	io.ReadSeeker
+	mu  sync.Mutex
+	err error
+}
+
+func (r *observedDownloadReader) Read(p []byte) (int, error) {
+	n, err := r.ReadSeeker.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.mu.Lock()
+		r.err = err
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *observedDownloadReader) readError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+// Retain write failures and the declared byte count: ServeContent hides both
+// copy failures and an early EOF. HEAD and non-body responses do not require
+// the file's Content-Length to be written.
+type observedDownloadResponse struct {
+	http.ResponseWriter
+	status   int
+	expected int64
+	written  int64
+	err      error
+}
+
+func (w *observedDownloadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *observedDownloadResponse) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.expected = -1
+	if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
+		w.expected = length
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *observedDownloadResponse) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.written += int64(n)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.err = err
+	}
+	return n, err
+}
+
+// deliveredWholeFile reports whether a GET's response carried the entire file:
+// a complete 200 body, or a 206 whose single range spans every byte.
+func (w *observedDownloadResponse) deliveredWholeFile(r *http.Request) bool {
+	if r.Method != http.MethodGet || w.err != nil {
+		return false
+	}
+	switch w.status {
+	case http.StatusOK:
+		return w.expected < 0 || w.written == w.expected
+	case http.StatusPartialContent:
+		var first, last, size int64
+		if _, err := fmt.Sscanf(w.Header().Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &size); err != nil {
+			return false
+		}
+		return first == 0 && last == size-1 && w.written == size
+	}
+	return false
+}
+
+// attachmentDisposition names the saved file in the header form proxy nodes
+// use. A non-ASCII name goes out in the RFC 2231 filename* form rather than
+// as raw UTF-8 in filename, which clients may misread.
 func attachmentDisposition(path string) string {
-	filename := sanitizeFilename(filepath.Base(path))
-	return fmt.Sprintf(`attachment; filename="%s"`, filename)
+	return mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeFilename(fspath.Display(filepath.Base(path)))})
 }
 
 func (s *Service) serveFileTarget(ctx context.Context, w http.ResponseWriter, r *http.Request, target *FileTarget, userID int) error {
@@ -1292,23 +1910,33 @@ func (s *Service) serveFileTarget(ctx context.Context, w http.ResponseWriter, r 
 		return catalog.ErrItemNotFound
 	}
 	if target.OriginArtifactID == "" {
-		return s.serveLocalFile(ctx, w, r, target.Path, userID)
+		return s.serveLocalFile(ctx, w, r, target.Path, s.AttachmentName(ctx, target), userID)
 	}
-	secret := ""
-	if s.artifacts != nil && s.artifacts.liveCfg != nil {
-		if cfg := s.artifacts.liveCfg(); cfg != nil {
-			secret = strings.TrimSpace(cfg.Auth.JWTSecret)
-		}
+	var keys nodeauth.Keyring
+	if s.artifacts != nil {
+		keys = s.artifacts.nodeKeys
 	}
-	if secret == "" {
+	if keys == nil {
 		return errors.New("remote artifact credentials unavailable")
 	}
 	client := downloadprepare.HTTPPreparer{}
-	resp, err := client.Open(ctx, target.OriginNodeURL, secret, target.OriginArtifactID, r.Method, r.Header)
+	resp, err := client.Open(ctx, target.OriginNodeURL, keys, target.OriginArtifactID, r.Method, r.Header)
 	if err != nil {
+		if transcodeproxy.NodeUnsignable(err) {
+			// The node that holds the artifact has no key, or is no longer
+			// registered at its URL: it is unavailable, not this server.
+			transcodeproxy.WarnNodeUnsignable(ctx, "downloads", target.OriginNodeURL, err)
+			return fmt.Errorf("%w: %w", ErrAssetUnavailable, err)
+		}
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if transcodeproxy.NodeRefusedRelay(resp.StatusCode) {
+		// The client authenticated with this server; the node refused this
+		// server's signature.
+		transcodeproxy.WarnNodeRefusedRelay(ctx, "downloads", target.OriginNodeURL, resp.StatusCode, keys)
+		return fmt.Errorf("%w: remote artifact node refused the relay", ErrAssetUnavailable)
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		artifact := &Artifact{
 			ID:               target.ArtifactID,
@@ -1338,7 +1966,7 @@ func (s *Service) serveFileTarget(ctx context.Context, w http.ResponseWriter, r 
 	// Preserve an origin-provided disposition, but supply the same sanitized
 	// attachment filename as local delivery when the node omits one.
 	if strings.TrimSpace(target.Path) != "" {
-		w.Header().Set("Content-Disposition", attachmentDisposition(target.Path))
+		w.Header().Set("Content-Disposition", attachmentDisposition(s.AttachmentName(ctx, target)))
 	}
 	downloadprepare.CopyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -1360,22 +1988,6 @@ func (s *Service) serveFileTarget(ctx context.Context, w http.ResponseWriter, r 
 		return fmt.Errorf("%w: relaying remote artifact: %w", ErrResponseCommitted, err)
 	}
 	return nil
-}
-
-// pickBestFile selects the highest-resolution file from a list.
-func pickBestFile(files []*models.MediaFile) *models.MediaFile {
-	if len(files) == 1 {
-		return files[0]
-	}
-	best := files[0]
-	for _, f := range files[1:] {
-		// access.CompareQuality is the codebase's one resolution ordering
-		// (includes 4320p); download file selection must agree with playback.
-		if access.CompareQuality(f.Resolution, best.Resolution) > 0 {
-			best = f
-		}
-	}
-	return best
 }
 
 func sanitizeFilename(name string) string {

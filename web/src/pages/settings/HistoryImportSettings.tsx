@@ -1,17 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
+import { PageHeader } from "@/components/page/PageHeader";
 import { useEventChannel } from "@/components/realtimeEventsContext";
 import { useCurrentProfile } from "@/hooks/useCurrentProfile";
+import { useAuth } from "@/hooks/useAuth";
 import { useProfiles } from "@/hooks/queries/profiles";
 import {
   useCreateHistoryImportRun,
+  useHistoryImportCapability,
   useHistoryImportRun,
   useHistoryImportRuns,
   type PersonalImportRun,
   useHistoryImportSources,
   useLoginEmbyConnect,
 } from "@/hooks/queries/history-import";
-import type { EmbyConnectLoginResponse } from "@/api/types";
+import type { CreateHistoryImportRunRequest, EmbyConnectLoginResponse } from "@/api/types";
 import { SettingsGroup } from "@/components/settings/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,80 +31,131 @@ import {
   createPlexPin,
   buildPlexAuthURL,
   getPreferredPlexServerURL,
+  getPlexFallbackURLs,
+  loadPlexHome,
+  resolvePlexHomeUserServer,
   type BrowserPlexServer,
+  type PlexHome,
+  type PlexHomeUser,
 } from "@/lib/plexAuth";
 import {
   canStartEmbyImport,
   canStartJellyfinImport,
+  isValidHttpServerURL,
   type EmbyMode,
   type PlexMode,
   type SourceType,
 } from "./HistoryImportSettings.utils";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { isActingAdmin } from "@/lib/permissions";
 import { AlertTriangle, CheckCircle2, CircleSlash2, Clock, Loader2, XCircle } from "lucide-react";
 import { formatRelativeTime as formatRelativeTimeBase } from "@/lib/date";
+import { useT, type Translate } from "@/i18n";
+import { formatLocale } from "@/lib/appLocale";
 
 const STATUS_CONFIG = {
   queued: {
     icon: Clock,
     colorClass: "text-info",
     bgClass: "bg-info/10 border-info/20",
-    label: "Queued",
+    labelKey: "web.settings.historyImport.status.queued",
   },
   running: {
     icon: Loader2,
     colorClass: "text-warning",
     bgClass: "bg-warning/10 border-warning/20",
-    label: "Running",
+    labelKey: "web.settings.historyImport.status.running",
     spin: true,
   },
   completed: {
     icon: CheckCircle2,
     colorClass: "text-success",
     bgClass: "bg-success/10 border-success/20",
-    label: "Completed",
+    labelKey: "web.settings.historyImport.status.completed",
   },
   failed: {
     icon: XCircle,
     colorClass: "text-destructive",
     bgClass: "bg-destructive/10 border-destructive/20",
-    label: "Failed",
+    labelKey: "web.settings.historyImport.status.failed",
   },
   canceling: {
     icon: Loader2,
     colorClass: "text-muted-foreground",
     bgClass: "bg-muted border-border",
-    label: "Cancelling",
+    labelKey: "web.settings.historyImport.status.canceling",
     spin: true,
   },
   cancelled: {
     icon: CircleSlash2,
     colorClass: "text-muted-foreground",
     bgClass: "bg-muted border-border",
-    label: "Cancelled",
+    labelKey: "web.settings.historyImport.status.cancelled",
   },
 } as const;
 
+const emptyPlexHome: PlexHome = { accountUUID: "", users: [] };
+
+function plexHomeUserLabel(t: Translate, user: PlexHomeUser, accountUUID: string): string {
+  if (user.uuid === accountUUID)
+    return t("web.settings.historyImport.plexHome.userYou", { name: user.title });
+  if (user.restricted)
+    return t("web.settings.historyImport.plexHome.userManaged", { name: user.title });
+  return user.title;
+}
+
+// Brand names and their card letters; not translated.
+const SOURCE_NAMES: Record<SourceType, string> = {
+  emby: "Emby",
+  jellyfin: "Jellyfin",
+  plex: "Plex",
+};
+const SOURCE_LETTERS: Record<SourceType, string> = { emby: "E", jellyfin: "J", plex: "P" };
+const EMBY_URL_EXAMPLE = "https://emby.example.com";
+const JELLYFIN_URL_EXAMPLE = "https://jellyfin.example.com";
+
 export default function HistoryImportSettings() {
+  const t = useT();
+  // Each label names its field for assistive technology.
+  const fieldId = useId();
   useEventChannel("history_import");
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { profile } = useCurrentProfile();
+  const { user } = useAuth();
   const { data: profiles = [] } = useProfiles();
+  // The server lets the primary profile import into any profile on the
+  // account, on an admin account too; every other profile, including a
+  // non-primary profile on an admin account, imports only into itself.
+  const canImportForOthers = isActingAdmin(user, profile) || profile?.is_primary === true;
+  const profileNames = useMemo(
+    () => new Map(profiles.map((item) => [item.id, item.name])),
+    [profiles],
+  );
   const { data: sources = [], isLoading: sourcesLoading } = useHistoryImportSources();
   const { data: recentRuns = [] } = useHistoryImportRuns();
+  const { data: importCapability } = useHistoryImportCapability();
 
   const [sourceType, setSourceType] = useState<SourceType>("emby");
   const [embyMode, setEmbyMode] = useState<EmbyMode>("connect");
   const [plexMode, setPlexMode] = useState<PlexMode>("oauth");
   const [profileId, setProfileId] = useState(profile?.id ?? "");
   const [activeRunId, setActiveRunId] = useState<string>();
+  const [startErrorScope, setStartErrorScope] = useState<string | null>(null);
+
+  const embyDirectUrlId = useId();
+  const embyDirectUsernameId = useId();
+  const embyDirectPasswordId = useId();
 
   // Emby state
   const [connectUsername, setConnectUsername] = useState("");
   const [connectPassword, setConnectPassword] = useState("");
   const [connectSession, setConnectSession] = useState<EmbyConnectLoginResponse | null>(null);
   const [connectServerId, setConnectServerId] = useState("");
+  const [embyServerURL, setEmbyServerURL] = useState("");
+  const [embyDirectUsername, setEmbyDirectUsername] = useState("");
+  const [embyDirectPassword, setEmbyDirectPassword] = useState("");
   const [savedSourceId, setSavedSourceId] = useState("");
   const [savedUsername, setSavedUsername] = useState("");
   const [savedPassword, setSavedPassword] = useState("");
@@ -117,6 +171,16 @@ export default function HistoryImportSettings() {
   const [plexToken, setPlexToken] = useState("");
   const [plexAuthPending, setPlexAuthPending] = useState(false);
   const [plexAuthError, setPlexAuthError] = useState<string | null>(null);
+  // Plex Home: plexAccountToken outlives a started run, so after one import
+  // finishes the next Home member can be picked without signing in again.
+  const [plexHome, setPlexHome] = useState<PlexHome>(emptyPlexHome);
+  const [plexHomeUserId, setPlexHomeUserId] = useState("");
+  const [plexHomeUserPin, setPlexHomeUserPin] = useState("");
+  const [plexSwitchPending, setPlexSwitchPending] = useState(false);
+  const [plexSwitchError, setPlexSwitchError] = useState<string | null>(null);
+  // Counts Plex sign-ins so a Home lookup that finishes after a newer sign-in
+  // (or a reconnect) is dropped.
+  const plexHomeRequest = useRef(0);
 
   const loginMutation = useLoginEmbyConnect();
   const createRunMutation = useCreateHistoryImportRun();
@@ -127,8 +191,32 @@ export default function HistoryImportSettings() {
   } = useHistoryImportRun(activeRunId ?? recentRuns[0]?.id);
 
   const displayRun = activeRun ?? recentRuns[0] ?? null;
-  const pending = loginMutation.isPending || createRunMutation.isPending || plexAuthPending;
-  const effectiveProfileId = profileId || profile?.id || "";
+  const pending =
+    loginMutation.isPending || createRunMutation.isPending || plexAuthPending || plexSwitchPending;
+  const effectiveProfileId = canImportForOthers
+    ? profileId || profile?.id || ""
+    : (profile?.id ?? "");
+  const supportsEmbyDirect =
+    importCapability?.state === "available" && importCapability?.emby_custom_server === true;
+  const effectiveEmbyMode: EmbyMode =
+    embyMode === "direct" && !supportsEmbyDirect ? "connect" : embyMode;
+  const currentFormScope = formScope(sourceType, effectiveEmbyMode, plexMode);
+  const currentFormScopeRef = useRef(currentFormScope);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    currentFormScopeRef.current = currentFormScope;
+  }, [currentFormScope]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const startError = startErrorScope === currentFormScope ? createRunMutation.error : null;
+  const embyURLInvalid =
+    sourceType === "emby" &&
+    effectiveEmbyMode === "direct" &&
+    Boolean(startError && !isValidHttpServerURL(embyServerURL));
   const returnedPlexAuth = searchParams.get("plex_auth");
   const returnedPlexPinId = searchParams.get("plex_pin_id");
   const returnedPlexPinCode = searchParams.get("plex_pin_code");
@@ -151,9 +239,38 @@ export default function HistoryImportSettings() {
     () => plexServers.find((server) => server.clientIdentifier === plexServerId),
     [plexServerId, plexServers],
   );
+  // Undefined means the signed-in account itself; no switch is needed.
+  const selectedPlexHomeUser = plexHome.users.find(
+    (user) => user.uuid === plexHomeUserId && user.uuid !== plexHome.accountUUID,
+  );
   const selectedPlexOAuthServerURL = selectedPlexOAuthServer
     ? getPreferredPlexServerURL(selectedPlexOAuthServer)
     : "";
+
+  function clearSettledStartError(nextScope: string) {
+    if (
+      !createRunMutation.isPending &&
+      startErrorScope === currentFormScope &&
+      nextScope !== currentFormScope
+    ) {
+      setStartErrorScope(null);
+    }
+  }
+
+  function selectSourceType(next: SourceType) {
+    clearSettledStartError(formScope(next, effectiveEmbyMode, plexMode));
+    setSourceType(next);
+  }
+
+  function selectEmbyMode(next: EmbyMode) {
+    clearSettledStartError(formScope(sourceType, next, plexMode));
+    setEmbyMode(next);
+  }
+
+  function selectPlexMode(next: PlexMode) {
+    clearSettledStartError(formScope(sourceType, effectiveEmbyMode, next));
+    setPlexMode(next);
+  }
 
   useEffect(() => {
     if (returnedPlexAuth !== "1") {
@@ -161,16 +278,14 @@ export default function HistoryImportSettings() {
     }
 
     if (!returnedPlexPinId || !returnedPlexPinCode) {
-      setPlexAuthError(
-        "Plex sign-in returned without the expected session details. Please try again.",
-      );
+      setPlexAuthError(t("web.settings.historyImport.plexError.missingSession"));
       void navigate("/settings/history-import", { replace: true });
       return;
     }
 
     const pinID = Number(returnedPlexPinId);
     if (!Number.isFinite(pinID) || pinID <= 0) {
-      setPlexAuthError("Plex sign-in returned an invalid PIN. Please try again.");
+      setPlexAuthError(t("web.settings.historyImport.plexError.invalidPin"));
       void navigate("/settings/history-import", { replace: true });
       return;
     }
@@ -193,6 +308,18 @@ export default function HistoryImportSettings() {
         setPlexAccountToken(accountToken);
         setPlexServers(servers);
         setPlexServerId(servers[0]?.clientIdentifier ?? "");
+        setPlexHomeUserPin("");
+        // Home users are optional, so a slow lookup must not hold up importing
+        // the signed-in account. It outlives this effect, which reruns once the
+        // sign-in query is cleared, so it checks the request count instead.
+        const request = ++plexHomeRequest.current;
+        void loadPlexHome(accountToken).then((home) => {
+          if (plexHomeRequest.current !== request) {
+            return;
+          }
+          setPlexHome(home);
+          setPlexHomeUserId(home.accountUUID);
+        });
       } catch (error) {
         if (cancelled) {
           return;
@@ -200,7 +327,13 @@ export default function HistoryImportSettings() {
         setPlexAccountToken("");
         setPlexServers([]);
         setPlexServerId("");
-        setPlexAuthError(error instanceof Error ? error.message : "Failed to finish Plex sign-in");
+        setPlexHome(emptyPlexHome);
+        setPlexHomeUserId("");
+        setPlexAuthError(
+          error instanceof Error
+            ? error.message
+            : t("web.settings.historyImport.plexError.finishFailed"),
+        );
       } finally {
         if (!cancelled) {
           setPlexAuthPending(false);
@@ -212,7 +345,7 @@ export default function HistoryImportSettings() {
     return () => {
       cancelled = true;
     };
-  }, [navigate, returnedPlexAuth, returnedPlexPinCode, returnedPlexPinId]);
+  }, [navigate, returnedPlexAuth, returnedPlexPinCode, returnedPlexPinId, t]);
 
   async function handleConnectLogin() {
     const result = await loginMutation.mutateAsync({
@@ -228,6 +361,11 @@ export default function HistoryImportSettings() {
     setPlexAuthError(null);
     setPlexServers([]);
     setPlexServerId("");
+    plexHomeRequest.current += 1;
+    setPlexHome(emptyPlexHome);
+    setPlexHomeUserId("");
+    setPlexHomeUserPin("");
+    setPlexSwitchError(null);
 
     try {
       const pin = await createPlexPin();
@@ -238,66 +376,132 @@ export default function HistoryImportSettings() {
       window.location.assign(buildPlexAuthURL(pin.code, forwardURL.toString()));
     } catch (error) {
       setPlexAuthPending(false);
-      setPlexAuthError(error instanceof Error ? error.message : "Failed to start Plex sign-in");
+      setPlexAuthError(
+        error instanceof Error
+          ? error.message
+          : t("web.settings.historyImport.plexError.startFailed"),
+      );
     }
   }
 
   async function handleStartImport() {
     if (!effectiveProfileId) return;
+    const submitScope = currentFormScope;
+    async function submitRun(body: CreateHistoryImportRunRequest) {
+      setStartErrorScope(submitScope);
+      try {
+        const run = await createRunMutation.mutateAsync(body);
+        setActiveRunId(run.id);
+      } catch (err) {
+        if (!mountedRef.current || currentFormScopeRef.current !== submitScope) {
+          toast.error(
+            err instanceof Error ? err.message : t("web.common.toast.historyImport.startFailed"),
+          );
+        }
+        throw err;
+      }
+    }
 
     if (sourceType === "emby") {
-      if (embyMode === "connect") {
-        const run = await createRunMutation.mutateAsync({
+      if (effectiveEmbyMode === "connect") {
+        await submitRun({
           profile_id: effectiveProfileId,
           source: "emby",
           connect_session_id: connectSession?.connect_session_id,
           server_id: connectServerId,
         });
-        setActiveRunId(run.id);
-      } else if (embyMode === "saved" && selectedSavedSource) {
-        const run = await createRunMutation.mutateAsync({
+        // Starting a run consumes the Connect session; another import needs a
+        // fresh sign-in.
+        setConnectSession(null);
+        setConnectServerId("");
+        setConnectPassword("");
+      } else if (effectiveEmbyMode === "direct") {
+        await submitRun({
+          profile_id: effectiveProfileId,
+          source: "emby",
+          emby_base_url: embyServerURL.trim(),
+          username: embyDirectUsername.trim(),
+          password: embyDirectPassword,
+        });
+        setEmbyDirectPassword("");
+      } else if (effectiveEmbyMode === "saved" && selectedSavedSource) {
+        await submitRun({
           profile_id: effectiveProfileId,
           source: "emby",
           source_id: selectedSavedSource.id,
-          username: savedUsername,
+          username: savedUsername.trim(),
           password: savedPassword,
         });
-        setActiveRunId(run.id);
+        setSavedPassword("");
       }
       return;
     }
 
     if (sourceType === "plex") {
       if (plexMode === "oauth" && selectedPlexOAuthServerURL && selectedPlexOAuthServer) {
-        const run = await createRunMutation.mutateAsync({
+        let server = selectedPlexOAuthServer;
+        let accountToken = plexAccountToken;
+        if (selectedPlexHomeUser) {
+          // Import as the Home member: their own server token and plex.tv
+          // token, so the run reads their watch state and watchlist.
+          setStartErrorScope(null);
+          setPlexSwitchError(null);
+          setPlexSwitchPending(true);
+          try {
+            const resolved = await resolvePlexHomeUserServer(
+              plexAccountToken,
+              selectedPlexHomeUser,
+              plexHomeUserPin.trim(),
+              selectedPlexOAuthServer.clientIdentifier,
+            );
+            server = resolved.server;
+            accountToken = resolved.accountToken;
+          } catch (error) {
+            setPlexSwitchError(
+              error instanceof Error
+                ? error.message
+                : t("web.settings.historyImport.plexHome.switchFailed"),
+            );
+            return;
+          } finally {
+            setPlexSwitchPending(false);
+          }
+        }
+        // The server races these and keeps the first that answers, so a server whose
+        // preferred address is blocked by a reverse proxy still imports.
+        const fallbackURLs = importCapability?.plex_connection_fallback
+          ? getPlexFallbackURLs(server)
+          : [];
+        await submitRun({
           profile_id: effectiveProfileId,
           source: "plex",
-          plex_base_url: selectedPlexOAuthServerURL,
-          plex_token: selectedPlexOAuthServer.accessToken,
-          plex_account_token: plexAccountToken || undefined,
+          plex_base_url: getPreferredPlexServerURL(server),
+          ...(fallbackURLs.length > 0 ? { plex_base_urls: fallbackURLs } : {}),
+          plex_token: server.accessToken,
+          plex_account_token: accountToken || undefined,
         });
-        setActiveRunId(run.id);
+        setPlexHomeUserPin("");
       } else if (plexMode === "saved" && selectedPlexSavedSource) {
-        const run = await createRunMutation.mutateAsync({
+        await submitRun({
           profile_id: effectiveProfileId,
           source: "plex",
           source_id: selectedPlexSavedSource.id,
           plex_token: plexToken,
         });
-        setActiveRunId(run.id);
+        setPlexToken("");
       }
       return;
     }
 
     if (sourceType === "jellyfin") {
-      const run = await createRunMutation.mutateAsync({
+      await submitRun({
         profile_id: effectiveProfileId,
         source: "jellyfin",
-        jellyfin_base_url: jellyfinServerURL,
+        jellyfin_base_url: jellyfinServerURL.trim(),
         jellyfin_username: jellyfinUsername,
         jellyfin_password: jellyfinPassword,
       });
-      setActiveRunId(run.id);
+      setJellyfinPassword("");
       return;
     }
   }
@@ -305,15 +509,21 @@ export default function HistoryImportSettings() {
   const canStart =
     sourceType === "emby"
       ? canStartEmbyImport(
-          embyMode,
+          effectiveEmbyMode,
           effectiveProfileId,
           connectSession,
           connectServerId,
           selectedSavedSource,
+          savedUsername,
+          embyServerURL,
+          embyDirectUsername,
         )
       : sourceType === "plex"
         ? plexMode === "oauth"
-          ? !!effectiveProfileId && !!selectedPlexOAuthServer && !!selectedPlexOAuthServerURL
+          ? !!effectiveProfileId &&
+            !!selectedPlexOAuthServer &&
+            !!selectedPlexOAuthServerURL &&
+            (!selectedPlexHomeUser?.protected || plexHomeUserPin.trim() !== "")
           : !!effectiveProfileId && !!selectedPlexSavedSource && !!plexToken
         : canStartJellyfinImport(
             effectiveProfileId,
@@ -322,36 +532,42 @@ export default function HistoryImportSettings() {
             jellyfinPassword,
           );
 
+  const embyModeOptions = [
+    { value: "connect", label: t("web.settings.historyImport.mode.embyConnect") },
+    ...(supportsEmbyDirect
+      ? [{ value: "direct", label: t("web.settings.historyImport.mode.serverUrl") }]
+      : []),
+    { value: "saved", label: t("web.settings.historyImport.savedServer") },
+  ];
+
   return (
     <div className="space-y-6">
-      <div className="space-y-3">
-        <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">History import</h2>
-        <p className="text-muted-foreground max-w-2xl text-sm leading-relaxed">
-          Import watch history from an external media server into a Silo profile.
-        </p>
-      </div>
+      <PageHeader
+        title={t("web.settings.historyImport.title")}
+        subtitle={t("web.settings.historyImport.subtitle")}
+      />
 
       {/* ── New import ──────────────────────────────────── */}
       <SettingsGroup
-        title="New import"
-        description="Choose a source, sign in, and pick a profile to receive the watch history."
+        title={t("web.settings.historyImport.newImport.title")}
+        description={t("web.settings.historyImport.newImport.description")}
       >
         {/* Source cards */}
         <div className="grid gap-3 sm:grid-cols-3">
           <SourceCard
             type="emby"
             selected={sourceType === "emby"}
-            onClick={() => setSourceType("emby")}
+            onClick={() => selectSourceType("emby")}
           />
           <SourceCard
             type="plex"
             selected={sourceType === "plex"}
-            onClick={() => setSourceType("plex")}
+            onClick={() => selectSourceType("plex")}
           />
           <SourceCard
             type="jellyfin"
             selected={sourceType === "jellyfin"}
-            onClick={() => setSourceType("jellyfin")}
+            onClick={() => selectSourceType("jellyfin")}
           />
         </div>
 
@@ -359,48 +575,60 @@ export default function HistoryImportSettings() {
         {sourceType === "emby" && (
           <div className="space-y-4">
             <SegmentedControl
-              value={embyMode}
-              onChange={(v) => setEmbyMode(v as EmbyMode)}
-              options={[
-                { value: "connect", label: "Emby Connect" },
-                { value: "saved", label: "Saved Server" },
-              ]}
+              value={effectiveEmbyMode}
+              onChange={(v) => selectEmbyMode(v as EmbyMode)}
+              options={embyModeOptions}
             />
 
-            {embyMode === "connect" ? (
+            {effectiveEmbyMode === "connect" ? (
               <div className="space-y-4">
                 <div className="grid gap-4 md:grid-cols-2">
                   <div className="space-y-2">
-                    <Label>Email or Username</Label>
+                    <Label htmlFor={`${fieldId}-emby-connect-username`}>
+                      {t("web.settings.historyImport.emailOrUsername")}
+                    </Label>
                     <Input
+                      id={`${fieldId}-emby-connect-username`}
                       value={connectUsername}
                       onChange={(e) => setConnectUsername(e.target.value)}
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label>Password</Label>
+                    <Label htmlFor={`${fieldId}-emby-connect-password`}>
+                      {t("web.settings.historyImport.password")}
+                    </Label>
                     <Input
+                      id={`${fieldId}-emby-connect-password`}
                       type="password"
                       value={connectPassword}
                       onChange={(e) => setConnectPassword(e.target.value)}
                     />
                   </div>
                 </div>
-                <Button onClick={handleConnectLogin} disabled={loginMutation.isPending}>
-                  {loginMutation.isPending ? "Connecting\u2026" : "Find Servers"}
+                <Button
+                  onClick={() => void handleConnectLogin().catch(() => undefined)}
+                  disabled={loginMutation.isPending || !connectUsername.trim() || !connectPassword}
+                >
+                  {loginMutation.isPending
+                    ? t("web.settings.historyImport.connecting")
+                    : t("web.settings.historyImport.findServers")}
                 </Button>
 
                 {connectSession && (
                   <div className="surface-panel-subtle space-y-3 rounded-[1.2rem] p-4">
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                      <span className="text-sm font-medium">Connected</span>
+                      <span className="text-sm font-medium">
+                        {t("web.settings.historyImport.connected")}
+                      </span>
                     </div>
                     <div className="space-y-2">
-                      <Label>Server</Label>
+                      <Label htmlFor={`${fieldId}-emby-connect-server`}>
+                        {t("web.settings.historyImport.server")}
+                      </Label>
                       <Select value={connectServerId} onValueChange={setConnectServerId}>
-                        <SelectTrigger>
-                          <SelectValue placeholder="Choose a server" />
+                        <SelectTrigger id={`${fieldId}-emby-connect-server`}>
+                          <SelectValue placeholder={t("web.settings.historyImport.chooseServer")} />
                         </SelectTrigger>
                         <SelectContent>
                           {connectSession.servers.map((server) => (
@@ -414,18 +642,65 @@ export default function HistoryImportSettings() {
                   </div>
                 )}
               </div>
+            ) : effectiveEmbyMode === "direct" ? (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor={embyDirectUrlId}>
+                    {t("web.settings.historyImport.embyServerUrl")}
+                  </Label>
+                  <Input
+                    id={embyDirectUrlId}
+                    dir="ltr"
+                    aria-invalid={embyURLInvalid || undefined}
+                    value={embyServerURL}
+                    onChange={(e) => setEmbyServerURL(e.target.value)}
+                    placeholder={EMBY_URL_EXAMPLE}
+                  />
+                </div>
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor={embyDirectUsernameId}>
+                      {t("web.settings.historyImport.embyUsername")}
+                    </Label>
+                    <Input
+                      id={embyDirectUsernameId}
+                      value={embyDirectUsername}
+                      onChange={(e) => setEmbyDirectUsername(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor={embyDirectPasswordId}>
+                      {t("web.settings.historyImport.embyPassword")}
+                    </Label>
+                    <Input
+                      id={embyDirectPasswordId}
+                      type="password"
+                      placeholder={t("web.settings.historyImport.embyPasswordPlaceholder")}
+                      value={embyDirectPassword}
+                      onChange={(e) => setEmbyDirectPassword(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <p className="text-muted-foreground text-xs leading-relaxed">
+                  {t("web.settings.historyImport.embyDirectHelp")}
+                </p>
+              </div>
             ) : (
               <div className="space-y-4">
                 {sourcesLoading ? (
-                  <div className="text-muted-foreground text-sm">Loading saved servers\u2026</div>
+                  <div className="text-muted-foreground text-sm">
+                    {t("web.settings.historyImport.loadingSavedServers")}
+                  </div>
                 ) : embySources.length === 0 ? (
-                  <EmptyNotice>No admin-defined Emby servers are available yet.</EmptyNotice>
+                  <EmptyNotice>{t("web.settings.historyImport.noEmbyServers")}</EmptyNotice>
                 ) : (
                   <>
                     <div className="space-y-2">
-                      <Label>Saved Server</Label>
+                      <Label htmlFor={`${fieldId}-emby-saved-server`}>
+                        {t("web.settings.historyImport.savedServer")}
+                      </Label>
                       <Select value={effectiveSavedSourceId} onValueChange={setSavedSourceId}>
-                        <SelectTrigger>
+                        <SelectTrigger id={`${fieldId}-emby-saved-server`}>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -439,16 +714,23 @@ export default function HistoryImportSettings() {
                     </div>
                     <div className="grid gap-4 md:grid-cols-2">
                       <div className="space-y-2">
-                        <Label>Emby Username</Label>
+                        <Label htmlFor={`${fieldId}-emby-saved-username`}>
+                          {t("web.settings.historyImport.embyUsername")}
+                        </Label>
                         <Input
+                          id={`${fieldId}-emby-saved-username`}
                           value={savedUsername}
                           onChange={(e) => setSavedUsername(e.target.value)}
                         />
                       </div>
                       <div className="space-y-2">
-                        <Label>Emby Password</Label>
+                        <Label htmlFor={`${fieldId}-emby-saved-password`}>
+                          {t("web.settings.historyImport.embyPassword")}
+                        </Label>
                         <Input
+                          id={`${fieldId}-emby-saved-password`}
                           type="password"
+                          placeholder={t("web.settings.historyImport.embyPasswordPlaceholder")}
                           value={savedPassword}
                           onChange={(e) => setSavedPassword(e.target.value)}
                         />
@@ -466,10 +748,10 @@ export default function HistoryImportSettings() {
           <div className="space-y-4">
             <SegmentedControl
               value={plexMode}
-              onChange={(v) => setPlexMode(v as PlexMode)}
+              onChange={(v) => selectPlexMode(v as PlexMode)}
               options={[
-                { value: "oauth", label: "Plex Account" },
-                { value: "saved", label: "Saved Server" },
+                { value: "oauth", label: t("web.settings.historyImport.mode.plexAccount") },
+                { value: "saved", label: t("web.settings.historyImport.savedServer") },
               ]}
             />
 
@@ -479,38 +761,52 @@ export default function HistoryImportSettings() {
                   <div className="space-y-3 rounded-[1.2rem] border border-red-500/30 bg-red-500/[0.06] p-4 text-sm">
                     <div className="flex items-center gap-2 font-medium text-red-400">
                       <XCircle className="h-4 w-4" />
-                      Plex sign-in failed
+                      {t("web.settings.historyImport.plexSignInFailed")}
                     </div>
                     <p className="text-red-100/80">{plexAuthError}</p>
                     <Button onClick={handlePlexLogin} disabled={plexAuthPending} variant="outline">
-                      {plexAuthPending ? "Starting\u2026" : "Try Again"}
+                      {plexAuthPending
+                        ? t("web.settings.historyImport.starting")
+                        : t("web.settings.historyImport.tryAgain")}
                     </Button>
                   </div>
                 ) : plexAuthPending ? (
                   <div className="surface-panel-subtle flex items-center gap-3 rounded-[1.2rem] p-4">
                     <Loader2 className="text-muted-foreground h-4 w-4 animate-spin" />
                     <div>
-                      <div className="text-sm font-medium">Finishing Plex sign-in\u2026</div>
-                      <p className="text-muted-foreground text-[13px]">
-                        Continue in Plex, then you'll be returned here automatically.
+                      <div className="text-sm font-medium">
+                        {t("web.settings.historyImport.finishingPlexSignIn")}
+                      </div>
+                      <p className="text-muted-foreground text-[0.8125rem]">
+                        {t("web.settings.historyImport.plexContinue")}
                       </p>
                     </div>
                   </div>
                 ) : plexServers.length === 0 ? (
                   <Button onClick={handlePlexLogin} disabled={plexAuthPending}>
-                    {plexAuthPending ? "Starting\u2026" : "Sign in with Plex"}
+                    {plexAuthPending
+                      ? t("web.settings.historyImport.starting")
+                      : t("web.settings.historyImport.signInWithPlex")}
                   </Button>
                 ) : (
                   <div className="surface-panel-subtle space-y-4 rounded-[1.2rem] p-4">
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                      <span className="text-sm font-medium">Signed in</span>
+                      <span className="text-sm font-medium">
+                        {t("web.settings.historyImport.signedIn")}
+                      </span>
                     </div>
                     <div className="space-y-2">
-                      <Label>Server</Label>
-                      <Select value={plexServerId} onValueChange={setPlexServerId}>
-                        <SelectTrigger>
-                          <SelectValue placeholder="Choose a server" />
+                      <Label htmlFor={`${fieldId}-plex-server`}>
+                        {t("web.settings.historyImport.server")}
+                      </Label>
+                      <Select
+                        value={plexServerId}
+                        onValueChange={setPlexServerId}
+                        disabled={pending}
+                      >
+                        <SelectTrigger id={`${fieldId}-plex-server`}>
+                          <SelectValue placeholder={t("web.settings.historyImport.chooseServer")} />
                         </SelectTrigger>
                         <SelectContent>
                           {plexServers.map((server) => (
@@ -518,15 +814,68 @@ export default function HistoryImportSettings() {
                               key={server.clientIdentifier}
                               value={server.clientIdentifier}
                             >
-                              {server.name}
-                              {server.owned ? "" : " (shared)"}
+                              {server.owned
+                                ? server.name
+                                : t("web.settings.historyImport.sharedServer", {
+                                    name: server.name,
+                                  })}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
                     </div>
+                    {plexHome.users.length > 1 && (
+                      <div className="space-y-2">
+                        <Label htmlFor={`${fieldId}-plex-home-user`}>
+                          {t("web.settings.historyImport.plexHome.user")}
+                        </Label>
+                        <Select
+                          value={plexHomeUserId}
+                          disabled={pending}
+                          onValueChange={(value) => {
+                            setPlexHomeUserId(value);
+                            setPlexHomeUserPin("");
+                            setPlexSwitchError(null);
+                          }}
+                        >
+                          <SelectTrigger id={`${fieldId}-plex-home-user`}>
+                            <SelectValue
+                              placeholder={t("web.settings.historyImport.plexHome.choose")}
+                            />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {plexHome.users.map((user) => (
+                              <SelectItem key={user.uuid} value={user.uuid}>
+                                {plexHomeUserLabel(t, user, plexHome.accountUUID)}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <p className="text-muted-foreground text-xs leading-relaxed">
+                          {t("web.settings.historyImport.plexHome.hint")}
+                        </p>
+                      </div>
+                    )}
+                    {selectedPlexHomeUser?.protected && (
+                      <div className="space-y-2">
+                        <Label htmlFor="plex-home-user-pin">
+                          {t("web.settings.historyImport.plexHome.pin", {
+                            name: selectedPlexHomeUser.title,
+                          })}
+                        </Label>
+                        <Input
+                          id="plex-home-user-pin"
+                          type="password"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          value={plexHomeUserPin}
+                          onChange={(e) => setPlexHomeUserPin(e.target.value)}
+                          disabled={pending}
+                        />
+                      </div>
+                    )}
                     <Button onClick={handlePlexLogin} disabled={plexAuthPending} variant="outline">
-                      Reconnect Plex Account
+                      {t("web.settings.historyImport.reconnectPlex")}
                     </Button>
                   </div>
                 )}
@@ -534,18 +883,22 @@ export default function HistoryImportSettings() {
             ) : (
               <div className="space-y-4">
                 {sourcesLoading ? (
-                  <div className="text-muted-foreground text-sm">Loading saved servers\u2026</div>
+                  <div className="text-muted-foreground text-sm">
+                    {t("web.settings.historyImport.loadingSavedServers")}
+                  </div>
                 ) : plexSources.length === 0 ? (
-                  <EmptyNotice>No admin-defined Plex servers are available yet.</EmptyNotice>
+                  <EmptyNotice>{t("web.settings.historyImport.noPlexServers")}</EmptyNotice>
                 ) : (
                   <>
                     <div className="space-y-2">
-                      <Label>Saved Server</Label>
+                      <Label htmlFor={`${fieldId}-plex-saved-server`}>
+                        {t("web.settings.historyImport.savedServer")}
+                      </Label>
                       <Select
                         value={effectivePlexSavedSourceId}
                         onValueChange={setPlexSavedSourceId}
                       >
-                        <SelectTrigger>
+                        <SelectTrigger id={`${fieldId}-plex-saved-server`}>
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -558,12 +911,15 @@ export default function HistoryImportSettings() {
                       </Select>
                     </div>
                     <div className="space-y-2">
-                      <Label>Plex Auth Token</Label>
+                      <Label htmlFor={`${fieldId}-plex-token`}>
+                        {t("web.settings.historyImport.plexToken")}
+                      </Label>
                       <Input
+                        id={`${fieldId}-plex-token`}
                         type="password"
                         value={plexToken}
                         onChange={(e) => setPlexToken(e.target.value)}
-                        placeholder="Your Plex authentication token"
+                        placeholder={t("web.settings.historyImport.plexTokenPlaceholder")}
                       />
                     </div>
                   </>
@@ -578,24 +934,34 @@ export default function HistoryImportSettings() {
           <div className="space-y-4">
             <div className="space-y-4">
               <div className="space-y-2">
-                <Label>Jellyfin Server URL</Label>
+                <Label htmlFor={`${fieldId}-jellyfin-url`}>
+                  {t("web.settings.historyImport.jellyfinServerUrl")}
+                </Label>
                 <Input
+                  id={`${fieldId}-jellyfin-url`}
+                  dir="ltr"
                   value={jellyfinServerURL}
                   onChange={(e) => setJellyfinServerURL(e.target.value)}
-                  placeholder="https://jellyfin.example.com"
+                  placeholder={JELLYFIN_URL_EXAMPLE}
                 />
               </div>
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-2">
-                  <Label>Jellyfin Username</Label>
+                  <Label htmlFor={`${fieldId}-jellyfin-username`}>
+                    {t("web.settings.historyImport.jellyfinUsername")}
+                  </Label>
                   <Input
+                    id={`${fieldId}-jellyfin-username`}
                     value={jellyfinUsername}
                     onChange={(e) => setJellyfinUsername(e.target.value)}
                   />
                 </div>
                 <div className="space-y-2">
-                  <Label>Jellyfin Password</Label>
+                  <Label htmlFor={`${fieldId}-jellyfin-password`}>
+                    {t("web.settings.historyImport.jellyfinPassword")}
+                  </Label>
                   <Input
+                    id={`${fieldId}-jellyfin-password`}
                     type="password"
                     value={jellyfinPassword}
                     onChange={(e) => setJellyfinPassword(e.target.value)}
@@ -603,7 +969,7 @@ export default function HistoryImportSettings() {
                 </div>
               </div>
               <p className="text-muted-foreground text-xs leading-relaxed">
-                Enter the base URL for the Jellyfin server you want to import from.
+                {t("web.settings.historyImport.jellyfinHelp")}
               </p>
             </div>
           </div>
@@ -612,42 +978,78 @@ export default function HistoryImportSettings() {
         {/* Action row */}
         <div className="border-border/40 flex flex-col gap-4 border-t pt-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="w-full space-y-2 sm:max-w-[280px]">
-            <Label>Import into profile</Label>
-            <Select value={effectiveProfileId} onValueChange={setProfileId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Choose a profile" />
-              </SelectTrigger>
-              <SelectContent>
-                {profiles.map((item) => (
-                  <SelectItem key={item.id} value={item.id}>
-                    {item.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {/* Without the choice, the label heads the note naming the profile. */}
+            <Label htmlFor={canImportForOthers ? `${fieldId}-profile` : undefined}>
+              {t("web.settings.historyImport.importIntoProfile")}
+            </Label>
+            {canImportForOthers ? (
+              <Select value={effectiveProfileId} onValueChange={setProfileId} disabled={pending}>
+                <SelectTrigger id={`${fieldId}-profile`}>
+                  <SelectValue placeholder={t("web.settings.historyImport.chooseProfile")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {profiles.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className="text-muted-foreground text-sm">
+                {profile?.name
+                  ? t("web.settings.historyImport.ownProfileOnlyNamed", { name: profile.name })
+                  : t("web.settings.historyImport.ownProfileOnly")}
+              </p>
+            )}
           </div>
-          <Button onClick={handleStartImport} disabled={!canStart || pending} className="sm:px-8">
-            {createRunMutation.isPending ? "Starting\u2026" : "Start Import"}
+          <Button
+            onClick={() => void handleStartImport().catch(() => undefined)}
+            disabled={!canStart || pending}
+            className="sm:px-8"
+          >
+            {createRunMutation.isPending || plexSwitchPending
+              ? t("web.settings.historyImport.starting")
+              : t("web.settings.historyImport.startImport")}
           </Button>
         </div>
+        {startError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-[1rem] border border-red-500/30 bg-red-500/[0.06] px-3.5 py-3 text-sm"
+          >
+            <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+            {/* The server's reason is shown as is: a profile that can't import for
+                others only ever targets itself, so its 403 is some other refusal
+                (demo mode, say), and the cross-profile refusal already explains itself. */}
+            <span className="text-red-100/90">{startError.message}</span>
+          </div>
+        )}
+        {plexSwitchError && sourceType === "plex" && (
+          <p role="alert" className="text-destructive text-sm">
+            {plexSwitchError}
+          </p>
+        )}
       </SettingsGroup>
 
       {/* ── Latest import ───────────────────────────────── */}
       <SettingsGroup
-        title={activeRunId && activeRun ? "Selected import" : "Latest import"}
+        title={
+          activeRunId && activeRun
+            ? t("web.settings.historyImport.selectedImport.title")
+            : t("web.settings.historyImport.latestImport.title")
+        }
         description={
           activeRunId && activeRun
-            ? "Details from the selected import run."
-            : "Results from the most recent import run."
+            ? t("web.settings.historyImport.selectedImport.description")
+            : t("web.settings.historyImport.latestImport.description")
         }
       >
         {runError && (
           <div role="alert" className="text-destructive mb-3 text-sm">
-            <p>
-              Import status could not be refreshed. Check its status before starting another import.
-            </p>
+            <p>{t("web.settings.historyImport.refreshFailed")}</p>
             <Button variant="outline" size="sm" onClick={() => void refreshRun()}>
-              Refresh status
+              {t("web.settings.historyImport.refreshStatus")}
             </Button>
           </div>
         )}
@@ -656,17 +1058,18 @@ export default function HistoryImportSettings() {
 
       {/* ── Import history ──────────────────────────────── */}
       <SettingsGroup
-        title="Import history"
-        description="Select a past run to view its details above."
+        title={t("web.settings.historyImport.history.title")}
+        description={t("web.settings.historyImport.history.description")}
       >
         {recentRuns.length === 0 ? (
-          <EmptyNotice>No imports have been started yet.</EmptyNotice>
+          <EmptyNotice>{t("web.settings.historyImport.history.empty")}</EmptyNotice>
         ) : (
           <div className="space-y-2">
             {recentRuns.map((run) => (
               <HistoryRunCard
                 key={run.id}
                 run={run}
+                profileName={canImportForOthers ? profileNames.get(run.profile_id) : undefined}
                 active={run.id === (activeRunId ?? recentRuns[0]?.id)}
                 onClick={() => setActiveRunId(run.id)}
               />
@@ -691,22 +1094,19 @@ function SourceCard({
   selected: boolean;
   onClick: () => void;
 }) {
+  const t = useT();
   const isEmby = type === "emby";
   const isJellyfin = type === "jellyfin";
-  const label = isEmby ? "Emby" : isJellyfin ? "Jellyfin" : "Plex";
-  const description = isEmby
-    ? "Emby Connect or direct server"
-    : isJellyfin
-      ? "Direct server URL + credentials"
-      : "Plex account or direct server";
-  const letter = isEmby ? "E" : isJellyfin ? "J" : "P";
+  const label = SOURCE_NAMES[type];
+  const description = t(`web.settings.historyImport.source.${type}`);
+  const letter = SOURCE_LETTERS[type];
 
   return (
     <button
       type="button"
       onClick={onClick}
       className={cn(
-        "relative rounded-xl border p-4 text-left transition-all duration-200",
+        "relative rounded-xl border p-4 text-start transition-all duration-200",
         selected
           ? isEmby
             ? "border-emerald-500/40 bg-emerald-500/[0.06]"
@@ -719,7 +1119,7 @@ function SourceCard({
       <div className="flex items-center gap-3">
         <div
           className={cn(
-            "flex h-10 w-10 items-center justify-center rounded-lg text-sm font-bold tracking-tight transition-colors",
+            "flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-sm font-bold tracking-tight transition-colors",
             selected
               ? isEmby
                 ? "bg-emerald-500/15 text-emerald-400"
@@ -737,7 +1137,7 @@ function SourceCard({
         </div>
       </div>
       {selected && (
-        <div className="absolute top-3 right-3">
+        <div className="absolute end-3 top-3">
           <div
             className={cn(
               "h-2 w-2 rounded-full",
@@ -767,7 +1167,7 @@ function SegmentedControl({
           type="button"
           onClick={() => onChange(option.value)}
           className={cn(
-            "flex-1 rounded-[0.85rem] px-3 py-1.5 text-sm font-medium transition-all duration-200",
+            "flex flex-1 items-center justify-center rounded-[0.85rem] px-2 py-1.5 text-center text-xs leading-tight font-medium transition-all duration-200 sm:px-3 sm:text-sm",
             value === option.value
               ? "bg-background text-foreground shadow-sm"
               : "text-muted-foreground hover:text-foreground",
@@ -789,6 +1189,7 @@ function EmptyNotice({ children }: { children: React.ReactNode }) {
 }
 
 function RunStatusIndicator({ status }: { status: PersonalImportRun["status"] }) {
+  const t = useT();
   const config = STATUS_CONFIG[status];
   const Icon = config.icon;
   const shouldSpin = "spin" in config && config.spin;
@@ -802,25 +1203,26 @@ function RunStatusIndicator({ status }: { status: PersonalImportRun["status"] })
       )}
     >
       <Icon className={cn("h-3 w-3", shouldSpin && "animate-spin")} />
-      {config.label}
+      {t(config.labelKey)}
     </span>
   );
 }
 
 function RunSummary({ run }: { run: PersonalImportRun | null }) {
+  const t = useT();
   if (!run) {
     return (
       <div className="surface-panel-subtle flex flex-col items-center justify-center rounded-[1.2rem] py-10 text-center">
         <Clock className="text-muted-foreground/40 mb-3 h-8 w-8" />
         <p className="text-muted-foreground text-sm">
-          Import summaries will appear here after you start a run.
+          {t("web.settings.historyImport.summary.empty")}
         </p>
       </div>
     );
   }
 
-  const processed = run.matched + run.unmatched + run.skipped;
-  const progressPct = run.fetched > 0 ? Math.min(100, (processed / run.fetched) * 100) : 0;
+  // Skipped items were matched first, so they are already in run.matched.
+  const processed = run.matched + run.unmatched;
   const isActive = run.status === "running" || run.status === "queued";
 
   return (
@@ -830,20 +1232,20 @@ function RunSummary({ run }: { run: PersonalImportRun | null }) {
         <div className="space-y-0.5">
           <div className="flex items-center gap-2.5">
             <span className="text-sm font-medium">
-              {run.source_type === "emby"
-                ? "Emby"
-                : run.source_type === "jellyfin"
-                  ? "Jellyfin"
-                  : "Plex"}{" "}
-              import
+              {t("web.settings.historyImport.runTitle", {
+                source: SOURCE_NAMES[sourceKind(run.source_type)],
+              })}
             </span>
             <RunStatusIndicator status={run.status} />
           </div>
           <div className="text-muted-foreground text-xs">
-            {formatRelativeTime(run.created_at)}
-            {run.completed_at && (
-              <span> &middot; took {formatDuration(run.created_at, run.completed_at)}</span>
-            )}
+            {run.completed_at
+              ? t("web.settings.historyImport.timeWithDuration", {
+                  time: formatRelativeTime(t, run.created_at),
+                  duration: formatDuration(t, run.created_at, run.completed_at),
+                  detail: (chunks) => <span>{chunks}</span>,
+                })
+              : formatRelativeTime(t, run.created_at)}
           </div>
         </div>
       </div>
@@ -852,27 +1254,50 @@ function RunSummary({ run }: { run: PersonalImportRun | null }) {
       {isActive && run.fetched > 0 && (
         <div className="space-y-1.5">
           <div className="bg-muted h-1.5 overflow-hidden rounded-full">
-            <div
-              className="h-full rounded-full bg-amber-400 transition-all duration-700 ease-out"
-              style={{ width: `${progressPct}%` }}
-            />
+            <div className="h-full w-1/3 animate-pulse rounded-full bg-amber-400" />
           </div>
           <div className="text-muted-foreground text-xs tabular-nums">
-            {processed} / {run.fetched} processed
+            {t("web.settings.historyImport.processedSoFar", {
+              processed: processed.toLocaleString(formatLocale()),
+            })}
           </div>
         </div>
       )}
 
       {/* Metrics */}
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-7">
-        <MetricCard label="Fetched" value={run.fetched} />
-        <MetricCard label="Matched" value={run.matched} accent="positive" />
-        <MetricCard label="Unmatched" value={run.unmatched} accent="warning" />
-        <MetricCard label="Progress" value={run.progress_updated} accent="positive" />
-        <MetricCard label="History" value={run.history_created} accent="positive" />
-        <MetricCard label="Watchlist" value={run.watchlist_added} accent="positive" />
-        <MetricCard label="Favorites" value={run.favorites_imported} accent="positive" />
-        <MetricCard label="Skipped" value={run.skipped} />
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <MetricCard label={t("web.settings.historyImport.metric.fetched")} value={run.fetched} />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.matched")}
+          value={run.matched}
+          accent="positive"
+        />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.unmatched")}
+          value={run.unmatched}
+          accent="warning"
+        />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.progress")}
+          value={run.progress_updated}
+          accent="positive"
+        />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.history")}
+          value={run.history_created}
+          accent="positive"
+        />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.watchlist")}
+          value={run.watchlist_added}
+          accent="positive"
+        />
+        <MetricCard
+          label={t("web.settings.historyImport.metric.favorites")}
+          value={run.favorites_imported}
+          accent="positive"
+        />
+        <MetricCard label={t("web.settings.historyImport.metric.skipped")} value={run.skipped} />
       </div>
 
       {/* Error */}
@@ -886,10 +1311,10 @@ function RunSummary({ run }: { run: PersonalImportRun | null }) {
       {/* Warnings */}
       {run.warnings.length > 0 && (
         <div className="space-y-2">
-          <Label className="text-sm font-medium">Warnings</Label>
+          <Label className="text-sm font-medium">{t("web.settings.historyImport.warnings")}</Label>
           <div className="space-y-1.5">
-            {run.warnings.map((warning) => (
-              <div key={warning} className="flex items-start gap-2 text-sm">
+            {run.warnings.map((warning, index) => (
+              <div key={`${index}-${warning}`} className="flex items-start gap-2 text-sm">
                 <AlertTriangle className="text-muted-foreground mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span className="text-muted-foreground">{warning}</span>
               </div>
@@ -901,7 +1326,9 @@ function RunSummary({ run }: { run: PersonalImportRun | null }) {
       {/* Unmatched samples */}
       {run.unmatched_samples.length > 0 && (
         <div className="space-y-2">
-          <Label className="text-sm font-medium">Unmatched examples</Label>
+          <Label className="text-sm font-medium">
+            {t("web.settings.historyImport.unmatchedExamples")}
+          </Label>
           <div className="space-y-2">
             {run.unmatched_samples.map((sample, index) => (
               <div
@@ -911,13 +1338,16 @@ function RunSummary({ run }: { run: PersonalImportRun | null }) {
                 <div className="font-medium">
                   {sample.title}
                   {sample.year ? (
-                    <span className="text-muted-foreground ml-1.5 font-normal">
-                      ({sample.year})
+                    <span className="text-muted-foreground ms-1.5 font-normal">
+                      {t("web.settings.historyImport.sampleYear", { year: sample.year })}
                     </span>
                   ) : null}
                 </div>
                 <div className="text-muted-foreground mt-0.5 text-xs">
-                  {sample.kind} &middot; {sample.reason}
+                  {t("web.settings.historyImport.sampleDetail", {
+                    kind: sample.kind,
+                    reason: sample.reason,
+                  })}
                 </div>
               </div>
             ))}
@@ -948,7 +1378,7 @@ function MetricCard({
       >
         {value}
       </div>
-      <div className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
+      <div className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
         {label}
       </div>
     </div>
@@ -957,13 +1387,17 @@ function MetricCard({
 
 function HistoryRunCard({
   run,
+  profileName,
   active,
   onClick,
 }: {
   run: PersonalImportRun;
+  /** The profile the run imported into, shown to those who import for several. */
+  profileName?: string;
   active: boolean;
   onClick: () => void;
 }) {
+  const t = useT();
   const isEmby = run.source_type === "emby";
   const isJellyfin = run.source_type === "jellyfin";
 
@@ -972,7 +1406,7 @@ function HistoryRunCard({
       type="button"
       onClick={onClick}
       className={cn(
-        "flex w-full items-center justify-between rounded-[1.2rem] px-4 py-3 text-left transition-all duration-200",
+        "flex w-full items-center justify-between rounded-[1.2rem] px-4 py-3 text-start transition-all duration-200",
         active ? "surface-panel-subtle ring-1 ring-white/[0.08]" : "hover:surface-panel-subtle",
       )}
     >
@@ -987,15 +1421,28 @@ function HistoryRunCard({
                 : "bg-amber-500/10 text-amber-400",
           )}
         >
-          {isEmby ? "E" : isJellyfin ? "J" : "P"}
+          {SOURCE_LETTERS[sourceKind(run.source_type)]}
         </div>
         <div>
           <div className="text-sm font-medium">
-            {isEmby ? "Emby" : isJellyfin ? "Jellyfin" : "Plex"} import
+            {profileName
+              ? t("web.settings.historyImport.runTitleForProfile", {
+                  source: SOURCE_NAMES[sourceKind(run.source_type)],
+                  profile: profileName,
+                  muted: (chunks) => <span className="text-muted-foreground">{chunks}</span>,
+                })
+              : t("web.settings.historyImport.runTitle", {
+                  source: SOURCE_NAMES[sourceKind(run.source_type)],
+                })}
           </div>
           <div className="text-muted-foreground text-xs">
-            {formatRelativeTime(run.created_at)}
-            {run.matched > 0 && <span> &middot; {run.matched} matched</span>}
+            {run.matched > 0
+              ? t("web.settings.historyImport.timeWithMatched", {
+                  time: formatRelativeTime(t, run.created_at),
+                  count: run.matched,
+                  detail: (chunks) => <span>{chunks}</span>,
+                })
+              : formatRelativeTime(t, run.created_at)}
           </div>
         </div>
       </div>
@@ -1008,20 +1455,36 @@ function HistoryRunCard({
    Helpers
    ──────────────────────────────────────────────────────────── */
 
-function formatRelativeTime(dateStr: string): string {
+/** A run's source as a card type; anything unexpected shows as Plex, as before. */
+function sourceKind(source: string): SourceType {
+  return source === "emby" || source === "jellyfin" ? source : "plex";
+}
+
+function formScope(source: SourceType, embyMode: EmbyMode, plexMode: PlexMode): string {
+  if (source === "emby") return `emby:${embyMode}`;
+  if (source === "plex") return `plex:${plexMode}`;
+  return "jellyfin";
+}
+
+function formatRelativeTime(t: Translate, dateStr: string): string {
   return (
     formatRelativeTimeBase(dateStr, {
       rounding: "floor",
-      justNowLabel: "Just now",
+      justNowLabel: t("web.settings.historyImport.justNow"),
       absoluteAfterDays: 7,
     }) ?? ""
   );
 }
 
-function formatDuration(startStr: string, endStr: string): string {
+function formatDuration(t: Translate, startStr: string, endStr: string): string {
   const seconds = Math.floor((new Date(endStr).getTime() - new Date(startStr).getTime()) / 1000);
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 60) return t("web.settings.historyImport.duration.seconds", { seconds: seconds });
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
-  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return s > 0
+    ? t("web.settings.historyImport.duration.minutesSeconds", {
+        minutes: m,
+        seconds: s,
+      })
+    : t("web.settings.historyImport.duration.minutes", { minutes: m });
 }

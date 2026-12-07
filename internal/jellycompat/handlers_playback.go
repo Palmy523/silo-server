@@ -1,6 +1,7 @@
 package jellycompat
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -14,23 +15,38 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/Silo-Server/silo-server/internal/bandwidthprobe"
+	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 	"github.com/Silo-Server/silo-server/internal/telemetry"
+	"github.com/Silo-Server/silo-server/internal/transcodeproxy"
+	"github.com/Silo-Server/silo-server/internal/watchstate"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
 
 	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/config"
+	"github.com/Silo-Server/silo-server/internal/lang"
 	"github.com/Silo-Server/silo-server/internal/logredact"
+	"github.com/Silo-Server/silo-server/internal/markers"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/noderouting"
+	"github.com/Silo-Server/silo-server/internal/nodesource"
 	"github.com/Silo-Server/silo-server/internal/playback"
+	"github.com/Silo-Server/silo-server/internal/streamlocation"
 	"github.com/Silo-Server/silo-server/internal/streamtoken"
 	"github.com/Silo-Server/silo-server/internal/subtitles"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
@@ -46,20 +62,36 @@ var compatRemoteTranscodeStartTimeout time.Duration
 const (
 	compatRemoteNodeProbeFallbackTimeout = 2 * time.Minute
 	compatToneMapNegotiationTimeout      = 5 * time.Second
+	compatResolution720p                 = "720p"
+	compatResolution1080p                = "1080p"
 )
 
 type playbackInfoRequest struct {
-	UserID               string          `json:"UserId"`
-	MediaSourceID        string          `json:"MediaSourceId"`
-	AudioStreamIndex     *compatIntValue `json:"AudioStreamIndex,omitempty"`
-	SubtitleStreamIndex  *compatIntValue `json:"SubtitleStreamIndex,omitempty"`
-	StartTimeTicks       int64           `json:"StartTimeTicks"`
-	EnableDirectPlay     *bool           `json:"EnableDirectPlay"`
-	EnableDirectStream   *bool           `json:"EnableDirectStream"`
-	EnableTranscoding    *bool           `json:"EnableTranscoding"`
-	AllowVideoStreamCopy *bool           `json:"AllowVideoStreamCopy"`
-	AllowAudioStreamCopy *bool           `json:"AllowAudioStreamCopy"`
-	DeviceProfile        json.RawMessage `json:"DeviceProfile"`
+	// accountTranscodingDisabled is the account's transcode_allowed=false.
+	// Every HLS route starts its session as a transcode, which admission
+	// refuses such an account, so it is offered none, as Jellyfin offers a
+	// user without EnableVideoPlaybackTranscoding none.
+	accountTranscodingDisabled bool
+	serverBitrateCapKbps       int
+	// episode says the item is an episode, which picks its end-credits
+	// window (see PlaybackMediaSource.EndCreditsStart).
+	episode                             bool
+	streamLocation                      string
+	SiloSeekReanchor                    bool            `json:"SiloSeekReanchor"`
+	UserID                              string          `json:"UserId"`
+	MediaSourceID                       string          `json:"MediaSourceId"`
+	AudioStreamIndex                    compatIntValue  `json:"AudioStreamIndex"`
+	SubtitleStreamIndex                 compatIntValue  `json:"SubtitleStreamIndex"`
+	MaxStreamingBitrate                 int64           `json:"MaxStreamingBitrate"`
+	MaxAudioChannels                    int             `json:"MaxAudioChannels"`
+	AlwaysBurnInSubtitleWhenTranscoding bool            `json:"AlwaysBurnInSubtitleWhenTranscoding"`
+	StartTimeTicks                      int64           `json:"StartTimeTicks"`
+	EnableDirectPlay                    *bool           `json:"EnableDirectPlay"`
+	EnableDirectStream                  *bool           `json:"EnableDirectStream"`
+	EnableTranscoding                   *bool           `json:"EnableTranscoding"`
+	AllowVideoStreamCopy                *bool           `json:"AllowVideoStreamCopy"`
+	AllowAudioStreamCopy                *bool           `json:"AllowAudioStreamCopy"`
+	DeviceProfile                       json.RawMessage `json:"DeviceProfile"`
 }
 
 var compatLanguageNames = map[string]string{
@@ -114,6 +146,23 @@ type SessionManagerInterface interface {
 	EndTransport(sessionID string) error
 }
 
+// playbackLimitsReader reads the account limits session admission enforces.
+type playbackLimitsReader interface {
+	LimitsForUser(ctx context.Context, userID int) (playback.SessionLimits, error)
+}
+
+// compatPlaybackLimits returns the account limits admission enforces, so
+// negotiation offers only routes admission accepts. A manager without limits
+// reports none. A failed lookup is returned: admission refuses every play
+// while it fails, so no route negotiated without the limits would start.
+func compatPlaybackLimits(ctx context.Context, manager any, userID int) (playback.SessionLimits, error) {
+	reader, ok := manager.(playbackLimitsReader)
+	if !ok || userID <= 0 {
+		return playback.SessionLimits{}, nil
+	}
+	return reader.LimitsForUser(ctx, userID)
+}
+
 type sessionStarterContext interface {
 	StartSessionWithContext(ctx context.Context, userID int, profileID string, fileID int, method playback.PlayMethod, transcodeAudio bool) (*playback.Session, error)
 }
@@ -149,6 +198,12 @@ type compatTranscodeNodeHealth interface {
 	TranscodeNodeHealthy(nodeURL string) bool
 }
 
+// compatTranscodeNodeDrain reports whether a pooled transcode node has
+// drained; *nodepool.Planner implements it.
+type compatTranscodeNodeDrain interface {
+	TranscodeNodeDrained(nodeURL string) bool
+}
+
 // compatTranscodeNodeLookup resolves the pooled record behind a transcode node
 // URL, which carries that node's own acceleration override. Optional, like the
 // enumerators above: without it dispatch falls back to the cluster-wide
@@ -171,7 +226,25 @@ type compatProxyNodeLookup interface {
 // Optional (like sessionStarterContext) so lightweight test fakes don't have
 // to; without it the session keeps transport-level defaults only.
 type transcodeStreamDetailsSetter interface {
-	SetTranscodeStreamDetails(sessionID, targetVideoCodec, targetAudioCodec string, transcodeAudio bool, hwAccel string, toneMapMode tonemap.Mode) error
+	SetTranscodeStreamDetails(sessionID, targetVideoCodec, targetAudioCodec string, transcodeAudio bool, hwAccel string, toneMapMode tonemap.Mode, targetResolution string, targetBitrateKbps int) error
+}
+
+type outputFormatSetter interface {
+	SetOutputFormat(sessionID, container, protocol string) error
+}
+
+// recordOutputFormat reports whether it recorded a changed format. Repeated
+// progressive range requests must not trigger an admin-store flush each time.
+func (h *PlaybackHandler) recordOutputFormat(sessionID, container, protocol string) bool {
+	setter, ok := h.sessionMgr.(outputFormatSetter)
+	if !ok {
+		return false
+	}
+	if current, err := h.sessionMgr.GetSession(sessionID); err == nil && current != nil &&
+		current.OutputContainer == container && current.OutputProtocol == protocol {
+		return false
+	}
+	return setter.SetOutputFormat(sessionID, container, protocol) == nil
 }
 
 type nodeRoutingAssignmentSetter interface {
@@ -183,6 +256,7 @@ type nodeRoutingAssignmentSetter interface {
 // Child HLS requests trust the durable compat marker, so its write is fatal;
 // the native mirror remains best-effort as it was before route markers existed.
 func (h *PlaybackHandler) recordNodeRoutingAssignment(ctx context.Context, playSessionID, sessionID string, assignment playback.NodeRoutingAssignment) error {
+	assignment.NetworkProvider = new(netaccess.PathFromContext(ctx).Provider)
 	if h.playbackStore != nil {
 		if err := h.playbackStore.Update(playSessionID, func(current *PlaybackSession) error {
 			committed := assignment
@@ -209,15 +283,23 @@ func (h *PlaybackHandler) recordNodeRoutingAssignment(ctx context.Context, playS
 // transcode onto the upstream session. StartSession only records the transport
 // method (play_method "transcode", transcodeAudio false), so without this an
 // audio-only re-encode — video copied — syncs to session sync and the admin
-// activity views as a full video transcode. Shared by the local
-// (ensureTranscodeSession) and remote (startRemoteTranscode) paths.
+// activity views as a full video transcode, and the admin views show the
+// source's resolution and bitrate instead of the encode's target. Shared by the
+// local (ensureTranscodeSession) and remote (startRemoteTranscode) paths.
 func (h *PlaybackHandler) recordTranscodeStreamDetails(ctx context.Context, upstreamSessionID string, opts playback.TranscodeOpts) {
+	h.recordOutputFormat(upstreamSessionID, playback.HLSOutputContainer(opts), playback.OutputProtocolHLS)
 	setter, ok := h.sessionMgr.(transcodeStreamDetailsSetter)
 	if !ok {
 		return
 	}
 	transcodeAudio := playback.TranscodesAudio(opts.TargetCodecAudio)
-	if err := setter.SetTranscodeStreamDetails(upstreamSessionID, opts.TargetCodecVideo, opts.TargetCodecAudio, transcodeAudio, opts.HWAccel, opts.ToneMapMode); err != nil {
+	targetResolution, targetBitrateKbps := opts.TargetResolution, opts.TargetBitrateKbps
+	if opts.TargetCodecVideo == compatCopyCodec {
+		// Copying video applies neither target; keep them only in the recipe
+		// used to match or reconstruct the negotiated stream.
+		targetResolution, targetBitrateKbps = "", 0
+	}
+	if err := setter.SetTranscodeStreamDetails(upstreamSessionID, opts.TargetCodecVideo, opts.TargetCodecAudio, transcodeAudio, opts.EffectiveEncoderHWAccel(), opts.ToneMapMode, targetResolution, targetBitrateKbps); err != nil {
 		slog.WarnContext(ctx, "record transcode stream details failed", "component", "jellycompat",
 			"error", err, "playback_session_id", upstreamSessionID)
 		return
@@ -242,6 +324,23 @@ type SettingsReader interface {
 
 type sessionExpirationHookAdder interface {
 	AddExpirationHook(func(*playback.Session))
+}
+
+type sessionFinisher interface {
+	FinishSession(ctx context.Context, sessionID string) error
+}
+
+// lifecycleAnnouncer tells the admin lifecycle a Jellyfin play started and
+// what pause state its reports carry (playback.SessionManager).
+type lifecycleAnnouncer interface {
+	AnnounceStart(ctx context.Context, sessionID, frontend string)
+	ReportPause(ctx context.Context, sessionID string, paused bool)
+}
+
+// detachedFinisher records the end of a play this replica no longer holds a
+// native copy of (playback.SessionManager.FinishDetached).
+type detachedFinisher interface {
+	FinishDetached(ctx context.Context, s playback.Session)
 }
 
 // PlaybackSessionSyncer flushes the in-memory native-session snapshot into the
@@ -269,18 +368,28 @@ type PlaybackWatchStopConfirmer interface {
 
 // PlaybackHandler serves Jellyfin playback negotiation endpoints.
 type PlaybackHandler struct {
-	cfg                     *config.Config
-	content                 ContentService
-	codec                   *ResourceIDCodec
-	deviceProfiles          *DeviceProfileStore
-	playbackStore           CompatPlaybackStore
-	sessionMgr              SessionManagerInterface
-	fileResolver            FilePathResolver
-	storeProvider           userstore.UserStoreProvider
-	NodePlanner             nodepool.SessionPlanner
-	JWTSecret               string
-	profileStaler           profileStaler
-	profileRefreshRequester profileRefreshRequester
+	cfg            *config.Config
+	content        ContentService
+	codec          *ResourceIDCodec
+	deviceProfiles *DeviceProfileStore
+	playbackStore  CompatPlaybackStore
+	sessionMgr     SessionManagerInterface
+	fileResolver   FilePathResolver
+	downloads      DownloadServer       // nil refuses /Items/{id}/Download
+	accessFilter   AccessFilterResolver // the viewer's scope for downloads
+	storeProvider  userstore.UserStoreProvider
+	ScopeResolver  ScopeResolver
+	NodePlanner    nodepool.SessionPlanner
+	JWTSecret      string
+	// NodeKeys signs calls to transcode nodes with each node's own key.
+	NodeKeys nodeauth.Keyring
+	// SourceGrants grants a transcode node the source of each start; nil
+	// sends none.
+	SourceGrants    nodesource.FileGranter
+	signalsNotifier signalsChangedNotifier
+	// completionObserver hears about each item a progress report marks
+	// watched; it takes a finished movie off the watchlist. Optional.
+	completionObserver      watchstate.CompletionObserver
 	FFmpegPath              string
 	HWAccel                 string
 	TranscodeDir            string
@@ -292,15 +401,26 @@ type PlaybackHandler struct {
 	// and node-affinity rule for free. The reconstruction recipe is carried in the
 	// compat playback store (PlaybackSession.Recipe), since Jellyfin clients cannot
 	// round-trip a native stream token.
-	tm                     *playback.TranscodeManager
-	SubtitleRepo           subtitles.Repository  // optional; enables downloaded subtitles
-	S3Client               subtitles.S3Client    // optional; for serving S3 subtitles
-	S3Bucket               string                // bucket for subtitle storage
+	tm            *playback.TranscodeManager
+	SubtitleRepo  subtitles.Repository // optional; enables downloaded subtitles
+	SubtitleBlobs subtitles.BlobStore  // optional; backs downloaded subtitle reads
+	// AudioPreferences and SubtitlePreferences save the tracks Jellyfin
+	// clients report as the series' remembered tracks; nil saves none.
+	AudioPreferences    AudioPreferenceWriter
+	SubtitlePreferences SubtitlePreferenceWriter
+	// ExternalTimings finds sidecar timing corrections; nil serves sidecars
+	// as they are on disk.
+	ExternalTimings subtitles.ExternalTimingLookup
+	// PlaySync aligns a subtitle the first time a client is served it, when
+	// it was never synced; nil leaves that to a request.
+	PlaySync               subtitles.PlaySyncer
+	Trickplay              TrickplaySheets       // optional; serves seek-bar preview sheets
 	SettingsRepo           SettingsReader        // optional; reads watched threshold setting
 	SessionSyncer          PlaybackSessionSyncer // optional; enables immediate session sync to shared admin view
 	WatchScrobbler         PlaybackWatchScrobbler
 	StableIdentityResolver watchsync.ScrobbleIdentityResolver
 	terminalFallbackDelay  time.Duration
+	terminalRequestWait    time.Duration
 	// RecipeNodeStore hands a remote transcode's reconstruction recipe to the
 	// control-plane recipe store (Redis) so a dedicated transcode node that
 	// restarts can rebuild ffmpeg from it. The node-hop token is server-minted and
@@ -308,8 +428,15 @@ type PlaybackHandler struct {
 	// driven to refresh a stale token, so the node reconstructs from this
 	// server-authoritative store instead (see internal/noderecipe). Optional
 	// (nil disables it — integrated/no-node deployments need no handoff).
-	RecipeNodeStore          recipeNodePutter
-	compatToneMapProbe       func(context.Context, string, string, string) (tonemap.Capabilities, error)
+	RecipeNodeStore recipeNodePutter
+	// StreamDeny is the playback deny marker store every relay to a transcode
+	// node checks before it signs the request. Nil denies nothing.
+	StreamDeny         *playback.StreamDeny
+	compatToneMapProbe func(context.Context, string, string, string) (tonemap.Capabilities, error)
+	// Test hooks for the Dolby Vision strip: the per-file RPU probe and the
+	// API host's dovi_rpu filter check.
+	compatDVRPUProbe         func(context.Context, string) bool
+	compatDVStripLocalProbe  func() bool
 	compatAudioRegistryMu    sync.Mutex
 	compatAudioRegistry      *playback.TransformationRegistryV3
 	compatAudioRegistryPath  string
@@ -317,6 +444,30 @@ type PlaybackHandler struct {
 	// compatLocalTranscodeReady is a test seam invoked after manifest readiness
 	// and before lifecycle-locked publication. Production leaves it nil.
 	compatLocalTranscodeReady func(*playback.TranscodeSession)
+	// compatAutoTranscodePipeline is a test seam for the hw_accel=auto
+	// fallback pipeline; nil uses playback.NewAutoTranscodePipeline.
+	compatAutoTranscodePipeline func(context.Context, playback.TranscodeOpts) *playback.AutoTranscodePipeline
+	// compatScrobbleLocks orders each upstream session's start, report, and
+	// terminal-staging scrobbles; see sendCompatResumeStart, applyCompatReport,
+	// and stageCompatStop.
+	compatScrobbleLocks compatScrobbleLocks
+	// compatMoves single-flights moving a transcode off a node that stopped
+	// answering, so every request that finds the node dead waits on one move.
+	compatMoves singleflight.Group
+	// ratings decides which external ratings the /Sessions NowPlayingItem
+	// carries; nil shows only IMDb and TMDB.
+	ratings *shownRatings
+}
+
+func (h *PlaybackHandler) serverBitrateCap(ctx context.Context, session *Session) (int, error) {
+	if h.ScopeResolver == nil {
+		return 0, nil
+	}
+	scope, err := h.ScopeResolver.Resolve(ctx, compatScopeInput(session.StreamAppUserID, session.ProfileID))
+	if err != nil {
+		return 0, err
+	}
+	return streamlocation.BitrateCap(ctx, scope.MaxLocalStreamBitrateKbps, scope.MaxRemoteStreamBitrateKbps), nil
 }
 
 // recipeNodePutter persists and removes a remote transcode's reconstruction
@@ -349,6 +500,19 @@ func (h *PlaybackHandler) playbackThresholds(ctx context.Context) userstore.Prog
 	return t
 }
 
+// sourceThresholds is playbackThresholds with the end credits of source, the
+// version whose runtime a report's position is measured against. identified
+// is false when source is only a guess at what plays (the first listed one),
+// whose credits could belong to another cut; the percentage rule alone
+// applies then.
+func (h *PlaybackHandler) sourceThresholds(ctx context.Context, source *PlaybackMediaSource, identified bool) userstore.ProgressThresholds {
+	t := h.playbackThresholds(ctx)
+	if identified && source != nil {
+		t.CreditsStartSeconds = source.EndCreditsStart
+	}
+	return t
+}
+
 var errTranscode4KDisallowed = errors.New("4k video transcode disallowed by server settings")
 var errHDRTranscodeUnsupported = errors.New("HDR video transcode requires an enabled validated tone-map executor")
 var errToneMapCapabilityUnavailable = errors.New("tone-map capability discovery is temporarily unavailable")
@@ -356,6 +520,11 @@ var errRemoteTranscodeStartFailed = errors.New("remote transcode start failed")
 var errRemoteSoftwareToneMapStartFailed = errors.New("remote software tone-map start failed")
 var errRemoteStartAdoptedLocal = errors.New("remote start superseded by local transcode")
 var errRemoteStartAdoptedRemote = errors.New("remote start adopted an already-published remote transcode")
+
+// errRemoteKeyframePlanLost reports a node restart of a keyframe-planned
+// session whose replacement keeps FFmpeg's playlist: its segments don't match
+// the planned playlist the player holds.
+var errRemoteKeyframePlanLost = errors.New("transcode node did not plan the keyframe playlist the player holds")
 
 type remoteStartAdoptedRemoteError struct {
 	nodeURL string
@@ -462,7 +631,10 @@ func (h *PlaybackHandler) toneMapPolicyResult(ctx context.Context) (tonemap.Poli
 	if err != nil {
 		return tonemap.PolicyNone, fmt.Errorf("load software tone-map setting: %w", err)
 	}
-	return tonemap.NewPolicy(strings.EqualFold(hardware, "true"), strings.EqualFold(software, "true")), nil
+	return tonemap.NewPolicy(
+		config.AdminSettingEnabled(config.PlaybackTranscodeHardwareToneMapSettingKey, hardware),
+		config.AdminSettingEnabled(config.PlaybackTranscodeSoftwareToneMapSettingKey, software),
+	), nil
 }
 
 // resolveCompatToneMapRecipe classifies an HDR source and freezes the preferred
@@ -516,19 +688,23 @@ func (h *PlaybackHandler) localToneMapCapabilities(ctx context.Context) (tonemap
 	if h.compatToneMapProbe != nil {
 		probe = h.compatToneMapProbe
 	}
-	return probe(ctx, playback.ResolveFFmpegPath(h.FFmpegPath), backend, hwDevice)
+	return probe(ctx, playback.ResolveFFmpegPath(h.FFmpegPath), backend, playback.ToneMapProbeDevice(hwDevice, backend))
 }
 
 // remoteToneMapCapabilities retrieves one transcode node's authenticated,
 // smoke-tested executor inventory under a bounded request deadline.
 func (h *PlaybackHandler) remoteToneMapCapabilities(ctx context.Context, nodeURL string) (tonemap.Capabilities, error) {
-	info, err := h.remoteToneMapCapabilityInfo(ctx, nodeURL)
+	info, err := h.remoteToneMapCapabilityInfo(ctx, nodeauth.TargetTranscode, nodeURL)
 	return info.ToneMapCapabilities, err
 }
 
-func (h *PlaybackHandler) remoteToneMapCapabilityInfo(ctx context.Context, nodeURL string) (playback.HWAccelInfo, error) {
-	info, status, err := transcodenode.FetchHWCapabilities(ctx, http.DefaultClient, nodeURL, h.JWTSecret)
+// remoteToneMapCapabilityInfo reads the capability report of the worker of
+// kind target at nodeURL. The caller names the kind from where it got the
+// URL (the proxy or the transcode pool); proxies serve the same route.
+func (h *PlaybackHandler) remoteToneMapCapabilityInfo(ctx context.Context, target nodeauth.Target, nodeURL string) (playback.HWAccelInfo, error) {
+	info, status, err := transcodenode.FetchHWCapabilities(ctx, transcodeproxy.NodeClient(), nodeURL, target, h.NodeKeys)
 	if err != nil {
+		nodepool.ReportConnectFailure(h.NodePlanner, nodeURL, err)
 		return playback.HWAccelInfo{}, err
 	}
 	if status != http.StatusOK {
@@ -546,7 +722,7 @@ func (h *PlaybackHandler) compatAudioBoostNodeURLs(ctx context.Context, timeout 
 	if !ok {
 		return map[string]struct{}{}, nil
 	}
-	return h.compatAudioBoostNodeURLsFor(ctx, enumerator.TranscodeNodeURLs(), timeout)
+	return h.compatAudioBoostNodeURLsFor(ctx, nodeauth.TargetTranscode, enumerator.TranscodeNodeURLs(), timeout)
 }
 
 func (h *PlaybackHandler) compatAudioBoostProxyNodeURLs(ctx context.Context, timeout time.Duration) (map[string]struct{}, error) {
@@ -554,10 +730,10 @@ func (h *PlaybackHandler) compatAudioBoostProxyNodeURLs(ctx context.Context, tim
 	if !ok {
 		return map[string]struct{}{}, nil
 	}
-	return h.compatAudioBoostNodeURLsFor(ctx, enumerator.ProxyNodeURLs(), timeout)
+	return h.compatAudioBoostNodeURLsFor(ctx, nodeauth.TargetProxy, enumerator.ProxyNodeURLs(), timeout)
 }
 
-func (h *PlaybackHandler) compatAudioBoostNodeURLsFor(ctx context.Context, nodeURLs []string, timeout time.Duration) (map[string]struct{}, error) {
+func (h *PlaybackHandler) compatAudioBoostNodeURLsFor(ctx context.Context, target nodeauth.Target, nodeURLs []string, timeout time.Duration) (map[string]struct{}, error) {
 	result := make(map[string]struct{})
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -572,7 +748,7 @@ func (h *PlaybackHandler) compatAudioBoostNodeURLsFor(ctx context.Context, nodeU
 		wg.Add(1)
 		go func(i int, nodeURL string) {
 			defer wg.Done()
-			results[i].info, results[i].err = h.remoteToneMapCapabilityInfo(fetchCtx, nodeURL)
+			results[i].info, results[i].err = h.remoteToneMapCapabilityInfo(fetchCtx, target, nodeURL)
 		}(i, nodeURL)
 	}
 	wg.Wait()
@@ -626,7 +802,10 @@ func (h *PlaybackHandler) resolveCompatIdentityRouteWithPolicy(
 		workload = noderouting.WorkloadRemux
 		delivery = noderouting.DeliveryProgressiveRemux
 	}
-	proxyEligible := h.compatProxyEligibility(ctx, requiresAudioBoost)
+	// Narrowed to proxies the client can reach on its access path: a client
+	// that arrived through a network access provider never receives a LAN
+	// origin, and with no reachable proxy the API-egress shapes apply.
+	proxyEligible := nodepool.ClientReachableVia(netaccess.PathFromContext(ctx), h.compatProxyEligibility(ctx, requiresAudioBoost))
 	decision, err := noderouting.Resolve(noderouting.AdaptSessionPlanner(h.NodePlanner), noderouting.ResolveRequest{
 		Request: noderouting.Request{
 			Workload: workload, Delivery: delivery,
@@ -652,6 +831,17 @@ func compatSupportsAudioBoost(transformations []playback.TransformationV3) bool 
 		if strings.EqualFold(strings.TrimSpace(transformation.Name), playback.TransformationAudioToAACV3) &&
 			strings.EqualFold(strings.TrimSpace(transformation.Executor), playback.ExecutorServerV3) &&
 			strings.TrimSpace(transformation.RecipeVersion) == playback.TransformationAudioToAACRecipeVersionV3 {
+			return true
+		}
+	}
+	return false
+}
+
+func compatSupportsHEVCEncoding(transformations []playback.TransformationV3) bool {
+	for _, transformation := range transformations {
+		if strings.EqualFold(strings.TrimSpace(transformation.Name), playback.TransformationVideoToHEVCV3) &&
+			strings.EqualFold(strings.TrimSpace(transformation.Executor), playback.ExecutorServerV3) &&
+			strings.TrimSpace(transformation.RecipeVersion) == playback.TransformationVideoToHEVCRecipeVersionV3 {
 			return true
 		}
 	}
@@ -724,7 +914,13 @@ func (h *PlaybackHandler) remoteTranscodeStartTimeout(request transcodenode.Tran
 		return compatRemoteTranscodeStartTimeout
 	}
 	if request.ToneMapMode == "" {
-		return 20 * time.Second
+		timeout := 20 * time.Second
+		if request.RequireReady || request.AutoFallbackReady {
+			// The node answers only after its first manifest, which under
+			// hw_accel=auto can follow an early exit on each safer path.
+			timeout += transcodenode.TranscodeStartReadyMaxDuration
+		}
+		return timeout
 	}
 	timeout := playback.NormalizeProbeRequestTimeout(nodeProbeTimeoutMillis, h.toneMapCapabilityTimeout()) + playback.ManifestStartupTimeout
 	if request.ToneMapPreflightRequired {
@@ -953,6 +1149,29 @@ func (h *PlaybackHandler) resolveCompatHLSRouteOnNodeWithPolicy(
 	excludedShapes map[string]struct{},
 	policy config.PlaybackRoutingPolicy,
 ) (noderouting.Decision, error) {
+	request, err := h.compatHLSResolveRequest(
+		ctx, session, file, source, requiredToneMapMode, requiredTranscodeURL, excludedNodes, excludedShapes, policy,
+	)
+	if err != nil {
+		return noderouting.Decision{}, err
+	}
+	return noderouting.Resolve(noderouting.AdaptSessionPlanner(h.NodePlanner), request)
+}
+
+// compatHLSResolveRequest builds the route request for a Jellyfin-compatible
+// HLS transcode: the workload, the capability filter for the frozen recipe,
+// and the proxy filter for the client's access path.
+func (h *PlaybackHandler) compatHLSResolveRequest(
+	ctx context.Context,
+	session *playback.Session,
+	file *models.MediaFile,
+	source PlaybackMediaSource,
+	requiredToneMapMode tonemap.Mode,
+	requiredTranscodeURL string,
+	excludedNodes map[string]struct{},
+	excludedShapes map[string]struct{},
+	policy config.PlaybackRoutingPolicy,
+) (noderouting.ResolveRequest, error) {
 	videoTranscode := !compatHLSCopiesVideo(source)
 	workload := noderouting.WorkloadRemux
 	delivery := noderouting.DeliveryHLSRemux
@@ -963,7 +1182,13 @@ func (h *PlaybackHandler) resolveCompatHLSRouteOnNodeWithPolicy(
 	eligible, err := h.compatTranscodeEligibility(ctx, file, videoTranscode,
 		compatHLSRecipeSourceAudioChannels(source), requiredToneMapMode, excludedNodes, policy)
 	if err != nil {
-		return noderouting.Decision{}, err
+		return noderouting.ResolveRequest{}, err
+	}
+	if source.DVStripToHDR10 && !videoTranscode {
+		eligible, excludedShapes = h.compatDVStripRouting(ctx, eligible, excludedShapes, compatHLSRecipeSourceAudioChannels(source))
+	}
+	if compatSourceTargetVideoCodec(source) == compatVideoCodecHEVC {
+		eligible, excludedShapes = h.compatHEVCRouting(ctx, source, eligible, excludedShapes)
 	}
 	currentTranscodeURL := session.TranscodeNodeURL
 	if requiredTranscodeURL != "" {
@@ -975,15 +1200,20 @@ func (h *PlaybackHandler) resolveCompatHLSRouteOnNodeWithPolicy(
 		}
 		currentTranscodeURL = requiredTranscodeURL
 	}
-	return noderouting.Resolve(noderouting.AdaptSessionPlanner(h.NodePlanner), noderouting.ResolveRequest{
+	return noderouting.ResolveRequest{
 		Request: noderouting.Request{
 			Workload: workload, Delivery: delivery,
 			Policy: policy, ProxyAllowed: h.JWTSecret != "",
 		},
 		SessionID: session.ID, CurrentTranscodeURL: currentTranscodeURL,
 		EstimatedBitrateKbps: source.Version.Bitrate,
-		TranscodeEligible:    eligible, ExcludedShapeIDs: excludedShapes,
-	})
+		TranscodeEligible:    eligible,
+		// Proxy egress only through a proxy the client can reach on its access
+		// path; nil on the default path, so every healthy proxy stays eligible.
+		ProxyEligible:    nodepool.ClientReachableVia(netaccess.PathFromContext(ctx), nil),
+		ExcludedShapeIDs: excludedShapes,
+		TranscodesAudio:  compatHLSTranscodesAudio(source),
+	}, nil
 }
 
 func (h *PlaybackHandler) releaseCompatSessionReservation(sessionID string) {
@@ -992,14 +1222,25 @@ func (h *PlaybackHandler) releaseCompatSessionReservation(sessionID string) {
 	}
 }
 
-// allow4KVideoTranscode reads the allow_4k_transcode server setting,
-// defaulting to deny like the native playback handler.
+// allow4KVideoTranscode reads the allow_4k_transcode server setting like the
+// native playback handler: an unset row is the server default, and an
+// unreadable setting denies.
 func (h *PlaybackHandler) allow4KVideoTranscode(ctx context.Context) bool {
 	if h.SettingsRepo == nil {
 		return false
 	}
-	v, _ := h.SettingsRepo.Get(ctx, config.Allow4KTranscodeSettingKey)
-	return v == "true"
+	v, err := h.SettingsRepo.Get(ctx, config.Allow4KTranscodeSettingKey)
+	return err == nil && config.AdminSettingEnabled(config.Allow4KTranscodeSettingKey, v)
+}
+
+// allowHEVCVideoEncoding reads opt-in HEVC encoding. Missing or unreadable
+// settings fail closed and retain the H.264 ladder.
+func (h *PlaybackHandler) allowHEVCVideoEncoding(ctx context.Context) bool {
+	if h.SettingsRepo == nil {
+		return false
+	}
+	v, err := h.SettingsRepo.Get(ctx, config.PlaybackAllowHEVCEncodingSettingKey)
+	return err == nil && config.AdminSettingEnabled(config.PlaybackAllowHEVCEncodingSettingKey, v)
 }
 
 type compatTranscodingPolicyChecker interface {
@@ -1039,7 +1280,10 @@ func is4KResolution(res string) bool {
 // Jellyfin-compatible VideoToolbox tone maps. Those requests intentionally
 // preserve source dimensions, so leaving the bitrate unset would make the
 // encoder use its 1080p fallback even for 4K sources.
-func compatVideoToolboxToneMapBitrateKbps(version catalog.FileVersion, recipe compatToneMapRecipe) int {
+func compatVideoToolboxToneMapBitrateKbps(version catalog.FileVersion, recipe compatToneMapRecipe, clientBitrateKbps int) int {
+	if clientBitrateKbps > 0 {
+		return 0
+	}
 	if recipe.mode != tonemap.ModeHardware || recipe.hwAccel != tonemap.BackendVideoToolbox {
 		return 0
 	}
@@ -1076,6 +1320,29 @@ func compatVideoToolboxToneMapBitrateKbps(version catalog.FileVersion, recipe co
 		return version.Bitrate
 	default:
 		return 0
+	}
+}
+
+// compatTargetResolutionForBitrate is the encoder height a Jellyfin client's
+// bitrate limit earns on Silo's shared ladder (playback.LadderClassForBitrate),
+// fit to the source's aspect ratio. Empty leaves the source unscaled: at 20
+// Mbps and above, and whenever the source already fits the class.
+func compatTargetResolutionForBitrate(kbps int64, track models.VideoTrack) string {
+	if kbps <= 0 {
+		return ""
+	}
+	class := playback.LadderClassForBitrate(int(kbps), parseCompatFrameRate(track.FrameRate), compatTargetVideoCodec)
+	if class >= 2160 {
+		return ""
+	}
+	width, height := playback.FitLadderBox(track.Width, track.Height, class)
+	switch {
+	case height == 0:
+		return strconv.Itoa(class) + "p"
+	case width == track.Width && height == track.Height:
+		return ""
+	default:
+		return strconv.Itoa(height) + "p"
 	}
 }
 
@@ -1121,12 +1388,17 @@ func NewPlaybackHandler(
 	h.SubtitleCache = playback.NewSubtitleCache(func() string { return h.TranscodeDir })
 	// Wire the shared transcode manager with closures so it reads the handler's
 	// (late-set) JWTSecret lazily, matching the native handler.
-	h.tm.JWTSecretFn = func() string { return h.JWTSecret }
+	h.tm.NodeKeysFn = func() nodeauth.Keyring { return h.NodeKeys }
+	h.tm.NodeRecipesFn = func() playback.NodeRecipeDeleter {
+		deleter, _ := h.RecipeNodeStore.(playback.NodeRecipeDeleter)
+		return deleter
+	}
 	h.tm.Config = func() playback.TranscodeRuntimeConfig {
 		return playback.TranscodeRuntimeConfig{
 			TranscodeDir:            h.TranscodeDir,
 			FFmpegPath:              h.FFmpegPath,
 			HWAccel:                 h.HWAccel,
+			HWDevice:                h.localHWDevice(),
 			SegmentRetentionSeconds: h.segmentRetentionSeconds(),
 		}
 	}
@@ -1140,38 +1412,32 @@ func NewPlaybackHandler(
 	}); ok {
 		h.tm.Sessions = reg
 	}
-	h.tm.OnFFmpegCrash = func(ctx context.Context, sessionID string, dead *playback.TranscodeSession) {
-		// ffmpeg crash: drop the dead transcode and stop the upstream native
-		// session. The recipe stays in the compat store so a resume reconstructs.
-		nodeURL := ""
-		var upstreamSession *playback.Session
-		if h.sessionMgr != nil {
-			if up, err := h.sessionMgr.GetSession(sessionID); err == nil && up != nil {
-				upstreamSession = up
-				nodeURL = up.TranscodeNodeURL
-			}
-		}
-		// Guarded close is the authoritative gate: only tear down if the live entry
-		// is still the crashed one. We must NOT stop the upstream session before this
-		// check — if a successor reconstructed under the same id between ffmpeg's exit
-		// and here, an early StopSession would orphan its ffmpeg (live transcode, no
-		// session). Only stop the upstream session when the compare-and-delete matched
-		// the dead transcode. The recipe stays in the compat store either way so a
-		// resume reconstructs.
-		if h.sessionMgr != nil && h.tm.CloseTranscodeSessionIf(sessionID, dead, nodeURL) {
-			if h.playbackStore != nil {
-				if playSession, ok := h.playbackStore.FindByUpstreamSessionID(sessionID); ok {
-					h.dispatchCompatScrobble(ctx, compatScrobblePause, playSession, upstreamSession, nil)
-				}
-			}
-			_ = h.sessionMgr.StopSession(sessionID)
-		}
-	}
 	if adder, ok := sessionMgr.(sessionExpirationHookAdder); ok {
 		adder.AddExpirationHook(h.handleExpiredSession)
 	}
+	if registrar, ok := sessionMgr.(compatAdminEndRegistrar); ok {
+		registrar.SetCompatAdminEnd(h.endUpstreamSessionAsAdmin)
+	}
 	return h
 }
+
+// compatAdminEndRegistrar and transportStopWatcher are probed for on the
+// session manager at run time, so a manager without them would switch an
+// administrator's end, or the abort of a progressive remux, off without a
+// sign. The assertions below fail the build if the production manager stops
+// providing either.
+type compatAdminEndRegistrar interface {
+	SetCompatAdminEnd(playback.CompatAdminEnd)
+}
+
+type transportStopWatcher interface {
+	WatchTransportStop(sessionID string) (<-chan struct{}, func())
+}
+
+var (
+	_ compatAdminEndRegistrar = (*playback.SessionManager)(nil)
+	_ transportStopWatcher    = (*playback.SessionManager)(nil)
+)
 
 func (h *PlaybackHandler) handleExpiredSession(session *playback.Session) {
 	if h == nil || h.tm == nil || session == nil {
@@ -1179,6 +1445,95 @@ func (h *PlaybackHandler) handleExpiredSession(session *playback.Session) {
 	}
 	sessionCopy := *session
 	go h.tm.CloseTranscodeSession(sessionCopy.ID, sessionCopy.TranscodeNodeURL)
+}
+
+// endUpstreamSessionAsAdmin ends the play attached to an upstream session an
+// administrator stopped or terminated, and reports whether it found one.
+// Stopping the native session does not end a Jellyfin play: the client's next
+// segment, manifest or progress request would rebuild the session from the
+// play's row and adopt the transcode, which runs in this handler's manager.
+// The row is retired first, so those requests answer not found on every
+// server sharing the store, and then the local transcode is closed.
+//
+// Only a play whose stream the server produces is ended this way. A
+// direct-play play keeps its row (adminEndRetiresPlay) and is not reported
+// as found.
+//
+// The native session is left to the administrator path that called this,
+// which stops it and records the play. A request already past its row lookup
+// can still rebuild what this ends, and no later request reaches what it
+// rebuilt. After the session stop, it registers the session and a transcode
+// again, and the idle sweep reaps the session and closes the transcode.
+// Between the close below and the session stop, it restarts the transcode
+// under a session that is then stopped, which no expiry hook reaches; the
+// second close, once the session has stopped, is for that transcode.
+func (h *PlaybackHandler) endUpstreamSessionAsAdmin(ctx context.Context, upstreamSessionID string) bool {
+	if h == nil || h.playbackStore == nil || upstreamSessionID == "" {
+		return false
+	}
+	retired, err := h.playbackStore.RetireUpstreamSession(upstreamSessionID)
+	if err != nil {
+		slog.WarnContext(ctx, "jellycompat could not retire a play an administrator ended; retrying", "component", "jellycompat",
+			"upstream_session_id", upstreamSessionID, "error", err)
+		h.scheduleCompatAdminEndRetry(upstreamSessionID, time.Now().Add(playback.MaxTokenTTL), 1)
+	}
+	if h.tm != nil {
+		h.tm.CloseTranscodeSession(upstreamSessionID, "")
+		if retired {
+			h.closeTranscodeOnceSessionStops(upstreamSessionID)
+		}
+	}
+	return retired
+}
+
+// compatAdminEndStopWait bounds the wait for the administrator path to stop
+// the native session of a play this handler retired. The stop follows the
+// retirement at once; the bound only ends the wait if it never comes.
+const compatAdminEndStopWait = 30 * time.Second
+
+// closeTranscodeOnceSessionStops closes the play's transcode again once its
+// native session has stopped, so a transcode a request started in between is
+// not left without a session to expire it. A session this server does not
+// hold counts as stopped, and closing an absent transcode does nothing.
+func (h *PlaybackHandler) closeTranscodeOnceSessionStops(upstreamSessionID string) {
+	watcher, ok := h.sessionMgr.(transportStopWatcher)
+	if !ok {
+		return
+	}
+	stopped, release := watcher.WatchTransportStop(upstreamSessionID)
+	go func() {
+		defer release()
+		select {
+		case <-stopped:
+		case <-time.After(compatAdminEndStopWait):
+		}
+		h.tm.CloseTranscodeSession(upstreamSessionID, "")
+	}()
+}
+
+// scheduleCompatAdminEndRetry repeats a retirement whose write failed until
+// the store accepts it, as scheduleCompatTerminalHide does for a client's
+// stop, so the other servers do not keep routing the play. It retries by
+// upstream session, not by play: a server that does not hold the play never
+// learned its id. deadline is the default lifetime of a play's row.
+func (h *PlaybackHandler) scheduleCompatAdminEndRetry(upstreamSessionID string, deadline time.Time, attempt int) {
+	time.AfterFunc(compatTerminalRetryDelay(attempt), func() {
+		if !time.Now().Before(deadline) {
+			return
+		}
+		if _, err := h.playbackStore.RetireUpstreamSession(upstreamSessionID); err != nil {
+			h.scheduleCompatAdminEndRetry(upstreamSessionID, deadline, attempt+1)
+		}
+	})
+}
+
+// localHWDevice is the configured playback.hw_device for transcodes this API
+// host runs itself. Remote dispatch resolves the executor's own device instead.
+func (h *PlaybackHandler) localHWDevice() string {
+	if h.cfg == nil {
+		return ""
+	}
+	return h.cfg.Playback.HWDevice
 }
 
 func (h *PlaybackHandler) segmentRetentionSeconds() int {
@@ -1232,7 +1587,10 @@ func (h *PlaybackHandler) CleanupOrphanedTranscodes() (int, error) {
 }
 
 // buildProxyRedirectURL signs a stream token and builds the redirect URL for
-// the given proxy node (the planner's pick for this session).
+// the given proxy node (the planner's pick for this session) on the client's
+// access path. A proxy with no origin on that path is an error, which every
+// caller treats like an unavailable proxy transport: the reservation is
+// released and the stream is served from this server.
 func (h *PlaybackHandler) buildProxyRedirectURL(
 	playSessionID string,
 	upstreamSessionID string,
@@ -1244,9 +1602,14 @@ func (h *PlaybackHandler) buildProxyRedirectURL(
 	transcodeNodeURL string,
 	seekSeconds float64,
 	proxyNode *nodepool.Node,
+	path netaccess.Path,
 ) (string, error) {
 	if proxyNode == nil || h.JWTSecret == "" {
 		return "", fmt.Errorf("proxy transport unavailable")
+	}
+	base := proxyNode.ClientURLFor(path)
+	if base == "" {
+		return "", fmt.Errorf("proxy %d has no client origin on access path %q", proxyNode.ID, path.Provider)
 	}
 
 	audioTrackIndex := 0
@@ -1265,31 +1628,40 @@ func (h *PlaybackHandler) buildProxyRedirectURL(
 		targetAudioCodec = compatCopyCodec
 	}
 	claims := streamtoken.Claims{
-		SessionID:           upstreamSessionID,
-		MediaPath:           file.FilePath,
-		PlayMethod:          method,
-		TranscodeAudio:      source.TranscodeAudio,
-		TargetCodecAudio:    targetAudioCodec,
-		AudioTrackIndex:     audioTrackIndex,
-		SourceAudioChannels: sourceAudioChannels,
-		AudioOnly:           file.IsAudioOnly(),
-		TranscodeNode:       transcodeNodeURL,
-		DVProfile:           file.PrimaryDVProfile(),
-		RoutingWorkload:     string(noderouting.WorkloadDirectPlay),
-		RoutingExecution:    string(noderouting.ExecutionNone),
-		RoutingEgress:       string(noderouting.EgressProxy),
-		RoutingEgressNodeID: proxyNode.ID,
+		SessionID:              upstreamSessionID,
+		MediaPath:              file.FilePath,
+		PlayMethod:             method,
+		TranscodeAudio:         source.TranscodeAudio,
+		TargetCodecAudio:       targetAudioCodec,
+		AudioTrackIndex:        audioTrackIndex,
+		SourceAudioChannels:    sourceAudioChannels,
+		AudioOnly:              file.IsAudioOnly(),
+		TranscodeNode:          transcodeNodeURL,
+		DVProfile:              file.PrimaryDVProfile(),
+		RoutingWorkload:        string(noderouting.WorkloadDirectPlay),
+		RoutingExecution:       string(noderouting.ExecutionNone),
+		RoutingEgress:          string(noderouting.EgressProxy),
+		RoutingEgressNodeID:    proxyNode.ID,
+		RoutingNetworkProvider: new(path.Provider),
 	}
 	switch method {
 	case string(playback.PlayRemux):
+		if !source.TranscodeAudio {
+			claims.CopyAudioCodec = compatSourceAudioCodec(source)
+		}
 		claims.RoutingWorkload = string(noderouting.WorkloadRemux)
 		claims.RoutingExecution = string(noderouting.ExecutionProxy)
+		claims.RoutingExecutionNodeID = proxyNode.ID
 	case string(playback.PlayTranscode):
+		if targetAudioCodec == compatCopyCodec {
+			claims.CopyAudioCodec = compatSourceAudioCodec(source)
+		}
 		claims.RoutingWorkload = string(noderouting.WorkloadVideoTranscode)
 		if compatHLSCopiesVideo(source) {
 			claims.RoutingWorkload = string(noderouting.WorkloadRemux)
 		}
 		claims.RoutingExecution = string(noderouting.ExecutionTranscode)
+		claims.RoutingExecutionNodeID = h.compatTranscodeNodeID(transcodeNodeURL, nil)
 	}
 	if playback.IsAudioToAACStereoDownmixV3(claims.SourceAudioChannels, claims.TargetCodecAudio, claims.TargetAudioChannels) {
 		// Compatibility AAC output is stereo by default. Freeze that effective
@@ -1317,6 +1689,7 @@ func (h *PlaybackHandler) buildProxyRedirectURL(
 		claims.PlayMethod = streamtoken.PlayMethodCopyFMP4Transcode
 		claims.CopyFMP4RecipeVersion = playback.CopyFMP4RecipeVersion
 		claims.CopyVideoMPEGTS = source.HLSRemuxMPEGTS
+		claims.KeyframePlaylist = source.KeyframePlaylist
 	}
 	if compatSession != nil {
 		claims.UserID = compatSession.StreamAppUserID
@@ -1333,19 +1706,19 @@ func (h *PlaybackHandler) buildProxyRedirectURL(
 
 	switch method {
 	case string(playback.PlayDirect):
-		return nodepool.NodeEndpoint(proxyNode.ClientURL(), "/stream/direct/"+token), nil
+		return nodepool.NodeEndpoint(base, "/stream/direct/"+token), nil
 	case string(playback.PlayRemux):
 		remuxPath := "/stream/remux/"
 		if claims.PlayMethod == streamtoken.PlayMethodAudioDownmixRemux {
 			remuxPath = "/stream/remux/audio-v2/"
 		}
-		redirectURL := nodepool.NodeEndpoint(proxyNode.ClientURL(), remuxPath+token)
+		redirectURL := nodepool.NodeEndpoint(base, remuxPath+token)
 		if seekSeconds > 0 {
 			redirectURL += "?seek=" + strconv.FormatFloat(seekSeconds, 'f', -1, 64)
 		}
 		return redirectURL, nil
 	case string(playback.PlayTranscode):
-		return nodepool.NodeEndpoint(proxyNode.ClientURL(),
+		return nodepool.NodeEndpoint(base,
 			"/stream/transcode/"+token+"/master.m3u8?"+playback.SourceTimelineQueryParam+"=1"), nil
 	default:
 		return "", fmt.Errorf("unsupported proxy method %q", method)
@@ -1393,6 +1766,16 @@ func (h *PlaybackHandler) remoteDispatchHWAccel(nodeURL string) string {
 	return node.EffectiveHWAccel(h.HWAccel)
 }
 
+// compatRemoteAutoFallbackEligible reports a video transcode dispatched with
+// hw_accel=auto and no tone map. The node can fall back to a safer path for
+// it, but only while it waits for the first manifest, and only the node knows
+// whether its live hardware enables that fallback.
+func compatRemoteAutoFallbackEligible(request transcodenode.TranscodeStartRequest) bool {
+	return request.ToneMapMode == "" &&
+		!strings.EqualFold(strings.TrimSpace(request.TargetCodecVideo), compatCopyCodec) &&
+		strings.EqualFold(strings.TrimSpace(request.HWAccel), "auto")
+}
+
 // startRemoteTranscode submits a frozen compatibility recipe to a selected node.
 func (h *PlaybackHandler) startRemoteTranscode(
 	ctx context.Context,
@@ -1405,10 +1788,13 @@ func (h *PlaybackHandler) startRemoteTranscode(
 ) error {
 	return h.startRemoteTranscodeWithToneMapMode(
 		ctx, playSessionID, upstreamSessionID, source, file,
-		initialSeekSeconds, transcodeNodeURL, "",
+		initialSeekSeconds, transcodeNodeURL, "", false,
 	)
 }
 
+// startRemoteTranscodeWithToneMapMode is startRemoteTranscode with a required
+// tone-map mode. requireKeyframePlan rejects a node that keeps FFmpeg's
+// playlist: a restart of a session whose player holds the planned one.
 func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 	ctx context.Context,
 	playSessionID string,
@@ -1418,6 +1804,7 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 	initialSeekSeconds float64,
 	transcodeNodeURL string,
 	requiredToneMapMode tonemap.Mode,
+	requireKeyframePlan bool,
 ) error {
 	// Remote contenders for one upstream session single-flight across route
 	// binding, node start, and durable publication. This uses a dedicated key,
@@ -1435,25 +1822,42 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 		expectedAudioTrackIndex := compatAudioTrackIndexOrDefault(source)
 		if current, ok := h.playbackStore.Get(playSessionID); ok && current.TranscodeStarted && current.Recipe != nil && current.Recipe.TranscodeNodeURL != "" &&
 			current.Recipe.MediaFileID == source.FileID &&
+			compatRecipeTargetVideoMatchesSource(current.Recipe, source) &&
 			current.Recipe.SourceAudioChannels == expectedSourceAudioChannels &&
 			current.Recipe.AudioTrackIndex == expectedAudioTrackIndex &&
+			current.Recipe.RequireAudioTrack == compatRequiresAudioTrack(source) &&
 			playback.ValidateCopyFMP4RecipeCard(*current.Recipe) == nil {
+			// A drained node runs no session, so the runtime recorded on it is
+			// gone; start a fresh one instead of pinning the client to it.
+			drain, canDrain := h.NodePlanner.(compatTranscodeNodeDrain)
 			if upstream, sessionErr := h.sessionMgr.GetSession(upstreamSessionID); sessionErr == nil && upstream != nil &&
-				strings.TrimRight(upstream.TranscodeNodeURL, "/") == strings.TrimRight(current.Recipe.TranscodeNodeURL, "/") {
+				strings.TrimRight(upstream.TranscodeNodeURL, "/") == strings.TrimRight(current.Recipe.TranscodeNodeURL, "/") &&
+				(!canDrain || !drain.TranscodeNodeDrained(current.Recipe.TranscodeNodeURL)) {
 				return &remoteStartAdoptedRemoteError{nodeURL: current.Recipe.TranscodeNodeURL}
 			}
 		}
 	}
-	if sourceAudioChannels := compatHLSRecipeSourceAudioChannels(source); sourceAudioChannels > 0 {
+	sourceAudioChannels := compatHLSRecipeSourceAudioChannels(source)
+	hevcEncoding := compatSourceTargetVideoCodec(source) == compatVideoCodecHEVC
+	if sourceAudioChannels > 0 || hevcEncoding {
 		capabilityCtx, cancelCapabilityFetch := context.WithTimeout(ctx, h.toneMapCapabilityTimeout())
-		info, capabilityErr := h.remoteToneMapCapabilityInfo(capabilityCtx, transcodeNodeURL)
+		info, capabilityErr := h.remoteToneMapCapabilityInfo(capabilityCtx, nodeauth.TargetTranscode, transcodeNodeURL)
 		cancelCapabilityFetch()
 		if capabilityErr != nil {
-			return fmt.Errorf("load transcode node audio recipe capabilities: %w", capabilityErr)
+			return fmt.Errorf("load transcode node recipe capabilities: %w", capabilityErr)
 		}
-		if !compatSupportsAudioBoost(info.Transformations) {
+		if sourceAudioChannels > 0 && !compatSupportsAudioBoost(info.Transformations) {
 			return fmt.Errorf("transcode node does not support %s recipe %s", playback.TransformationAudioToAACV3, playback.TransformationAudioToAACRecipeVersionV3)
 		}
+		if hevcEncoding && !compatSupportsHEVCEncoding(info.Transformations) {
+			// Keep the negotiated codec and packaging frozen. The caller can
+			// exclude this node and try another executor without sending it a
+			// recipe it cannot run or silently replacing HEVC with H.264.
+			return fmt.Errorf("transcode node does not support %s recipe %s", playback.TransformationVideoToHEVCV3, playback.TransformationVideoToHEVCRecipeVersionV3)
+		}
+	}
+	if source.DVStripToHDR10 && compatHLSCopiesVideo(source) && !h.compatTranscodeNodeCanStrip(transcodeNodeURL) {
+		return fmt.Errorf("transcode node does not support %s recipe %s", playback.TransformationServerDV7HDR10V3, compatDVStripRecipeVersion)
 	}
 	if h.sessionMgr != nil {
 		if err := h.sessionMgr.SetTranscodeNodeURL(upstreamSessionID, transcodeNodeURL); err != nil {
@@ -1474,7 +1878,17 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 	if initialSeekSeconds > 0 && segmentDuration > 0 {
 		startSegmentNumber = int(initialSeekSeconds / float64(segmentDuration))
 	}
+	streamOriginSeconds := 0.0
+	copySeekAnchorResolved := source.SiloSeekReanchor && compatHLSCopiesVideo(source)
+	if copySeekAnchorResolved {
+		var seekErr error
+		streamOriginSeconds, startSegmentNumber, seekErr = playback.ResolveCopySeekAnchor(ctx, h.FFmpegPath, file.FilePath, initialSeekSeconds, segmentDuration)
+		if seekErr != nil {
+			return fmt.Errorf("resolve compatibility seek anchor: %w", seekErr)
+		}
+	}
 	sourceVideoCodec, sourceVideoProfile, sourceVideoBitDepth := playback.SourceVideoTranscodeFacts(file)
+	sourceVideoWidth, sourceVideoHeight := playback.SourceVideoDimensions(file)
 	toneMapRecipe := compatToneMapRecipe{}
 	var toneMapCapabilities tonemap.Capabilities
 	nodeProbeTimeoutMillis := int64(0)
@@ -1495,7 +1909,7 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 			var capabilityErr error
 			capabilityCtx, cancelCapabilityFetch := context.WithTimeout(ctx, h.toneMapCapabilityTimeout())
 			var info playback.HWAccelInfo
-			info, capabilityErr = h.remoteToneMapCapabilityInfo(capabilityCtx, transcodeNodeURL)
+			info, capabilityErr = h.remoteToneMapCapabilityInfo(capabilityCtx, nodeauth.TargetTranscode, transcodeNodeURL)
 			toneMapCapabilities = info.ToneMapCapabilities
 			nodeProbeTimeoutMillis = info.ProbeRequestTimeoutMillis
 			cancelCapabilityFetch()
@@ -1528,23 +1942,44 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 		}
 	}
 
+	// A Jellyfin transcode runs under its playback session's own id.
 	reqBody := transcodenode.TranscodeStartRequest{
-		SessionID:           upstreamSessionID,
-		InputPath:           file.FilePath,
-		SourceVideoCodec:    sourceVideoCodec,
-		SourceVideoProfile:  sourceVideoProfile,
-		SourceVideoBitDepth: sourceVideoBitDepth,
-		SeekSeconds:         initialSeekSeconds,
-		StartSegmentNumber:  startSegmentNumber,
-		TargetCodecVideo:    compatTargetVideoCodec,
-		TargetCodecAudio:    compatTargetAudioCodec,
-		SegmentDuration:     segmentDuration,
-		HWAccel:             h.remoteDispatchHWAccel(transcodeNodeURL),
-		AudioTrackIndex:     compatAudioTrackIndexOrDefault(source),
-		SourceAudioChannels: compatHLSRecipeSourceAudioChannels(source),
-		TotalDuration:       float64(source.Version.Duration),
-		RequireReady:        toneMapRecipe.mode != "",
-		ThrottleSeconds:     playback.ConfiguredTranscodeThrottleSeconds(ctx, h.SettingsRepo),
+		SessionID:              upstreamSessionID,
+		PlaybackSessionID:      upstreamSessionID,
+		MediaFileID:            file.ID,
+		InputPath:              file.FilePath,
+		SourceVideoCodec:       sourceVideoCodec,
+		SourceVideoProfile:     sourceVideoProfile,
+		SourceVideoBitDepth:    sourceVideoBitDepth,
+		SourceVideoProgressive: playback.SourceVideoProgressive(file),
+		SourceVideoWidth:       sourceVideoWidth,
+		SourceVideoHeight:      sourceVideoHeight,
+		SeekSeconds:            initialSeekSeconds,
+		StreamOriginSeconds:    streamOriginSeconds,
+		CopySeekAnchorResolved: copySeekAnchorResolved,
+		StartSegmentNumber:     startSegmentNumber,
+		SubtitleBurnIn:         source.SubtitleBurnIn,
+		SubtitleTrackIndex:     source.SubtitleTrackIndex,
+		SubtitleCodec:          source.SubtitleCodec,
+		TargetBitrateKbps:      source.TargetBitrateKbps,
+		TargetResolution:       source.TargetResolution,
+		TargetAudioChannels:    source.TargetAudioChannels,
+		TargetCodecVideo:       compatSourceTargetVideoCodec(source),
+		TargetCodecAudio:       compatTargetAudioCodec,
+		VideoSampleEntry:       compatSourceVideoSampleEntry(source),
+		SegmentDuration:        segmentDuration,
+		HWAccel:                h.remoteDispatchHWAccel(transcodeNodeURL),
+		AudioTrackIndex:        compatAudioTrackIndexOrDefault(source),
+		RequireAudioTrack:      compatRequiresAudioTrack(source),
+		SourceAudioChannels:    compatHLSRecipeSourceAudioChannels(source),
+		TotalDuration:          float64(source.Version.Duration),
+		RequireReady:           toneMapRecipe.mode != "",
+		ThrottleSeconds:        playback.ConfiguredTranscodeThrottleSeconds(ctx, h.SettingsRepo),
+	}
+	if h.sessionMgr != nil {
+		if upstream, err := h.sessionMgr.GetSession(upstreamSessionID); err == nil && upstream != nil {
+			reqBody.UserID, reqBody.ProfileID = upstream.UserID, upstream.ProfileID
+		}
 	}
 	if playback.IsAudioToAACStereoDownmixV3(reqBody.SourceAudioChannels, reqBody.TargetCodecAudio, reqBody.TargetAudioChannels) {
 		reqBody.AudioRecipeVersion = playback.TransformationAudioToAACRecipeVersionV3
@@ -1566,18 +2001,50 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 		reqBody.ToneMapDVRPUPresent = toneMapRecipe.dvRPUPresent
 		reqBody.HWAccel = toneMapRecipe.hwAccel
 	}
-	autoVideoToolboxBitrate := compatVideoToolboxToneMapBitrateKbps(source.Version, toneMapRecipe)
-	if autoVideoToolboxBitrate > 0 {
+	autoVideoToolboxBitrate := compatVideoToolboxToneMapBitrateKbps(source.Version, toneMapRecipe, source.TargetBitrateKbps)
+	if autoVideoToolboxBitrate > 0 && (reqBody.TargetBitrateKbps == 0 || autoVideoToolboxBitrate < reqBody.TargetBitrateKbps) {
 		reqBody.TargetBitrateKbps = autoVideoToolboxBitrate
 	}
 	if compatHLSCopiesVideo(source) {
 		reqBody.TargetCodecVideo = compatCopyCodec
-		reqBody.VideoSampleEntry = playback.VideoSampleEntryForDVCopy(file.PrimaryDVProfile())
+		reqBody.VideoSampleEntry, reqBody.VideoBitstreamFilter = compatCopyVideoRecipe(source, file.PrimaryDVProfile())
 		reqBody.CopyVideoMPEGTS = source.HLSRemuxMPEGTS
+		reqBody.KeyframePlaylist = source.KeyframePlaylist
 		reqBody.CopyFMP4RecipeVersion = playback.CopyFMP4RecipeVersion
 	}
 	if !compatHLSTranscodesAudio(source) {
 		reqBody.TargetCodecAudio = compatCopyCodec
+		reqBody.CopyAudioCodec = compatSourceAudioCodec(source)
+	}
+	// Jellyfin-compat remote starts are not otherwise waited on. Let the node
+	// wait only when its live auto pipeline can fall back.
+	reqBody.AutoFallbackReady = compatRemoteAutoFallbackEligible(reqBody)
+	// An explicit hardware backend has no pipeline, but the node's decoder can
+	// still reject the source, and the node moves to CPU decoding only for a
+	// start it waits on.
+	if playback.HardwareDecodeRetryEligible(playback.TranscodeOpts{
+		HWAccel:             reqBody.HWAccel,
+		ToneMapMode:         reqBody.ToneMapMode,
+		TargetCodecVideo:    reqBody.TargetCodecVideo,
+		SourceVideoCodec:    reqBody.SourceVideoCodec,
+		SourceVideoProfile:  reqBody.SourceVideoProfile,
+		SourceVideoBitDepth: reqBody.SourceVideoBitDepth,
+	}) {
+		reqBody.RequireReady = true
+	}
+
+	// The grant names the node the start is signed for. Every start, the first
+	// candidate's or a later one's, mints its own.
+	if h.SourceGrants != nil {
+		nodeID, err := nodepool.SignedTranscodeNodeID(h.NodeKeys, transcodeNodeURL)
+		if err != nil {
+			return fmt.Errorf("grant transcode node its source: %w", err)
+		}
+		grant, err := nodesource.GrantFile(ctx, h.SourceGrants, nodeID, file)
+		if err != nil {
+			return fmt.Errorf("grant transcode node its source: %w", err)
+		}
+		reqBody.SourceGrant = grant
 	}
 
 	dispatch := func(request transcodenode.TranscodeStartRequest) (transcodenode.TranscodeStartResponse, int, bool, error) {
@@ -1592,14 +2059,29 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 			return transcodenode.TranscodeStartResponse{}, 0, false, fmt.Errorf("build transcode request: %w", logredact.SanitizeURLError(err))
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Authorization", "Bearer "+h.JWTSecret)
-		resp, err := telemetry.DoTrustedNode(http.DefaultClient, httpReq, "transcode_start")
+		if err := nodeauth.SignTranscode(httpReq, transcodeNodeURL, h.NodeKeys); err != nil {
+			return transcodenode.TranscodeStartResponse{}, 0, false, fmt.Errorf("sign transcode request: %w", err)
+		}
+		resp, err := telemetry.DoTrustedNode(transcodeproxy.NodeClient(), httpReq, "transcode_start")
 		if err != nil {
-			return transcodenode.TranscodeStartResponse{}, 0, true, fmt.Errorf("remote transcode start failed: %w", logredact.SanitizeURLError(err))
+			nodepool.ReportConnectFailure(h.NodePlanner, transcodeNodeURL, err)
+			startErr := fmt.Errorf("remote transcode start failed: %w", logredact.SanitizeURLError(err))
+			if nodepool.IsConnectFailure(err) {
+				// Stopped in the background rather than by the caller, which
+				// would wait on the unreachable node before trying another.
+				h.tm.StopRemoteTranscodeAfterFailure(upstreamSessionID, transcodeNodeURL, err)
+				return transcodenode.TranscodeStartResponse{}, 0, false, startErr
+			}
+			return transcodenode.TranscodeStartResponse{}, 0, true, startErr
 		}
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusAccepted {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			// The caller tries the next candidate on any refused start; a
+			// node at its own job cap is also held back from the next one.
+			if nodepool.RefusedAtCapacity(resp) {
+				nodepool.ReportAtCapacity(h.NodePlanner, transcodeNodeURL)
+			}
 			if request.ToneMapMode != "" {
 				if validationErr := transcodenode.ToneMapExecutionErrorForResponse(
 					resp.StatusCode,
@@ -1659,7 +2141,7 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 		reqBody.ToneMapMode = toneMapRecipe.mode
 		reqBody.HWAccel = toneMapRecipe.hwAccel
 		if autoVideoToolboxBitrate > 0 {
-			reqBody.TargetBitrateKbps = 0
+			reqBody.TargetBitrateKbps = source.TargetBitrateKbps
 		}
 		nodeResponse, status, cleanupRequired, err = dispatch(reqBody)
 		validationErr = nil
@@ -1711,6 +2193,22 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
 		return fmt.Errorf("%w: %w", errRemoteTranscodeStartFailed, err)
 	}
+	if err := transcodenode.ValidateKeyframePlaylistAttestation(reqBody, nodeResponse); err != nil {
+		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
+		return fmt.Errorf("%w: %w", errRemoteTranscodeStartFailed, err)
+	}
+	if requireKeyframePlan && !nodeResponse.KeyframePlanned {
+		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
+		return fmt.Errorf("%w: %w", errRemoteTranscodeStartFailed, errRemoteKeyframePlanLost)
+	}
+	if err := transcodenode.ValidateCopyVideoMPEGTSAttestation(reqBody, nodeResponse); err != nil {
+		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
+		return fmt.Errorf("%w: %w", errRemoteTranscodeStartFailed, err)
+	}
+	if err := transcodenode.ValidateCopyAudioCodecAttestation(reqBody, nodeResponse); err != nil {
+		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
+		return fmt.Errorf("%w: %w", errRemoteTranscodeStartFailed, err)
+	}
 	if reqBody.ToneMapMode != "" && nodeResponse.ToneMapMode != reqBody.ToneMapMode {
 		h.tm.StopRemoteTranscode(upstreamSessionID, transcodeNodeURL)
 		err := errors.New("remote transcode node did not confirm tone-map mode")
@@ -1757,28 +2255,46 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 	// token of their own, so without a persisted recipe a node or central restart
 	// cannot rebuild ffmpeg and segment serves 404.
 	opts := playback.TranscodeOpts{
-		SessionID:           upstreamSessionID,
-		InputPath:           reqBody.InputPath,
-		SourceVideoCodec:    reqBody.SourceVideoCodec,
-		SourceVideoProfile:  reqBody.SourceVideoProfile,
-		SourceVideoBitDepth: reqBody.SourceVideoBitDepth,
-		SeekSeconds:         reqBody.SeekSeconds,
-		StartSegmentNumber:  reqBody.StartSegmentNumber,
-		TargetCodecVideo:    reqBody.TargetCodecVideo,
-		TargetCodecAudio:    reqBody.TargetCodecAudio,
-		TargetResolution:    reqBody.TargetResolution,
-		TargetBitrateKbps:   reqBody.TargetBitrateKbps,
-		VideoSampleEntry:    reqBody.VideoSampleEntry,
-		CopyVideoMPEGTS:     reqBody.CopyVideoMPEGTS,
-		SegmentDuration:     reqBody.SegmentDuration,
-		AudioTrackIndex:     reqBody.AudioTrackIndex,
-		SourceAudioChannels: reqBody.SourceAudioChannels,
-		TargetAudioChannels: reqBody.TargetAudioChannels,
-		TotalDuration:       reqBody.TotalDuration,
-		ThrottleSeconds:     reqBody.ThrottleSeconds,
+		SessionID:              upstreamSessionID,
+		InputPath:              reqBody.InputPath,
+		SourceVideoCodec:       reqBody.SourceVideoCodec,
+		SourceVideoProfile:     reqBody.SourceVideoProfile,
+		SourceVideoBitDepth:    reqBody.SourceVideoBitDepth,
+		SourceVideoProgressive: reqBody.SourceVideoProgressive,
+		SourceVideoWidth:       reqBody.SourceVideoWidth,
+		SourceVideoHeight:      reqBody.SourceVideoHeight,
+		SeekSeconds:            reqBody.SeekSeconds,
+		StreamOriginSeconds:    reqBody.StreamOriginSeconds,
+		CopySeekAnchorResolved: reqBody.CopySeekAnchorResolved,
+		StartSegmentNumber:     reqBody.StartSegmentNumber,
+		TargetCodecVideo:       reqBody.TargetCodecVideo,
+		TargetCodecAudio:       reqBody.TargetCodecAudio,
+		CopyAudioCodec:         reqBody.CopyAudioCodec,
+		TargetResolution:       reqBody.TargetResolution,
+		SubtitleBurnIn:         reqBody.SubtitleBurnIn,
+		SubtitleTrackIndex:     reqBody.SubtitleTrackIndex,
+		SubtitleCodec:          reqBody.SubtitleCodec,
+		TargetBitrateKbps:      reqBody.TargetBitrateKbps,
+		VideoSampleEntry:       reqBody.VideoSampleEntry,
+		VideoBitstreamFilter:   reqBody.VideoBitstreamFilter,
+		CopyVideoMPEGTS:        reqBody.CopyVideoMPEGTS,
+		KeyframePlaylist:       reqBody.KeyframePlaylist,
+		KeyframePlanned:        nodeResponse.KeyframePlanned,
+		KeyframePlanResume:     nodeResponse.KeyframePlanResume,
+		SegmentDuration:        reqBody.SegmentDuration,
+		AudioTrackIndex:        reqBody.AudioTrackIndex,
+		RequireAudioTrack:      reqBody.RequireAudioTrack,
+		SourceAudioChannels:    reqBody.SourceAudioChannels,
+		TargetAudioChannels:    reqBody.TargetAudioChannels,
+		TotalDuration:          reqBody.TotalDuration,
+		ThrottleSeconds:        reqBody.ThrottleSeconds,
+		// Record the decode path the node executed so a reconstruct keeps
+		// it; an older node omits the field.
+		SoftwareVideoDecode: reqBody.SoftwareVideoDecode || nodeResponse.SoftwareVideoDecode,
 	}
 	toneMapRecipe.apply(&opts)
 	opts.HWAccel = strings.TrimSpace(nodeResponse.HWAccel)
+	opts.EncoderHWAccel = strings.TrimSpace(nodeResponse.EncoderHWAccel)
 	opts.ToneMapMode = nodeResponse.ToneMapMode
 	if compatHLSCopiesVideo(source) {
 		opts.TargetCodecVideo = compatCopyCodec
@@ -1813,9 +2329,10 @@ func (h *PlaybackHandler) startRemoteTranscodeWithToneMapMode(
 // the only way a node or central restart can rebuild ffmpeg.
 //
 // The caller owns rolling back its transcode when either durable write fails.
-// A missing upstream
-// session (a start/build race, or no session manager in tests) is logged and the
-// live transcode is left serving — only restart resilience is forfeited.
+// A missing upstream session (no session manager in tests) is logged and the
+// live transcode is left serving — only restart resilience is forfeited. A
+// local start closes its transcode before this when the session went away
+// while it was starting.
 func (h *PlaybackHandler) persistTranscodeRecipe(
 	ctx context.Context,
 	playSessionID, upstreamSessionID string,
@@ -1835,15 +2352,26 @@ func (h *PlaybackHandler) persistTranscodeRecipe(
 			card.ClientName = upstream.ClientName
 			card.ClientVersion = upstream.ClientVersion
 			card.ClientUserAgent = upstream.ClientUserAgent
+			card.DeviceID = upstream.DeviceID
 			card.IsJellyfinCompat = upstream.IsJellyfinCompat
 			if playSession != nil {
 				card.OriginalStartedAt = playSession.CreatedAt
 				if assignment := playSession.RoutingAssignment; assignment != nil {
+					card.RoutingNetworkProvider = assignment.NetworkProvider
+					card.RoutingExecutionNodeID = assignment.ExecutionNodeID
 					card.RoutingWorkload = assignment.Workload
 					card.RoutingExecution = assignment.Execution
 					card.RoutingEgress = assignment.Egress
 					card.RoutingEgressNodeID = assignment.EgressNodeID
 				}
+			}
+			// The play records its routing assignment only after a start
+			// succeeds, so while a start runs it can name the previous
+			// executor or none. The node card binds the node it was started
+			// on, by the row id of the node its URL names.
+			if card.TranscodeNodeURL != "" && (playSession == nil || playSession.RoutingAssignment == nil ||
+				!sameCompatNode(playSession.RoutingAssignment.ExecutionNodeURL, card.TranscodeNodeURL)) {
+				card.RoutingExecutionNodeID = h.compatTranscodeNodeID(card.TranscodeNodeURL, nil)
 			}
 			recipe = &card
 		}
@@ -1874,7 +2402,6 @@ func (h *PlaybackHandler) persistTranscodeRecipe(
 	remoteToLocal := recipe != nil && recipe.TranscodeNodeURL == "" && previousRecipe != nil && previousRecipe.TranscodeNodeURL != ""
 	oldNodeRecipeRemoved := false
 	if remoteToLocal {
-		h.tm.StopRemoteTranscode(upstreamSessionID, previousRecipe.TranscodeNodeURL)
 		if h.RecipeNodeStore != nil {
 			deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			err := h.RecipeNodeStore.Delete(deleteCtx, upstreamSessionID)
@@ -1921,6 +2448,13 @@ func (h *PlaybackHandler) persistTranscodeRecipe(
 		}
 		return updateErr
 	}
+	if remoteToLocal {
+		// Stop the replaced node job only once the local recipe has committed.
+		// The node fences a stopped transport against reconstruction, so a
+		// rollback that restored the remote recipe could not resume it; leaving
+		// the job running until here keeps that rollback playable.
+		h.tm.StopRemoteTranscode(upstreamSessionID, previousRecipe.TranscodeNodeURL)
+	}
 	return nil
 }
 
@@ -1934,17 +2468,24 @@ func (h *PlaybackHandler) HandleCapabilitiesFull(w http.ResponseWriter, r *http.
 
 	profile, err := decodeDeviceProfile(r.Body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "BadRequest", "Invalid capabilities payload")
+		writeDeviceProfileRequestError(w, err, "Invalid capabilities payload")
 		return
 	}
 	if profile.HasData() {
-		h.deviceProfiles.Put(session.Token, profile)
+		if err := h.deviceProfiles.PutForDevice(r.Context(), session.Token, compatRequestDeviceID(r), profile); err != nil {
+			writeDeviceProfileRequestError(w, err, "Invalid capabilities payload")
+			return
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// HandleBitrateTest returns a small binary payload for clients that probe bandwidth.
+// bitrateTestMaxSize is Jellyfin's own BitrateTest limit. It stays put when
+// Silo's native speed test asks for more (bandwidthprobe.MaxSize).
+const bitrateTestMaxSize = 100_000_000
+
+// HandleBitrateTest serves Size random bytes (default 102400) for clients that probe bandwidth.
 func (h *PlaybackHandler) HandleBitrateTest(w http.ResponseWriter, r *http.Request) {
 	// Jellyfin's authenticated bandwidth probe: transfer-observed, cap-exempt
 	// (§4.2 "classify but exempt"). It resolves no play session, so the subject
@@ -1952,8 +2493,18 @@ func (h *PlaybackHandler) HandleBitrateTest(w http.ResponseWriter, r *http.Reque
 	// its bytes fall into Unattributed*.
 	attachCompatTransfer(r.Context(), SessionFromContext(r.Context()), 0)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	size := 102400
+	if raw := firstQueryValue(r.URL.Query(), "Size"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > bitrateTestMaxSize {
+			writeError(w, http.StatusBadRequest, "BadRequest", "Size must be between 1 and 100000000")
+			return
+		}
+		size = value
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(size))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(make([]byte, 1024*1024))
+	_ = bandwidthprobe.Write(w, size)
 }
 
 // HandlePlaybackInfo negotiates media sources for a Jellyfin item.
@@ -1964,17 +2515,40 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	contentID, err := decodeItemID(h.codec, chi.URLParam(r, "id"))
+	contentID, pathFileID, err := decodeItemOrMediaSourceID(r.Context(), h.codec, chi.URLParam(r, "id"))
 	if err != nil {
-		writeError(w, http.StatusNotFound, "NotFound", "Item not found")
+		writeItemIDError(w, r, err)
 		return
+	}
+	// pathMediaSourceID is set when the route named a media source rather than
+	// an item. That version is the one the client asked for.
+	var pathMediaSourceID string
+	if pathFileID > 0 {
+		pathMediaSourceID = h.codec.EncodeIntID(EncodedIDMediaSource, pathFileID)
 	}
 
 	req, profile, err := h.parsePlaybackRequest(r, session.Token)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "BadRequest", "Invalid playback request")
+		slog.InfoContext(r.Context(), "jellycompat playback info request rejected", "component", "jellycompat", "error", err)
+		writeDeviceProfileRequestError(w, err, "Invalid playback request")
 		return
 	}
+	if req.MediaSourceID == "" {
+		req.MediaSourceID = pathMediaSourceID
+	}
+	req.serverBitrateCapKbps, err = h.serverBitrateCap(r.Context(), session)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "The server could not resolve the stream bitrate limit")
+		return
+	}
+	req.streamLocation = string(streamlocation.FromContext(r.Context()))
+	limits, err := compatPlaybackLimits(r.Context(), h.sessionMgr, session.StreamAppUserID)
+	if err != nil {
+		slog.WarnContext(r.Context(), "jellycompat could not load playback limits", "component", "jellycompat", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "The server could not load the account's playback limits")
+		return
+	}
+	req.accountTranscodingDisabled = limits.TranscodingDisabled
 	// PlaybackInfo is authorized by the token-derived session. Some clients
 	// retain a previous UserId in their request body while moving to the next
 	// item; that advisory value must not turn an otherwise authorized playback
@@ -1989,75 +2563,73 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "PlaybackUnavailable", "Item does not have playable media")
 		return
 	}
+	req.episode = detail.Type == compatEpisodeType
 
 	routeItemID := h.codec.EncodeStringID(EncodedIDItem, detail.ContentID)
+	if pathMediaSourceID != "" {
+		// A client that sent a media-source id as the item id keeps using it as
+		// the item id in stream URLs and session reports, so key the session and
+		// the URLs it hands out on that id.
+		routeItemID = pathMediaSourceID
+	}
 	playSessionID := h.codec.EncodeStringID(EncodedIDPlaySession, uuidNewString())
+	savedSubtitleMode := savedCompatSubtitleMode(r.Context(), h.storeProvider, session)
+	subtitleMode := compatJellyfinSubtitleMode(detail.SubtitleMode, detail.SubtitleModeSet, detail.ShowForcedSubtitles, savedSubtitleMode)
 	sources := make([]PlaybackMediaSource, 0, len(detail.Versions))
 	sourceDTOs := make([]mediaSourceDTO, 0, len(detail.Versions))
+	warmSubtitles := make([]bool, 0, len(detail.Versions))
+	attachmentContext, cancelAttachmentProbe := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancelAttachmentProbe()
 
 	allow4KTranscode := h.allow4KVideoTranscode(r.Context())
 	transcodePermitted := h.compatTranscodingPermitted(r.Context(), session.StreamAppUserID)
+	allowHEVCEncoding := h.allowHEVCVideoEncoding(r.Context())
 	toneMapPolicy := tonemap.PolicyNone
 	toneMapPolicyLoaded := false
 	var toneMapCapabilities tonemap.Capabilities
 	var toneMapCapabilityErr error
 	toneMapCapabilitiesLoaded := false
 	if req.MediaSourceID != "" {
-		matched := false
-		for _, version := range detail.Versions {
-			candidate := h.buildPlaybackSource(routeItemID, playSessionID, version, profile, req, allow4KTranscode)
-			if mediaSourceIDsEqual(candidate.ID, req.MediaSourceID) {
-				matched = true
-				break
-			}
+		hasSource := func(mediaSourceID string) bool {
+			return slices.ContainsFunc(detail.Versions, func(version catalog.FileVersion) bool {
+				return mediaSourceIDsEqual(h.codec.EncodeIntID(EncodedIDMediaSource, int64(version.FileID)), mediaSourceID)
+			})
 		}
-		if !matched {
+		if !hasSource(req.MediaSourceID) {
+			if pathMediaSourceID != "" && !hasSource(pathMediaSourceID) {
+				// The route named a version the item no longer has. Answer 404
+				// rather than substituting a different version.
+				writeError(w, http.StatusNotFound, "NotFound", "Media source not found")
+				return
+			}
 			// Continue Watching and autoplay clients can carry the previous
 			// episode's MediaSourceId into the next PlaybackInfo request. The
-			// authenticated item route remains authoritative; fall back to its
-			// available versions instead of returning a misleading 404.
+			// authenticated route remains authoritative; fall back to the version
+			// it names, or to all of the item's versions, instead of returning a
+			// misleading 404.
 			slog.InfoContext(r.Context(), "jellycompat ignored stale playback media source", "component", "jellycompat")
-			req.MediaSourceID = ""
+			req.MediaSourceID = pathMediaSourceID
 		}
 	}
+	unreadableSkipped := false
+	// The bitrate-cap check below finishes each version again without the cap,
+	// with the downloaded subtitles this loop looked up.
+	downloadedByFile := make(map[int][]subtitles.DownloadedSubtitle, len(detail.Versions))
 	for _, version := range detail.Versions {
-		source := h.buildPlaybackSource(routeItemID, playSessionID, version, profile, req, allow4KTranscode)
+		source := h.buildPlaybackSource(routeItemID, playSessionID, version, profile, req, allow4KTranscode, allowHEVCEncoding)
 		if !transcodePermitted {
 			source = suppressCompatTranscoding(source)
 		}
 		if req.MediaSourceID != "" && !mediaSourceIDsEqual(source.ID, req.MediaSourceID) {
 			continue
 		}
-		if source.SupportsTranscoding && !compatHLSCopiesVideo(source) && compatVersionRequiresToneMap(version) {
-			if !toneMapPolicyLoaded {
-				var policyErr error
-				toneMapPolicy, policyErr = h.toneMapPolicyResult(r.Context())
-				if policyErr != nil {
-					if !source.SupportsDirectPlay && !source.SupportsDirectStream {
-						writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "Tone-map policy is temporarily unavailable")
-						return
-					}
-					toneMapPolicy = tonemap.PolicyNone
-				}
-				toneMapPolicyLoaded = true
-			}
-			if !toneMapCapabilitiesLoaded {
-				if toneMapPolicy != tonemap.PolicyNone {
-					toneMapCapabilities, toneMapCapabilityErr = h.availableCompatToneMapCapabilities(r.Context(), compatToneMapNegotiationTimeout)
-				}
-				toneMapCapabilitiesLoaded = true
-			}
-			if toneMapCapabilityErr != nil {
-				metadata := tonemap.MetadataForFile(&models.MediaFile{HDR: version.HDR, VideoTracks: version.VideoTracks})
-				resolution := tonemap.ResolveSource(metadata)
-				if resolution.Kind != "" && toneMapCapabilities.PreferredMode(toneMapPolicy, resolution.Kind) == "" &&
-					!source.SupportsDirectPlay && !source.SupportsDirectStream {
-					writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "Tone-map capability discovery is temporarily unavailable")
-					return
-				}
-			}
-			source = applyCompatToneMapAvailabilityWithPolicy(source, toneMapCapabilities, toneMapPolicy)
+		// The native planner refuses a file ffprobe rejected (#1810); offering
+		// it here would hand the client a source that fails in its player.
+		if version.Unreadable {
+			unreadableSkipped = true
+			continue
 		}
+		source = h.applyCompatDVStrip(r.Context(), routeItemID, playSessionID, source, profile, req, allow4KTranscode)
 
 		// Resolve the client's subtitle selection against both the
 		// embedded/external tracks and any downloaded subtitles before
@@ -2080,15 +2652,93 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 				)
 			}
 		}
+		downloadedByFile[source.Version.FileID] = downloaded
+		for _, dl := range downloaded {
+			source.DownloadedSubtitleIDs = append(source.DownloadedSubtitleIDs, dl.ID)
+		}
+		source.DefaultSubtitleStreamIndex = compatDetailSubtitleStreamIndex(detail, source.Version, downloaded, savedSubtitleMode, effectiveCompatAudioStreamIndex(source))
 		var requestedSubtitleIndex *int
-		if req.SubtitleStreamIndex != nil {
-			requestedSubtitleIndex = intPtr(int(*req.SubtitleStreamIndex))
+		if index, ok := req.SubtitleStreamIndex.get(); ok {
+			requestedSubtitleIndex = intPtr(index)
 		}
 		source.SelectedSubtitleStreamIndex = resolveSelectedSubtitleStreamIndex(source.Version, len(downloaded), downloadedKnown, requestedSubtitleIndex, source.DefaultSubtitleStreamIndex)
-		source.HLSRemuxMPEGTS = compatWebOSDVMPEGTS(r.UserAgent(), source)
+		if selected := effectiveCompatSubtitleStreamIndex(source); !downloadedKnown && len(profile.SubtitleProfiles) > 0 && selected != nil && *selected >= nextDownloadedSubtitleIndex(source.Version) {
+			// Explicit delivery constraints require the selected subtitle's format.
+			// A failed lookup cannot establish either compatibility or incompatibility.
+			writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "Subtitle metadata is temporarily unavailable")
+			return
+		}
+		source.HLSRemuxMPEGTS = compatWebOSDVMPEGTS(r.UserAgent(), source) || compatRokuMPEGTS(r.UserAgent(), profile, source) ||
+			source.hlsRemuxInTS && compatHLSCopiesVideo(source) && !source.DVStripToHDR10
+		applyCompatSubtitleDelivery(&source, profile, req.AlwaysBurnInSubtitleWhenTranscoding)
+		applyCompatDownloadedSubtitleDelivery(&source, profile, downloaded)
+		// Only a copy stream is served from a keyframe playlist; subtitle
+		// delivery above can turn a copy into a transcode.
+		source.KeyframePlaylist = compatHLSCopiesVideo(source) && h.PlaybackConfig != nil && h.PlaybackConfig().KeyframePlaylist
+		if source.SupportsTranscoding && !compatHLSCopiesVideo(source) && compatVersionRequiresToneMap(version) {
+			if !toneMapPolicyLoaded {
+				var policyErr error
+				toneMapPolicy, policyErr = h.toneMapPolicyResult(r.Context())
+				if policyErr != nil {
+					if !source.SupportsDirectPlay && !source.SupportsDirectStream && !source.progressiveRemuxFallback {
+						writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "Tone-map policy is temporarily unavailable")
+						return
+					}
+					toneMapPolicy = tonemap.PolicyNone
+				}
+				toneMapPolicyLoaded = true
+			}
+			if !toneMapCapabilitiesLoaded {
+				if toneMapPolicy != tonemap.PolicyNone {
+					toneMapCapabilities, toneMapCapabilityErr = h.availableCompatToneMapCapabilities(r.Context(), compatToneMapNegotiationTimeout)
+				}
+				toneMapCapabilitiesLoaded = true
+			}
+			if toneMapCapabilityErr != nil {
+				metadata := tonemap.MetadataForFile(&models.MediaFile{HDR: version.HDR, VideoTracks: version.VideoTracks})
+				resolution := tonemap.ResolveSource(metadata)
+				if resolution.Kind != "" && toneMapCapabilities.PreferredMode(toneMapPolicy, resolution.Kind) == "" &&
+					!source.SupportsDirectPlay && !source.SupportsDirectStream && !source.progressiveRemuxFallback {
+					writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", "Tone-map capability discovery is temporarily unavailable")
+					return
+				}
+			}
+			source = applyCompatToneMapAvailabilityWithPolicy(source, toneMapCapabilities, toneMapPolicy)
+		}
 
+		// Choose the fallback before publishing codec/container URLs. A later
+		// executor retry must preserve the negotiated stream format.
+		if source.SupportsTranscoding && compatSourceTargetVideoCodec(source) == compatVideoCodecHEVC &&
+			!h.compatHEVCExecutable(r.Context(), source) {
+			// The HEVC target followed HEVC's limits; H.264 has its own.
+			source.TargetVideoCodec = compatTargetVideoCodec
+			source.TargetBitrateKbps, source.TargetResolution = source.h264TargetBitrateKbps, source.h264TargetResolution
+			source.encodeCeilingKbps = source.h264EncodeCeilingKbps
+			source.SupportsTranscoding = profile.supportsTranscodingOutput(version, source.TargetAudioChannels, source.TargetBitrateKbps, source.TargetResolution)
+		}
+		// With the TranscodingUrl gone, the progressive remux cannot set off
+		// the Jellyfin Android TV loop (#2645) and is the only route left.
+		if !source.SupportsTranscoding && source.progressiveRemuxFallback {
+			source.SupportsDirectStream = true
+		}
+		source.SiloSeekReanchor = req.SiloSeekReanchor && compatHLSCopiesVideo(source) && source.SupportsTranscoding
+		// The client gets, and the play records, a per-play ETag that a
+		// static stream can present as its credential (PlaybackSessionAuth).
+		source.ETag = compatPlayTag(playSessionID, source.ETag)
 		sources = append(sources, source)
-		dto := h.mediaSourceDTO(routeItemID, playSessionID, session.Token, source, profile)
+		dto := h.mediaSourceDTO(routeItemID, playSessionID, source)
+		// Jellyfin Web stops retrying a failed stream with copy refused once the
+		// stream URL names both refusals; append them the way Jellyfin does.
+		if dto.TranscodingURL != "" {
+			if !boolDefault(req.AllowVideoStreamCopy, true) {
+				dto.TranscodingURL += "&allowVideoStreamCopy=false"
+			}
+			if !boolDefault(req.AllowAudioStreamCopy, true) {
+				dto.TranscodingURL += "&allowAudioStreamCopy=false"
+			}
+		}
+		warmSubtitles = append(warmSubtitles, compatWarmsTextSubtitles(subtitleMode, dto.MediaStreams))
+		dto.MediaAttachments = h.mediaAttachments(attachmentContext, routeItemID, playSessionID, source)
 
 		// Append downloaded subtitles to the media streams, honoring the selection.
 		if len(downloaded) > 0 {
@@ -2106,6 +2756,7 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 					Type:                   "Subtitle",
 					Codec:                  string(dl.Format),
 					Language:               dl.Language,
+					LocalizedLanguage:      compatLocalizedLanguage(dl.Language),
 					DisplayTitle:           displayTitle,
 					Title:                  displayTitle,
 					IsDefault:              selectedSubtitleStreamIndex != nil && streamIndex == *selectedSubtitleStreamIndex,
@@ -2114,9 +2765,9 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 					IsHearingImpaired:      dl.HearingImpaired,
 					IsTextSubtitleStream:   true,
 					SupportsExternalStream: true,
-					DeliveryURL:            subtitleDeliveryURL(routeItemID, source.ID, streamIndex, format, session.Token, playSessionID),
+					DeliveryURL:            storedSubtitleDeliveryURL(routeItemID, source.ID, streamIndex, format, playSessionID, dl.ID),
 					DeliveryMethod:         "External",
-					Path:                   downloadedSubtitlePath(source.Version, dl),
+					Path:                   subtitleStreamPath(routeItemID, source.ID, streamIndex, format),
 					IsExternalURL:          boolPtr(false),
 				})
 			}
@@ -2125,7 +2776,117 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 	}
 
 	if len(sourceDTOs) == 0 {
+		if unreadableSkipped {
+			// Every version this request could use is unreadable. Answer as
+			// Jellyfin does when nothing can play, so the client says so.
+			slog.InfoContext(r.Context(), "jellycompat playback info found no readable media source", "component", "jellycompat",
+				"content_id", detail.ContentID,
+			)
+			writeJSON(w, http.StatusOK, playbackInfoResponseDTO{
+				MediaSources: []mediaSourceDTO{},
+				ErrorCode:    playbackErrorNoCompatibleStream,
+			})
+			return
+		}
 		writeError(w, http.StatusNotFound, "NotFound", "Media source not found")
+		return
+	}
+
+	if !slices.ContainsFunc(sources, func(source PlaybackMediaSource) bool {
+		return source.SupportsDirectPlay || source.SupportsDirectStream || source.SupportsTranscoding
+	}) {
+		// The server's bitrate cap is to blame only when the versions, built
+		// again without it and put through the same subtitle, tone-map and
+		// HEVC-executor checks as above, have a route. When a lower client or
+		// profile limit, or a profile that takes no encode the server makes,
+		// rules them out, they have no route either way (#3215).
+		uncapped := req
+		uncapped.serverBitrateCapKbps = 0
+		// A tone-map lookup this check is the first to need can fail for a
+		// moment; like the loop above, that is retryable, not "nothing plays".
+		toneMapUnavailable := ""
+		capRemovesRoutes := req.serverBitrateCapKbps > 0 && slices.ContainsFunc(sources, func(capped PlaybackMediaSource) bool {
+			source := h.buildPlaybackSource(routeItemID, playSessionID, capped.Version, profile, uncapped, allow4KTranscode, allowHEVCEncoding)
+			if !transcodePermitted {
+				source = suppressCompatTranscoding(source)
+			}
+			source = h.applyCompatDVStrip(r.Context(), routeItemID, playSessionID, source, profile, uncapped, allow4KTranscode)
+			source.DefaultSubtitleStreamIndex = capped.DefaultSubtitleStreamIndex
+			source.SelectedSubtitleStreamIndex = capped.SelectedSubtitleStreamIndex
+			source.HLSRemuxMPEGTS = compatWebOSDVMPEGTS(r.UserAgent(), source) || compatRokuMPEGTS(r.UserAgent(), profile, source) ||
+				source.hlsRemuxInTS && compatHLSCopiesVideo(source) && !source.DVStripToHDR10
+			applyCompatSubtitleDelivery(&source, profile, uncapped.AlwaysBurnInSubtitleWhenTranscoding)
+			applyCompatDownloadedSubtitleDelivery(&source, profile, downloadedByFile[capped.Version.FileID])
+			if source.SupportsTranscoding && !compatHLSCopiesVideo(source) && compatVersionRequiresToneMap(source.Version) {
+				if !toneMapPolicyLoaded {
+					policy, err := h.toneMapPolicyResult(r.Context())
+					if err != nil {
+						// Unknown policy: the encode can't be shown to be possible.
+						if !source.SupportsDirectPlay && !source.SupportsDirectStream {
+							toneMapUnavailable = "Tone-map policy is temporarily unavailable"
+						}
+						source.SupportsTranscoding = false
+					} else {
+						toneMapPolicy, toneMapPolicyLoaded = policy, true
+					}
+				}
+				if toneMapPolicyLoaded && !toneMapCapabilitiesLoaded {
+					if toneMapPolicy != tonemap.PolicyNone {
+						toneMapCapabilities, toneMapCapabilityErr = h.availableCompatToneMapCapabilities(r.Context(), compatToneMapNegotiationTimeout)
+					}
+					toneMapCapabilitiesLoaded = true
+				}
+				if toneMapPolicyLoaded && toneMapCapabilityErr != nil && !source.SupportsDirectPlay && !source.SupportsDirectStream {
+					resolution := tonemap.ResolveSource(tonemap.MetadataForFile(&models.MediaFile{HDR: source.Version.HDR, VideoTracks: source.Version.VideoTracks}))
+					if resolution.Kind != "" && toneMapCapabilities.PreferredMode(toneMapPolicy, resolution.Kind) == "" {
+						toneMapUnavailable = "Tone-map capability discovery is temporarily unavailable"
+					}
+				}
+				if toneMapPolicyLoaded {
+					source = applyCompatToneMapAvailabilityWithPolicy(source, toneMapCapabilities, toneMapPolicy)
+				}
+			}
+			if source.SupportsTranscoding && compatSourceTargetVideoCodec(source) == compatVideoCodecHEVC &&
+				!h.compatHEVCExecutable(r.Context(), source) {
+				source.TargetVideoCodec = compatTargetVideoCodec
+				source.TargetBitrateKbps, source.TargetResolution = source.h264TargetBitrateKbps, source.h264TargetResolution
+				source.SupportsTranscoding = profile.supportsTranscodingOutput(source.Version, source.TargetAudioChannels, source.TargetBitrateKbps, source.TargetResolution)
+			}
+			return source.SupportsDirectPlay || source.SupportsDirectStream || source.SupportsTranscoding
+		})
+		message := "No media source supports the requested playback constraints"
+		if capRemovesRoutes {
+			message = "This stream exceeds the server bitrate limit, and no compliant transcoding route is available"
+		}
+		// Clients rarely surface this body, so record why each version was
+		// refused (issue #2683). The HLS containers and HEVC encoding say why
+		// no encode fit: H.264 is encoded only into MPEG-TS segments, so a
+		// profile that lists only fMP4 needs HEVC (#3215).
+		hlsContainers := profile.hlsVideoTranscodingContainers()
+		for _, source := range sources {
+			slog.InfoContext(r.Context(), "jellycompat playback info found no route", "component", "jellycompat",
+				"content_id", detail.ContentID, "media_source_id", source.ID, "message", message,
+				"profile", profile.Name, "container", source.Version.Container,
+				"video_codec", source.Version.CodecVideo, "audio_codec", compatSourceAudioCodec(source),
+				"source_bitrate_kbps", source.Version.Bitrate, "max_streaming_bitrate", req.MaxStreamingBitrate,
+				"server_bitrate_cap_kbps", req.serverBitrateCapKbps,
+				"hls_transcoding_containers", hlsContainers, "hevc_encoding", allowHEVCEncoding,
+			)
+		}
+		if capRemovesRoutes {
+			writeError(w, http.StatusBadRequest, "PlaybackUnavailable", message)
+			return
+		}
+		if toneMapUnavailable != "" {
+			writeError(w, http.StatusServiceUnavailable, "PlaybackUnavailable", toneMapUnavailable)
+			return
+		}
+		// Answer as Jellyfin does when nothing can play, so the client shows an
+		// error instead of waiting on a failed request (#3215).
+		writeJSON(w, http.StatusOK, playbackInfoResponseDTO{
+			MediaSources: []mediaSourceDTO{},
+			ErrorCode:    playbackErrorNoCompatibleStream,
+		})
 		return
 	}
 
@@ -2134,22 +2895,61 @@ func (h *PlaybackHandler) HandlePlaybackInfo(w http.ResponseWriter, r *http.Requ
 		newCaseInsensitiveQuery(r.URL.Query()).Get("DeviceId"),
 	)
 	clientDeviceID = stripCompatNUL(clientDeviceID)
-	h.playbackStore.PutNegotiated(PlaybackSession{
+	// Cleaned and clamped like every other client identity, since the stream
+	// request that starts the native session may reuse these values.
+	negotiatedClient := playback.ClientInfo{
+		Name:    firstMediaBrowserAuthorizationValue(r, "Client"),
+		Version: firstMediaBrowserAuthorizationValue(r, "Version"),
+	}.Normalized()
+	if err := h.playbackStore.PutNegotiated(PlaybackSession{
 		ID:                 playSessionID,
 		CompatToken:        session.Token,
 		ClientDeviceID:     clientDeviceID,
+		ClientName:         negotiatedClient.Name,
+		ClientVersion:      negotiatedClient.Version,
+		ClientIP:           clientip.FromContext(r.Context()),
+		ClientPeer:         requestPeerHost(r),
 		ItemID:             detail.ContentID,
 		RouteItemID:        routeItemID,
+		PreferenceKey:      compatTrackPreferenceKey(detail),
 		NegotiationVariant: compatNegotiationVariant(sources),
 		UserID:             session.PseudoUserID.String(),
 		InitialSeekSeconds: clampSeekSeconds(float64(req.StartTimeTicks)/10_000_000, sources),
 		MediaSources:       sources,
-	})
+	}); err != nil {
+		// Other replicas could not resolve this PlaySessionId; let the client
+		// retry the negotiation instead.
+		writeSessionCheckUnavailable(w)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, playbackInfoResponseDTO{
 		PlaySessionID: playSessionID,
 		MediaSources:  sourceDTOs,
 	})
+	if played := compatLikelyPlayedSource(sources); played >= 0 && warmSubtitles[played] {
+		h.warmCompatTextSubtitles(sources[played].FileID)
+	}
+}
+
+// compatLikelyPlayedSource returns the index of the source Jellyfin Web plays
+// from a PlaybackInfo response (getOptimalMediaSource): the first that direct
+// plays, then the first that direct streams, then the first that transcodes,
+// and otherwise the first source. It returns -1 for no sources.
+func compatLikelyPlayedSource(sources []PlaybackMediaSource) int {
+	for _, playable := range []func(PlaybackMediaSource) bool{
+		func(s PlaybackMediaSource) bool { return s.SupportsDirectPlay },
+		func(s PlaybackMediaSource) bool { return s.SupportsDirectStream },
+		func(s PlaybackMediaSource) bool { return s.SupportsTranscoding },
+	} {
+		if index := slices.IndexFunc(sources, playable); index >= 0 {
+			return index
+		}
+	}
+	if len(sources) == 0 {
+		return -1
+	}
+	return 0
 }
 
 // stripCompatNUL removes the only code point PostgreSQL rejects in JSONB text.
@@ -2162,7 +2962,7 @@ func stripCompatNUL(value string) string {
 
 func (h *PlaybackHandler) parsePlaybackRequest(r *http.Request, compatToken string) (playbackInfoRequest, DeviceProfile, error) {
 	var req playbackInfoRequest
-	body, err := io.ReadAll(r.Body)
+	body, err := readDeviceProfileRequest(r.Body)
 	if err != nil {
 		return req, DeviceProfile{}, err
 	}
@@ -2179,11 +2979,17 @@ func (h *PlaybackHandler) parsePlaybackRequest(r *http.Request, compatToken stri
 			return req, DeviceProfile{}, err
 		}
 		if profile.HasData() {
-			h.deviceProfiles.Put(compatToken, profile)
+			if err := h.storeDeviceProfile(r, compatToken, profile); err != nil {
+				return req, profile, err
+			}
 		}
 	}
 	if !profile.HasData() {
-		if stored, ok := h.deviceProfiles.Get(compatToken); ok {
+		stored, ok, err := h.deviceProfiles.GetForDevice(r.Context(), compatToken, compatRequestDeviceID(r))
+		if err != nil {
+			return req, profile, err
+		}
+		if ok {
 			profile = stored
 		} else {
 			profile = DefaultDeviceProfile()
@@ -2193,12 +2999,31 @@ func (h *PlaybackHandler) parsePlaybackRequest(r *http.Request, compatToken stri
 	return req, profile, nil
 }
 
+// storeDeviceProfile keeps a posted profile for later requests that send
+// none. A profile that refuses direct play is usually a one-off retry (Roku
+// clients send one after direct play fails), so it never replaces a stored
+// profile; it is stored only for a device that has none yet. Either way it
+// must pass the stored-profile limits before negotiation reads it.
+func (h *PlaybackHandler) storeDeviceProfile(r *http.Request, compatToken string, profile DeviceProfile) error {
+	deviceID := compatRequestDeviceID(r)
+	if profile.refusesDirectPlay() {
+		if _, err := encodeDeviceProfile(profile); err != nil {
+			return err
+		}
+		if _, stored, err := h.deviceProfiles.GetForDevice(r.Context(), compatToken, deviceID); err != nil || stored {
+			return err
+		}
+	}
+	return h.deviceProfiles.PutForDevice(r.Context(), compatToken, deviceID, profile)
+}
+
 func (h *PlaybackHandler) buildPlaybackSource(
 	routeItemID, playSessionID string,
 	version catalog.FileVersion,
 	profile DeviceProfile,
 	req playbackInfoRequest,
 	allow4KTranscode bool,
+	allowHEVCEncoding ...bool,
 ) PlaybackMediaSource {
 	sourceID := h.codec.EncodeIntID(EncodedIDMediaSource, int64(version.FileID))
 	enableDirectPlay := boolDefault(req.EnableDirectPlay, true)
@@ -2209,54 +3034,101 @@ func (h *PlaybackHandler) buildPlaybackSource(
 	audioIndex := preferredAudioStreamIndex(version, profile)
 	subtitleIndex := defaultSubtitleStreamIndex(version)
 	selectedAudioIndex := audioIndex
-	if req.AudioStreamIndex != nil && isValidCompatAudioStreamIndex(version, int(*req.AudioStreamIndex)) {
-		selectedAudioIndex = intPtr(int(*req.AudioStreamIndex))
+	if index, ok := req.AudioStreamIndex.get(); ok && isValidCompatAudioStreamIndex(version, index) {
+		selectedAudioIndex = intPtr(index)
 	}
 
 	supportsDirectPlay := enableDirectPlay && profile.SupportsDirectPlayForAudioStream(version, selectedAudioIndex)
-	audioSupported := profile.SupportsAudioCodecForDirectStreamForAudioStream(version, selectedAudioIndex)
-	videoSupported := profile.SupportsVideoCodecForDirectStreamForAudioStream(version, selectedAudioIndex)
-	enableTranscoding := boolDefault(req.EnableTranscoding, true)
-	hlsAudioCopy := enableTranscoding &&
+	maxBitrate := req.MaxStreamingBitrate
+	if req.serverBitrateCapKbps > 0 {
+		serverMax := int64(req.serverBitrateCapKbps) * 1000
+		if maxBitrate <= 0 || serverMax < maxBitrate {
+			maxBitrate = serverMax
+		}
+	}
+	if profile.MaxStreamingBitrate > 0 && (maxBitrate <= 0 || profile.MaxStreamingBitrate < maxBitrate) {
+		maxBitrate = profile.MaxStreamingBitrate
+	}
+	// Unknown source rates cannot establish that a copy fits a client ceiling.
+	bitrateRequiresEncode := maxBitrate > 0 && (version.Bitrate <= 0 || int64(version.Bitrate)*1000 > maxBitrate)
+	channelsRequireEncode := compatAudioExceedsChannels(version, selectedAudioIndex, req.MaxAudioChannels)
+	supportsDirectPlay = supportsDirectPlay && !bitrateRequiresEncode && !channelsRequireEncode
+	audioSupported := !channelsRequireEncode && profile.SupportsAudioCodecForDirectStreamForAudioStream(version, selectedAudioIndex)
+	videoSupported := !bitrateRequiresEncode && profile.SupportsVideoCodecForDirectStreamForAudioStream(version, selectedAudioIndex)
+	enableTranscoding := boolDefault(req.EnableTranscoding, true) && !req.accountTranscodingDisabled
+	// FFmpeg can neither decode nor MP4-copy an audio track the probe could
+	// not name, and direct-play matching would judge it by another track's
+	// codec, so no route carries an explicit choice of one.
+	if compatAudioStreamUndecodable(version, selectedAudioIndex) {
+		supportsDirectPlay, enableDirectStream, enableTranscoding = false, false, false
+	}
+	targetAudioChannels := 2
+	if req.MaxAudioChannels == 1 {
+		targetAudioChannels = 1
+	}
+	// A copy is packaged as fMP4, or as MPEG-TS for a client that accepts the
+	// same codecs only there.
+	remuxAudioCopyFMP4 := profile.SupportsHLSRemuxForAudioStream(version, selectedAudioIndex)
+	remuxAudioCopyTS := !remuxAudioCopyFMP4 && playback.HLSCopyFitsMPEGTS(version.CodecVideo, compatAudioCodec(version, selectedAudioIndex)) &&
+		profile.supportsHLSRemuxIn(version, selectedAudioIndex, compatContainerTS)
+	hlsAudioCopy := !bitrateRequiresEncode && !channelsRequireEncode && enableTranscoding &&
 		enableDirectStream &&
 		allowVideoCopy &&
 		allowAudioCopy &&
 		!supportsDirectPlay &&
-		profile.SupportsHLSRemuxForAudioStream(version, selectedAudioIndex)
-	hlsAudioTranscode := !hlsAudioCopy &&
+		(remuxAudioCopyFMP4 || remuxAudioCopyTS)
+	remuxAudioEncodeFMP4 := profile.supportsHLSRemuxWithAudioTranscodeForAudioStream(version, selectedAudioIndex, targetAudioChannels)
+	remuxAudioEncodeTS := !remuxAudioEncodeFMP4 && playback.HLSCopyFitsMPEGTS(version.CodecVideo, "") &&
+		profile.supportsHLSRemuxWithAudioTranscodeIn(version, selectedAudioIndex, targetAudioChannels, compatContainerTS)
+	// EnableDirectStream=false rules out serving the source's streams as they
+	// are, not copying video: as in Jellyfin, AllowVideoStreamCopy governs
+	// that. Jellyfin Android TV sends it on its second retry after a failed
+	// play, so the audio is encoded and the video stays a copy. When the
+	// encode would leave the audio as it was (AAC within the channel target),
+	// the copy would repeat the stream that failed, so the video is encoded.
+	selectedAudio := compatAudioTrack(version, selectedAudioIndex)
+	audioEncodeChangesAudio := !compatHasNoAudio(version) &&
+		(!strings.EqualFold(selectedAudio.Codec, "aac") || selectedAudio.Channels > targetAudioChannels)
+	hlsAudioTranscode := req.serverBitrateCapKbps == 0 && !bitrateRequiresEncode && !hlsAudioCopy &&
 		enableTranscoding &&
 		!supportsDirectPlay &&
-		(!allowAudioCopy || !audioSupported) &&
-		profile.supportsHLSRemuxWithAudioTranscodeForAudioStream(version, selectedAudioIndex)
+		(remuxAudioEncodeFMP4 || remuxAudioEncodeTS)
 	transcodeAudio := !hlsAudioCopy &&
-		enableDirectStream &&
 		allowVideoCopy &&
-		videoSupported &&
-		(!audioSupported || hlsAudioTranscode)
+		(enableDirectStream || audioEncodeChangesAudio) &&
+		hlsAudioTranscode
 	hlsRemux := hlsAudioCopy || transcodeAudio
+	hlsRemuxInTS := hlsAudioCopy && remuxAudioCopyTS || transcodeAudio && remuxAudioEncodeTS
 	var hlsRemuxAudioStreamIndexes []int
 	if hlsRemux && !transcodeAudio {
-		hlsRemuxAudioStreamIndexes = supportedHLSRemuxAudioStreamIndexes(version, profile, selectedAudioIndex)
+		container := compatContainerMP4
+		if hlsRemuxInTS {
+			container = compatContainerTS
+		}
+		hlsRemuxAudioStreamIndexes = supportedHLSRemuxAudioStreamIndexes(version, profile, selectedAudioIndex, container)
 	}
-	supportsDirectStream := !hlsRemux &&
-		enableDirectStream &&
-		allowVideoCopy &&
-		videoSupported &&
-		allowAudioCopy &&
-		audioSupported
-	// DirectStream means progressive remux when direct play is unavailable.
-	// Do not advertise a transport the routing policy structurally forbids;
-	// clients can then select the independently negotiated HLS route instead.
-	if supportsDirectStream && !supportsDirectPlay &&
-		!compatProgressiveRemuxRouteAvailable(h.playbackRoutingPolicy(), h.JWTSecret != "") {
-		supportsDirectStream = false
+	// Copy and audio-transcode remuxes must match the fMP4 output profile;
+	// full video encodes independently match the MPEG-TS output profile.
+	// An encode targets the source's rate, under the client's ceiling less
+	// audio and mux overhead and the profile's own bitrate and frame size
+	// limits for that codec.
+	sourceVideo := compatPrimaryVideoTrack(version)
+	_, aacBitrateKbps := playback.ResolveAACOutputV3(targetAudioChannels, 0)
+	targetVideoCodec := compatTargetVideoCodec
+	targetBitrateKbps, targetResolution, ceilingKbps := compatEncodeTarget(profile, targetVideoCodec, maxBitrate, aacBitrateKbps, version, sourceVideo)
+	h264BitrateKbps, h264Resolution, h264CeilingKbps := targetBitrateKbps, targetResolution, ceilingKbps
+	canEncodeOutput := profile.supportsTranscodingOutput(version, targetAudioChannels, max(targetBitrateKbps, 0), targetResolution)
+	// HEVC needs server opt-in and an explicit compatible HLS fMP4 profile.
+	if len(allowHEVCEncoding) > 0 && allowHEVCEncoding[0] {
+		hevcBitrateKbps, hevcResolution, hevcCeilingKbps := compatEncodeTarget(profile, compatVideoCodecHEVC, maxBitrate, aacBitrateKbps, version, sourceVideo)
+		if profile.supportsHEVCTranscodingOutput(version, targetAudioChannels, max(hevcBitrateKbps, 0), hevcResolution) {
+			targetVideoCodec = compatVideoCodecHEVC
+			targetBitrateKbps, targetResolution, ceilingKbps = hevcBitrateKbps, hevcResolution, hevcCeilingKbps
+			canEncodeOutput = true
+		}
 	}
-	// A remux route is only advertised when some transcoding profile vouched
-	// for it: the copy and AAC legs each verified the fMP4 HLS output above,
-	// and the legacy audio-transcode leg keeps the pre-remux SupportsTranscoding
-	// gate rather than minting a TranscodingURL no profile ever matched.
 	supportsTranscoding := enableTranscoding &&
-		(hlsAudioCopy || (transcodeAudio && hlsAudioTranscode) || profile.SupportsTranscoding(version))
+		(hlsAudioCopy || transcodeAudio || canEncodeOutput)
 	// Don't offer full video encodes of 4K sources when allow_4k_transcode is
 	// off. HLS remuxes stream-copy the video and stay available regardless of
 	// whether their audio is copied or encoded.
@@ -2264,7 +3136,37 @@ func (h *PlaybackHandler) buildPlaybackSource(
 		supportsTranscoding = false
 	}
 
+	if maxBitrate > 0 && targetBitrateKbps < compatMinEncodeKbps {
+		supportsTranscoding = false
+	}
+	// Like Jellyfin 10.11, DirectStream accompanies DirectPlay, and a source
+	// that needs a remux is offered through its TranscodingUrl. Jellyfin
+	// Android TV plays the TranscodingUrl whenever DirectStream is set, and
+	// in that mode cannot map an HLS audio track to a stream index, so it
+	// restarts playback to "switch" audio forever (#2645). A progressive
+	// remux is offered only when there is no TranscodingUrl at all, and only
+	// over a transport the routing policy admits. PlaybackInfo can still drop
+	// the TranscodingUrl later, so it keeps the fallback until the route is final.
+	progressiveRemuxFallback := enableDirectStream && allowVideoCopy && allowAudioCopy &&
+		!supportsDirectPlay && videoSupported && audioSupported &&
+		compatProgressiveRemuxRouteAvailable(h.playbackRoutingPolicy(), h.JWTSecret != "")
+	supportsDirectStream := enableDirectStream && allowVideoCopy && allowAudioCopy && supportsDirectPlay ||
+		!supportsTranscoding && progressiveRemuxFallback
 	return PlaybackMediaSource{
+		ServerBitrateCapKbps:       req.serverBitrateCapKbps,
+		StreamLocation:             req.streamLocation,
+		EndCreditsStart:            markers.CreditsLimitsFor(!req.episode).EndCreditsStart(version.EffectiveMarkerSegments(), float64(version.Duration)),
+		CanBurnSubtitle:            enableTranscoding && (maxBitrate <= 0 || targetBitrateKbps >= compatMinEncodeKbps) && (allow4KTranscode || !is4KResolution(version.Resolution)) && canEncodeOutput,
+		TargetBitrateKbps:          max(targetBitrateKbps, 0),
+		TargetResolution:           targetResolution,
+		TargetAudioChannels:        targetAudioChannels,
+		TargetVideoCodec:           targetVideoCodec,
+		h264TargetBitrateKbps:      max(h264BitrateKbps, 0),
+		h264TargetResolution:       h264Resolution,
+		encodeCeilingKbps:          max(ceilingKbps, 0),
+		h264EncodeCeilingKbps:      max(h264CeilingKbps, 0),
+		hlsRemuxInTS:               hlsRemuxInTS,
+		progressiveRemuxFallback:   progressiveRemuxFallback,
 		ID:                         sourceID,
 		FileID:                     version.FileID,
 		Version:                    version,
@@ -2272,6 +3174,7 @@ func (h *PlaybackHandler) buildPlaybackSource(
 		SupportsDirectStream:       supportsDirectStream,
 		SupportsTranscoding:        supportsTranscoding,
 		HLSRemux:                   hlsRemux,
+		DOVIVariant:                hlsRemux && compatDOVIVariantEligible(version) && profile.declaresVideoRangeType(compatPrimaryVideoTrack(version).Codec, compatRangeDOVI),
 		HLSRemuxAudioStreamIndexes: hlsRemuxAudioStreamIndexes,
 		TranscodeAudio:             transcodeAudio,
 		DefaultAudioStreamIndex:    audioIndex,
@@ -2281,12 +3184,57 @@ func (h *PlaybackHandler) buildPlaybackSource(
 	}
 }
 
+// compatMinEncodeKbps is the lowest video bitrate an encode can target.
+const compatMinEncodeKbps = 64
+
+// compatEncodeTarget returns the video bitrate and TargetResolution an encode
+// to videoCodec aims for, and the ceiling they were fit to: the client's limit
+// less audio and mux overhead, capped by the profile's own limits for that
+// codec. The resolution class follows that ceiling, so a limit near a class
+// floor does not earn a class its video bitrate cannot fill, and the source's
+// rate never lowers the class. The bitrate stops at what the source can use
+// (compatSourceEncodeKbps), since a re-encode cannot add what the source does
+// not have.
+func compatEncodeTarget(profile DeviceProfile, videoCodec string, maxBitrate int64, audioBitrateKbps int, version catalog.FileVersion, sourceVideo models.VideoTrack) (int, string, int) {
+	maxVideoBitrate, maxHeight, maxWidth := profile.encodeLimits(videoCodec)
+	budget := 0
+	if maxBitrate > 0 {
+		budget = int(maxBitrate*95/100/1000) - audioBitrateKbps
+	}
+	if limit := int(maxVideoBitrate / 1000); limit > 0 && (maxBitrate <= 0 || limit < budget) {
+		budget = limit
+	}
+	resolution := compatFitResolution(compatTargetResolutionForBitrate(int64(max(budget, 0)), sourceVideo), sourceVideo, maxHeight, maxWidth)
+	target := budget
+	if source := compatSourceEncodeKbps(version, sourceVideo, videoCodec); source > 0 && target > 0 {
+		target = min(target, source)
+		if target < compatMinEncodeKbps && budget >= compatMinEncodeKbps {
+			target = compatMinEncodeKbps
+		}
+	}
+	return target, resolution, budget
+}
+
+// compatSourceEncodeKbps is the rate an encode of the source to videoCodec
+// needs for the same quality, or 0 when the source's rate is unknown. A track
+// rate above the file's is impossible and one far below it is suspect, so
+// either falls back to the file's rate: a target that is too high costs only
+// bandwidth, while a bogus low one ruins the picture.
+func compatSourceEncodeKbps(version catalog.FileVersion, sourceVideo models.VideoTrack, videoCodec string) int {
+	fileKbps := playback.SourceVideoKbps(version.Bitrate, 0)
+	videoKbps := playback.SourceVideoKbps(version.Bitrate, sourceVideo.Bitrate)
+	if fileKbps > 0 && (videoKbps > fileKbps || videoKbps < fileKbps/4) {
+		videoKbps = fileKbps
+	}
+	return playback.EncodeEquivalentKbps(videoKbps, cmp.Or(sourceVideo.Codec, version.CodecVideo), videoCodec)
+}
+
 // supportedHLSRemuxAudioStreamIndexes freezes the copy-safe switch targets. A
 // copy playlist reuses the same playlist and EXT-X-MAP URLs across a track
 // switch, so the client's SourceBuffer keeps the init segment negotiated for
 // the initial track; only tracks whose fMP4 init is interchangeable with it
 // (same codec and channel layout) are safe to switch without renegotiation.
-func supportedHLSRemuxAudioStreamIndexes(version catalog.FileVersion, profile DeviceProfile, selectedAudioIndex *int) []int {
+func supportedHLSRemuxAudioStreamIndexes(version catalog.FileVersion, profile DeviceProfile, selectedAudioIndex *int, container string) []int {
 	selected := compatAudioTrack(version, selectedAudioIndex)
 	indexes := make([]int, 0, len(version.AudioTracks))
 	for audioTrackIndex, track := range version.AudioTracks {
@@ -2294,20 +3242,17 @@ func supportedHLSRemuxAudioStreamIndexes(version catalog.FileVersion, profile De
 			continue
 		}
 		streamIndex := len(version.VideoTracks) + audioTrackIndex
-		if profile.SupportsHLSRemuxForAudioStream(version, &streamIndex) {
+		if profile.supportsHLSRemuxIn(version, &streamIndex, container) {
 			indexes = append(indexes, streamIndex)
 		}
 	}
 	return indexes
 }
 
-func (h *PlaybackHandler) mediaSourceDTO(routeItemID, playSessionID, compatToken string, source PlaybackMediaSource, profiles ...DeviceProfile) mediaSourceDTO {
+func (h *PlaybackHandler) mediaSourceDTO(routeItemID, playSessionID string, source PlaybackMediaSource) mediaSourceDTO {
 	selectedAudioStreamIndex := effectiveCompatAudioStreamIndex(source)
-	var profile DeviceProfile
-	if len(profiles) > 0 {
-		profile = profiles[0]
-	}
 	dto := mediaSourceDTO{
+		SiloSeekReanchor:                    source.SiloSeekReanchor,
 		Protocol:                            "File",
 		ID:                                  source.ID,
 		Path:                                compatMediaPath(source.Version),
@@ -2342,51 +3287,120 @@ func (h *PlaybackHandler) mediaSourceDTO(routeItemID, playSessionID, compatToken
 		Bitrate:                             source.Version.Bitrate * 1000,
 		DefaultAudioStreamIndex:             selectedAudioStreamIndex,
 		DefaultSubtitleStreamIndex:          effectiveCompatSubtitleStreamIndex(source),
-		MediaStreams:                        buildMediaStreamsWithSelection(routeItemID, source.ID, source.Version, selectedAudioStreamIndex, source.SelectedSubtitleStreamIndex, compatToken, playSessionID, profile),
+		MediaStreams:                        buildMediaStreamsWithSelection(routeItemID, source.ID, source.Version, selectedAudioStreamIndex, compatStreamSubtitleSelection(source), playSessionID),
+	}
+	for i := range dto.MediaStreams {
+		stream := &dto.MediaStreams[i]
+		if stream.Type != "Subtitle" {
+			continue
+		}
+		delivery, ok := source.SubtitleDeliveries[stream.Index]
+		if !ok && dto.DefaultSubtitleStreamIndex != nil && stream.Index == *dto.DefaultSubtitleStreamIndex {
+			// Sessions negotiated before per-track delivery retain the selected
+			// track's scalar settings.
+			delivery = PlaybackSubtitleDelivery{Format: source.SubtitleDeliveryFormat, External: source.SubtitleExternalDelivery}
+		}
+		if delivery.External {
+			stream.DeliveryMethod = "External"
+		}
+		if delivery.Format != "" {
+			stream.DeliveryURL = subtitleDeliveryURL(routeItemID, source.ID, stream.Index, delivery.Format, playSessionID)
+			if stream.IsExternal {
+				stream.Path = subtitleStreamPath(routeItemID, source.ID, stream.Index, delivery.Format)
+			}
+		}
+		if !source.SupportsDirectPlay {
+			if source.SubtitleBurnIn && source.SelectedSubtitleStreamIndex != nil && stream.Index == *source.SelectedSubtitleStreamIndex {
+				stream.DeliveryMethod = compatSubtitleEncode
+				stream.DeliveryURL = ""
+				continue
+			}
+			if stream.IsTextSubtitleStream {
+				stream.DeliveryMethod = "External"
+			} else {
+				stream.DeliveryMethod = compatSubtitleEncode
+			}
+		}
 	}
 	if source.SupportsDirectPlay || source.SupportsDirectStream {
-		// This URL is explicitly static=true, so HandleVideoStream always serves
-		// the source file directly. It never executes the versioned audio recipe.
+		// Only direct play serves the original file; direct stream executes remux.
+		// PlaySessionId authorizes the URL, as for subtitleDeliveryURL.
 		basePath := compatVideoPath(routeItemID, false)
 		dto.DirectStreamURL = fmt.Sprintf(
-			"%s/stream?static=true&mediaSourceId=%s&api_key=%s&PlaySessionId=%s",
-			basePath,
+			"%s/stream?static=%t&mediaSourceId=%s&PlaySessionId=%s",
+			basePath, source.SupportsDirectPlay,
 			url.QueryEscape(source.ID),
-			url.QueryEscape(compatToken),
 			url.QueryEscape(playSessionID),
 		)
 	}
-	if source.SupportsTranscoding {
-		// Jellyfin Web treats TranscodingSubProtocol=hls as "use hls.js" on Chrome/Opera.
-		// Must stay unset for direct-play-only sources or the player feeds stream.mp4 to hls.js.
-		dto.TranscodingSubProtocol = "hls"
+	// Jellyfin Web and jellyfin-android play the direct URL whenever either
+	// direct flag is set, and Jellyfin Web picks hls.js from the sub-protocol
+	// alone, so only a transcode-only source reports hls. Swiftfin plays any
+	// TranscodingUrl before the direct URL and builds its own Static=true URL
+	// when there is none, so a source it can direct play carries no
+	// TranscodingUrl, while a direct-stream-only source keeps the HLS route:
+	// without it Swiftfin would fetch the original file instead of the remux.
+	dto.TranscodingSubProtocol = compatStreamProtocolHTTP
+	if source.SupportsTranscoding && !source.SupportsDirectPlay && !source.SupportsDirectStream {
+		dto.TranscodingSubProtocol = compatStreamProtocolHLS
+	}
+	if source.SupportsTranscoding && !source.SupportsDirectPlay {
 		basePath := compatVideoPath(routeItemID, false)
 		if routePathSegment := compatHLSRoutePathSegment(source); routePathSegment != "" {
 			basePath += "/" + routePathSegment
 		}
-		dto.TranscodingURL = fmt.Sprintf("%s/master.m3u8?PlaySessionId=%s&MediaSourceId=%s", basePath, playSessionID, source.ID)
-		if compatHLSCopiesVideo(source) {
-			if source.HLSRemuxMPEGTS {
-				dto.TranscodingContainer = "ts"
-			} else {
-				dto.TranscodingContainer = compatContainerMP4
-			}
-		} else {
-			dto.TranscodingContainer = "ts"
-		}
+		dto.TranscodingURL = fmt.Sprintf("%s/master.m3u8?PlaySessionId=%s&MediaSourceId=%s&TranscodeReasons=%s", basePath, playSessionID, source.ID, strings.Join(compatTranscodeReasons(source), ","))
+		dto.TranscodingContainer = compatTranscodingContainer(source)
 	}
 	return dto
 }
 
-func buildMediaStreams(routeItemID, mediaSourceID string, version catalog.FileVersion) []mediaStreamDTO {
-	return buildMediaStreamsWithSelection(routeItemID, mediaSourceID, version, nil, nil, "", "")
+// compatTranscodingContainer names the segment container of the source's HLS
+// stream: fMP4 for copies and HEVC encodes, MPEG-TS for H.264 encodes and
+// for copies packaged as MPEG-TS.
+func compatTranscodingContainer(source PlaybackMediaSource) string {
+	switch {
+	case compatHLSCopiesVideo(source) && source.HLSRemuxMPEGTS:
+		return compatContainerTS
+	case compatHLSCopiesVideo(source), compatSourceTargetVideoCodec(source) == compatVideoCodecHEVC:
+		return compatContainerMP4
+	default:
+		return compatContainerTS
+	}
 }
 
-func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version catalog.FileVersion, selectedAudioStreamIndex, selectedSubtitleStreamIndex *int, compatToken, playSessionID string, profiles ...DeviceProfile) []mediaStreamDTO {
-	var profile DeviceProfile
-	if len(profiles) > 0 {
-		profile = profiles[0]
+// compatTranscodeReasons names, in Jellyfin's TranscodeReason values, why the
+// HLS stream differs from the file. Clients read them from the TranscodingUrl:
+// Moonfin for Roku treats a stream whose reasons are all audio or container
+// reasons as a video copy, and shows a text subtitle itself instead of asking
+// for it to be burned in, which would turn the copy into a full encode.
+func compatTranscodeReasons(source PlaybackMediaSource) []string {
+	downmixes := source.TargetAudioChannels > 0 &&
+		compatAudioTrack(source.Version, source.SelectedAudioStreamIndex).Channels > source.TargetAudioChannels
+	const container = "ContainerNotSupported"
+	switch {
+	case compatHLSCopiesVideo(source) && !source.TranscodeAudio:
+		return []string{container}
+	case compatHLSCopiesVideo(source) && downmixes:
+		return []string{container, "AudioChannelsNotSupported"}
+	case compatHLSCopiesVideo(source):
+		return []string{container, "AudioCodecNotSupported"}
+	case source.SubtitleBurnIn:
+		return []string{"SubtitleCodecNotSupported"}
+	case source.encodeCeilingKbps > 0 && source.Version.Bitrate > source.encodeCeilingKbps:
+		return []string{"VideoBitrateNotSupported"}
+	case source.TargetResolution != "":
+		return []string{"VideoResolutionNotSupported"}
+	default:
+		return []string{"VideoCodecNotSupported"}
 	}
+}
+
+func buildMediaStreams(routeItemID, mediaSourceID string, version catalog.FileVersion) []mediaStreamDTO {
+	return buildMediaStreamsWithSelection(routeItemID, mediaSourceID, version, nil, nil, "")
+}
+
+func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version catalog.FileVersion, selectedAudioStreamIndex, selectedSubtitleStreamIndex *int, playSessionID string) []mediaStreamDTO {
 	streams := make([]mediaStreamDTO, 0, len(version.VideoTracks)+len(version.AudioTracks)+len(version.SubtitleTracks))
 	effectiveAudioStreamIndex := selectedAudioStreamIndex
 	if effectiveAudioStreamIndex != nil && !isValidCompatAudioStreamIndex(version, *effectiveAudioStreamIndex) {
@@ -2394,7 +3408,8 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 	}
 
 	for index, track := range version.VideoTracks {
-		bitrate := track.Bitrate
+		// Silo stores bitrates in kbps; Jellyfin's BitRate is bits per second.
+		bitrate := track.Bitrate * 1000
 		if bitrate == 0 && version.Bitrate > 0 {
 			bitrate = version.Bitrate * 1000
 		}
@@ -2404,7 +3419,7 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 			Type:                   "Video",
 			Codec:                  strings.ToLower(track.Codec),
 			TimeBase:               "1/1000",
-			DisplayTitle:           firstNonEmpty(track.Title, track.Codec),
+			DisplayTitle:           videoTrackDisplayTitle(track, version.HDR),
 			Title:                  firstNonEmpty(track.Title, track.Codec),
 			IsDefault:              index == 0,
 			IsExternal:             false,
@@ -2449,6 +3464,8 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 			Type:                   "Audio",
 			Codec:                  strings.ToLower(track.Codec),
 			Language:               track.Language,
+			LocalizedLanguage:      compatLocalizedLanguage(track.Language),
+			LocalizedOriginal:      compatLocalizedOriginal,
 			TimeBase:               "1/1000",
 			DisplayTitle:           audioTrackDisplayTitle(track),
 			Title:                  firstNonEmpty(track.Title, track.EmbeddedTitle),
@@ -2460,28 +3477,21 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 			SupportsExternalStream: false,
 			Profile:                track.Profile,
 			AudioSpatialFormat:     compatAudioSpatialFormat(track.Profile),
+			ChannelLayout:          compatChannelLayout(track.Layout),
 			Channels:               track.Channels,
-			BitRate:                track.Bitrate,
+			BitRate:                track.Bitrate * 1000,
 		})
 	}
 
+	return appendSubtitleMediaStreams(streams, routeItemID, mediaSourceID, version, selectedSubtitleStreamIndex, playSessionID)
+}
+
+// appendSubtitleMediaStreams appends version's subtitle tracks to streams,
+// with delivery URLs authorized by playSessionID.
+func appendSubtitleMediaStreams(streams []mediaStreamDTO, routeItemID, mediaSourceID string, version catalog.FileVersion, selectedSubtitleStreamIndex *int, playSessionID string) []mediaStreamDTO {
 	for index, track := range version.SubtitleTracks {
-		if !subtitleTrackStreamable(track.Codec, track.External) {
-			continue
-		}
 		streamIndex := subtitleTrackIndex(version, track, index)
 		format := subtitleRouteFormat(track.Codec)
-		deliveryMethod := subtitleDeliveryMethod(track.External)
-		supportsExternalStream := track.External
-		isExternalURL := subtitleExternalURL(track)
-		if externalFormat, ok := profile.ExternalSubtitleFormat(track.Codec); ok && !playback.NeedsBurnIn(track.Codec) {
-			format = externalFormat
-			if !track.External {
-				deliveryMethod = "External"
-				supportsExternalStream = true
-				isExternalURL = boolPtr(false)
-			}
-		}
 		displayTitle := compatSubtitleDisplayTitle(track)
 		// When the client has made an explicit subtitle selection, only that
 		// stream is the default. A negative selection ("subtitles off") matches
@@ -2495,6 +3505,7 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 			Type:                   "Subtitle",
 			Codec:                  strings.ToLower(track.Codec),
 			Language:               track.Language,
+			LocalizedLanguage:      compatLocalizedLanguage(track.Language),
 			TimeBase:               "1/1000",
 			DisplayTitle:           displayTitle,
 			Title:                  displayTitle,
@@ -2502,29 +3513,32 @@ func buildMediaStreamsWithSelection(routeItemID, mediaSourceID string, version c
 			IsExternal:             track.External,
 			IsForced:               track.Forced,
 			IsHearingImpaired:      track.HearingImpaired,
-			IsTextSubtitleStream:   true,
-			SupportsExternalStream: supportsExternalStream,
+			IsTextSubtitleStream:   !playback.NeedsBurnIn(track.Codec),
+			SupportsExternalStream: subtitleTrackStreamable(track.Codec, track.External),
 			AudioSpatialFormat:     "None",
-			DeliveryURL:            subtitleDeliveryURL(routeItemID, mediaSourceID, streamIndex, format, compatToken, playSessionID),
-			DeliveryMethod:         deliveryMethod,
+			DeliveryURL:            compatSubtitleExtractionURL(track, routeItemID, mediaSourceID, streamIndex, format, playSessionID),
+			DeliveryMethod:         subtitleDeliveryMethod(track.External),
 			Path:                   subtitlePath(track, routeItemID, mediaSourceID, streamIndex, format),
-			IsExternalURL:          isExternalURL,
+			IsExternalURL:          subtitleExternalURL(track),
 		})
 	}
-
 	return streams
 }
 
+// compatNegotiationVariant writes source ids in their canonical spelling, so a
+// negotiation stored while media-source ids still had dashes is replaced by the
+// same negotiation made after the upgrade.
 func compatNegotiationVariant(sources []PlaybackMediaSource) string {
 	var variant strings.Builder
 	for _, source := range sources {
-		fmt.Fprintf(&variant, "%s|a=%s|s=%s|r=%t|ts=%t|ta=%t;",
-			source.ID,
+		fmt.Fprintf(&variant, "%s|a=%s|s=%s|r=%t|ts=%t|ta=%t|dv=%t;",
+			canonicalCompatID(source.ID),
 			compatOptionalIndex(source.SelectedAudioStreamIndex),
 			compatOptionalIndex(source.SelectedSubtitleStreamIndex),
 			source.HLSRemux,
 			source.HLSRemuxMPEGTS,
 			source.TranscodeAudio,
+			source.DVStripToHDR10,
 		)
 	}
 	return variant.String()
@@ -2552,17 +3566,20 @@ func mediaSourceETag(version catalog.FileVersion) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// defaultAudioStreamIndex is the stream the client should start with: the
+// catalog's per-viewer choice (audio language preference, including the
+// original-language preference, and the series' remembered track) when the
+// detail carries one, otherwise the file's default track. Jellyfin likewise
+// applies the user's audio preferences to DefaultAudioStreamIndex.
 func defaultAudioStreamIndex(version catalog.FileVersion) *int {
 	if len(version.AudioTracks) == 0 {
 		return nil
 	}
-	for index, track := range version.AudioTracks {
-		if track.Default {
-			value := len(version.VideoTracks) + index
-			return &value
-		}
+	if effective := version.EffectiveAudioTrackIndex; effective != nil && *effective >= 0 && *effective < len(version.AudioTracks) {
+		value := len(version.VideoTracks) + *effective
+		return &value
 	}
-	value := len(version.VideoTracks)
+	value := len(version.VideoTracks) + playback.SelectAudioTrack(version.AudioTracks, "", nil)
 	return &value
 }
 
@@ -2598,7 +3615,7 @@ var compatFallbackCodecRank = map[string]int{
 func preferredAudioStreamIndex(version catalog.FileVersion, profile DeviceProfile) *int {
 	defaultIdx := defaultAudioStreamIndex(version)
 	if defaultIdx == nil {
-		return defaultIdx
+		return nil
 	}
 
 	defaultTrackIdx := *defaultIdx - len(version.VideoTracks)
@@ -2680,6 +3697,16 @@ func preferredAudioStreamIndex(version catalog.FileVersion, profile DeviceProfil
 	return defaultIdx
 }
 
+// compatAudioStreamUndecodable reports whether streamIndex names an audio
+// track FFmpeg cannot decode (playback.AudioTrackDecodable).
+func compatAudioStreamUndecodable(version catalog.FileVersion, streamIndex *int) bool {
+	if streamIndex == nil {
+		return false
+	}
+	index := *streamIndex - len(version.VideoTracks)
+	return index >= 0 && index < len(version.AudioTracks) && !playback.AudioTrackDecodable(version.AudioTracks, index, version.CodecAudio)
+}
+
 func effectiveCompatAudioStreamIndex(source PlaybackMediaSource) *int {
 	if source.SelectedAudioStreamIndex != nil && isValidCompatAudioStreamIndex(source.Version, *source.SelectedAudioStreamIndex) {
 		return intPtr(*source.SelectedAudioStreamIndex)
@@ -2702,6 +3729,20 @@ func compatAudioTrackIndex(source PlaybackMediaSource) (int, bool) {
 	return audioTrackIndex, true
 }
 
+// compatRequiresAudioTrack reports whether the transcode must fail rather than
+// drop the negotiated audio track when the file lacks it.
+func compatRequiresAudioTrack(source PlaybackMediaSource) bool {
+	return effectiveCompatAudioStreamIndex(source) != nil
+}
+
+// compatAudioRequirementMatches accepts a recipe written before negotiated audio
+// became mandatory, so segment requests across an API upgrade keep their
+// remote executor. A recipe may not demand audio the source no longer offers.
+// Starts compare strictly instead, so a new start replaces a legacy runtime.
+func compatAudioRequirementMatches(requireAudioTrack bool, source PlaybackMediaSource) bool {
+	return !requireAudioTrack || compatRequiresAudioTrack(source)
+}
+
 func compatAudioTrackIndexOrDefault(source PlaybackMediaSource) int {
 	if audioTrackIndex, ok := compatAudioTrackIndex(source); ok {
 		return audioTrackIndex
@@ -2721,6 +3762,16 @@ func compatSourceAudioChannels(source PlaybackMediaSource) int {
 	return channels
 }
 
+// compatSourceAudioCodec is the selected source audio track's codec, or empty
+// when the source has no such track.
+func compatSourceAudioCodec(source PlaybackMediaSource) string {
+	audioTrackIndex := compatAudioTrackIndexOrDefault(source)
+	if audioTrackIndex < 0 || audioTrackIndex >= len(source.Version.AudioTracks) {
+		return ""
+	}
+	return source.Version.AudioTracks[audioTrackIndex].Codec
+}
+
 func isValidCompatAudioStreamIndex(version catalog.FileVersion, streamIndex int) bool {
 	audioStart := len(version.VideoTracks)
 	audioEnd := audioStart + len(version.AudioTracks)
@@ -2732,9 +3783,6 @@ func defaultSubtitleStreamIndex(version catalog.FileVersion) *int {
 		return nil
 	}
 	for index, track := range version.SubtitleTracks {
-		if !subtitleTrackStreamable(track.Codec, track.External) {
-			continue
-		}
 		if track.Default {
 			value := subtitleTrackIndex(version, track, index)
 			return &value
@@ -2766,14 +3814,10 @@ func subtitleTrackStreamable(codec string, external bool) bool {
 }
 
 // isValidCompatSubtitleStreamIndex reports whether streamIndex addresses a
-// deliverable subtitle: either a streamable embedded/external track (bitmap
-// subs that require burn-in are excluded, matching buildMediaStreams) or one of
+// subtitle inventory entry: an embedded/external track or one of
 // the downloaded subtitles appended after the embedded streams.
 func isValidCompatSubtitleStreamIndex(version catalog.FileVersion, downloadedCount, streamIndex int) bool {
 	for index, track := range version.SubtitleTracks {
-		if !subtitleTrackStreamable(track.Codec, track.External) {
-			continue
-		}
 		if subtitleTrackIndex(version, track, index) == streamIndex {
 			return true
 		}
@@ -2818,6 +3862,18 @@ func resolveSelectedSubtitleStreamIndex(version catalog.FileVersion, downloadedC
 // effectiveCompatSubtitleStreamIndex returns the subtitle stream index to
 // advertise as the default for a source: the explicit selection when present
 // (collapsing "subtitles off" to none), otherwise the media default.
+// compatStreamSubtitleSelection is the subtitle selection PlaybackInfo's
+// stream list reflects. With no requested or default subtitle, because the
+// viewer's subtitle mode chose none, no subtitle stream is marked IsDefault;
+// clients that start the IsDefault stream would otherwise play a subtitle
+// the viewer turned off.
+func compatStreamSubtitleSelection(source PlaybackMediaSource) *int {
+	if source.SelectedSubtitleStreamIndex == nil {
+		return intPtr(-1)
+	}
+	return source.SelectedSubtitleStreamIndex
+}
+
 func effectiveCompatSubtitleStreamIndex(source PlaybackMediaSource) *int {
 	if source.SelectedSubtitleStreamIndex != nil {
 		if *source.SelectedSubtitleStreamIndex < 0 {
@@ -2872,6 +3928,113 @@ func compatAudioSpatialFormat(profile string) string {
 	}
 }
 
+// videoTrackDisplayTitle builds the label Jellyfin's MediaStream.DisplayTitle
+// gives a video stream: resolution, upper-cased codec, then the Dolby Vision
+// profile or the video range ("4K HEVC Dolby Vision Profile 8.1 (HDR10)",
+// "1080p H264 SDR"). Silo also names HDR10+, which Jellyfin reports as "HDR".
+// The track title is left out: when the file has none, the scanner stores
+// ffprobe's codec long name there, which would only repeat the codec.
+func videoTrackDisplayTitle(track models.VideoTrack, versionHDR bool) string {
+	parts := make([]string, 0, 3)
+	if resolution := compatVideoResolutionLabel(track.Width, track.Height, track.Interlaced); resolution != "" {
+		parts = append(parts, resolution)
+	}
+	if codec := strings.TrimSpace(track.Codec); codec != "" {
+		parts = append(parts, strings.ToUpper(codec))
+	}
+	rangeType := compatVideoRangeType(track, versionHDR)
+	hdr10Plus := strings.HasSuffix(rangeType, compatRangeHDR10Plus)
+	dolbyVision := ""
+	if strings.HasPrefix(rangeType, compatRangeDOVI) {
+		// The range type has no HDR10+ form for profiles other than 7, 8 and
+		// 10, so read the track's own flag as well.
+		dolbyVision = compatDolbyVisionTitle(track, hdr10Plus || track.HDR10Plus)
+	}
+	switch {
+	case dolbyVision != "":
+		parts = append(parts, dolbyVision)
+	case hdr10Plus:
+		parts = append(parts, "HDR10+")
+	default:
+		if videoRange := compatVideoRange(track, versionHDR); videoRange != compatRangeUnknown {
+			parts = append(parts, videoRange)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// compatVideoResolutionLabel follows Jellyfin's MediaStream.GetResolutionText:
+// each label covers frames up to its 16:9 size, with room for ultrawide and
+// 4:3 frames, so 2560x1080 is 1080p and 3840x1600 is 4K.
+func compatVideoResolutionLabel(width, height int, interlaced bool) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	scan := "p"
+	if interlaced {
+		scan = "i"
+	}
+	for _, step := range []struct {
+		maxWidth, maxHeight int
+		lines               string
+	}{
+		{256, 144, "144"},
+		{426, 240, "240"},
+		{640, 360, "360"},
+		{682, 384, "384"},
+		{720, 404, "404"},
+		{854, 480, "480"},
+		{960, 544, "540"},
+		{1024, 576, "576"},
+		{1280, 962, "720"},
+		{2560, 1440, "1080"},
+	} {
+		if width <= step.maxWidth && height <= step.maxHeight {
+			return step.lines + scan
+		}
+	}
+	switch {
+	case width <= 4096 && height <= 3072:
+		return "4K"
+	case width <= 8192 && height <= 6144:
+		return "8K"
+	default:
+		return ""
+	}
+}
+
+// compatDolbyVisionTitle follows Jellyfin's MediaStream.VideoDoViTitle
+// ("Dolby Vision Profile 8.1 (HDR10)"), naming an HDR10+ base layer as
+// "(HDR10+)". A track with no recorded profile, which older probes and seeded
+// rows name Dolby Vision only through the range type, is "Dolby Vision". It
+// is empty for profiles Jellyfin does not label.
+func compatDolbyVisionTitle(track models.VideoTrack, hdr10Plus bool) string {
+	title := "Dolby Vision"
+	switch profile := compatDolbyVisionProfile(track); profile {
+	case 0:
+	case 4, 5, 7, 8, 9, 10:
+		title += " Profile " + strconv.Itoa(profile)
+		if track.DVBLCompatID > 0 {
+			title += "." + strconv.Itoa(track.DVBLCompatID)
+		}
+	default:
+		return ""
+	}
+	if hdr10Plus {
+		return title + " (HDR10+)"
+	}
+	switch track.DVBLCompatID {
+	case 1, 6: // 6 is Blu-ray, which in practice is HDR10.
+		return title + " (HDR10)"
+	case 2:
+		return title + " (SDR)"
+	case 4:
+		return title + " (HLG)"
+	default:
+		return title
+	}
+}
+
 func audioTrackDisplayTitle(track models.AudioTrack) string {
 	lang := compatLanguageName(track.Language)
 	// Jellyfin prefers the ffprobe profile over the codec name in audio display
@@ -2886,9 +4049,11 @@ func audioTrackDisplayTitle(track models.AudioTrack) string {
 	if lang != "" {
 		title = lang + " - " + title
 	}
-	// Append embedded title only when it adds info beyond codec/channels (e.g. "Commentary").
-	embedded := strings.TrimSpace(firstNonEmpty(track.Title, track.EmbeddedTitle))
-	if !isGenericAudioLabel(embedded) {
+	// Append the file's own title tag only when it adds something, such as
+	// "Commentary". Title is not used: for an untagged track the scanner fills
+	// it with ffprobe's codec long name ("ATSC A/52B (AC-3, E-AC-3)").
+	embedded := strings.TrimSpace(track.EmbeddedTitle)
+	if !audioLabelRepeatsTitle(embedded, title, track) {
 		title += " - " + embedded
 	}
 	return title
@@ -2925,6 +4090,14 @@ func audioCodecDisplayName(codec string) string {
 	}
 }
 
+// compatChannelLayout trims ffprobe's layout variant the way Jellyfin's
+// ParseChannelLayout does ("5.1(side)" becomes "5.1"); clients match their
+// channel badges against that form.
+func compatChannelLayout(layout string) string {
+	base, _, _ := strings.Cut(layout, "(")
+	return base
+}
+
 func audioChannelsDisplayName(channels int) string {
 	switch channels {
 	case 1:
@@ -2943,12 +4116,64 @@ func audioChannelsDisplayName(channels int) string {
 	}
 }
 
-func isGenericAudioLabel(s string) bool {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "stereo", "mono", "5.1", "7.1", "surround", "5.1 surround", "7.1 surround":
-		return true
+// audioLabelRepeatsTitle reports whether every word of an audio title tag is
+// already in the display title, one of the language's codes or the codec, or
+// is a channel word that fits the track, as with tags such as "English",
+// "ENG 5.1" or "EAC3 Surround 5.1". A channel word that contradicts the track,
+// such as "Mono" on a stereo track, is kept.
+func audioLabelRepeatsTitle(label, displayTitle string, track models.AudioTrack) bool {
+	// A tag that is itself a language tag with a subtag, such as "de-DE" on a
+	// de-AT track, is compared whole: a different region says something new.
+	if strings.Contains(label, "-") {
+		if tag := lang.CanonicalTag(label); tag != "" && lang.PrimaryLanguage(tag) != "" &&
+			lang.PrimaryLanguage(tag) == lang.PrimaryLanguage(track.Language) {
+			return strings.EqualFold(tag, lang.CanonicalTag(track.Language))
+		}
 	}
-	return false
+	known := map[string]bool{}
+	switch {
+	case track.Channels == 1:
+		known["mono"], known["1.0"] = true, true
+	case track.Channels == 2:
+		known["stereo"], known["2.0"] = true, true
+	case track.Channels > 2:
+		known["surround"] = true
+	}
+	sources := []string{displayTitle, track.Language, track.Codec, compatChannelLayout(track.Layout)}
+	sources = append(sources, lang.CodeAliases(lang.PrimaryLanguage(track.Language))...)
+	for _, s := range sources {
+		for _, word := range audioLabelWords(s) {
+			known[word] = true
+		}
+	}
+	for _, word := range audioLabelWords(label) {
+		if !known[word] {
+			return false
+		}
+	}
+	return true
+}
+
+// audioCodecSpellings joins hyphenated codec names so "AC-3" and "E-AC-3"
+// match the stored codecs ac3 and eac3.
+var audioCodecSpellings = strings.NewReplacer("e-ac-3", "eac3", "ac-3", "ac3")
+
+func audioLabelWords(s string) []string {
+	words := strings.FieldsFunc(audioCodecSpellings.Replace(strings.ToLower(s)), func(r rune) bool {
+		switch r {
+		case '-', '_', '/', ',', '(', ')', '[', ']', ':', '|':
+			return true
+		}
+		return unicode.IsSpace(r)
+	})
+	out := words[:0]
+	for _, word := range words {
+		// A trailing full stop ("English.") is punctuation; "5.1" keeps its dot.
+		if word = strings.TrimRight(word, "."); word != "" {
+			out = append(out, word)
+		}
+	}
+	return out
 }
 
 func compatSubtitleDisplayTitle(track catalog.VersionSubtitleTrack) string {
@@ -2985,6 +4210,19 @@ func downloadedSubtitleDisplayTitle(sub subtitles.DownloadedSubtitle) string {
 	return formatSubtitleLabel(base, tags...)
 }
 
+// compatLocalizedOriginal is Jellyfin 12's MediaStream.LocalizedOriginal
+// label, which it sets on every audio stream.
+const compatLocalizedOriginal = "Original"
+
+// compatLocalizedLanguage is Jellyfin 12's MediaStream.LocalizedLanguage: the
+// display name of a stream's language, empty when the stream has none.
+func compatLocalizedLanguage(code string) string {
+	if strings.TrimSpace(code) == "" {
+		return ""
+	}
+	return compatLanguageName(code)
+}
+
 func compatLanguageName(code string) string {
 	trimmed := strings.TrimSpace(code)
 	if trimmed == "" {
@@ -2994,10 +4232,57 @@ func compatLanguageName(code string) string {
 	if name, ok := compatLanguageNames[normalized]; ok {
 		return name
 	}
+	if name := compatRegionalLanguageName(trimmed); name != "" {
+		return name
+	}
 	if len(normalized) > 3 {
 		return titleCaseWords(trimmed)
 	}
 	return strings.ToUpper(normalized)
+}
+
+// compatRegionalLanguageName names a tag with a script or region the way the
+// web app does, using CLDR: "Brazilian Portuguese", "Traditional Chinese",
+// "Portuguese (Angola)". Bare, undefined, private-use and malformed tags
+// return "", and so do tags with any other subtag: CLDR names drop variants
+// and extensions, so "ca-ES-valencia" and "ca-ES" would share a label.
+func compatRegionalLanguageName(code string) string {
+	canonical := lang.CanonicalTag(code)
+	if !strings.Contains(canonical, "-") || lang.PrimaryLanguage(canonical) == "" {
+		return ""
+	}
+	tag, err := language.Parse(canonical)
+	// CanonicalTag keeps a three-letter second subtag as written, but Parse
+	// reads it as an extended language and names that one instead: "es-lat"
+	// would become "Latin" and "en-sdh" "Southern Kurdish".
+	if err != nil || tag.String() != canonical || len(tag.Variants()) > 0 || len(tag.Extensions()) > 0 {
+		return ""
+	}
+	base, _ := tag.Base()
+	script, scriptConfidence := tag.Script()
+	region, regionConfidence := tag.Region()
+	scriptName, regionName := "", ""
+	if scriptConfidence == language.Exact {
+		scriptName = display.English.Scripts().Name(script)
+	}
+	if regionConfidence == language.Exact {
+		regionName = display.English.Regions().Name(region)
+	}
+	// A subtag CLDR can't name would vanish from the label, so "ur-Aran-PK"
+	// would read the same as "ur-PK" and "sr-Latn-CS" the same as "sr-Latn".
+	if (scriptConfidence == language.Exact && scriptName == "") || (regionConfidence == language.Exact && regionName == "") {
+		return ""
+	}
+	if base.String() == "sr" && script.String() == "Latn" && scriptConfidence == language.Exact {
+		// CLDR names sr-Latn through its "sh" alias, "Serbo-Croatian",
+		// which hides both the language and the script.
+		qualifiers := []string{scriptName}
+		if regionName != "" {
+			qualifiers = append(qualifiers, regionName)
+		}
+		return display.English.Languages().Name(base) + " (" + strings.Join(qualifiers, ", ") + ")"
+	}
+	return display.English.Tags().Name(tag)
 }
 
 func subtitleFormatLabel(codec string) string {
@@ -3157,20 +4442,6 @@ func subtitleDeliveryMethod(external bool) string {
 	return "Embed"
 }
 
-func downloadedSubtitlePath(version catalog.FileVersion, sub subtitles.DownloadedSubtitle) string {
-	name := strings.TrimSpace(downloadedSubtitleDisplayTitle(sub))
-	if name == "" {
-		name = mediaSourceName(version)
-	}
-	if name == "" {
-		name = "subtitle"
-	}
-	name = strings.ReplaceAll(name, "/", "-")
-	name = strings.ReplaceAll(name, "\\", "-")
-	filename := name + "." + subtitleRouteFormat(string(sub.Format))
-	return filepath.ToSlash(filepath.Join("/silo/subtitles", filename))
-}
-
 func compatVideoPath(routeItemID string, audioV2 bool) string {
 	base := "/Videos/" + routeItemID
 	if audioV2 {
@@ -3179,26 +4450,43 @@ func compatVideoPath(routeItemID string, audioV2 bool) string {
 	return base
 }
 
-func subtitleDeliveryURL(routeItemID, mediaSourceID string, streamIndex int, format, compatToken, playSessionID string) string {
-	base := fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/stream.%s", routeItemID, mediaSourceID, streamIndex, format)
-	query := url.Values{}
-	if compatToken != "" {
-		query.Set("api_key", compatToken)
+// subtitleDeliveryURL is a subtitle stream URL authorized by its
+// PlaySessionId. It never carries the caller's token: the token authorizes the
+// whole account for as long as the login lasts, and a logged URL must grant at
+// most this play's media.
+func subtitleDeliveryURL(routeItemID, mediaSourceID string, streamIndex int, format, playSessionID string) string {
+	base := subtitleStreamPath(routeItemID, mediaSourceID, streamIndex, format)
+	if playSessionID == "" {
+		return base
 	}
+	return base + "?" + url.Values{"PlaySessionId": {playSessionID}}.Encode()
+}
+
+// storedSubtitleDeliveryURL is subtitleDeliveryURL for a stored subtitle. It
+// also names the subtitle by ID, because its stream index is its position among
+// the file's stored subtitles and moves when an earlier one is deleted.
+func storedSubtitleDeliveryURL(routeItemID, mediaSourceID string, streamIndex int, format, playSessionID string, storedID int) string {
+	query := url.Values{storedSubtitleIDQuery: {strconv.Itoa(storedID)}}
 	if playSessionID != "" {
 		query.Set("PlaySessionId", playSessionID)
 	}
-	if encoded := query.Encode(); encoded != "" {
-		return base + "?" + encoded
-	}
-	return base
+	return subtitleStreamPath(routeItemID, mediaSourceID, streamIndex, format) + "?" + query.Encode()
+}
+
+// subtitleStreamPath is the subtitle stream route without a query. An external
+// subtitle's Path is this route, sidecar or stored alike, so a client that
+// fetches by Path gets the subtitle. A stored subtitle's Path resolves by its
+// stream index against the current stored list; only its DeliveryUrl pins it
+// by ID, because a query would hide the route's extension.
+func subtitleStreamPath(routeItemID, mediaSourceID string, streamIndex int, format string) string {
+	return fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/stream.%s", routeItemID, mediaSourceID, streamIndex, format)
 }
 
 func subtitlePath(track catalog.VersionSubtitleTrack, routeItemID, mediaSourceID string, streamIndex int, format string) string {
 	if !track.External {
 		return ""
 	}
-	return fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/stream.%s", routeItemID, mediaSourceID, streamIndex, format)
+	return subtitleStreamPath(routeItemID, mediaSourceID, streamIndex, format)
 }
 
 func subtitleExternalURL(track catalog.VersionSubtitleTrack) *bool {
@@ -3233,6 +4521,21 @@ func boolPtr(value bool) *bool {
 }
 
 func applyPlaybackQueryOverrides(req *playbackInfoRequest, query url.Values) {
+	if value, err := strconv.ParseInt(firstQueryValue(query, "StartTimeTicks"), 10, 64); err == nil {
+		req.StartTimeTicks = value
+	}
+	if value, err := strconv.ParseInt(firstQueryValue(query, "MaxStreamingBitrate"), 10, 64); err == nil {
+		req.MaxStreamingBitrate = value
+	}
+	if value, ok := parseOptionalInt(firstQueryValue(query, "MaxAudioChannels")); ok {
+		req.MaxAudioChannels = value
+	}
+	if value, ok := parseOptionalBool(firstQueryValue(query, "SiloSeekReanchor")); ok {
+		req.SiloSeekReanchor = value
+	}
+	if value, ok := parseOptionalBool(firstQueryValue(query, "AlwaysBurnInSubtitleWhenTranscoding")); ok {
+		req.AlwaysBurnInSubtitleWhenTranscoding = value
+	}
 	if value := firstQueryValue(query, "UserId"); value != "" {
 		req.UserID = value
 	}
@@ -3240,10 +4543,10 @@ func applyPlaybackQueryOverrides(req *playbackInfoRequest, query url.Values) {
 		req.MediaSourceID = value
 	}
 	if value, ok := parseOptionalInt(firstQueryValue(query, "AudioStreamIndex")); ok {
-		req.AudioStreamIndex = compatIntValuePtr(value)
+		req.AudioStreamIndex = compatIntValueOf(value)
 	}
 	if value, ok := parseOptionalInt(firstQueryValue(query, "SubtitleStreamIndex")); ok {
-		req.SubtitleStreamIndex = compatIntValuePtr(value)
+		req.SubtitleStreamIndex = compatIntValueOf(value)
 	}
 	if value, ok := parseOptionalBool(firstQueryValue(query, "EnableDirectPlay")); ok {
 		req.EnableDirectPlay = &value
@@ -3293,9 +4596,17 @@ func parseOptionalInt(raw string) (int, bool) {
 	return value, true
 }
 
-type compatIntValue int
+// compatIntValue is a nullable integer from a Jellyfin request body. Like
+// Jellyfin, it accepts a number or a numeric string, and reads null, an empty
+// string or a blank string as unset: Jellyfin Web sends
+// "SubtitleStreamIndex":"" when playback starts from a series page.
+type compatIntValue struct {
+	value int
+	set   bool
+}
 
 func (v *compatIntValue) UnmarshalJSON(data []byte) error {
+	*v = compatIntValue{}
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" || trimmed == "null" {
 		return nil
@@ -3303,7 +4614,7 @@ func (v *compatIntValue) UnmarshalJSON(data []byte) error {
 
 	var number int
 	if err := json.Unmarshal(data, &number); err == nil {
-		*v = compatIntValue(number)
+		*v = compatIntValue{value: number, set: true}
 		return nil
 	}
 
@@ -3311,17 +4622,25 @@ func (v *compatIntValue) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	parsed, err := strconv.Atoi(strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parsed, err := strconv.Atoi(raw)
 	if err != nil {
 		return err
 	}
-	*v = compatIntValue(parsed)
+	*v = compatIntValue{value: parsed, set: true}
 	return nil
 }
 
-func compatIntValuePtr(value int) *compatIntValue {
-	v := compatIntValue(value)
-	return &v
+// get returns the value and whether the request set one.
+func (v *compatIntValue) get() (int, bool) {
+	return v.value, v.set
+}
+
+func compatIntValueOf(value int) compatIntValue {
+	return compatIntValue{value: value, set: true}
 }
 
 func (h *PlaybackHandler) playbackUnavailable(w http.ResponseWriter, err error) {
@@ -3330,5 +4649,132 @@ func (h *PlaybackHandler) playbackUnavailable(w http.ResponseWriter, err error) 
 		writeError(w, http.StatusUnauthorized, "Unauthorized", "Authentication failed")
 	default:
 		writeCompatUpstreamError(w, err)
+	}
+}
+
+func compatSubtitleExtractionURL(track catalog.VersionSubtitleTrack, item, source string, index int, format, session string) string {
+	if !subtitleTrackStreamable(track.Codec, track.External) {
+		return ""
+	}
+	return subtitleDeliveryURL(item, source, index, format, session)
+}
+
+// Persist delivery for every text track so clients can enable tracks later.
+// The selected track determines video compatibility and any burn-in recipe.
+func applyCompatSubtitleDelivery(source *PlaybackMediaSource, profile DeviceProfile, alwaysBurn bool) {
+	selected := effectiveCompatSubtitleStreamIndex(*source)
+	selectedTrackFound := false
+	source.SubtitleDeliveries = make(map[int]PlaybackSubtitleDelivery)
+	for index, track := range source.Version.SubtitleTracks {
+		streamIndex := subtitleTrackIndex(source.Version, track, index)
+		embed, external := len(profile.SubtitleProfiles) == 0, len(profile.SubtitleProfiles) == 0
+		for _, sub := range profile.SubtitleProfiles {
+			if compatSubtitleProfileFormat(sub.Format) != compatSubtitleProfileFormat(track.Codec) {
+				continue
+			}
+			embed = embed || strings.EqualFold(sub.Method, "Embed")
+			external = external || strings.EqualFold(sub.Method, "External")
+		}
+		// FFmpeg can't demux an index-only track, so neither can a stream
+		// that carries it embedded, and it can't be burned in: only the
+		// server's external delivery, which reads the index, shows it.
+		if track.IndexOnly {
+			embed = false
+		}
+		text := !playback.NeedsBurnIn(track.Codec)
+		var delivery PlaybackSubtitleDelivery
+		if format, ok := profile.ExternalSubtitleFormat(track.Codec); ok && text {
+			external = true
+			delivery.Format = format
+		}
+		delivery.External = text && external && !embed
+		if text {
+			source.SubtitleDeliveries[streamIndex] = delivery
+		}
+		if selected == nil || streamIndex != *selected {
+			continue
+		}
+		selectedTrackFound = true
+		source.SubtitleDeliveryFormat = delivery.Format
+		source.SubtitleExternalDelivery = delivery.External
+		if (track.External && !external) || (!embed && (!external || !text)) {
+			source.SupportsDirectPlay = false
+		}
+		if !text || !external || alwaysBurn {
+			source.SupportsDirectStream = false
+			source.progressiveRemuxFallback = false
+			source.SupportsTranscoding = source.CanBurnSubtitle && !track.External && !track.IndexOnly
+			// A burn-in is a full encode. TranscodeAudio also marks a video-copy
+			// remux (compatHLSCopiesVideo), so it is cleared with HLSRemux.
+			source.HLSRemux = false
+			source.TranscodeAudio = false
+			source.HLSRemuxAudioStreamIndexes = nil
+			source.HLSRemuxMPEGTS = false
+			source.DVStripToHDR10 = false
+			if source.SupportsTranscoding {
+				ordinal := 0
+				for preceding := 0; preceding < index; preceding++ {
+					if !source.Version.SubtitleTracks[preceding].External {
+						ordinal++
+					}
+				}
+				source.SubtitleBurnIn = true
+				source.SubtitleTrackIndex = ordinal
+				source.SubtitleCodec = track.Codec
+			}
+		}
+	}
+	if selected != nil && !selectedTrackFound && alwaysBurn && !source.HLSRemux {
+		// Downloaded text is delivered externally. The burn-in flag applies only
+		// when encoding video, so direct play and video-copy remux remain valid.
+		// Full encoding cannot honor it until downloaded burn-in is implemented.
+		source.SupportsTranscoding = false
+	}
+}
+
+// Downloaded subtitles can only use the external endpoint; they cannot be
+// embedded in the original file or burned by the current encoder recipe.
+func applyCompatDownloadedSubtitleDelivery(source *PlaybackMediaSource, profile DeviceProfile, downloaded []subtitles.DownloadedSubtitle) {
+	selected := effectiveCompatSubtitleStreamIndex(*source)
+	if selected == nil || len(profile.SubtitleProfiles) == 0 {
+		return
+	}
+	index := *selected - nextDownloadedSubtitleIndex(source.Version)
+	if index < 0 {
+		return
+	}
+	if index < len(downloaded) {
+		if format, ok := profile.ExternalSubtitleFormat(string(downloaded[index].Format)); ok {
+			source.SubtitleDeliveryFormat = format
+			return
+		}
+	}
+
+	source.SupportsDirectPlay = false
+	source.SupportsDirectStream = false
+	source.progressiveRemuxFallback = false
+	source.SupportsTranscoding = false
+}
+
+func compatRequestDeviceID(r *http.Request) string {
+	return stripCompatNUL(firstNonEmpty(firstMediaBrowserAuthorizationValue(r, "DeviceId"), firstQueryValue(r.URL.Query(), "DeviceId")))
+}
+
+func compatSubtitleProfileFormat(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "hdmv_pgs_subtitle", "pgs", "pgssub":
+		return "pgssub"
+	case "dvd_subtitle", "dvdsub", "vobsub":
+		return "dvdsub"
+	case "dvb_subtitle", "dvbsub":
+		return "dvbsub"
+	case "subrip", "srt":
+		return "srt"
+	case "webvtt", "vtt":
+		return "vtt"
+	case "ssa", "ass":
+		return "ass"
+	default:
+		return strings.ToLower(strings.TrimSpace(codec))
 	}
 }

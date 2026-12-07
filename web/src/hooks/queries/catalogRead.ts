@@ -1,5 +1,5 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { hashKey, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useState } from "react";
 
 import type {
   EpisodesResponse,
@@ -17,6 +17,7 @@ import {
   seasonFromV2,
 } from "@/api/v2/catalog";
 import { v2 } from "@/api/v2/request";
+import { artworkQuery, type ArtworkSurface } from "@/lib/artworkWidths";
 import { catalogKeys } from "./keys";
 
 type ReadOptions = Pick<RequestInit, "signal"> | undefined;
@@ -33,10 +34,11 @@ export async function fetchCatalogItemDetail(
   id: string,
   libraryId?: number,
   options?: ReadOptions,
+  surface: Extract<ArtworkSurface, "detail" | "onDeck"> = "detail",
 ): Promise<ItemDetail> {
   const detail = await v2("GET /api/v2/catalog/items/{id}", {
     path: { id },
-    query: libraryQuery(libraryId),
+    query: { ...libraryQuery(libraryId), ...artworkQuery(surface) },
     signal: signalOf(options),
   });
   return catalogItemDetailFromV2(detail);
@@ -60,7 +62,7 @@ export async function fetchCatalogItemEpisodes(
 ): Promise<EpisodesResponse> {
   const episodes = await v2("GET /api/v2/catalog/items/{id}/episodes", {
     path: { id },
-    query: libraryQuery(libraryId),
+    query: { ...libraryQuery(libraryId), ...artworkQuery("episodes") },
     signal: signalOf(options),
   });
   return { episodes: episodes.items.map(episodeFromV2) };
@@ -73,7 +75,7 @@ export async function fetchCatalogSeriesSeasons(
 ): Promise<SeasonsResponse> {
   const seasons = await v2("GET /api/v2/catalog/series/{id}/seasons", {
     path: { id: seriesId },
-    query: libraryQuery(libraryId),
+    query: { ...libraryQuery(libraryId), ...artworkQuery("seasons") },
     signal: signalOf(options),
   });
   return { seasons: seasons.items.map(seasonFromV2) };
@@ -87,7 +89,7 @@ export async function fetchCatalogSeasonDetail(
 ): Promise<SeasonDetailResponse> {
   const season = await v2("GET /api/v2/catalog/series/{id}/seasons/{num}", {
     path: { id: seriesId, num: seasonNum },
-    query: libraryQuery(libraryId),
+    query: { ...libraryQuery(libraryId), ...artworkQuery("detail") },
     signal: signalOf(options),
   });
   return { season: seasonFromV2(season) };
@@ -98,10 +100,11 @@ export async function fetchCatalogSeasonEpisodes(
   seasonNum: number,
   libraryId?: number,
   options?: ReadOptions,
+  surface: Extract<ArtworkSurface, "episodes" | "upNext"> = "episodes",
 ): Promise<EpisodesResponse> {
   const episodes = await v2("GET /api/v2/catalog/series/{id}/seasons/{num}/episodes", {
     path: { id: seriesId, num: seasonNum },
-    query: libraryQuery(libraryId),
+    query: { ...libraryQuery(libraryId), ...artworkQuery(surface) },
     signal: signalOf(options),
   });
   return { episodes: episodes.items.map(episodeFromV2) };
@@ -113,6 +116,59 @@ export function useCatalogItemDetail(id: string | undefined, libraryId?: number)
     queryFn: ({ signal }) => fetchCatalogItemDetail(id!, libraryId, { signal }),
     enabled: !!id,
   });
+}
+
+/**
+ * Reads an item's detail from the server whatever the cache holds, and returns
+ * the item only once that read has landed; from then on it follows the cache.
+ * A cached copy can predate a write: an unobserved query isn't refetched when
+ * invalidated, so a stale copy renders while the reopening refetch runs.
+ */
+export function useFreshCatalogItemDetail(id: string, libraryId?: number) {
+  const queryClient = useQueryClient();
+  const queryHash = hashKey(catalogKeys.itemDetail(id, libraryId));
+  const [read, setRead] = useState<{ queryHash: string; error: unknown }>();
+  const current = read?.queryHash === queryHash ? read : undefined;
+  const { data, fetchStatus, refetch } = useCatalogItemDetail(id, libraryId);
+
+  // Only a server response counts: a cache update is a manual success, and a
+  // cancelled fetch reverts without one. Once the item is shown it stays.
+  useEffect(
+    () =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (event.type !== "updated" || event.query.queryHash !== queryHash) return;
+        const { action } = event;
+        if (action.type === "success" && !action.manual) {
+          setRead({ queryHash, error: null });
+        } else if (action.type === "error") {
+          setRead((prev) =>
+            prev?.queryHash === queryHash && prev.error === null
+              ? prev
+              : { queryHash, error: action.error },
+          );
+        }
+      }),
+    [queryClient, queryHash],
+  );
+
+  // Read on opening, replacing a read already running: it may have started
+  // before a write that has since landed.
+  useEffect(() => {
+    void refetch();
+  }, [queryHash, refetch]);
+
+  // Read again when another caller cancels the read before it lands.
+  const waiting = current === undefined;
+  useEffect(() => {
+    const live = queryClient.getQueryCache().get(queryHash)?.state.fetchStatus;
+    if (waiting && fetchStatus === "idle" && live === "idle") void refetch();
+  }, [queryClient, queryHash, waiting, fetchStatus, refetch]);
+
+  return {
+    item: current?.error === null ? data : undefined,
+    error: current?.error ?? null,
+    retry: () => setRead(undefined),
+  };
 }
 
 export function useCatalogItemVersions(id: string | undefined) {
@@ -153,37 +209,36 @@ export function useCatalogItemEpisodes(id: string | undefined, libraryId?: numbe
 }
 
 /**
- * Returns a callback that warms the cache for a season detail page (item
- * detail + episodes), so navigating there from a series page renders without
- * a request waterfall. Prefetches are no-ops while the cached data is fresh.
+ * Warms an item's detail query ahead of opening it. It keeps the app's retry
+ * policy: an item page opened while this is still running joins this request.
+ */
+export function prefetchCatalogItemDetail(
+  queryClient: QueryClient,
+  id: string,
+  libraryId?: number,
+): Promise<void> {
+  return queryClient.prefetchQuery({
+    queryKey: catalogKeys.itemDetail(id, libraryId),
+    queryFn: ({ signal }) => fetchCatalogItemDetail(id, libraryId, { signal }),
+  });
+}
+
+/**
+ * Returns a callback that warms a season detail page (item detail + episodes),
+ * so opening it from a series page renders without a request waterfall.
+ * Prefetches are no-ops while the cached data is fresh.
  */
 export function usePrefetchCatalogSeason(libraryId?: number) {
   const queryClient = useQueryClient();
   return useCallback(
-    (seasonId: string) => {
-      void queryClient.prefetchQuery({
-        queryKey: catalogKeys.itemDetail(seasonId, libraryId),
-        queryFn: ({ signal }) => fetchCatalogItemDetail(seasonId, libraryId, { signal }),
-      });
-      void queryClient.prefetchQuery({
-        queryKey: catalogKeys.itemEpisodes(seasonId, libraryId),
-        queryFn: ({ signal }) => fetchCatalogItemEpisodes(seasonId, libraryId, { signal }),
-      });
-    },
-    [queryClient, libraryId],
-  );
-}
-
-/** Warms an episode's detail query when the user shows intent to open it. */
-export function usePrefetchCatalogItemDetail(libraryId?: number) {
-  const queryClient = useQueryClient();
-  return useCallback(
-    (itemId: string) => {
-      void queryClient.prefetchQuery({
-        queryKey: catalogKeys.itemDetail(itemId, libraryId),
-        queryFn: ({ signal }) => fetchCatalogItemDetail(itemId, libraryId, { signal }),
-      });
-    },
+    (seasonId: string) =>
+      Promise.all([
+        prefetchCatalogItemDetail(queryClient, seasonId, libraryId),
+        queryClient.prefetchQuery({
+          queryKey: catalogKeys.itemEpisodes(seasonId, libraryId),
+          queryFn: ({ signal }) => fetchCatalogItemEpisodes(seasonId, libraryId, { signal }),
+        }),
+      ]),
     [queryClient, libraryId],
   );
 }

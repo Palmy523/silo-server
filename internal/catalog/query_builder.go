@@ -2,13 +2,15 @@ package catalog
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/pathscope"
 )
 
 // EbookFinishedProgressThresholdSQL is models.EbookFinishedProgressThreshold
@@ -26,6 +28,11 @@ type QueryBuilder struct {
 	profileID   string
 	libraryIDs  []int
 	mediaScope  string
+	// titleNotNull records that the relation behind alias is media_items,
+	// whose title and sort_title are NOT NULL, so its title key never is;
+	// nor is its created_at, so an added_at continuation without a join reads
+	// (type, created_at) from its cursor onward.
+	titleNotNull bool
 	// requireUserHistoryCTE is set when an emitted clause references the
 	// per-user history aggregate (audit 2026-05-01 §3.1 Pattern B). The
 	// executor reads this flag to inject the user_last_watched CTE and
@@ -52,6 +59,14 @@ func (qb *QueryBuilder) WithUserScope(userID int, profileID string) *QueryBuilde
 
 func (qb *QueryBuilder) WithLibraryScope(libraryIDs []int) *QueryBuilder {
 	qb.libraryIDs = append([]int(nil), libraryIDs...)
+	return qb
+}
+
+// WithMediaItemsRelation declares that alias is media_items itself rather than
+// a derived relation (episodes, search unions), so sort keys built from its
+// NOT NULL columns can be marked notNull for cursor seeks.
+func (qb *QueryBuilder) WithMediaItemsRelation() *QueryBuilder {
+	qb.titleNotNull = true
 	return qb
 }
 
@@ -180,6 +195,11 @@ func (qb *QueryBuilder) UserHistoryCTEArgs() []any {
 // correlated MAX subqueries the previous lastWatchedExpr emitted (audit
 // 2026-05-01 §3.1 Pattern B).
 //
+// Watch history is recorded against episodes, so each episode row also counts
+// for its series: a show's last_watched is its most recently finished
+// episode. The hidden-item check runs on the episode itself, before the
+// rollup, because that is the item a history removal names.
+//
 // NULL handling: each UNION ALL branch sets exactly one of (uwh_at, uwp_at);
 // the other column is NULL. Postgres GREATEST and LEAST IGNORE NULL inputs
 // (unlike MySQL/Oracle, which propagate NULL) — "NULL values in the list
@@ -192,11 +212,13 @@ func (qb *QueryBuilder) UserHistoryCTEArgs() []any {
 // See https://www.postgresql.org/docs/current/functions-conditional.html#FUNCTIONS-GREATEST-LEAST
 func UserHistoryCTESQL(argIdx int) string {
 	return fmt.Sprintf(`user_last_watched AS (
-	SELECT src.media_item_id, MAX(GREATEST(src.uwh_at, src.uwp_at)) AS last_watched
+	SELECT watched.media_item_id, MAX(GREATEST(src.uwh_at, src.uwp_at)) AS last_watched
 	FROM (
+		-- Only finished plays count, as on the episode path: a title, or a
+		-- show through its episodes, is dated by when it was last finished.
 		SELECT uwh.media_item_id, uwh.watched_at AS uwh_at, NULL::timestamptz AS uwp_at
 		FROM user_watch_history uwh
-		WHERE uwh.user_id = $%d AND uwh.profile_id = $%d
+		WHERE uwh.user_id = $%d AND uwh.profile_id = $%d AND uwh.completed = TRUE
 		UNION ALL
 		SELECT uwp.media_item_id, NULL::timestamptz, uwp.updated_at
 		FROM user_watch_progress uwp
@@ -206,13 +228,16 @@ func UserHistoryCTESQL(argIdx int) string {
 		FROM ebook_reader_progress erp
 		WHERE erp.user_id = $%d AND erp.profile_id = $%d AND erp.progress >= %s
 	) src
-	WHERE NOT EXISTS (
+	LEFT JOIN episodes ep ON ep.content_id = src.media_item_id
+	CROSS JOIN LATERAL (VALUES (src.media_item_id), (ep.series_id)) AS watched(media_item_id)
+	WHERE watched.media_item_id IS NOT NULL
+	  AND NOT EXISTS (
 		SELECT 1 FROM user_history_hidden_items hhi
 		WHERE hhi.user_id = $%d AND hhi.profile_id = $%d
 		  AND hhi.media_item_id = src.media_item_id
 		  AND COALESCE(src.uwh_at, src.uwp_at) <= hhi.hidden_before
 	)
-	GROUP BY src.media_item_id
+	GROUP BY watched.media_item_id
 )`, argIdx, argIdx+1, argIdx, argIdx+1, argIdx, argIdx+1, EbookFinishedProgressThresholdSQL, argIdx, argIdx+1)
 }
 
@@ -247,22 +272,29 @@ func (qb *QueryBuilder) BuildSortPlan(sortConfig QuerySort) (result QuerySortPla
 		}
 	}
 
-	titleExpr := qb.normalizedTitleExpr()
 	plan := QuerySortPlan{}
+	if isEpisodeCatalogScope(qb.mediaScope) && (sortConfig.Field == querySortReleaseDate || sortConfig.Field == querySortLastAirDate) {
+		plan.OrderBy = qb.episodeAirDateOrderBy(dir)
+		return plan, nil
+	}
+	titleExpr := qb.normalizedTitleExpr()
 
 	switch sortConfig.Field {
 	case "title":
-		qb.cursorTerms = []queryCursorTerm{{expression: titleExpr, descending: dir == "DESC"}, {expression: qb.alias + ".content_id"}}
+		qb.cursorTerms = []queryCursorTerm{{expression: titleExpr, descending: dir == "DESC", notNull: qb.titleNotNull}, {expression: qb.alias + ".content_id", notNull: true}}
 		plan.OrderBy = fmt.Sprintf("ORDER BY %s %s, %s.content_id ASC", titleExpr, dir, qb.alias)
 		return plan, nil
 	case "release_date":
 		plan.OrderBy = qb.orderByExpr(qb.releaseDateSortExpr(), dir, true, titleExpr)
 		return plan, nil
 	case "added_at":
-		expr, joins, args, nullsLast := qb.addedAtSortPlan()
+		expr, joins, args, nullsLast, notNull := qb.addedAtSortPlan()
 		plan.Joins = joins
 		plan.Args = args
 		plan.OrderBy = qb.orderByExpr(expr, dir, nullsLast, titleExpr)
+		// Without a join the key is media_items.created_at, which is never
+		// NULL either.
+		qb.cursorTerms[0].notNull = notNull || (qb.titleNotNull && len(joins) == 0)
 		return plan, nil
 	case "content_rating":
 		rankExpr := qb.contentRatingRankExpr()
@@ -391,7 +423,7 @@ func (qb *QueryBuilder) buildRule(rule QueryRule) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("unknown filter field: %q", rule.Field)
 	}
-	if !def.validOps[rule.Op] {
+	if !def.allows(rule.Op) {
 		return "", fmt.Errorf("invalid operator %q for field %q", rule.Op, rule.Field)
 	}
 	if !def.executable {
@@ -424,9 +456,31 @@ func (qb *QueryBuilder) buildRule(rule QueryRule) (string, error) {
 	case "last_watched":
 		return qb.buildLastWatchedClause(rule)
 	case "added_at":
-		return qb.buildAddedAtClause(rule)
+		return qb.buildTimestampRuleClause(qb.addedAtFilterExpr(), rule)
 	case "release_date":
 		return qb.buildReleaseDateClause(rule)
+	case querySortLatestEpisodeAdded:
+		// An episode row has no newest episode of its own, so it matches no
+		// bound; the cross-type search evaluates show rules against episodes.
+		if isEpisodeCatalogScope(qb.mediaScope) {
+			return qb.buildTimestampRuleClause("NULL::timestamptz", rule)
+		}
+		return qb.buildTimestampRuleClause(queryColumnSQL(qb.alias, def.columnSQL), rule)
+	case querySortLastAirDate:
+		return qb.buildDateRuleClause(queryColumnSQL(qb.alias, def.columnSQL), rule)
+	case querySortTitle:
+		return qb.buildTextRuleClause(qb.alias+".title", rule)
+	case ruleFieldShowTitle:
+		if !isEpisodeCatalogScope(qb.mediaScope) {
+			return "FALSE", nil //nolint:goconst // Keep the SQL predicate literal beside the scope guard.
+		}
+		// The episode relation joins the parent series, so its title is a
+		// projected column.
+		return qb.buildTextRuleClause(qb.alias+".episode_series_title", rule)
+	case ruleFieldDecade:
+		return qb.buildDecadeClause(rule)
+	case querySortRuntime, querySortRatingTMDb, querySortRatingRTCritic, querySortRatingRTAudience:
+		return qb.buildNumericRuleClause(queryColumnSQL(qb.alias, def.columnSQL), rule)
 	case "resolution":
 		return qb.buildResolutionClause(rule)
 	case "hdr":
@@ -1034,101 +1088,208 @@ func (qb *QueryBuilder) buildEbookInProgressClause(value bool) string {
 	return clause
 }
 
+// buildLastWatchedClause compares when the profile last finished the title.
+// A title it never finished reads as finished long ago, so it matches
+// "before" and "not in the last" but never "after" or "in the last".
 func (qb *QueryBuilder) buildLastWatchedClause(rule QueryRule) (string, error) {
 	if err := qb.ensureUserScope(rule.Field); err != nil {
 		return "", err
 	}
-	expr := qb.lastWatchedExpr(rule.Field)
-
-	switch rule.Op {
-	case "gt":
-		return qb.buildTimestampComparisonClause(expr, ">", rule.Value), nil
-	case "gte":
-		return qb.buildTimestampComparisonClause(expr, ">=", rule.Value), nil
-	case "lt":
-		return qb.buildTimestampComparisonClause(expr, "<", rule.Value), nil
-	case "lte":
-		return qb.buildTimestampComparisonClause(expr, "<=", rule.Value), nil
-	case "between":
-		values, err := toBetweenValues(rule.Value)
-		if err != nil {
-			return "", fmt.Errorf("between requires [min, max] array: %w", err)
-		}
-		qb.args = append(qb.args, values[0], values[1])
-		clause := fmt.Sprintf("%s >= $%d::timestamptz AND %s <= $%d::timestamptz", expr, qb.argIdx, expr, qb.argIdx+1)
-		qb.argIdx += 2
-		return clause, nil
-	case "in_last":
-		duration, ok := rule.Value.(string)
-		if !ok {
-			return "", fmt.Errorf("in_last requires a duration string like '30d'")
-		}
-		interval, err := parseDuration(duration)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%s >= NOW() - INTERVAL '%s'", expr, interval), nil
-	default:
-		return "", fmt.Errorf("unsupported operator %q for last_watched", rule.Op)
-	}
+	return qb.buildTimestampRuleClause(qb.lastWatchedExpr(rule.Field), rule)
 }
 
-func (qb *QueryBuilder) buildAddedAtClause(rule QueryRule) (string, error) {
-	column := qb.addedAtFilterExpr()
+// buildReleaseDateClause compares the item's release date: release_date when
+// set, else first_air_date when it is a real calendar date. The comparison is
+// emitted once per source column, ((release_date IS NOT NULL AND cmp) OR
+// (release_date IS NULL AND first_air_date cmp)), rather than over their
+// COALESCE, so the release_date indexes can serve it. Both forms agree for every NULL
+// combination, including under NOT.
+func (qb *QueryBuilder) buildReleaseDateClause(rule QueryRule) (string, error) {
+	// Build the comparison once around a marker so both arms reuse the same
+	// bound arguments, then substitute each source column for the marker.
+	const column = "\x00release_date\x00"
+	clause, err := qb.buildDateRuleClause(column, rule)
+	if err != nil {
+		return "", err
+	}
+	if isEpisodeCatalogScope(qb.mediaScope) {
+		return strings.ReplaceAll(clause, column, qb.alias+".episode_air_date"), nil
+	}
+	releaseDate := qb.alias + ".release_date"
+	firstAirDate := textDateSQL(fmt.Sprintf("NULLIF(BTRIM(%s.first_air_date), '')", qb.alias))
+	return fmt.Sprintf("((%[1]s IS NOT NULL AND %[2]s) OR (%[1]s IS NULL AND %[3]s))",
+		releaseDate,
+		strings.ReplaceAll(clause, column, releaseDate),
+		strings.ReplaceAll(clause, column, firstAirDate),
+	), nil
+}
 
+// textDateSQL reads a free-text YYYY-MM-DD expression as a date, or NULL when
+// it is not a real calendar date. A bare ::date raises SQLSTATE 22008 on a
+// well-shaped impossible value such as 2020-13-45 or 0000-00-00 and fails the
+// whole query. The outer WHEN admits years 0001-9999, months 01-12 and days
+// 01-31, which keeps make_date in range; the inner WHEN rejects a day past the
+// end of its month. CASE evaluates WHEN before THEN, so the cast only sees
+// real dates. pg_input_is_valid would do this in one call, but it needs
+// PostgreSQL 16.
+func textDateSQL(expr string) string {
+	return fmt.Sprintf("(CASE WHEN %[1]s ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' AND %[1]s !~ '^0000' "+
+		"THEN (CASE WHEN SUBSTR(%[1]s, 9, 2)::int <= EXTRACT(DAY FROM make_date(LEFT(%[1]s, 4)::int, SUBSTR(%[1]s, 6, 2)::int, 1) + INTERVAL '1 month - 1 day') "+
+		"THEN %[1]s::date END) END)", expr)
+}
+
+var comparisonSQL = map[string]string{"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+
+// buildTimestampRuleClause compares a timestamptz expression with a date
+// rule's bounds, or with a span ending now.
+func (qb *QueryBuilder) buildTimestampRuleClause(column string, rule QueryRule) (string, error) {
 	switch rule.Op {
-	case "gt":
-		return qb.buildTypedComparisonClause(column, ">", rule.Value, "timestamptz"), nil
-	case "gte":
-		return qb.buildTypedComparisonClause(column, ">=", rule.Value, "timestamptz"), nil
-	case "lt":
-		return qb.buildTypedComparisonClause(column, "<", rule.Value, "timestamptz"), nil
-	case "lte":
-		return qb.buildTypedComparisonClause(column, "<=", rule.Value, "timestamptz"), nil
+	case "gt", "gte", "lt", "lte":
+		return qb.buildTypedComparisonClause(column, comparisonSQL[rule.Op], rule.Value, "timestamptz"), nil
 	case "between":
 		return qb.buildTypedBetweenClause(column, rule.Value, "timestamptz")
-	case "in_last":
-		duration, ok := rule.Value.(string)
-		if !ok {
-			return "", fmt.Errorf("in_last requires a duration string like '30d'")
-		}
-		interval, err := parseDuration(duration)
+	case ruleOpInLast, ruleOpNotInLast:
+		interval, err := ruleInterval(rule)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s >= NOW() - INTERVAL '%s'", column, interval), nil
+		return relativeDateClause(column, rule.Op, "NOW() - INTERVAL '"+interval+"'"), nil
 	default:
-		return "", fmt.Errorf("unsupported operator %q for added_at", rule.Op)
+		return "", fmt.Errorf("unsupported operator %q for %s", rule.Op, rule.Field)
 	}
 }
 
-func (qb *QueryBuilder) buildReleaseDateClause(rule QueryRule) (string, error) {
-	column := qb.releaseDateFilterExpr()
-
+// buildDateRuleClause is buildTimestampRuleClause for a date column: bounds
+// compare as dates, and a span ends today.
+func (qb *QueryBuilder) buildDateRuleClause(column string, rule QueryRule) (string, error) {
 	switch rule.Op {
-	case "gt":
-		return qb.buildTypedComparisonClause(column, ">", rule.Value, "date"), nil
-	case "gte":
-		return qb.buildTypedComparisonClause(column, ">=", rule.Value, "date"), nil
-	case "lt":
-		return qb.buildTypedComparisonClause(column, "<", rule.Value, "date"), nil
-	case "lte":
-		return qb.buildTypedComparisonClause(column, "<=", rule.Value, "date"), nil
+	case "gt", "gte", "lt", "lte":
+		return qb.buildTypedComparisonClause(column, comparisonSQL[rule.Op], rule.Value, "date"), nil
 	case "between":
 		return qb.buildTypedBetweenClause(column, rule.Value, "date")
-	case "in_last":
-		duration, ok := rule.Value.(string)
-		if !ok {
-			return "", fmt.Errorf("in_last requires a duration string like '30d'")
-		}
-		interval, err := parseDuration(duration)
+	case ruleOpInLast, ruleOpNotInLast:
+		interval, err := ruleInterval(rule)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s >= (CURRENT_DATE - INTERVAL '%s')::date", column, interval), nil
+		return relativeDateClause(column, rule.Op, "(CURRENT_DATE - INTERVAL '"+interval+"')::date"), nil
 	default:
-		return "", fmt.Errorf("unsupported operator %q for release_date", rule.Op)
+		return "", fmt.Errorf("unsupported operator %q for %s", rule.Op, rule.Field)
 	}
+}
+
+// relativeDateClause keeps dates on or after cutoff for in_last, and dates
+// before it for not_in_last. A NULL date fails both.
+func relativeDateClause(column, op, cutoff string) string {
+	if op == ruleOpNotInLast {
+		return column + " < " + cutoff
+	}
+	return column + " >= " + cutoff
+}
+
+// ruleInterval reads an in_last or not_in_last span ("30d") as a SQL interval.
+func ruleInterval(rule QueryRule) (string, error) {
+	duration, ok := rule.Value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s requires a duration string like '30d'", rule.Op)
+	}
+	return parseDuration(duration)
+}
+
+// buildNumericRuleClause compares a numeric column. The bound values are cast
+// to numeric so a fractional value compares against an integer column instead
+// of failing to encode.
+func (qb *QueryBuilder) buildNumericRuleClause(column string, rule QueryRule) (string, error) {
+	switch rule.Op {
+	case "gt", "gte", "lt", "lte":
+		if _, ok := catalogFloat(rule.Value); !ok {
+			return "", fmt.Errorf("%s requires a number", rule.Field)
+		}
+		return qb.buildTypedComparisonClause(column, comparisonSQL[rule.Op], rule.Value, "numeric"), nil
+	case "between":
+		if _, ok := catalogFloatRange(rule.Value); !ok {
+			return "", fmt.Errorf("%s between requires [min, max] numbers", rule.Field)
+		}
+		return qb.buildTypedBetweenClause(column, rule.Value, "numeric")
+	default:
+		return "", fmt.Errorf("unsupported operator %q for %s", rule.Op, rule.Field)
+	}
+}
+
+// buildTextRuleClause renders a text rule on column and binds its argument.
+func (qb *QueryBuilder) buildTextRuleClause(column string, rule QueryRule) (string, error) {
+	clause, arg, err := textRuleClause(column, rule, qb.argIdx)
+	if err != nil {
+		return "", err
+	}
+	qb.args = append(qb.args, arg)
+	qb.argIdx++
+	return clause, nil
+}
+
+// textRuleClause matches text case-insensitively, whole or in part, binding
+// the rule's one argument at $argIdx; the caller appends the returned argument
+// at that position. The partial operators escape LIKE wildcards, so "100%"
+// matches literally. Every path that renders a title rule uses it, so the
+// paths cannot disagree on trimming, case or escaping.
+func textRuleClause(column string, rule QueryRule, argIdx int) (string, any, error) {
+	value, ok := rule.Value.(string)
+	if !ok {
+		return "", nil, fmt.Errorf("%s requires a string value", rule.Field)
+	}
+	value = strings.TrimSpace(value)
+	escaped := pathscope.EscapeLike(value)
+	var clause string
+	var arg any
+	switch rule.Op {
+	case "is", "is_not":
+		arg = value
+		clause = fmt.Sprintf("LOWER(BTRIM(%s)) = LOWER($%d)", column, argIdx)
+	case "contains", ruleOpNotContains:
+		arg = "%" + escaped + "%"
+		clause = fmt.Sprintf(`%s ILIKE $%d ESCAPE '\'`, column, argIdx)
+	case ruleOpBeginsWith:
+		arg = escaped + "%"
+		clause = fmt.Sprintf(`BTRIM(%s) ILIKE $%d ESCAPE '\'`, column, argIdx)
+	case ruleOpEndsWith:
+		arg = "%" + escaped
+		clause = fmt.Sprintf(`BTRIM(%s) ILIKE $%d ESCAPE '\'`, column, argIdx)
+	default:
+		return "", nil, fmt.Errorf("unsupported operator %q for %s", rule.Op, rule.Field)
+	}
+	if rule.Op == "is_not" || rule.Op == ruleOpNotContains {
+		return "NOT (" + clause + ")", arg, nil
+	}
+	return clause, arg, nil
+}
+
+// buildDecadeClause matches a year within the decade the value starts
+// (1990 matches 1990 to 1999; 1995 reads as 1990).
+func (qb *QueryBuilder) buildDecadeClause(rule QueryRule) (string, error) {
+	start, ok := decadeStart(rule.Value)
+	if !ok {
+		return "", fmt.Errorf("decade requires a year such as 1990")
+	}
+	qb.args = append(qb.args, start, start+9)
+	column := qb.alias + ".year"
+	clause := fmt.Sprintf("%s >= $%d AND %s <= $%d", column, qb.argIdx, column, qb.argIdx+1)
+	qb.argIdx += 2
+	if rule.Op == "is_not" {
+		return "NOT (" + clause + ")", nil
+	}
+	return clause, nil
+}
+
+// decadeStart reads a decade rule's value as the decade's first year. Decade
+// 0 is refused: media_items.year is 0 when the year is unknown, so it would
+// catch every undated title.
+func decadeStart(value any) (int, bool) {
+	year, ok := catalogFloat(value)
+	if !ok || math.IsNaN(year) || year < 10 || year > 9999 {
+		return 0, false
+	}
+	start := int(year)
+	return start - start%10, true
 }
 
 // userStateCompletionClause emits a boolean predicate that is TRUE when the
@@ -1299,13 +1460,6 @@ func (qb *QueryBuilder) lastWatchedExpr(_ string) string {
 	return "COALESCE(uhist.last_watched, '-infinity'::timestamptz)"
 }
 
-func (qb *QueryBuilder) buildTimestampComparisonClause(column, op string, value any) string {
-	qb.args = append(qb.args, value)
-	clause := fmt.Sprintf("%s %s $%d::timestamptz", column, op, qb.argIdx)
-	qb.argIdx++
-	return clause
-}
-
 func (qb *QueryBuilder) buildTypedComparisonClause(column, op string, value any, cast string) string {
 	qb.args = append(qb.args, value)
 	placeholder := fmt.Sprintf("$%d", qb.argIdx)
@@ -1345,24 +1499,32 @@ func (qb *QueryBuilder) normalizedTitleExpr() string {
 	)
 }
 
+// episodeAirDateOrderBy orders episodes by air date, then keeps same-day
+// episodes together by series and in season/episode order, matching how a
+// show lists them. Series order on a tie is alphabetical in both directions;
+// season and episode numbers follow the requested direction.
+func (qb *QueryBuilder) episodeAirDateOrderBy(dir string) string {
+	descending := dir == "DESC"
+	qb.cursorTerms = []queryCursorTerm{
+		{expression: qb.alias + ".episode_air_date", kind: cursorKindDate, descending: descending, nullsLast: true},
+		{expression: qb.alias + ".episode_series_sort_key"},
+		{expression: qb.alias + ".episode_series_id"},
+		{expression: qb.alias + ".episode_season_number", kind: cursorKindNumber, descending: descending},
+		{expression: qb.alias + ".episode_number", kind: cursorKindNumber, descending: descending},
+		{expression: qb.alias + ".content_id"},
+	}
+	return fmt.Sprintf(
+		"ORDER BY %[1]s.episode_air_date %[2]s NULLS LAST, %[1]s.episode_series_sort_key ASC, %[1]s.episode_series_id ASC, %[1]s.episode_season_number %[2]s, %[1]s.episode_number %[2]s, %[1]s.content_id ASC",
+		qb.alias,
+		dir,
+	)
+}
+
 func (qb *QueryBuilder) releaseDateSortExpr() string {
 	if isEpisodeCatalogScope(qb.mediaScope) {
 		return fmt.Sprintf("%s.episode_air_date", qb.alias)
 	}
-	return queryColumnSQL(qb.alias, querySortDefs["release_date"].columnSQL)
-}
-
-func (qb *QueryBuilder) releaseDateFilterExpr() string {
-	if isEpisodeCatalogScope(qb.mediaScope) {
-		return fmt.Sprintf("%s.episode_air_date", qb.alias)
-	}
-	firstAirDate := fmt.Sprintf("NULLIF(BTRIM(%s.first_air_date), '')", qb.alias)
-	return fmt.Sprintf(
-		`COALESCE(%s.release_date, CASE WHEN %s ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN %s::date ELSE NULL END)`,
-		qb.alias,
-		firstAirDate,
-		firstAirDate,
-	)
+	return ReleaseDateSortSQL(qb.alias)
 }
 
 func (qb *QueryBuilder) addedAtFilterExpr() string {
@@ -1382,9 +1544,17 @@ func (qb *QueryBuilder) orderByExpr(expr, dir string, nullsLast bool, titleExpr 
 	return clause
 }
 
-func (qb *QueryBuilder) addedAtSortPlan() (string, []string, []any, bool) {
+// addedAtSortPlan returns the date-added sort expression, its joins and
+// arguments, whether NULLs sort last, and notNull: whether the expression can
+// never be NULL. Only the two single-library branches are notNull: they inner
+// join the library's membership row, and first_seen_at is NOT NULL on both
+// episode_libraries (migrations/sql/092_episode_libraries.sql) and
+// media_item_libraries (migrations/sql/001_schema.sql). The no-library branch
+// keeps today's seek; the multi-library branches read a LEFT JOINed MIN, which
+// can be NULL. The cursor seek bounds a leading notNull term.
+func (qb *QueryBuilder) addedAtSortPlan() (string, []string, []any, bool, bool) {
 	if len(qb.libraryIDs) == 0 {
-		return fmt.Sprintf("%s.created_at", qb.alias), nil, nil, false
+		return qb.alias + ".created_at", nil, nil, false, false
 	}
 
 	placeholders, args := qb.consumeIntArgs(qb.libraryIDs)
@@ -1395,7 +1565,7 @@ func (qb *QueryBuilder) addedAtSortPlan() (string, []string, []any, bool) {
 				qb.alias,
 				placeholders[0],
 			)
-			return "sort_added.first_seen_at", []string{joinSQL}, args, false
+			return "sort_added.first_seen_at", []string{joinSQL}, args, false, true
 		}
 
 		joinSQL := fmt.Sprintf(
@@ -1408,7 +1578,22 @@ func (qb *QueryBuilder) addedAtSortPlan() (string, []string, []any, bool) {
 			strings.Join(placeholders, ", "),
 			qb.alias,
 		)
-		return "sort_added.added_at", []string{joinSQL}, args, true
+		return "sort_added.added_at", []string{joinSQL}, args, true, false
+	}
+
+	if len(qb.libraryIDs) == 1 {
+		// The executor's library scope admits only members of this library,
+		// so the inner join drops no row, and its one (content, library) row
+		// is the MIN the aggregate below would compute. first_seen_at is NOT
+		// NULL, so the order matches idx_item_libraries_folder_seen_content
+		// and a page reads only its own rows instead of aggregating the whole
+		// library.
+		joinSQL := fmt.Sprintf(
+			`JOIN media_item_libraries sort_added ON sort_added.content_id = %s AND sort_added.media_folder_id = %s`,
+			qb.libraryContentExpr(),
+			placeholders[0],
+		)
+		return "sort_added.first_seen_at", []string{joinSQL}, args, false, true
 	}
 
 	joinSQL := fmt.Sprintf(
@@ -1421,26 +1606,15 @@ func (qb *QueryBuilder) addedAtSortPlan() (string, []string, []any, bool) {
 		strings.Join(placeholders, ", "),
 		qb.libraryContentExpr(),
 	)
-	return "sort_added.added_at", []string{joinSQL}, args, true
+	return "sort_added.added_at", []string{joinSQL}, args, true, false
 }
 
+// contentRatingRankExpr sorts by the stored minimum age, so ratings from
+// different national systems interleave correctly instead of only the eleven
+// US strings ordering at all. A rating with no age — unrated, or a string no
+// ladder recognizes — still sorts last.
 func (qb *QueryBuilder) contentRatingRankExpr() string {
-	cases := make([]string, 0, len(access.RatingRankEntries()))
-	for _, entry := range access.RatingRankEntries() {
-		cases = append(
-			cases,
-			fmt.Sprintf(
-				"WHEN UPPER(NULLIF(BTRIM(%s.content_rating), '')) = '%s' THEN %d",
-				qb.alias,
-				entry.Rating,
-				entry.Rank,
-			),
-		)
-	}
-	return fmt.Sprintf(
-		"CASE %s ELSE 2147483647 END",
-		strings.Join(cases, " "),
-	)
+	return fmt.Sprintf("COALESCE(%s.content_rating_age, 2147483647)", qb.alias)
 }
 
 func (qb *QueryBuilder) contentRatingLabelExpr() string {
@@ -1565,6 +1739,10 @@ func (qb *QueryBuilder) ebookProgressSortPlan() (string, []string, []any) {
 	return "sort_progress.progress_ratio", []string{joinSQL}, []any{qb.userID, qb.profileID}
 }
 
+// dateViewedSortPlan dates each title by its most recent finished play.
+// Watch history is recorded against episodes, so an episode's plays also date
+// its series, as user_last_watched does for the last_watched rule (#4638). The
+// hidden-item check runs on the episode, the item a history removal names.
 func (qb *QueryBuilder) dateViewedSortPlan() (string, []string, []any) {
 	if qb.mediaScope == "ebook" {
 		return qb.ebookDateViewedSortPlan()
@@ -1612,11 +1790,57 @@ func (qb *QueryBuilder) dateViewedSortPlan() (string, []string, []any) {
 		qb.argIdx+1,
 		qb.alias,
 	)
-	expr := `GREATEST(
-		COALESCE(sort_history_viewed.viewed_at, '-infinity'::timestamptz),
-		COALESCE(sort_progress_viewed.viewed_at, '-infinity'::timestamptz)
-	)`
-	return expr, []string{historyJoin, progressJoin}, []any{qb.userID, qb.profileID}
+	joins := []string{historyJoin, progressJoin}
+	// GREATEST skips NULLs, so a never-watched title stays NULL and the
+	// sort's NULLS LAST puts it after the watched ones in both directions.
+	expr := `GREATEST(sort_history_viewed.viewed_at, sort_progress_viewed.viewed_at)`
+	// Crediting series looks up every watched item in episodes, so a scope
+	// that can't hold a series (a movie library) leaves it out.
+	if MediaScopeMatchesItemType(qb.mediaScope, "series") {
+		joins = append(joins, qb.seriesDateViewedJoin())
+		expr = `GREATEST(sort_history_viewed.viewed_at, sort_progress_viewed.viewed_at, sort_series_viewed.viewed_at)`
+	}
+	return expr, joins, []any{qb.userID, qb.profileID}
+}
+
+// seriesDateViewedJoin dates each series by its episodes' latest visible
+// finished play, from history or a completed progress row, for
+// dateViewedSortPlan. It groups on episodes.series_id, whose statistics give
+// the planner a fair row count; grouping on a key built from item and series
+// IDs together left it expecting a few rows and joining the page by nested
+// loop, seconds for a profile with a long history.
+func (qb *QueryBuilder) seriesDateViewedJoin() string {
+	return fmt.Sprintf(
+		`LEFT JOIN (
+			SELECT ep.series_id AS content_id, MAX(played.viewed_at) AS viewed_at
+			FROM (
+				SELECT uwh.media_item_id, uwh.watched_at AS viewed_at
+				FROM user_watch_history uwh
+				LEFT JOIN user_history_hidden_items hhi
+					ON hhi.user_id = $%[1]d
+				   AND hhi.profile_id = $%[2]d
+				   AND hhi.media_item_id = uwh.media_item_id
+				WHERE uwh.user_id = $%[1]d
+				  AND uwh.profile_id = $%[2]d
+				  AND uwh.completed = TRUE
+				  AND (hhi.media_item_id IS NULL OR uwh.watched_at > hhi.hidden_before)
+				UNION ALL
+				SELECT uwp.media_item_id, uwp.updated_at
+				FROM user_watch_progress uwp
+				LEFT JOIN user_history_hidden_items hhi
+					ON hhi.user_id = $%[1]d
+				   AND hhi.profile_id = $%[2]d
+				   AND hhi.media_item_id = uwp.media_item_id
+				WHERE uwp.user_id = $%[1]d
+				  AND uwp.profile_id = $%[2]d
+				  AND uwp.completed = TRUE
+				  AND (hhi.media_item_id IS NULL OR uwp.updated_at > hhi.hidden_before)
+			) played
+			JOIN episodes ep ON ep.content_id = played.media_item_id
+			GROUP BY ep.series_id
+		) sort_series_viewed ON sort_series_viewed.content_id = %[3]s.content_id`,
+		qb.argIdx, qb.argIdx+1, qb.alias,
+	)
 }
 
 func (qb *QueryBuilder) ebookDateViewedSortPlan() (string, []string, []any) {
@@ -1729,8 +1953,10 @@ func (qb *QueryBuilder) ebookPlaysSortPlan() (string, []string, []any) {
 	return "NULLIF(sort_ebook_plays.completed_play_count, 0)", []string{joinSQL}, []any{qb.userID, qb.profileID}
 }
 
+// lastAirDateSortPlan orders by the newest aired episode with a file, the
+// value the last_air_date rule reads (issue #2741).
 func (qb *QueryBuilder) lastAirDateSortPlan() (string, []string) {
-	expr := fmt.Sprintf("%s.last_air_date_at", qb.alias)
+	expr := queryColumnSQL(qb.alias, latestAvailableAirDateColumn)
 	return expr, nil // denormalized column — no JOIN required
 }
 
@@ -1795,25 +2021,42 @@ func parseDuration(s string) (string, error) {
 	return spec.sqlInterval(), nil
 }
 
+// postgresMinTimestamp is PostgreSQL's earliest timestamp and date,
+// 4714-11-24 BC (year -4713 in Go's proleptic calendar). A span whose
+// cutoff falls before it cannot be evaluated, so it is refused.
+var postgresMinTimestamp = time.Date(-4713, time.November, 24, 0, 0, 0, 0, time.UTC)
+
+// maxSpanAmount keeps the cutoff arithmetic from overflowing before that
+// check; in every unit it reaches far past 4714 BC.
+const maxSpanAmount = 100_000_000
+
+// errInvalidDuration names the accepted form without repeating the rejected
+// value, since validation errors reach API responses.
+var errInvalidDuration = errors.New("duration must be a positive whole number followed by h, d, w, m, or y, such as 30d")
+
 func parseDurationSpec(s string) (relativeDuration, error) {
 	normalized := strings.ToLower(strings.TrimSpace(s))
 	if len(normalized) < 2 {
-		return relativeDuration{}, fmt.Errorf("invalid duration: %q", s)
+		return relativeDuration{}, errInvalidDuration
 	}
 
 	value := strings.TrimSpace(normalized[:len(normalized)-1])
 	unit := normalized[len(normalized)-1]
 	amount, err := strconv.Atoi(value)
 	if err != nil || amount <= 0 {
-		return relativeDuration{}, fmt.Errorf("invalid duration: %q", s)
+		return relativeDuration{}, errInvalidDuration
 	}
 
 	switch unit {
 	case 'h', 'd', 'w', 'm', 'y':
-		return relativeDuration{amount: amount, unit: unit}, nil
 	default:
-		return relativeDuration{}, fmt.Errorf("unsupported duration unit %q", unit)
+		return relativeDuration{}, errInvalidDuration
 	}
+	spec := relativeDuration{amount: amount, unit: unit}
+	if amount > maxSpanAmount || spec.cutoffTime(time.Now().UTC()).Before(postgresMinTimestamp) {
+		return relativeDuration{}, errInvalidDuration
+	}
+	return spec, nil
 }
 
 func (d relativeDuration) sqlInterval() string {
@@ -1836,7 +2079,8 @@ func (d relativeDuration) sqlInterval() string {
 func (d relativeDuration) cutoffTime(now time.Time) time.Time {
 	switch d.unit {
 	case 'h':
-		return now.Add(-time.Duration(d.amount) * time.Hour)
+		// Seconds rather than a time.Duration, which overflows past about 292 years.
+		return time.Unix(now.Unix()-int64(d.amount)*3600, int64(now.Nanosecond())).In(now.Location())
 	case 'd':
 		return now.AddDate(0, 0, -d.amount)
 	case 'w':

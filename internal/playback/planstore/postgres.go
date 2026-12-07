@@ -88,6 +88,38 @@ func (s *Postgres) SaveAttempt(ctx context.Context, record playback.AttemptRecor
 	if err != nil {
 		return err
 	}
+	desiredJSON, err := marshalDesiredTracks(record.DesiredTracks)
+	if err != nil {
+		return err
+	}
+	attributionJSON, err := marshalPlanAttribution(record.PlanAttribution)
+	if err != nil {
+		return err
+	}
+	const insertAttemptSQL = `
+		INSERT INTO playback_v3_attempts (
+			playback_attempt_id, session_id, user_id, profile_id,
+			requested_media_file_id, effective_media_file_id,
+			current_plan_id, current_replan_request_id, current_plan, frozen_recipe,
+			normalized_request, start_response, request_digest, expires_at, server_bitrate_cap_kbps,
+			desired_tracks, login_session_id, plan_attribution
+		) VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+		ON CONFLICT DO NOTHING`
+	// Fast path: brand-new attempt/session UUIDs have no conflict, so a single
+	// autocommit INSERT avoids three extra BEGIN/DELETE/COMMIT round trips.
+	fastResult, err := s.db.Exec(ctx, insertAttemptSQL,
+		record.PlaybackAttemptID, record.SessionID, record.UserID, record.ProfileID,
+		record.RequestedMediaFileID, record.EffectiveMediaFileID,
+		record.CurrentPlanID, record.CurrentReplanRequestID, planJSON, recipeJSON,
+		requestJSON, responseJSON, record.RequestDigest, record.ExpiresAt, record.ServerBitrateCapKbps,
+		desiredJSON, record.LoginSessionID, attributionJSON)
+	if err != nil {
+		return err
+	}
+	if fastResult.RowsAffected() > 0 {
+		return nil
+	}
+
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -103,18 +135,12 @@ func (s *Postgres) SaveAttempt(ctx context.Context, record playback.AttemptRecor
 		record.PlaybackAttemptID, record.SessionID); err != nil {
 		return err
 	}
-	result, err := tx.Exec(ctx, `
-		INSERT INTO playback_v3_attempts (
-			playback_attempt_id, session_id, user_id, profile_id,
-			requested_media_file_id, effective_media_file_id,
-			current_plan_id, current_replan_request_id, current_plan, frozen_recipe,
-			normalized_request, start_response, request_digest, expires_at
-		) VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-		ON CONFLICT DO NOTHING`,
+	result, err := tx.Exec(ctx, insertAttemptSQL,
 		record.PlaybackAttemptID, record.SessionID, record.UserID, record.ProfileID,
 		record.RequestedMediaFileID, record.EffectiveMediaFileID,
 		record.CurrentPlanID, record.CurrentReplanRequestID, planJSON, recipeJSON,
-		requestJSON, responseJSON, record.RequestDigest, record.ExpiresAt)
+		requestJSON, responseJSON, record.RequestDigest, record.ExpiresAt, record.ServerBitrateCapKbps,
+		desiredJSON, record.LoginSessionID, attributionJSON)
 	if err != nil {
 		return err
 	}
@@ -149,15 +175,29 @@ func (s *Postgres) GetAttemptIdentityByPlaybackAttemptID(ctx context.Context, at
 	return s.getAttemptIdentity(ctx, "playback_attempt_id = $1", attemptID)
 }
 
-// getAttemptIdentity fetches only the ownership columns; route-event
-// authorization runs per event and must not pay for the plan JSONB decode.
+func (s *Postgres) GetAttemptPlanIdentity(ctx context.Context, sessionID, planID string) (*playback.AttemptPlanIdentityV3, error) {
+	return s.getAttemptPlanIdentity(ctx, "session_id = $1::uuid", sessionID, planID)
+}
+
+func (s *Postgres) GetAttemptPlanIdentityByPlaybackAttemptID(ctx context.Context, attemptID, planID string) (*playback.AttemptPlanIdentityV3, error) {
+	return s.getAttemptPlanIdentity(ctx, "playback_attempt_id = $1", attemptID, planID)
+}
+
+// attemptIdentityColumns are the ownership columns the identity reads select;
+// route-event authorization runs per event and must not pay for the plan JSONB
+// decode.
+const attemptIdentityColumns = `playback_attempt_id, COALESCE(session_id::text, ''), user_id, profile_id, stopped_at IS NOT NULL,
+		       COALESCE(stop_receipt->>'stop_id', ''), COALESCE(normalized_request->'client_features', '[]'::jsonb), login_session_id`
+
+// getAttemptIdentity fetches only the ownership columns.
 func (s *Postgres) getAttemptIdentity(ctx context.Context, predicate string, value any) (*playback.AttemptIdentityV3, error) {
 	var identity playback.AttemptIdentityV3
 	err := s.db.QueryRow(ctx, `
-		SELECT playback_attempt_id, COALESCE(session_id::text, ''), user_id, profile_id
+		SELECT `+attemptIdentityColumns+`
 		FROM playback_v3_attempts
 		WHERE `+predicate+` AND expires_at > NOW()`, value).Scan(
-		&identity.PlaybackAttemptID, &identity.SessionID, &identity.UserID, &identity.ProfileID,
+		&identity.PlaybackAttemptID, &identity.SessionID, &identity.UserID, &identity.ProfileID, &identity.Stopped,
+		&identity.StopID, &identity.ClientFeatures, &identity.LoginSessionID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, playback.ErrSessionNotFound
@@ -168,22 +208,52 @@ func (s *Postgres) getAttemptIdentity(ctx context.Context, predicate string, val
 	return &identity, nil
 }
 
+// getAttemptPlanIdentity is getAttemptIdentity plus the plan attribution, in one
+// statement: the stored value and the row's current_replan_request_id decide
+// the reported plan's entries and whether they are trusted.
+func (s *Postgres) getAttemptPlanIdentity(ctx context.Context, predicate string, value any, planID string) (*playback.AttemptPlanIdentityV3, error) {
+	var identity playback.AttemptPlanIdentityV3
+	var currentReplanRequestID string
+	var attributionJSON []byte
+	err := s.db.QueryRow(ctx, `
+		SELECT `+attemptIdentityColumns+`, current_replan_request_id, plan_attribution
+		FROM playback_v3_attempts
+		WHERE `+predicate+` AND expires_at > NOW()`, value).Scan(
+		&identity.PlaybackAttemptID, &identity.SessionID, &identity.UserID, &identity.ProfileID, &identity.Stopped,
+		&identity.StopID, &identity.ClientFeatures, &identity.LoginSessionID, &currentReplanRequestID, &attributionJSON,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, playback.ErrSessionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	attribution, err := unmarshalPlanAttribution(attributionJSON)
+	if err != nil {
+		return nil, err
+	}
+	identity.Entries, identity.Trusted = playback.ReportedPlanAttribution(attribution, currentReplanRequestID, planID)
+	return &identity, nil
+}
+
 func (s *Postgres) getAttempt(ctx context.Context, predicate string, value any) (*playback.AttemptRecordV3, error) {
 	var record playback.AttemptRecordV3
-	var planJSON, recipeJSON, requestJSON, responseJSON, sampleJSON []byte
+	var planJSON, recipeJSON, requestJSON, responseJSON, sampleJSON, desiredJSON, attributionJSON []byte
 	err := s.db.QueryRow(ctx, `
 		SELECT playback_attempt_id, COALESCE(session_id::text, ''), user_id, profile_id,
 		       requested_media_file_id, effective_media_file_id,
 		       current_plan_id, current_replan_request_id, current_plan, frozen_recipe,
-		       normalized_request, start_response, request_digest, expires_at,
-		       last_sequence, last_sample, stopped_at, updated_at
+		       normalized_request, start_response, request_digest, expires_at, server_bitrate_cap_kbps,
+		       last_sequence, last_sample, stopped_at, COALESCE(stop_receipt->>'stop_id', ''), updated_at,
+		       desired_tracks, created_at, login_session_id, plan_attribution
 		FROM playback_v3_attempts
 		WHERE `+predicate+` AND expires_at > NOW()`, value).Scan(
 		&record.PlaybackAttemptID, &record.SessionID, &record.UserID, &record.ProfileID,
 		&record.RequestedMediaFileID, &record.EffectiveMediaFileID,
 		&record.CurrentPlanID, &record.CurrentReplanRequestID, &planJSON, &recipeJSON,
-		&requestJSON, &responseJSON, &record.RequestDigest, &record.ExpiresAt,
-		&record.LastSequence, &sampleJSON, &record.StoppedAt, &record.LastSampleAt,
+		&requestJSON, &responseJSON, &record.RequestDigest, &record.ExpiresAt, &record.ServerBitrateCapKbps,
+		&record.LastSequence, &sampleJSON, &record.StoppedAt, &record.StopID, &record.LastSampleAt,
+		&desiredJSON, &record.CreatedAt, &record.LoginSessionID, &attributionJSON,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, playback.ErrSessionNotFound
@@ -192,6 +262,15 @@ func (s *Postgres) getAttempt(ctx context.Context, predicate string, value any) 
 		return nil, err
 	}
 	if record.LastSample, err = decodeProgressSample(sampleJSON); err != nil {
+		return nil, err
+	}
+	if len(desiredJSON) > 0 {
+		record.DesiredTracks = &playback.DesiredTracksV3{}
+		if err := json.Unmarshal(desiredJSON, record.DesiredTracks); err != nil {
+			return nil, err
+		}
+	}
+	if record.PlanAttribution, err = unmarshalPlanAttribution(attributionJSON); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(planJSON, &record.CurrentPlan); err != nil {
@@ -315,6 +394,29 @@ func (s *Postgres) CompleteReplan(ctx context.Context, sessionID, requestID, lea
 	if err != nil {
 		return err
 	}
+	desiredJSON, err := marshalDesiredTracks(record.DesiredTracks)
+	if err != nil {
+		return err
+	}
+	// The row lock keeps the stored attribution the one the compare-and-set
+	// below sees: a writer that predates the column moves the revision without
+	// it, and waits here until this commit is done. No row (superseded,
+	// stopped or gone) leaves the value nil, and the update below reports why.
+	var storedAttribution []byte
+	if err := tx.QueryRow(ctx, `
+		SELECT plan_attribution FROM playback_v3_attempts
+		WHERE session_id = $1::uuid AND current_replan_request_id = $2 AND stopped_at IS NULL
+		FOR UPDATE`, sessionID, baseReplanRequestID).Scan(&storedAttribution); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	current, err := unmarshalPlanAttribution(storedAttribution)
+	if err != nil {
+		return err
+	}
+	attributionJSON, err := marshalPlanAttribution(playback.AdvancePlanAttribution(current, baseReplanRequestID, record.PlanAttribution))
+	if err != nil {
+		return err
+	}
 	// The base-revision predicate makes the commit a true compare-and-swap:
 	// under the advisory session lock it never fails, but a skipped or broken
 	// lock must surface as a conflict rather than silently last-writer-win
@@ -323,9 +425,10 @@ func (s *Postgres) CompleteReplan(ctx context.Context, sessionID, requestID, lea
 		UPDATE playback_v3_attempts SET
 			effective_media_file_id = $2, current_plan_id = $3,
 			current_replan_request_id = $4, current_plan = $5, frozen_recipe = $6,
-			normalized_request = $7, start_response = $8, expires_at = $9, updated_at = NOW()
+			normalized_request = $7, start_response = $8, expires_at = $9, desired_tracks = $11,
+			plan_attribution = $12, updated_at = NOW()
 		WHERE session_id = $1::uuid AND current_replan_request_id = $10 AND stopped_at IS NULL`,
-		sessionID, record.EffectiveMediaFileID, record.CurrentPlanID, record.CurrentReplanRequestID, planJSON, recipeJSON, requestJSON, startResponseJSON, record.ExpiresAt, baseReplanRequestID)
+		sessionID, record.EffectiveMediaFileID, record.CurrentPlanID, record.CurrentReplanRequestID, planJSON, recipeJSON, requestJSON, startResponseJSON, record.ExpiresAt, baseReplanRequestID, desiredJSON, attributionJSON)
 	if err != nil {
 		return err
 	}
@@ -356,18 +459,19 @@ func (s *Postgres) CompleteReplan(ctx context.Context, sessionID, requestID, lea
 	return tx.Commit(ctx)
 }
 
-func (s *Postgres) RecordRouteEvent(ctx context.Context, record playback.RouteEventRecordV3) error {
+func (s *Postgres) RecordRouteEvent(ctx context.Context, record playback.RouteEventRecordV3) (bool, error) {
 	if record.Diagnostics == nil {
 		record.Diagnostics = map[string]string{}
 	}
 	diagnostics, err := json.Marshal(record.Diagnostics)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// A v2 report carries an event id: the partial unique index makes a retry
-	// after a lost 202 a no-op instead of a second row. Legacy v1 reports have
-	// no id and keep their unconditional insert.
-	_, err = s.db.Exec(ctx, `
+	// after a lost 202 a no-op instead of a second row, which RowsAffected
+	// reports as zero. Legacy v1 reports have no id and keep their
+	// unconditional insert.
+	tag, err := s.db.Exec(ctx, `
 		INSERT INTO playback_route_events (
 			playback_attempt_id, session_id, plan_id, plan_attempt_id, plan_attempt_key,
 			event, failure_classification, fallback_reason, output_context_id,
@@ -382,7 +486,10 @@ func (s *Postgres) RecordRouteEvent(ctx context.Context, record playback.RouteEv
 		record.Event, record.FailureClassification, record.FallbackReason, record.OutputContextID,
 		diagnostics, record.UserID, record.ProfileID, record.ClientName, record.ClientVersion,
 		record.ClientBuild, record.ClientChannel, record.ClientModel, record.EventID)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // Progress and stop sequencing. Both are single-statement compare-and-sets on
@@ -406,7 +513,16 @@ func (s *Postgres) ApplyProgress(ctx context.Context, sessionID string, sample p
 	if err != nil {
 		return playback.ProgressReceiptV3{}, err
 	}
-	result, err := s.db.Exec(ctx, `
+	// The sample and the session's announced pause state commit together:
+	// the attempt's row lock, held to the commit, orders concurrent samples,
+	// and the lifecycle statement reads after it, so the announced state is
+	// always the latest accepted sample's.
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return playback.ProgressReceiptV3{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := tx.Exec(ctx, `
 		UPDATE playback_v3_attempts
 		SET last_sequence = $2, last_sample = $3, updated_at = NOW()
 		WHERE session_id = $1::uuid AND expires_at > NOW() AND stopped_at IS NULL AND last_sequence < $2`,
@@ -415,7 +531,30 @@ func (s *Postgres) ApplyProgress(ctx context.Context, sessionID string, sample p
 		return playback.ProgressReceiptV3{}, err
 	}
 	if result.RowsAffected() == 1 {
-		return playback.ProgressReceiptV3{Outcome: playback.ProgressAppliedV3, Accepted: &sample}, nil
+		receipt := playback.ProgressReceiptV3{Outcome: playback.ProgressAppliedV3, Accepted: &sample}
+		change := playback.LifecycleChangeV3{Paused: sample.IsPaused}
+		state := "playing"
+		if sample.IsPaused {
+			state = "paused"
+		}
+		err := tx.QueryRow(ctx, `
+			UPDATE playback_session_lifecycle
+			SET state = $2, seq = nextval('playback_session_lifecycle_seq'), updated_at = NOW()
+			WHERE session_id = $1 AND state NOT IN ('stopped', $2)
+			RETURNING seq, updated_at`, sessionID, state).Scan(&change.Seq, &change.At)
+		switch {
+		case err == nil:
+			receipt.Lifecycle = &change
+		case !errors.Is(err, pgx.ErrNoRows):
+			return playback.ProgressReceiptV3{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return playback.ProgressReceiptV3{}, err
+		}
+		return receipt, nil
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		return playback.ProgressReceiptV3{}, err
 	}
 	var lastSequence int64
 	var lastJSON []byte
@@ -494,6 +633,96 @@ func (s *Postgres) StopAttempt(ctx context.Context, sessionID, stopID string, fi
 	return receipt, false, nil
 }
 
+// ExpireIdleAttempt stops a live attempt under stopID only while it has
+// accepted no progress since idleBefore. The predicate runs under the row
+// lock ApplyProgress takes, so a sample that lands first keeps it live.
+func (s *Postgres) ExpireIdleAttempt(ctx context.Context, sessionID, stopID string, idleBefore time.Time) (bool, error) {
+	if _, err := uuid.Parse(stopID); err != nil {
+		return false, playback.ErrInvalidStopIDV3
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE playback_v3_attempts
+		SET stopped_at = NOW(),
+		    stop_id = $2::uuid,
+		    stop_receipt = jsonb_strip_nulls(jsonb_build_object('stop_id', $2::uuid::text, 'accepted', last_sample)),
+		    updated_at = NOW()
+		WHERE session_id = $1::uuid AND expires_at > NOW() AND stopped_at IS NULL AND updated_at < $3`,
+		sessionID, stopID, idleBefore)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ExpirePausedAttempt stops a live attempt under stopID only while it is
+// paused and has been since before the timeout: its last accepted sample is
+// paused and its native lifecycle row has said paused for at least timeout,
+// by the database's clock. What the sweep selected by is checked again here:
+// the client still reports (it accepted a sample within
+// PausedStreamSlotGrace), it still plays mediaFileID (the file the sweep
+// found is not audio-only), no Cast receiver renders the attempt, and no open
+// Watch Together room lists the session.
+//
+// The attempt is locked first, the lock ApplyProgress takes, so a resume
+// either commits before (and the lock re-reads the row it changed) or waits
+// for this claim. The lifecycle row is read by a second statement, whose
+// snapshot is taken after the lock is held: a single UPDATE joining the
+// lifecycle row would judge it as of the statement's start and could end a
+// session a resume committed while the claim waited.
+func (s *Postgres) ExpirePausedAttempt(ctx context.Context, sessionID, stopID string, mediaFileID int, timeout time.Duration) (bool, error) {
+	if _, err := uuid.Parse(stopID); err != nil {
+		return false, playback.ErrInvalidStopIDV3
+	}
+	if timeout <= 0 {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var locked bool
+	err = tx.QueryRow(ctx, `
+		SELECT true FROM playback_v3_attempts
+		WHERE session_id = $1::uuid AND expires_at > NOW() AND stopped_at IS NULL
+		  AND COALESCE((last_sample->>'is_paused')::boolean, false)
+		  AND updated_at >= NOW() - make_interval(secs => $3)
+		  AND effective_media_file_id = $4
+		  AND COALESCE(normalized_request #>> '{client_playback_context,output,current_sink}', '') <> $2
+		FOR UPDATE`, sessionID, playback.CastReceiverSinkV3, playback.PausedStreamSlotGrace.Seconds(), mediaFileID).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var paused bool
+	err = tx.QueryRow(ctx, `
+		SELECT true FROM playback_session_lifecycle lc
+		WHERE lc.session_id = $1::uuid AND lc.frontend = 'native' AND lc.state = 'paused'
+		  AND lc.updated_at <= NOW() - make_interval(secs => $2)
+		  AND `+playback.NotInOpenWatchTogetherRoomSQL, sessionID, timeout.Seconds()).Scan(&paused)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE playback_v3_attempts
+		SET stopped_at = NOW(),
+		    stop_id = $2::uuid,
+		    stop_receipt = jsonb_strip_nulls(jsonb_build_object('stop_id', $2::uuid::text, 'accepted', last_sample)),
+		    updated_at = NOW()
+		WHERE session_id = $1::uuid`, sessionID, stopID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Postgres) RecordStopReceipt(ctx context.Context, sessionID string, receipt playback.StopReceiptV3) error {
 	if _, err := uuid.Parse(receipt.StopID); err != nil {
 		return playback.ErrInvalidStopIDV3
@@ -551,4 +780,49 @@ func (s *Postgres) CleanupExpired(ctx context.Context, now time.Time) (int64, er
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+// PlanDelivery resolves the reported plan, including one replaced by a replan.
+// Looking only at current_plan would attribute the old plan's stalls to its replacement.
+func (s *Postgres) PlanDelivery(ctx context.Context, attempt, plan string) (string, error) {
+	var delivery string
+	err := s.db.QueryRow(ctx, `SELECT p->>'delivery' FROM (
+ SELECT start_response->'playback_plan' p FROM playback_v3_attempts WHERE playback_attempt_id=$1
+ UNION ALL SELECT current_plan FROM playback_v3_attempts WHERE playback_attempt_id=$1
+ UNION ALL SELECT r.response->'playback_plan' FROM playback_v3_replans r JOIN playback_v3_attempts a ON a.session_id=r.session_id WHERE a.playback_attempt_id=$1
+ ) plans WHERE p->>'plan_id'=$2 LIMIT 1`, attempt, plan).Scan(&delivery)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return delivery, err
+}
+
+// marshalPlanAttribution stores a nil value as SQL NULL, the value rows written
+// before the column existed carry.
+func marshalPlanAttribution(value *playback.PlanAttributionV3) ([]byte, error) {
+	if value == nil {
+		return nil, nil
+	}
+	return json.Marshal(value)
+}
+
+// unmarshalPlanAttribution reads a SQL NULL as nil.
+func unmarshalPlanAttribution(raw []byte) (*playback.PlanAttributionV3, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var value playback.PlanAttributionV3
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+// marshalDesiredTracks stores a nil intent as SQL NULL, the value rows
+// written before the column existed carry.
+func marshalDesiredTracks(desired *playback.DesiredTracksV3) ([]byte, error) {
+	if desired == nil {
+		return nil, nil
+	}
+	return json.Marshal(desired)
 }

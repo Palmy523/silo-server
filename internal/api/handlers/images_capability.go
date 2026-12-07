@@ -1,11 +1,8 @@
 package handlers
 
 import (
-	"encoding/json"
-	"net/http"
-
 	"github.com/Silo-Server/silo-server/internal/artworkkey"
-	"github.com/Silo-Server/silo-server/internal/artworkstore"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
 	"github.com/Silo-Server/silo-server/internal/imagesize"
 	"github.com/Silo-Server/silo-server/internal/imageutil"
 )
@@ -62,25 +59,15 @@ type ImagesCapabilityResponse struct {
 	Delivery           string `json:"-"`
 }
 
-// HandleImagesCapability reports the image_size contract.
-func HandleImagesCapability(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(GetImagesCapability())
-}
-
 // GetImagesCapability derives the shared size discovery view from the actual ladder.
 func GetImagesCapability(backend ...string) ImagesCapabilityResponse {
-	storageBackend, delivery := artworkstore.BackendLocal, artworkDeliveryServer
+	storageBackend, delivery := blobstore.BackendLocal, artworkDeliveryServer
 	if len(backend) > 0 && backend[0] == "s3" {
-		storageBackend, delivery = artworkstore.BackendS3, artworkDeliveryDirect
+		storageBackend, delivery = blobstore.BackendS3, artworkDeliveryDirect
 	}
 	widths := make(map[string]ImageSizeWidths, len(imageTypesWithWidths))
 	for _, imageType := range imageTypesWithWidths {
-		widths[imageType] = ImageSizeWidths{
-			Small:  variantWidthPx(imageType, imagesize.Small),
-			Medium: variantWidthPx(imageType, imagesize.Medium),
-			Large:  variantWidthPx(imageType, imagesize.Large),
-		}
+		widths[imageType] = ImageWidthsFor(imageType)
 	}
 
 	return ImagesCapabilityResponse{
@@ -92,6 +79,16 @@ func GetImagesCapability(backend ...string) ImagesCapabilityResponse {
 		OriginalMaxWidthPx:     imageutil.MaxCachedOriginalDimension,
 		StorageBackend:         storageBackend,
 		Delivery:               delivery,
+	}
+}
+
+// ImageWidthsFor reports the pixel width behind each named size for one image
+// type, as the widths map does for the types it lists.
+func ImageWidthsFor(imageType string) ImageSizeWidths {
+	return ImageSizeWidths{
+		Small:  variantWidthPx(imageType, imagesize.Small),
+		Medium: variantWidthPx(imageType, imagesize.Medium),
+		Large:  variantWidthPx(imageType, imagesize.Large),
 	}
 }
 

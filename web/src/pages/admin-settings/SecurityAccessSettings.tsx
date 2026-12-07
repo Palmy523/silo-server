@@ -1,11 +1,12 @@
+import { TriangleAlert } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 
 import type {
   RateLimitAuthEndpointConfig,
   RateLimitConfig,
+  RateLimitSessionQuota,
   RateLimitTierConfig,
 } from "@/api/types";
-import { AdvancedSection } from "@/components/settings/AdvancedSection";
 import { SettingsPageHeader } from "@/components/settings/SettingsPageHeader";
 import { SettingsSubheading } from "@/components/settings/SettingsSubheading";
 import { Input } from "@/components/ui/input";
@@ -22,9 +23,10 @@ import { useRateLimitConfig, useUpdateRateLimitConfig } from "@/hooks/queries/ad
 import { useRestartKeys } from "@/hooks/useRestartKeys";
 import { useSettingsForm } from "@/hooks/useSettingsForm";
 import { useReportUnsavedChanges } from "@/hooks/useUnsavedChanges";
+import { useT, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { FieldGroup } from "./FieldGroup";
-import { SaveBar } from "./SaveBar";
+import { SaveBar } from "@/components/SaveBar";
 import {
   SETTINGS_CONTROL_WIDTH,
   SETTINGS_NUMBER_WIDTH,
@@ -33,13 +35,14 @@ import {
   SettingFieldStatus,
 } from "./SettingField";
 
-// Sign-in lifetimes and proxy trust go through the batched settings endpoint.
-// Rate limits do not: they live behind /admin/rate-limits/config and the batch
+// Local media server access goes through the batched settings endpoint. Rate
+// limits do not: they live behind /admin/rate-limits/config and the batch
 // endpoint rejects those keys, so this page drives two writers behind one save
-// bar rather than showing the admin two different Save buttons.
-const SESSION_KEYS = ["auth.access_token_expiry", "auth.refresh_token_expiry"];
-const NETWORK_KEYS = ["clientip.trusted_proxies"];
-const KEYS = [...SESSION_KEYS, ...NETWORK_KEYS];
+// bar rather than showing the admin two different Save buttons. Token lifetimes
+// live on Sign-in, with the rest of what decides how long a sign-in lasts, and
+// trusted proxies on General, beside the public URL.
+const LOCAL_MEDIA_SERVERS_KEY = "media_servers.allow_private_destinations";
+const LOCAL_NETWORK_KEYS = [LOCAL_MEDIA_SERVERS_KEY];
 
 const DEFAULT_TIER: RateLimitTierConfig = {
   requests_per_second: 10,
@@ -50,6 +53,18 @@ const DEFAULT_TIER: RateLimitTierConfig = {
 const DEFAULT_AUTH_ENDPOINT: RateLimitAuthEndpointConfig = {
   requests_per_minute: 20,
   burst: 10,
+};
+
+const DEFAULT_SESSION_QUOTA: RateLimitSessionQuota = {
+  mode: "log",
+  requests_per_hour: 10000,
+  burst: 30000,
+};
+
+const SESSION_QUOTA_MODE_LABELS: Record<RateLimitSessionQuota["mode"], MessageKey> = {
+  off: "web.admin.settings.security.quotaMode.off",
+  log: "web.admin.settings.security.quotaMode.log",
+  enforce: "web.admin.settings.security.quotaMode.enforce",
 };
 
 const DEFAULT_CONFIG: RateLimitConfig = {
@@ -71,24 +86,27 @@ const DEFAULT_CONFIG: RateLimitConfig = {
     device_start: { requests_per_minute: 20, burst: 10 },
     device_lookup: { requests_per_minute: 60, burst: 20 },
     device_poll: { requests_per_minute: 120, burst: 30 },
+    oauth_start: { requests_per_minute: 40, burst: 20 },
     autoscan_webhook: { requests_per_minute: 60, burst: 30 },
   },
+  session_quota: DEFAULT_SESSION_QUOTA,
 };
 
-const TIER_LABELS: Record<string, string> = {
-  standard: "Standard API keys",
-  elevated: "Elevated API keys",
+const TIER_LABELS: Record<string, MessageKey> = {
+  standard: "web.admin.settings.security.tier.standard",
+  elevated: "web.admin.settings.security.tier.elevated",
 };
 
-const AUTH_ENDPOINT_LABELS: Record<string, string> = {
-  login: "Sign in",
-  signup: "Sign up",
-  setup: "First-run setup",
-  password_change: "Change password",
-  device_start: "TV sign-in: start",
-  device_lookup: "TV sign-in: code lookup",
-  device_poll: "TV sign-in: waiting for approval",
-  autoscan_webhook: "Autoscan webhook",
+const AUTH_ENDPOINT_LABELS: Record<string, MessageKey> = {
+  login: "web.admin.settings.security.endpoint.login",
+  signup: "web.admin.settings.security.endpoint.signup",
+  setup: "web.admin.settings.security.endpoint.setup",
+  password_change: "web.admin.settings.security.endpoint.passwordChange",
+  device_start: "web.admin.settings.security.endpoint.deviceStart",
+  device_lookup: "web.admin.settings.security.endpoint.deviceLookup",
+  device_poll: "web.admin.settings.security.endpoint.devicePoll",
+  oauth_start: "web.admin.settings.security.endpoint.oauthStart",
+  autoscan_webhook: "web.admin.settings.security.endpoint.autoscanWebhook",
 };
 
 interface RateLimitField {
@@ -110,7 +128,7 @@ function RateBox({
 }) {
   return (
     <span className="flex flex-col items-end gap-1">
-      <Label htmlFor={id} className="text-muted-foreground text-[11px] font-normal">
+      <Label htmlFor={id} className="text-muted-foreground text-xs font-normal">
         {caption}
       </Label>
       <Input
@@ -120,7 +138,7 @@ function RateBox({
         value={field.value}
         onChange={(e) => field.onChange(e.target.value)}
         disabled={disabled}
-        className="w-24 text-right tabular-nums"
+        className="w-24 text-end tabular-nums"
       />
     </span>
   );
@@ -146,6 +164,7 @@ function RateTriadRow({
   burst: RateLimitField;
   disabled?: boolean;
 }) {
+  const t = useT();
   const baseId = useId();
 
   return (
@@ -154,26 +173,37 @@ function RateTriadRow({
         {perSecond && (
           <RateBox
             id={`${baseId}-rps`}
-            caption="Per second"
+            caption={t("web.admin.settings.security.rate.perSecond")}
             field={perSecond}
             disabled={disabled}
           />
         )}
-        <RateBox id={`${baseId}-rpm`} caption="Per minute" field={perMinute} disabled={disabled} />
-        <RateBox id={`${baseId}-burst`} caption="Burst" field={burst} disabled={disabled} />
+        <RateBox
+          id={`${baseId}-rpm`}
+          caption={t("web.admin.settings.security.rate.perMinute")}
+          field={perMinute}
+          disabled={disabled}
+        />
+        <RateBox
+          id={`${baseId}-burst`}
+          caption={t("web.admin.settings.security.rate.burst")}
+          field={burst}
+          disabled={disabled}
+        />
       </div>
     </SettingFieldRow>
   );
 }
 
 export default function SecurityAccessSettings() {
-  const form = useSettingsForm({ keys: useMemo(() => KEYS, []) });
+  const t = useT();
+  const form = useSettingsForm({ keys: useMemo(() => LOCAL_NETWORK_KEYS, []) });
   const restartKeys = useRestartKeys();
   const allRestart = (keys: string[]) => keys.every((key) => restartKeys.has(key));
   const { data: serverConfig, isLoading: rateLimitsLoading } = useRateLimitConfig();
   const updateConfig = useUpdateRateLimitConfig();
 
-  const trustedProxiesManaged = form.sensitiveManagedByEnv.includes("clientip.trusted_proxies");
+  const localMediaServersAllowed = form.getValue(LOCAL_MEDIA_SERVERS_KEY) === "true";
 
   // The save endpoint rejects the Redis backend unless Redis is configured, so
   // mirror that rule on the option itself. The server stays the source of
@@ -190,7 +220,6 @@ export default function SecurityAccessSettings() {
   const limiterInactive = serverConfig?.enabled === true && serverConfig.active === false;
   const runningBackend = serverConfig?.active === true ? serverConfig.active_backend : undefined;
   const runningBackendDiffers = Boolean(runningBackend) && runningBackend !== savedBackend;
-  const backendNoun = (backend?: string) => (backend === "redis" ? "Redis" : "in-memory");
 
   const hydratedConfig = useMemo<RateLimitConfig>(() => {
     if (!serverConfig) return DEFAULT_CONFIG;
@@ -207,14 +236,8 @@ export default function SecurityAccessSettings() {
       ip_requests_per_minute:
         serverConfig.ip_requests_per_minute ?? DEFAULT_CONFIG.ip_requests_per_minute,
       ip_burst: serverConfig.ip_burst ?? DEFAULT_CONFIG.ip_burst,
-      auth_endpoints: Object.fromEntries(
-        Object.keys(AUTH_ENDPOINT_LABELS).map((endpoint) => [
-          endpoint,
-          serverConfig.auth_endpoints?.[endpoint] ??
-            DEFAULT_CONFIG.auth_endpoints[endpoint] ??
-            DEFAULT_AUTH_ENDPOINT,
-        ]),
-      ),
+      auth_endpoints: { ...DEFAULT_CONFIG.auth_endpoints, ...serverConfig.auth_endpoints },
+      session_quota: serverConfig.session_quota ?? DEFAULT_SESSION_QUOTA,
     };
   }, [serverConfig]);
 
@@ -248,6 +271,13 @@ export default function SecurityAccessSettings() {
     };
   }
 
+  function handleSessionQuotaChange(update: Partial<RateLimitSessionQuota>) {
+    updateConfigState((prev) => ({
+      ...prev,
+      session_quota: { ...(prev.session_quota ?? DEFAULT_SESSION_QUOTA), ...update },
+    }));
+  }
+
   function handleTierChange(tier: string, field: keyof RateLimitTierConfig, value: number) {
     updateConfigState((prev) => {
       const existing: RateLimitTierConfig = prev.tiers[tier] ?? DEFAULT_TIER;
@@ -275,13 +305,6 @@ export default function SecurityAccessSettings() {
   // itself to the unsaved-changes registry on its own — otherwise the
   // navigation guard and the reload prompt only know about the batched keys.
   useReportUnsavedChanges(rateLimitsDirty);
-  // Everything except the on/off switch lives in the disclosure, so compare the
-  // two with `enabled` normalised away to decide whether to force it open.
-  const advancedDirty =
-    JSON.stringify({ ...config, enabled: true }) !==
-    JSON.stringify({ ...hydratedConfig, enabled: true });
-  const advancedCount =
-    2 + 3 + Object.keys(TIER_LABELS).length * 3 + Object.keys(AUTH_ENDPOINT_LABELS).length * 2;
 
   /**
    * One Save, two writers — and they are ordered, not concurrent. The
@@ -318,9 +341,35 @@ export default function SecurityAccessSettings() {
     form.discard();
   }
 
+  function endpointRateRow(endpoint: string, label: MessageKey) {
+    const budget = config.auth_endpoints[endpoint];
+    if (!budget) return null;
+    return (
+      <RateTriadRow
+        key={endpoint}
+        label={t(label)}
+        disabled={updateConfig.isPending}
+        perMinute={{
+          value: budget.requests_per_minute,
+          onChange: setNumber((num) =>
+            handleAuthEndpointChange(endpoint, "requests_per_minute", num),
+          ),
+        }}
+        burst={{
+          value: budget.burst,
+          onChange: setNumber((num) => handleAuthEndpointChange(endpoint, "burst", num)),
+        }}
+      />
+    );
+  }
+
   if (form.isLoading || rateLimitsLoading)
     return (
-      <div className="space-y-6" role="status" aria-label="Loading settings">
+      <div
+        className="space-y-6"
+        role="status"
+        aria-label={t("web.admin.settings.security.loading")}
+      >
         <Skeleton className="h-8 w-48" />
         <div className="space-y-4">
           <Skeleton className="h-10 w-full" />
@@ -330,55 +379,41 @@ export default function SecurityAccessSettings() {
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-10 w-full" />
         </div>
-        <span className="sr-only">Loading settings</span>
+        <span className="sr-only">{t("web.admin.settings.security.loading")}</span>
       </div>
     );
 
   const savingRateLimits = updateConfig.isPending;
+  const sessionQuota = config.session_quota ?? DEFAULT_SESSION_QUOTA;
 
   return (
     <div className="flex h-full flex-col">
-      <SettingsPageHeader title="Security & Access" className="mb-8" />
+      <SettingsPageHeader title={t("web.admin.settings.security.title")} />
 
       <div className="flex-1 space-y-5">
-        <FieldGroup label="Sign-in sessions" restartAll={allRestart(SESSION_KEYS)}>
+        <FieldGroup
+          label={t("web.admin.settings.security.localNetwork.group")}
+          restartAll={allRestart(LOCAL_NETWORK_KEYS)}
+        >
           <SettingField
-            label="Access token expiry"
-            type="duration"
-            description="How long before an app silently renews, e.g. 30m."
-            value={form.getValue("auth.access_token_expiry")}
-            onChange={(v) => form.setValue("auth.access_token_expiry", v)}
-            restartRequired={restartKeys.has("auth.access_token_expiry")}
+            label={t("web.admin.settings.security.localNetwork.label")}
+            description={t("web.admin.settings.security.localNetwork.description")}
+            type="toggle"
+            value={form.getValue(LOCAL_MEDIA_SERVERS_KEY)}
+            onChange={(v) => form.setValue(LOCAL_MEDIA_SERVERS_KEY, v)}
+            restartRequired={restartKeys.has(LOCAL_MEDIA_SERVERS_KEY)}
           />
-          <SettingField
-            label="Refresh token expiry"
-            type="duration"
-            description="How long someone stays signed in, e.g. 30d."
-            value={form.getValue("auth.refresh_token_expiry")}
-            onChange={(v) => form.setValue("auth.refresh_token_expiry", v)}
-            restartRequired={restartKeys.has("auth.refresh_token_expiry")}
-          />
+          {localMediaServersAllowed && (
+            <div className="flex items-start gap-2 py-3 text-xs text-amber-500">
+              <TriangleAlert className="mt-0.5 h-4 w-4 flex-shrink-0" />
+              <p>{t("web.admin.settings.security.localNetwork.warning")}</p>
+            </div>
+          )}
         </FieldGroup>
 
-        <FieldGroup label="Network" restartAll={allRestart(NETWORK_KEYS)}>
+        <FieldGroup label={t("web.admin.settings.security.rateLimit.group")}>
           <SettingField
-            label="Trusted proxies"
-            description={
-              trustedProxiesManaged
-                ? "Managed by SILO_TRUSTED_PROXIES."
-                : "Comma-separated proxy ranges; empty keeps the private defaults."
-            }
-            hint="172.16.0.0/12, 203.0.113.7/32"
-            value={form.getValue("clientip.trusted_proxies")}
-            onChange={(v) => form.setValue("clientip.trusted_proxies", v)}
-            disabled={trustedProxiesManaged}
-            restartRequired={restartKeys.has("clientip.trusted_proxies")}
-          />
-        </FieldGroup>
-
-        <FieldGroup label="Rate limiting">
-          <SettingField
-            label="Enable rate limiting"
+            label={t("web.admin.settings.security.rateLimit.enable")}
             type="toggle"
             value={config.enabled ? "true" : "false"}
             onChange={(v) => updateConfigState((prev) => ({ ...prev, enabled: v === "true" }))}
@@ -386,152 +421,186 @@ export default function SecurityAccessSettings() {
             status={
               limiterInactive ? (
                 <SettingFieldStatus tone="warn">
-                  Enabled, but no limiter is running in this process — it may have failed to start.
-                  Check the server logs.
+                  {t("web.admin.settings.security.rateLimit.notRunning")}
                 </SettingFieldStatus>
               ) : undefined
             }
           />
 
-          <AdvancedSection
-            id="security.rate-limits"
-            count={advancedCount}
-            forceOpen={advancedDirty}
+          <SettingFieldRow
+            label={t("web.admin.settings.security.backend.label")}
+            htmlFor="rate-limit-backend"
+            description={
+              redisSelectable
+                ? t("web.admin.settings.security.backend.description")
+                : t("web.admin.settings.security.backend.descriptionNoRedis")
+            }
+            status={
+              runningBackendDiffers ? (
+                <SettingFieldStatus tone="warn">
+                  {t("web.admin.settings.security.backend.drift", {
+                    running: runningBackend ?? "",
+                    saved: savedBackend,
+                  })}
+                </SettingFieldStatus>
+              ) : undefined
+            }
           >
-            <SettingFieldRow
-              label="Where counters are kept"
-              htmlFor="rate-limit-backend"
-              description={
-                redisSelectable
-                  ? "Redis shares counters across servers, after a restart."
-                  : "Redis shares counters across servers, after a restart. Configure Redis under Storage & Database first."
-              }
-              status={
-                runningBackendDiffers ? (
-                  <SettingFieldStatus tone="warn">
-                    The running limiter is using {backendNoun(runningBackend)} counters, not the
-                    saved {backendNoun(savedBackend)} backend. If a restart does not fix it, check
-                    that the saved backend is reachable.
-                  </SettingFieldStatus>
-                ) : undefined
-              }
-            >
-              <Select
-                value={config.backend}
-                onValueChange={(value) =>
-                  updateConfigState((prev) => ({ ...prev, backend: value }))
-                }
-                disabled={savingRateLimits}
-              >
-                <SelectTrigger id="rate-limit-backend" className={SETTINGS_CONTROL_WIDTH}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="memory">This server only</SelectItem>
-                  <SelectItem value="redis" disabled={!redisSelectable}>
-                    Shared via Redis
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </SettingFieldRow>
-
-            <SettingFieldRow
-              label="Whole-server limit"
-              htmlFor="global-rps"
-              description="Ceiling across every rate-limited route."
-              // The row's unit slot rather than a span beside the input: the
-              // triad rows below have no unit, and an inline one here would
-              // push this box off the column they share.
-              unit="per second"
-            >
-              <Input
-                id="global-rps"
-                type="number"
-                min={1}
-                value={config.global_requests_per_second}
-                onChange={(e) =>
-                  setNumber((num) =>
-                    updateConfigState((prev) => ({ ...prev, global_requests_per_second: num })),
-                  )(e.target.value)
-                }
-                disabled={savingRateLimits}
-                className={cn("text-right tabular-nums", SETTINGS_NUMBER_WIDTH)}
-              />
-            </SettingFieldRow>
-
-            <RateTriadRow
-              label="Per client address"
-              description="Budget one IP address gets."
+            <Select
+              value={config.backend}
+              onValueChange={(value) => updateConfigState((prev) => ({ ...prev, backend: value }))}
               disabled={savingRateLimits}
-              perSecond={{
-                value: config.ip_requests_per_second,
-                onChange: setNumber((num) =>
-                  updateConfigState((prev) => ({ ...prev, ip_requests_per_second: num })),
-                ),
-              }}
-              perMinute={{
-                value: config.ip_requests_per_minute,
-                onChange: setNumber((num) =>
-                  updateConfigState((prev) => ({ ...prev, ip_requests_per_minute: num })),
-                ),
-              }}
-              burst={{
-                value: config.ip_burst,
-                onChange: setNumber((num) =>
-                  updateConfigState((prev) => ({ ...prev, ip_burst: num })),
-                ),
-              }}
+            >
+              <SelectTrigger id="rate-limit-backend" className={SETTINGS_CONTROL_WIDTH}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="memory">
+                  {t("web.admin.settings.security.backend.memory")}
+                </SelectItem>
+                <SelectItem value="redis" disabled={!redisSelectable}>
+                  {t("web.admin.settings.security.backend.redis")}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </SettingFieldRow>
+
+          <SettingFieldRow
+            label={t("web.admin.settings.security.global.label")}
+            htmlFor="global-rps"
+            description={t("web.admin.settings.security.global.description")}
+            // The row's unit slot rather than a span beside the input: the
+            // triad rows below have no unit, and an inline one here would
+            // push this box off the column they share.
+            unit={t("web.admin.settings.security.global.unit")}
+          >
+            <Input
+              id="global-rps"
+              type="number"
+              min={1}
+              value={config.global_requests_per_second}
+              onChange={(e) =>
+                setNumber((num) =>
+                  updateConfigState((prev) => ({ ...prev, global_requests_per_second: num })),
+                )(e.target.value)
+              }
+              disabled={savingRateLimits}
+              className={cn("text-end tabular-nums", SETTINGS_NUMBER_WIDTH)}
             />
+          </SettingFieldRow>
 
-            {Object.keys(TIER_LABELS).map((tier) => {
-              const tierConfig = config.tiers[tier] ?? DEFAULT_TIER;
-              return (
-                <RateTriadRow
-                  key={tier}
-                  label={TIER_LABELS[tier]!}
-                  disabled={savingRateLimits}
-                  perSecond={{
-                    value: tierConfig.requests_per_second,
-                    onChange: setNumber((num) =>
-                      handleTierChange(tier, "requests_per_second", num),
-                    ),
-                  }}
-                  perMinute={{
-                    value: tierConfig.requests_per_minute,
-                    onChange: setNumber((num) =>
-                      handleTierChange(tier, "requests_per_minute", num),
-                    ),
-                  }}
-                  burst={{
-                    value: tierConfig.burst,
-                    onChange: setNumber((num) => handleTierChange(tier, "burst", num)),
-                  }}
-                />
-              );
-            })}
+          <RateTriadRow
+            label={t("web.admin.settings.security.perAddress.label")}
+            description={t("web.admin.settings.security.perAddress.description")}
+            disabled={savingRateLimits}
+            perSecond={{
+              value: config.ip_requests_per_second,
+              onChange: setNumber((num) =>
+                updateConfigState((prev) => ({ ...prev, ip_requests_per_second: num })),
+              ),
+            }}
+            perMinute={{
+              value: config.ip_requests_per_minute,
+              onChange: setNumber((num) =>
+                updateConfigState((prev) => ({ ...prev, ip_requests_per_minute: num })),
+              ),
+            }}
+            burst={{
+              value: config.ip_burst,
+              onChange: setNumber((num) =>
+                updateConfigState((prev) => ({ ...prev, ip_burst: num })),
+              ),
+            }}
+          />
 
-            <SettingsSubheading>Sign-in and webhook endpoints</SettingsSubheading>
-            {Object.keys(AUTH_ENDPOINT_LABELS).map((endpoint) => {
-              const epConfig = config.auth_endpoints[endpoint] ?? DEFAULT_AUTH_ENDPOINT;
-              return (
-                <RateTriadRow
-                  key={endpoint}
-                  label={AUTH_ENDPOINT_LABELS[endpoint]!}
-                  disabled={savingRateLimits}
-                  perMinute={{
-                    value: epConfig.requests_per_minute,
-                    onChange: setNumber((num) =>
-                      handleAuthEndpointChange(endpoint, "requests_per_minute", num),
-                    ),
-                  }}
-                  burst={{
-                    value: epConfig.burst,
-                    onChange: setNumber((num) => handleAuthEndpointChange(endpoint, "burst", num)),
-                  }}
-                />
-              );
-            })}
-          </AdvancedSection>
+          {endpointRateRow("item_poster", "web.admin.settings.security.endpoint.itemPoster")}
+
+          <SettingsSubheading>
+            {t("web.admin.settings.security.session.heading")}
+          </SettingsSubheading>
+          <SettingFieldRow
+            label={t("web.admin.settings.security.session.quotaLabel")}
+            htmlFor="session-quota-mode"
+            description={t("web.admin.settings.security.session.quotaDescription")}
+          >
+            <Select
+              value={sessionQuota.mode}
+              onValueChange={(value) =>
+                handleSessionQuotaChange({ mode: value as RateLimitSessionQuota["mode"] })
+              }
+              disabled={savingRateLimits}
+            >
+              <SelectTrigger id="session-quota-mode" className={SETTINGS_CONTROL_WIDTH}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(SESSION_QUOTA_MODE_LABELS).map(([mode, label]) => (
+                  <SelectItem key={mode} value={mode}>
+                    {t(label)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </SettingFieldRow>
+          <SettingFieldRow
+            label={t("web.admin.settings.security.session.sizeLabel")}
+            htmlFor="session-quota-rph"
+            description={t("web.admin.settings.security.session.sizeDescription")}
+          >
+            <div className="flex flex-wrap items-end justify-end gap-2.5">
+              <RateBox
+                id="session-quota-rph"
+                caption={t("web.admin.settings.security.rate.perHour")}
+                disabled={savingRateLimits || sessionQuota.mode === "off"}
+                field={{
+                  value: sessionQuota.requests_per_hour,
+                  onChange: setNumber((num) =>
+                    handleSessionQuotaChange({ requests_per_hour: num }),
+                  ),
+                }}
+              />
+              <RateBox
+                id="session-quota-burst"
+                caption={t("web.admin.settings.security.rate.burst")}
+                disabled={savingRateLimits || sessionQuota.mode === "off"}
+                field={{
+                  value: sessionQuota.burst,
+                  onChange: setNumber((num) => handleSessionQuotaChange({ burst: num })),
+                }}
+              />
+            </div>
+          </SettingFieldRow>
+
+          <SettingsSubheading>{t("web.admin.settings.security.tiers.heading")}</SettingsSubheading>
+          {Object.keys(TIER_LABELS).map((tier) => {
+            const tierConfig = config.tiers[tier] ?? DEFAULT_TIER;
+            return (
+              <RateTriadRow
+                key={tier}
+                label={t(TIER_LABELS[tier]!)}
+                disabled={savingRateLimits}
+                perSecond={{
+                  value: tierConfig.requests_per_second,
+                  onChange: setNumber((num) => handleTierChange(tier, "requests_per_second", num)),
+                }}
+                perMinute={{
+                  value: tierConfig.requests_per_minute,
+                  onChange: setNumber((num) => handleTierChange(tier, "requests_per_minute", num)),
+                }}
+                burst={{
+                  value: tierConfig.burst,
+                  onChange: setNumber((num) => handleTierChange(tier, "burst", num)),
+                }}
+              />
+            );
+          })}
+
+          <SettingsSubheading>
+            {t("web.admin.settings.security.endpoints.heading")}
+          </SettingsSubheading>
+          {Object.entries(AUTH_ENDPOINT_LABELS).map(([endpoint, label]) =>
+            endpointRateRow(endpoint, label),
+          )}
         </FieldGroup>
       </div>
 

@@ -5,30 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oklog/ulid/v2"
 
 	"github.com/Silo-Server/silo-server/internal/access"
-	"github.com/Silo-Server/silo-server/internal/adminjob"
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
-	"github.com/Silo-Server/silo-server/internal/artworkstore"
 	"github.com/Silo-Server/silo-server/internal/artworkurl"
 	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
 	"github.com/Silo-Server/silo-server/internal/cache"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	evt "github.com/Silo-Server/silo-server/internal/events"
 	"github.com/Silo-Server/silo-server/internal/libraryingest"
 	"github.com/Silo-Server/silo-server/internal/metadata"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/notifications"
 	"github.com/Silo-Server/silo-server/internal/plugins"
 	"github.com/Silo-Server/silo-server/internal/rootcheck"
 	"github.com/Silo-Server/silo-server/internal/scanner"
@@ -61,13 +57,64 @@ type LibraryHandler struct {
 	ObservedLocationRepo  *scanner.ObservedLocationRepository
 	SectionRepo           *sections.Repository
 	StoreProvider         userstore.UserStoreProvider
-	ArtworkStore          artworkstore.Store
+	ArtworkStore          blobstore.Store
 	ArtworkResolver       artworkurl.Resolver
 	appCtx                context.Context
 	EventBus              cache.EventBus
 	EventsHub             *evt.Hub
-	ScanRegistry          *evt.ScanRegistry
-	ScanQueue             libraryScanQueuer
+	// RealtimeHub, when set, publishes catalog.library.changed when a
+	// library is turned on or off.
+	RealtimeHub  *notifications.Hub
+	ScanRegistry *evt.ScanRegistry
+	ScanQueue    libraryScanQueuer
+	// RealtimeMonitor, when set, reconciles real-time library monitoring
+	// right after a library create, update or delete handled on this node.
+	RealtimeMonitor libraryMonitorPoker
+	// Trickplay, when set, queues or removes seek previews right after a
+	// library's trickplay setting changes on this node.
+	Trickplay libraryTrickplayReconciler
+	// BoxSets, when set, looks up the TMDB collections of a library's
+	// movies right after box sets are turned on for it.
+	BoxSets libraryBoxSetSyncer
+	// seedPlacement resolves a provider's default chain placement; nil uses
+	// metadata.LookupSeedPlacementChecked. Tests replace it.
+	seedPlacement seedPlacementLookup
+}
+
+// libraryBoxSetSyncer starts the box set sync task.
+type libraryBoxSetSyncer interface {
+	SyncBoxSetsSoon()
+}
+
+func (h *LibraryHandler) syncBoxSets() {
+	if h.BoxSets != nil {
+		h.BoxSets.SyncBoxSetsSoon()
+	}
+}
+
+// libraryTrickplayReconciler is the slice of *trickplay.Service the library
+// mutations use.
+type libraryTrickplayReconciler interface {
+	ReconcileSoon()
+}
+
+func (h *LibraryHandler) reconcileTrickplay() {
+	if h.Trickplay != nil {
+		h.Trickplay.ReconcileSoon()
+	}
+}
+
+// libraryMonitorPoker is the slice of *librarymonitor.Monitor the library
+// mutations use.
+type libraryMonitorPoker interface {
+	Poke()
+}
+
+// pokeRealtimeMonitor asks the monitor, if any, to reconcile now.
+func (h *LibraryHandler) pokeRealtimeMonitor() {
+	if h.RealtimeMonitor != nil {
+		h.RealtimeMonitor.Poke()
+	}
 }
 
 // pluginInstallationLister provides access to plugin installations and capabilities
@@ -92,6 +139,7 @@ type libraryScanQueuer interface {
 }
 
 type libraryMovieMatchQueue interface {
+	EnqueueMovieFile(ctx context.Context, fileID int) error
 	SyncForFolder(ctx context.Context, folderID int) error
 	DeleteByFolder(ctx context.Context, folderID int) (int, error)
 	CountStatesByFolder(ctx context.Context, folderID int) (pending int, parked int, err error)
@@ -101,6 +149,8 @@ type libraryMovieMatchQueue interface {
 }
 
 type librarySeriesMatchQueue interface {
+	EnqueueSeriesRoot(ctx context.Context, folderID int, observedRootPath string) error
+	WakeRoot(ctx context.Context, folderID int, observedRootPath string) error
 	SyncForFolder(ctx context.Context, folderID int) error
 	DeleteByFolder(ctx context.Context, folderID int) (int, error)
 	CountStatesByFolder(ctx context.Context, folderID int) (pending int, parked int, err error)
@@ -184,6 +234,15 @@ type createLibraryRequest struct {
 	// TrailerKinds is the allow-list of remote video kinds fetched during
 	// metadata refresh; omitted = default (all provider kinds).
 	TrailerKinds []string `json:"trailer_kinds,omitempty"`
+	// RealtimeMonitoring is set only by the v2 createLibrary operation; the
+	// frozen /api/v1 body never carries it. nil means on.
+	RealtimeMonitoring *bool `json:"-"`
+	// TrickplayEnabled is set only by the v2 createLibrary operation.
+	TrickplayEnabled bool `json:"-"`
+	// The box set settings are set only by the v2 createLibrary operation.
+	BoxSetsEnabled  bool  `json:"-"`
+	BoxSetMinMovies int   `json:"-"`
+	BoxSetsInSearch *bool `json:"-"`
 }
 
 // updateLibraryRequest represents the JSON body for PUT /libraries/{id}.
@@ -199,12 +258,24 @@ type updateLibraryRequest struct {
 	// TrailerKinds is the allow-list of remote video kinds fetched during
 	// metadata refresh (ExtraKind values); empty array disables remote videos.
 	TrailerKinds *[]string `json:"trailer_kinds,omitempty"`
+	// RealtimeMonitoring is set only by the v2 updateLibrary operation; the
+	// frozen /api/v1 body never carries it, so v1 updates leave it unchanged.
+	RealtimeMonitoring *bool `json:"-"`
+	// TrickplayEnabled is set only by the v2 updateLibrary operation.
+	TrickplayEnabled *bool `json:"-"`
+	// The box set settings are set only by the v2 updateLibrary operation.
+	BoxSetsEnabled  *bool `json:"-"`
+	BoxSetMinMovies *int  `json:"-"`
+	BoxSetsInSearch *bool `json:"-"`
+	// EpisodeOrderProvider is set only by the v2 updateLibrary operation.
+	EpisodeOrderProvider *string `json:"-"`
 }
 
-// scanRequest represents the JSON body for POST /scan.
-type scanRequest struct {
-	LibraryID *int   `json:"library_id,omitempty"`
-	Path      string `json:"path,omitempty"`
+// affectsTrickplay reports whether the update can change which of the
+// library's files get seek previews: the setting itself, the library type,
+// or whether the library is enabled.
+func (r updateLibraryRequest) affectsTrickplay() bool {
+	return r.TrickplayEnabled != nil || r.Type != nil || r.Enabled != nil
 }
 
 const (
@@ -217,11 +288,6 @@ type ScanAdmission struct {
 	Status    string `json:"status"`
 	Mode      string `json:"mode"`
 	LibraryID int    `json:"library_id"`
-}
-
-// scanCancelRequest represents the JSON body for POST /scan/cancel.
-type scanCancelRequest struct {
-	LibraryID int `json:"library_id"`
 }
 
 type ScanCancellation struct {
@@ -248,6 +314,19 @@ type libraryResponse struct {
 	ScanWarningCode            *string    `json:"scan_warning_code,omitempty"`
 	ScanWarningMessage         *string    `json:"scan_warning_message,omitempty"`
 	ScanWarningAt              *time.Time `json:"scan_warning_at,omitempty"`
+	// RealtimeMonitoring is read by the v2 library view only; the frozen
+	// /api/v1 response does not carry it.
+	RealtimeMonitoring bool `json:"-"`
+	// TrickplayEnabled and TrickplaySupported are read by the v2 library
+	// view only.
+	TrickplayEnabled   bool `json:"-"`
+	TrickplaySupported bool `json:"-"`
+	// The box set settings are read by the v2 library view only.
+	BoxSetsEnabled  bool `json:"-"`
+	BoxSetMinMovies int  `json:"-"`
+	BoxSetsInSearch bool `json:"-"`
+	// EpisodeOrderProvider is read by the v2 library view only.
+	EpisodeOrderProvider string `json:"-"`
 }
 
 type libraryMountCheckRootResponse struct {
@@ -334,11 +413,6 @@ type rootOverride struct {
 	Note         string `json:"note,omitempty"`
 }
 
-type libraryRootsListResponse struct {
-	Items []libraryRootResponse `json:"items"`
-	Total int                   `json:"total"`
-}
-
 type rootOverrideUpsertRequest struct {
 	LibraryID    int    `json:"library_id"`
 	RootPath     string `json:"root_path"`
@@ -387,6 +461,12 @@ func toLibraryResponse(f *models.MediaFolder) libraryResponse {
 		ScanWarningCode:            f.ScanWarningCode,
 		ScanWarningMessage:         f.ScanWarningMessage,
 		ScanWarningAt:              f.ScanWarningAt,
+		RealtimeMonitoring:         f.RealtimeMonitoring,
+		TrickplayEnabled:           f.TrickplayEnabled,
+		BoxSetsEnabled:             f.BoxSetsEnabled,
+		BoxSetMinMovies:            f.BoxSetMinMovies,
+		BoxSetsInSearch:            f.BoxSetsInSearch,
+		EpisodeOrderProvider:       f.EpisodeOrderProvider,
 	}
 }
 
@@ -395,153 +475,11 @@ func toLibraryResponse(f *models.MediaFolder) libraryResponse {
 func (h *LibraryHandler) toLibraryResponseWithPoster(ctx context.Context, f *models.MediaFolder) libraryResponse {
 	resp := toLibraryResponse(f)
 	resp.ChapterThumbnailsSupported = h.ArtworkStore != nil
+	resp.TrickplaySupported = h.ArtworkStore != nil
 	if f.PosterPath != "" && h.ArtworkResolver != nil {
 		resp.PosterURL = h.ArtworkResolver.ResolveURLs(ctx, []string{f.PosterPath})[f.PosterPath].URL
 	}
 	return resp
-}
-
-// HandleListUserLibraries preserves the frozen bridge projection and errors.
-func (h *LibraryHandler) HandleListUserLibraries(w http.ResponseWriter, r *http.Request) {
-	views, err := h.ListUserLibraries(r.Context(), apimw.GetUserID(r.Context()))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, views)
-}
-
-// HandleListLibraries handles GET /libraries.
-func (h *LibraryHandler) HandleListLibraries(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.ListLibraries(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// reorderLibrariesRequest is the JSON body for PUT /libraries/reorder.
-type reorderLibrariesRequest struct {
-	Entries []catalog.FolderReorderEntry `json:"entries"`
-}
-
-// HandleReorderLibraries handles PUT /libraries/reorder.
-func (h *LibraryHandler) HandleReorderLibraries(w http.ResponseWriter, r *http.Request) {
-	var req reorderLibrariesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := h.ReorderLibraries(r.Context(), req.Entries); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// HandleListSkippedRoots handles GET /libraries/skipped-roots.
-func (h *LibraryHandler) HandleListSkippedRoots(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.ListSkippedRoots(r.Context(), "", 0, 0)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleCreateLibrary handles POST /libraries.
-func (h *LibraryHandler) HandleCreateLibrary(w http.ResponseWriter, r *http.Request) {
-	var req createLibraryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	resp, err := h.CreateLibrary(r.Context(), req)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, resp)
-}
-
-// HandleUpdateLibrary handles PUT /libraries/{id}.
-func (h *LibraryHandler) HandleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-	var req updateLibraryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	resp, err := h.UpdateLibrary(r.Context(), id, currentAdminUserID(r), req)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleDeleteLibrary handles DELETE /libraries/{id}.
-func (h *LibraryHandler) HandleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-	job, err := h.DeleteLibrary(r.Context(), id, currentAdminUserID(r))
-	if err != nil {
-		var conflict *adminjob.ActiveJobConflictError
-		var apiErr *APIError
-		if errors.As(err, &conflict) && errors.As(err, &apiErr) {
-			writeAdminJobConflict(w, apiErr.Message, conflict.Job, NewAdminJobsHandler(nil, nil), r)
-			return
-		}
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, adminJobToResponse(r, job, nil))
-}
-
-// HandleCheckLibraryMount handles POST /libraries/{id}/check-mount.
-// It verifies that each configured library root exists and can be listed.
-func (h *LibraryHandler) HandleCheckLibraryMount(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-	resp, err := h.CheckLibraryMount(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleScan handles POST /scan. It accepts either a library_id, a path, or both
-// and dispatches to full-library, subtree, or single-file scanning.
-func (h *LibraryHandler) HandleScan(w http.ResponseWriter, r *http.Request) {
-	var req scanRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, scanControlBadRequestCode, "Invalid request body")
-		return
-	}
-
-	result, err := h.StartLibraryScan(r.Context(), req.LibraryID, req.Path)
-	if err != nil {
-		failure, ok := errors.AsType[*APIError](err)
-		if !ok {
-			writeError(w, 500, scanControlInternalCode, "Failed to start scan")
-			return
-		}
-		writeError(w, failure.Status, failure.Code, failure.Message)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, result)
 }
 
 // StartLibraryScan resolves the existing scan target and preserves queue/local dispatch.
@@ -557,7 +495,31 @@ func (h *LibraryHandler) StartLibraryScan(ctx context.Context, libraryID *int, p
 		slog.ErrorContext(ctx, "resolving scan target", "component", "api", "error", err)
 		return ScanAdmission{}, &APIError{Status: http.StatusInternalServerError, Code: scanControlInternalCode, Message: "Failed to resolve scan target"}
 	}
+	return h.dispatchLibraryScanTarget(ctx, target)
+}
 
+// StartVanishedLibraryScan reconciles a path reported as removed or renamed
+// away from libraryID, falling back to a normal path scan if the path still
+// exists on disk.
+func (h *LibraryHandler) StartVanishedLibraryScan(ctx context.Context, libraryID int, path string) (ScanAdmission, error) {
+	target, err := scantrigger.NewResolver(h.folderRepo).ResolveVanishedPath(ctx, path, scantrigger.TriggerLibraryIDPath)
+	if err != nil {
+		if reqErr, ok := errors.AsType[*scantrigger.RequestError](err); ok {
+			if reqErr.Reason == scantrigger.ReasonPathStillExists {
+				return h.StartLibraryScan(ctx, &libraryID, path)
+			}
+			return ScanAdmission{}, &APIError{Status: reqErr.Status, Code: reqErr.Code, Message: reqErr.Message}
+		}
+		slog.ErrorContext(ctx, "resolving vanished scan target", "component", "api", "error", err)
+		return ScanAdmission{}, &APIError{Status: http.StatusInternalServerError, Code: scanControlInternalCode, Message: "Failed to resolve scan target"}
+	}
+	if target.Folder == nil || target.Folder.ID != libraryID {
+		return ScanAdmission{}, &APIError{Status: http.StatusBadRequest, Code: scanControlBadRequestCode, Message: "Path is not within the requested library"}
+	}
+	return h.dispatchLibraryScanTarget(ctx, target)
+}
+
+func (h *LibraryHandler) dispatchLibraryScanTarget(ctx context.Context, target *scantrigger.Target) (ScanAdmission, error) {
 	if h.ScanQueue != nil {
 		if _, err := h.ScanQueue.EnqueueScan(ctx, target.Folder.ID, target.Mode, target.Path, target.Trigger); err != nil {
 			slog.ErrorContext(ctx, "queueing library scan", "component", "api", "library_id", target.Folder.ID, "error", err)
@@ -583,27 +545,6 @@ func (h *LibraryHandler) StartLibraryScan(ctx context.Context, libraryID *int, p
 		Mode:      target.Mode,
 		LibraryID: target.Folder.ID,
 	}, nil
-}
-
-// HandleScanCancel handles POST /scan/cancel. It cancels all running scans
-// for a given library.
-func (h *LibraryHandler) HandleScanCancel(w http.ResponseWriter, r *http.Request) {
-	var req scanCancelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, scanControlBadRequestCode, "Invalid request body")
-		return
-	}
-	result, err := h.CancelLibraryScans(r.Context(), req.LibraryID)
-	if err != nil {
-		failure, ok := errors.AsType[*APIError](err)
-		if !ok {
-			writeError(w, 500, scanControlInternalCode, "Failed to cancel scans")
-			return
-		}
-		writeError(w, failure.Status, failure.Code, failure.Message)
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
 }
 
 // CancelLibraryScans applies the existing library-wide queue and local cancellation.
@@ -693,7 +634,6 @@ func (h *LibraryHandler) runFolderScanAsync(scanID string, folder *models.MediaF
 			"matched_files", result.MatchedFiles,
 			"retried_items", result.RetriedItems,
 			"still_unmatched_warnings", result.StillUnmatchedWarnings,
-			"skipped", result.Skipped,
 			"elapsed", time.Since(start).Round(time.Millisecond),
 		)
 	}()
@@ -751,7 +691,6 @@ func (h *LibraryHandler) runSubtreeScanAsync(scanID string, folder *models.Media
 			"matched_files", result.MatchedFiles,
 			"retried_items", result.RetriedItems,
 			"still_unmatched_warnings", result.StillUnmatchedWarnings,
-			"skipped", result.Skipped,
 			"elapsed", time.Since(start).Round(time.Millisecond),
 		)
 	}()
@@ -767,7 +706,7 @@ func (h *LibraryHandler) runFileScanAsync(scanID string, folder *models.MediaFol
 			"path", filePath,
 		)
 
-		result, ingestErr := h.ingester.IngestFile(h.appCtx, folder, filePath)
+		result, ingestErr := h.ingester.IngestFile(scantrigger.FileScanContext(h.appCtx, trigger), folder, filePath)
 		if ingestErr != nil {
 			if errors.Is(ingestErr, context.Canceled) {
 				h.markScanCancelled(scanID)
@@ -797,7 +736,6 @@ func (h *LibraryHandler) runFileScanAsync(scanID string, folder *models.MediaFol
 			"matched_files", result.MatchedFiles,
 			"retried_items", result.RetriedItems,
 			"still_unmatched_warnings", result.StillUnmatchedWarnings,
-			"skipped", result.Skipped,
 		)
 	}()
 }
@@ -907,9 +845,6 @@ func scanRunResultFromIngest(result *libraryingest.Result) *evt.ScanRunResult {
 		MatchedFiles:           result.MatchedFiles,
 		RetriedItems:           result.RetriedItems,
 		StillUnmatchedWarnings: result.StillUnmatchedWarnings,
-	}
-	if result.Skipped {
-		resp.Skipped = 1
 	}
 	if result.ScanResult != nil {
 		resp.New = result.ScanResult.New
@@ -1037,10 +972,6 @@ func (h *LibraryHandler) publishCatalogStatsInvalidation(eventType, payload stri
 	}
 }
 
-type refreshLibraryMetadataRequest struct {
-	Mode string `json:"mode"`
-}
-
 type libraryMetadataMatchQueueStatusResponse struct {
 	LibraryID    int `json:"library_id"`
 	MovieCount   int `json:"movie_count"`
@@ -1122,86 +1053,6 @@ type libraryRawMatchBacklogEntryResponse struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
-func (h *LibraryHandler) HandleListMetadataMatchQueues(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.ListMetadataMatchQueues(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (h *LibraryHandler) HandleGetMetadataMatchQueue(w http.ResponseWriter, r *http.Request) {
-	if !h.metadataMatchBacklogConfigured() {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Metadata matcher backlog is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	limit := 10
-	if value := strings.TrimSpace(r.URL.Query().Get("limit")); value != "" {
-		if parsed, parseErr := strconv.Atoi(value); parseErr == nil && parsed > 0 && parsed <= 50 {
-			limit = parsed
-		}
-	}
-	offset := 0
-	if value := strings.TrimSpace(r.URL.Query().Get("offset")); value != "" {
-		if parsed, parseErr := strconv.Atoi(value); parseErr == nil && parsed >= 0 {
-			offset = parsed
-		}
-	}
-
-	resp, err := h.GetMetadataMatchQueue(r.Context(), id, limit, offset)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (h *LibraryHandler) HandleRetryMetadataMatchQueue(w http.ResponseWriter, r *http.Request) {
-	if !h.metadataMatchBacklogConfigured() {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Metadata matcher backlog is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-	resp, err := h.RetryMetadataMatchQueue(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (h *LibraryHandler) HandleCancelMetadataMatchQueue(w http.ResponseWriter, r *http.Request) {
-	if !h.metadataMatchBacklogConfigured() {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Metadata matcher backlog is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-	resp, err := h.CancelMetadataMatchQueue(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
 func (h *LibraryHandler) metadataMatchBacklogConfigured() bool {
 	return h.folderRepo != nil &&
 		(h.MovieMatchQueueRepo != nil || h.SeriesMatchQueueRepo != nil || h.RawMatchBacklogRepo != nil)
@@ -1275,153 +1126,7 @@ func (h *LibraryHandler) rawMatchBacklogMode() scanner.RawMatchBacklogMode {
 	return scanner.RawMatchBacklogGeneric
 }
 
-// HandleRefreshLibraryMetadata handles POST /libraries/{id}/refresh-metadata.
-// It queues a background admin job to refresh metadata for items in the
-// specified library. Quick mode is the default.
-func (h *LibraryHandler) HandleRefreshLibraryMetadata(w http.ResponseWriter, r *http.Request) {
-	if h.JobRepo == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Library refresh jobs are not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	mode := adminjob.LibraryRefreshModeQuick
-	if r.Body != nil {
-		var req refreshLibraryMetadataRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-			return
-		}
-		if req.Mode != "" {
-			switch adminjob.LibraryRefreshMode(req.Mode) {
-			case adminjob.LibraryRefreshModeQuick, adminjob.LibraryRefreshModeFull:
-				mode = adminjob.LibraryRefreshMode(req.Mode)
-			default:
-				writeError(w, http.StatusBadRequest, "bad_request", "Invalid refresh mode")
-				return
-			}
-		}
-	}
-
-	job, err := h.RefreshLibraryMetadata(r.Context(), id, currentAdminUserID(r), mode)
-	if err != nil {
-		var conflict *adminjob.ActiveJobConflictError
-		var apiErr *APIError
-		if errors.As(err, &conflict) && errors.As(err, &apiErr) {
-			writeAdminJobConflict(w, apiErr.Message, conflict.Job, NewAdminJobsHandler(nil, nil), r)
-			return
-		}
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, adminJobToResponse(r, job, nil))
-}
-
-// HandleConfirmEmptyRootCleanup handles POST /libraries/{id}/confirm-empty-root-cleanup.
-// It arms the next empty-root scan for destructive cleanup.
-func (h *LibraryHandler) HandleConfirmEmptyRootCleanup(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	if err := h.ConfirmEmptyRootCleanup(r.Context(), id); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"message": "Empty-root cleanup confirmed for next scan",
-	})
-}
-
 // --- Library poster handlers ---
-
-// HandleUploadPoster handles PUT /libraries/{id}/poster.
-// Accepts a multipart form upload with a single "poster" file field.
-func (h *LibraryHandler) HandleUploadPoster(w http.ResponseWriter, r *http.Request) {
-	if h.ArtworkStore == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Image storage is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	if _, err := h.folderRepo.GetByID(r.Context(), id); err != nil {
-		if errors.Is(err, catalog.ErrFolderNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "Library not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to fetch library")
-		return
-	}
-
-	// Parse multipart form (max 10 MB).
-	if err := r.ParseMultipartForm(maxLibraryPosterBytes); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid multipart form")
-		return
-	}
-
-	file, header, err := r.FormFile("poster")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Missing poster file")
-		return
-	}
-	defer file.Close()
-
-	// Validate content type before reading the bytes, as v1 always has.
-	ct := header.Header.Get("Content-Type")
-	if posterExtension(ct) == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Unsupported image type; use JPEG, PNG, or WebP")
-		return
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, maxLibraryPosterBytes+1))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to read upload")
-		return
-	}
-
-	resp, err := h.UploadLibraryPoster(r.Context(), id, ct, data)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleDeletePoster handles DELETE /libraries/{id}/poster.
-func (h *LibraryHandler) HandleDeletePoster(w http.ResponseWriter, r *http.Request) {
-	if h.ArtworkStore == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Image storage is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	if err := h.DeleteLibraryPoster(r.Context(), id); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
 
 // posterExtension returns the file extension for a valid poster content type.
 func posterExtension(contentType string) string {
@@ -1446,11 +1151,10 @@ type chainLevelEntry struct {
 	ProviderSlug         string `json:"provider_slug"`
 	Priority             int    `json:"priority"`
 	Enabled              bool   `json:"enabled"`
-}
-
-// setChainLevelRequest is the JSON body for PUT /libraries/{id}/providers.
-type setChainLevelRequest struct {
-	Levels map[string][]chainEntryInput `json:"levels"`
+	// Local marks the built-in local metadata provider (NFO text and sidecar
+	// artwork), which always runs first. v2 exposes it; the frozen v1 shape
+	// does not.
+	Local bool `json:"-"`
 }
 
 // chainEntryInput is a single entry in a set-chain request.
@@ -1459,83 +1163,6 @@ type chainEntryInput struct {
 	CapabilityID         string `json:"capability_id"`
 	Priority             int    `json:"priority"`
 	Enabled              bool   `json:"enabled"`
-}
-
-// HandleGetLibraryProviders handles GET /libraries/{id}/providers.
-// It returns the provider chain for the given library grouped by content level.
-func (h *LibraryHandler) HandleGetLibraryProviders(w http.ResponseWriter, r *http.Request) {
-	if h.ChainRepo == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Provider chain management is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	levels, err := h.LibraryProviders(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"levels": levels})
-}
-
-// HandleGetLibraryProviderDefaults handles GET /libraries/provider-defaults.
-// It returns the provider chain that would be seeded for a new library of the
-// given type, grouped by content level and in seeded order. The admin UI
-// renders this while creating a library instead of re-deriving the chain from
-// plugin manifests client-side, so the displayed defaults and the chain the
-// server seeds on create can never disagree.
-func (h *LibraryHandler) HandleGetLibraryProviderDefaults(w http.ResponseWriter, r *http.Request) {
-	out, err := h.LibraryProviderDefaults(r.Context(), r.URL.Query().Get("library_type"))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"levels": out})
-}
-
-// HandleSetLibraryProviders handles PUT /libraries/{id}/providers.
-// It replaces the entire provider chain for the given library.
-func (h *LibraryHandler) HandleSetLibraryProviders(w http.ResponseWriter, r *http.Request) {
-	if h.ChainRepo == nil {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "Provider chain management is not configured")
-		return
-	}
-
-	id, err := parseIDParam(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid library ID")
-		return
-	}
-
-	// Verify the library exists before reading the body, as v1 always has.
-	if _, err := h.folderRepo.GetByID(r.Context(), id); err != nil {
-		if errors.Is(err, catalog.ErrFolderNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "Library not found")
-			return
-		}
-		slog.ErrorContext(r.Context(), "fetching library for provider chain update", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to fetch library")
-		return
-	}
-
-	var req setChainLevelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	if err := h.SetLibraryProviders(r.Context(), id, req.Levels); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *LibraryHandler) wakeMetadataMatcher(ctx context.Context, libraryID int) {
@@ -1554,29 +1181,56 @@ func (h *LibraryHandler) wakeMetadataMatcher(ctx context.Context, libraryID int)
 // seedDefaultChain builds a default provider chain from plugin manifest defaults
 // for the given library type. Returns entries for all applicable content levels.
 func (h *LibraryHandler) seedDefaultChain(ctx context.Context, libraryType string) []metadata.ChainEntry {
-	if h.ChainRepo == nil {
-		return nil
-	}
-
-	caps, err := metadata.ListEnabledMetadataCapabilities(ctx, h.ChainRepo.Pool())
+	entries, err := h.buildDefaultChain(ctx, libraryType, func(ctx context.Context, pool *pgxpool.Pool, installationID int, capabilityID, level string) (metadata.SeedPlacement, error) {
+		return metadata.LookupSeedPlacement(ctx, pool, installationID, capabilityID, level), nil
+	})
 	if err != nil {
 		slog.WarnContext(ctx, "seed chain: failed to list metadata capabilities", "component", "api", "error", err)
 		return nil
 	}
+	return entries
+}
+
+// defaultChain is the restore's default chain: unlike the editor's
+// seedDefaultChain, a provider whose placement cannot be read fails it, so
+// no chain computed from a fallback placement is saved.
+func (h *LibraryHandler) defaultChain(ctx context.Context, libraryType string) ([]metadata.ChainEntry, error) {
+	lookup := h.seedPlacement
+	if lookup == nil {
+		lookup = metadata.LookupSeedPlacementChecked
+	}
+	return h.buildDefaultChain(ctx, libraryType, lookup)
+}
+
+// buildDefaultChain builds a library type's default provider chain from the
+// enabled metadata providers, placing each with lookup.
+func (h *LibraryHandler) buildDefaultChain(ctx context.Context, libraryType string, lookup seedPlacementLookup) ([]metadata.ChainEntry, error) {
+	if h.ChainRepo == nil {
+		return nil, nil
+	}
+
+	caps, err := metadata.ListEnabledMetadataCapabilities(ctx, h.ChainRepo.Pool())
+	if err != nil {
+		return nil, err
+	}
 
 	levels := metadataContentLevelsForLibraryType(libraryType)
 	if len(levels) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var entries []metadata.ChainEntry
 	for _, level := range levels {
 		candidates := make([]seedCandidate, 0, len(caps))
 		for _, c := range caps {
-			p := metadata.LookupSeedPlacement(ctx, h.ChainRepo.Pool(), c.PluginInstallationID, c.CapabilityID, level)
+			p, err := lookup(ctx, h.ChainRepo.Pool(), c.PluginInstallationID, c.CapabilityID, level)
+			if err != nil {
+				return nil, err
+			}
 			candidates = append(candidates, seedCandidate{
 				installationID:   c.PluginInstallationID,
 				capabilityID:     c.CapabilityID,
+				local:            c.Builtin,
 				supportsLevel:    p.SupportsLevel,
 				declaredPriority: p.DefaultPriority,
 				defaultEnabled:   p.DefaultEnabled,
@@ -1585,8 +1239,12 @@ func (h *LibraryHandler) seedDefaultChain(ctx context.Context, libraryType strin
 		entries = append(entries, buildSeededChainEntries(level, candidates)...)
 	}
 
-	return entries
+	return entries, nil
 }
+
+// seedPlacementLookup resolves where a provider sits in a freshly seeded
+// chain at one content level, failing when its manifest cannot be read.
+type seedPlacementLookup func(ctx context.Context, pool *pgxpool.Pool, pluginInstallationID int, capabilityID, contentLevel string) (metadata.SeedPlacement, error)
 
 // seedCandidate is a metadata provider under consideration for a freshly seeded
 // chain at one content level, carrying the manifest-declared values that decide
@@ -1594,6 +1252,7 @@ func (h *LibraryHandler) seedDefaultChain(ctx context.Context, libraryType strin
 type seedCandidate struct {
 	installationID   int
 	capabilityID     string
+	local            bool // builtin-host provider (the local tier): always first
 	supportsLevel    bool // provider handles this content level (declared it, or is a legacy catch-all)
 	declaredPriority int  // manifest default_priority for this level; 0 = level not declared
 	defaultEnabled   bool // manifest default_enabled; false = specialist opts out of auto-enable
@@ -1608,7 +1267,8 @@ type seedCandidate struct {
 // declares no levels at all is parked last and disabled. Keeping an opted-out
 // provider at its declared priority (rather than forcing it last) means that when
 // a user does enable it, it slots in where the manifest intends instead of
-// jumping to the top of the chain.
+// jumping to the top of the chain. A builtin (local) provider goes ahead of all
+// of them, as chain resolution runs it.
 func buildSeededChainEntries(level string, candidates []seedCandidate) []metadata.ChainEntry {
 	ranked := make([]seedCandidate, 0, len(candidates))
 	for _, c := range candidates {
@@ -1619,11 +1279,14 @@ func buildSeededChainEntries(level string, candidates []seedCandidate) []metadat
 			ranked = append(ranked, c)
 		} else {
 			// Legacy provider that declares no levels — park last, disabled.
-			ranked = append(ranked, seedCandidate{installationID: c.installationID, capabilityID: c.capabilityID, supportsLevel: true, declaredPriority: 999, defaultEnabled: false})
+			ranked = append(ranked, seedCandidate{installationID: c.installationID, capabilityID: c.capabilityID, local: c.local, supportsLevel: true, declaredPriority: 999, defaultEnabled: false})
 		}
 	}
 
 	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].local != ranked[j].local {
+			return ranked[i].local
+		}
 		return ranked[i].declaredPriority < ranked[j].declaredPriority
 	})
 
@@ -1636,6 +1299,7 @@ func buildSeededChainEntries(level string, candidates []seedCandidate) []metadat
 			ContentLevel:         level,
 			Priority:             i,
 			Enabled:              c.declaredPriority > 0 && c.defaultEnabled,
+			Local:                c.local,
 		}
 	}
 	return entries
@@ -1643,80 +1307,6 @@ func buildSeededChainEntries(level string, candidates []seedCandidate) []metadat
 
 func metadataContentLevelsForLibraryType(libraryType string) []string {
 	return metadata.ContentLevelsForLibraryType(libraryType)
-}
-
-// HandleListStaleIDs handles GET /libraries/stale-ids.
-func (h *LibraryHandler) HandleListStaleIDs(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.ListStaleIDs(r.Context(), "", 0, 0)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleRematchStaleID handles POST /libraries/stale-ids/{contentID}/rematch.
-// Deprecated: prefer the explicit admin match search/apply flow via
-// POST /admin/items/{id}/match/search and POST /admin/items/{id}/match/apply.
-func (h *LibraryHandler) HandleRematchStaleID(w http.ResponseWriter, r *http.Request) {
-	if err := h.RematchStaleID(r.Context(), chi.URLParam(r, "contentID")); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *LibraryHandler) HandleListRoots(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	libraryID, err := strconv.Atoi(q.Get("library_id"))
-	if err != nil || libraryID <= 0 {
-		writeError(w, http.StatusBadRequest, "bad_request", "library_id is required")
-		return
-	}
-	limit := 100
-	if value := strings.TrimSpace(q.Get("limit")); value != "" {
-		if parsed, parseErr := strconv.Atoi(value); parseErr == nil && parsed > 0 && parsed <= 500 {
-			limit = parsed
-		}
-	}
-	offset := 0
-	if value := strings.TrimSpace(q.Get("offset")); value != "" {
-		if parsed, parseErr := strconv.Atoi(value); parseErr == nil && parsed >= 0 {
-			offset = parsed
-		}
-	}
-	items, total, err := h.ListLibraryRoots(r.Context(), libraryID, strings.TrimSpace(q.Get("state")), "", limit, offset)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, libraryRootsListResponse{Items: items, Total: total})
-}
-
-func (h *LibraryHandler) HandleUpsertRootOverride(w http.ResponseWriter, r *http.Request) {
-	var req rootOverrideUpsertRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := h.SetRootOverride(r.Context(), apimw.GetUserID(r.Context()), req); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *LibraryHandler) HandleDeleteRootOverride(w http.ResponseWriter, r *http.Request) {
-	var req rootOverrideDeleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := h.DeleteRootOverride(r.Context(), req); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // unmatchedItemResponse represents an item in the unmatched-items list.
@@ -1728,42 +1318,9 @@ type unmatchedItemResponse struct {
 	LibraryID   int    `json:"library_id"`
 	LibraryName string `json:"library_name"`
 	Status      string `json:"status"`
-}
-
-type unmatchedItemsListResponse struct {
-	Items []unmatchedItemResponse `json:"items"`
-	Total int                     `json:"total"`
-}
-
-// HandleListUnmatchedItems handles GET /libraries/unmatched-items.
-// Returns items that are in unmatched, pending, or ambiguous status, enriched with
-// library context so the admin maintenance page can link to them.
-func (h *LibraryHandler) HandleListUnmatchedItems(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit := 100
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
-			limit = n
-		}
-	}
-	offset := 0
-	if v := q.Get("offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			offset = n
-		}
-	}
-	items, total, err := h.ListUnmatchedItems(r.Context(), q.Get("q"), limit, offset)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, unmatchedItemsListResponse{Items: items, Total: total})
-}
-
-// parseIDParam extracts and parses the "id" URL parameter as an integer.
-func parseIDParam(r *http.Request) (int, error) {
-	idStr := chi.URLParam(r, "id")
-	return strconv.Atoi(idStr)
+	// IgnoredAt is when an admin marked the item as intentionally unmatched,
+	// for the v2 view; it is not part of the v1 document.
+	IgnoredAt *time.Time `json:"-"`
 }
 
 // ScanControlAvailable reports whether either existing scan execution path exists.

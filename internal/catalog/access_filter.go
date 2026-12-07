@@ -21,8 +21,14 @@ type AccessFilter struct {
 	// both are set. Callers opt in per read from the server setting
 	// catalog.scope_versions_to_library; playback and watch-together reads never
 	// set it, so an item always plays from its full accessible version list.
-	ScopeFilesToLibrary  bool
-	PresentationLanguage string
+	ScopeFilesToLibrary bool
+	// SeriesLibraryCoversEpisodes presents an episode under PresentationLibraryID
+	// when the library holds its series, even if it holds none of the episode's
+	// files, the way the series' season and episode lists already validate. The
+	// native v2 catalog and watch reads and on-view translation request set it;
+	// v1 and jellycompat leave it off and keep the episode's own libraries.
+	SeriesLibraryCoversEpisodes bool
+	PresentationLanguage        string
 	// ProfilePreferredLanguage is the viewer profile's preferred metadata
 	// language. Presentation language resolves: explicit PresentationLanguage
 	// → ProfilePreferredLanguage → the library's metadata_language.
@@ -33,11 +39,16 @@ type AccessFilter struct {
 	// PresentationOriginalLanguage supplies a parent series' original language
 	// while localizing season and episode rows, which do not duplicate it.
 	PresentationOriginalLanguage string
-	MaxContentRating             string
-	MaxPlaybackQuality           string
-	SelectedFileID               int
-	UserID                       int
-	ProfileID                    string
+	// MaturityLimits are the viewer's content-rating ceiling, unrated-title
+	// policy, and advisory-age limit, copied from access.Scope as one value.
+	// Code that narrows a filter to its maturity restrictions copies this
+	// whole field (AccessFilter{MaturityLimits: f.MaturityLimits}) so no limit
+	// can be dropped along the way. ApplyMaturityLimits turns it into SQL.
+	access.MaturityLimits
+	MaxPlaybackQuality string
+	SelectedFileID     int
+	UserID             int
+	ProfileID          string
 	// DeviceID identifies the requesting client for device-scoped setting
 	// resolution. It does not participate in catalog access control.
 	DeviceID string
@@ -48,6 +59,14 @@ type AccessFilter struct {
 	// size. Unset means the caller expressed no preference, and the per-context
 	// defaults apply. See internal/imagesize.
 	ImageSize imagesize.Size
+	// ImageWidths are the client's per-slot target widths, which override
+	// ImageSize for their slot. Read artwork sizes through ImageSizeFor. Like
+	// ImageSize it only shapes artwork URLs, so it stays out of every key
+	// derived from the filter's encoding.
+	ImageWidths imagesize.Widths `json:"-"`
+	// OmitWatchArtwork skips presentation-only artwork in watch detail for
+	// legacy responses and internal source selection. It does not change access.
+	OmitWatchArtwork bool
 	// NamePrefix, when non-empty, restricts results to items whose
 	// LOWER(COALESCE(NULLIF(BTRIM(sort_title),''), title)) starts with the
 	// given (case-insensitive) prefix. Pushed into the SQL WHERE clause so
@@ -58,6 +77,51 @@ type AccessFilter struct {
 	// "podcast" — they're served by the ABS-compat API instead). Applied by
 	// every query builder that consumes an AccessFilter.
 	ExcludedMediaTypes []string
+}
+
+// WithoutPresentationLibrary is f read as if no library were named: no
+// presentation library and nothing scoped to one. Access is unchanged.
+func (f AccessFilter) WithoutPresentationLibrary() AccessFilter {
+	f.PresentationLibraryID = nil
+	f.ScopeFilesToLibrary = false
+	f.SeriesLibraryCoversEpisodes = false
+	return f
+}
+
+// LibraryScope resolves the libraries a read may touch: the requested
+// libraries (none requested means every library), limited to
+// AllowedLibraryIDs, minus DisabledLibraryIDs. A nil AllowedLibraryIDs is
+// unrestricted; an empty non-nil one grants no library.
+//
+// none reports that no library survived, and the caller must then match
+// nothing: an empty scope must never be read as "no library filter". When
+// none is false, a non-nil ids is the complete scope, already free of disabled
+// libraries, in request order (or allowlist order when nothing was
+// requested). A nil ids with none false means the read is not narrowed to
+// particular libraries; the caller still has to exclude DisabledLibraryIDs
+// itself, because "every library but these" has no ID list here.
+//
+// The rule compares IDs only. A requested library that does not exist stays
+// in the scope and simply matches no rows.
+func (f AccessFilter) LibraryScope(requested []int) (ids []int, none bool) {
+	if len(requested) == 0 {
+		if f.AllowedLibraryIDs == nil {
+			return nil, false
+		}
+		requested = f.AllowedLibraryIDs
+	} else if f.AllowedLibraryIDs != nil {
+		requested = intersectInts(requested, f.AllowedLibraryIDs)
+	}
+	ids = make([]int, 0, len(requested))
+	for _, id := range requested {
+		if !intInSlice(id, f.DisabledLibraryIDs) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, true
+	}
+	return ids, false
 }
 
 // CanAccessLibraryCollection reports whether a visible server collection is
@@ -71,34 +135,136 @@ func CanAccessLibraryCollection(collection *models.LibraryCollection, filter Acc
 	if len(collection.LibraryIDs) == 0 {
 		return filter.AllowedLibraryIDs == nil && len(filter.DisabledLibraryIDs) == 0
 	}
-	for _, libraryID := range collection.LibraryIDs {
-		if filter.AllowedLibraryIDs != nil && !intInSlice(libraryID, filter.AllowedLibraryIDs) {
-			continue
-		}
-		if intInSlice(libraryID, filter.DisabledLibraryIDs) {
-			continue
-		}
-		return true
-	}
-	return false
+	_, none := filter.LibraryScope(collection.LibraryIDs)
+	return !none
 }
 
 func applyAccessFilter(alias string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
-	if filter.MaxContentRating != "" {
-		allowedRatings := access.AllowedRatingsUpTo(filter.MaxContentRating)
-		if len(allowedRatings) == 0 {
-			*conditions = append(*conditions, "1 = 0")
-		} else {
-			*conditions = append(*conditions, fmt.Sprintf("%s.content_rating = ANY($%d)", alias, *argIdx))
-			*args = append(*args, allowedRatings)
-			*argIdx = *argIdx + 1
-		}
-	}
+	applyAccessFilterKeyed(alias, alias+".content_id", filter, conditions, args, argIdx)
+}
+
+// applyEpisodeRelationAccessFilter is applyAccessFilter for rows of
+// episodeCatalogBaseRelation, whose content_id is the episode's and whose
+// ratings are its series': an episode passes through its series' allowance
+// (episode_series_id).
+func applyEpisodeRelationAccessFilter(alias string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
+	applyAccessFilterKeyed(alias, alias+".episode_series_id", filter, conditions, args, argIdx)
+}
+
+func applyAccessFilterKeyed(alias, allowedKey string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
+	applyMaturityLimits(alias, allowedKey, filter.MaturityLimits, conditions, args, argIdx)
 	if len(filter.ExcludedMediaTypes) > 0 {
 		*conditions = append(*conditions, fmt.Sprintf("NOT (%s.type = ANY($%d))", alias, *argIdx))
 		*args = append(*args, filter.ExcludedMediaTypes)
 		*argIdx = *argIdx + 1
 	}
+}
+
+// contentRatingCeilingSQL renders a maturity ceiling as a SQL condition over
+// alias, comparing the stored minimum age against the value bound at
+// placeholder argIdx.
+//
+// The comparison is against the stored minimum age, never the display string:
+// content_rating is free text written verbatim by whichever provider won the
+// merge ("15", "FSK 16", "DE:16", "tv-ma"), and only the age makes those
+// comparable with a "PG-13" ceiling. media_items.content_rating_age and
+// episode_catalog_entries.content_rating_age hold the age that
+// access.Normalize resolved when the rating was written.
+//
+// A title whose rating carries no age is governed by the server setting
+// access.unrated_content, which reaches the filter as AllowUnratedContent.
+func contentRatingCeilingSQL(alias string, allowUnrated bool, argIdx int) string {
+	column := alias + ".content_rating_age"
+	if allowUnrated {
+		return fmt.Sprintf("(%s IS NULL OR %s <= $%d)", column, column, argIdx)
+	}
+	return fmt.Sprintf("(%s IS NOT NULL AND %s <= $%d)", column, column, argIdx)
+}
+
+// advisoryAgeLimitSQL renders an advisory-age limit as a SQL condition over
+// alias. By default a title with no advisory age passes: advisory coverage is
+// partial (the provider that supplies it is rate limited), so a missing
+// advisory means "not looked up yet", and the content-rating ceiling alone
+// decides such a title. A profile that requires an advisory age fails closed
+// instead and sees only titles rated at or under the limit, the same shape
+// contentRatingCeilingSQL gives an unrated title under a ceiling.
+// media_items.advisory_age and its episode_catalog_entries copy hold the age.
+func advisoryAgeLimitSQL(alias string, hideUnadvised bool, argIdx int) string {
+	column := alias + ".advisory_age"
+	if hideUnadvised {
+		return fmt.Sprintf("(%s IS NOT NULL AND %s <= $%d)", column, column, argIdx)
+	}
+	return fmt.Sprintf("(%s IS NULL OR %s <= $%d)", column, column, argIdx)
+}
+
+// ApplyMaturityLimits appends the filter's maturity limits for alias — the
+// content-rating ceiling and the advisory-age limit, ANDed — binding each limit
+// as an argument. It is the single place those limits become SQL, so every
+// catalog read, including query builders outside this package, enforces the
+// same predicates. alias must expose content_rating_age and advisory_age, and
+// content_id for the profile's allowed titles (media_items). A filter with no
+// limits appends nothing.
+//
+// A title in AllowedTitleIDs passes the limits whatever its rating:
+// "(limits) OR alias.content_id = ANY(allowed)". Episode rows pass through
+// their series' allowance instead: the episode_catalog_entries read model
+// uses ApplyEpisodeMaturityLimits, and episodeCatalogBaseRelation rows use
+// applyEpisodeRelationAccessFilter.
+func ApplyMaturityLimits(alias string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
+	applyMaturityLimits(alias, alias+".content_id", filter.MaturityLimits, conditions, args, argIdx)
+}
+
+// ApplyEpisodeMaturityLimits is ApplyMaturityLimits for episode rows that
+// carry their own copy of the series' rating and a series_id
+// (episode_catalog_entries): an episode passes through its series' allowance.
+func ApplyEpisodeMaturityLimits(alias string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
+	applyMaturityLimits(alias, alias+".series_id", filter.MaturityLimits, conditions, args, argIdx)
+}
+
+// matchNothingSQL is the predicate an unusable maturity ceiling renders.
+const matchNothingSQL = "1 = 0"
+
+func applyMaturityLimits(alias, allowedKey string, limits access.MaturityLimits, conditions *[]string, args *[]any, argIdx *int) {
+	limitConds := maturityLimitConditions(alias, limits, args, argIdx)
+	if len(limitConds) == 0 {
+		return
+	}
+	if len(limits.AllowedTitleIDs) == 0 {
+		*conditions = append(*conditions, limitConds...)
+		return
+	}
+	*conditions = append(*conditions, fmt.Sprintf("((%s) OR %s = ANY($%d))",
+		strings.Join(limitConds, " AND "), allowedKey, *argIdx))
+	*args = append(*args, limits.AllowedTitleIDs)
+	*argIdx = *argIdx + 1
+}
+
+// maturityLimitConditions renders the content-rating ceiling and the
+// advisory-age limit for alias, binding each as an argument; together they
+// are ANDed. An unusable ceiling renders matchNothingSQL alone and binds
+// nothing.
+func maturityLimitConditions(alias string, limits access.MaturityLimits, args *[]any, argIdx *int) []string {
+	var conds []string
+	// access.HasCeiling, not a trimmed emptiness test: a stored " " is a set
+	// ceiling nothing resolves under, so it falls through to the fail-closed
+	// branch below instead of silently lifting the ceiling.
+	if access.HasCeiling(limits.MaxContentRating) {
+		ceilingAge, ok := access.AgeForCeiling(limits.MaxContentRating)
+		if !ok {
+			// A ceiling that resolves to no age (unrated, or unrecognized) is
+			// unusable, and an unusable parental control fails closed.
+			return []string{matchNothingSQL}
+		}
+		conds = append(conds, contentRatingCeilingSQL(alias, limits.AllowUnratedContent, *argIdx))
+		*args = append(*args, *ceilingAge)
+		*argIdx = *argIdx + 1
+	}
+	if limits.MaxAdvisoryAge > 0 {
+		conds = append(conds, advisoryAgeLimitSQL(alias, limits.HidesUnadvised(), *argIdx))
+		*args = append(*args, limits.MaxAdvisoryAge)
+		*argIdx = *argIdx + 1
+	}
+	return conds
 }
 
 // libraryAccessConditions returns the per-item library allow/deny predicates
@@ -153,6 +319,28 @@ func appendLibraryAccessConditions(keyColumn string, filter AccessFilter, condit
 		*argIdx = *argIdx + 1
 	}
 	*conditions = append(*conditions, libraryAccessConditions(keyColumn, allowedIdx, disabledIdx)...)
+}
+
+// InSomeLibraryWhere requires the media item whose content ID is
+// contentIDExpr to belong to at least one library. Listings that name no
+// library apply it for every viewer, an unrestricted administrator included:
+// an item in no library is either gone or held only by the scanner's file
+// removal grace until a replacement file relinks it (see
+// docs/architecture/missing-files.md), and its library pages already leave it
+// out. Reads by ID do not apply it.
+func InSomeLibraryWhere(contentIDExpr string) string {
+	return "EXISTS (SELECT 1 FROM media_item_libraries in_library WHERE in_library.content_id = " + contentIDExpr + ")"
+}
+
+// appendListedLibraryAccessConditions is appendLibraryAccessConditions for
+// listings such as search: with no library restriction it still applies
+// InSomeLibraryWhere. Reads by ID keep using appendLibraryAccessConditions.
+func appendListedLibraryAccessConditions(keyColumn string, filter AccessFilter, conditions *[]string, args *[]any, argIdx *int) {
+	if filter.AllowedLibraryIDs == nil && len(filter.DisabledLibraryIDs) == 0 {
+		*conditions = append(*conditions, InSomeLibraryWhere(keyColumn))
+		return
+	}
+	appendLibraryAccessConditions(keyColumn, filter, conditions, args, argIdx)
 }
 
 // ApplyLibraryAccessFilter appends the canonical item-level library allow/deny
@@ -267,6 +455,26 @@ func MediaFileQualityCeilingSQL(alias string, maxPlaybackQuality string) string 
 		WHEN '2160P' THEN 4 WHEN '4320P' THEN 5 ELSE 0 END <= %d`, alias, SQLTrimSpaceChars, maxRank)
 }
 
+// EpisodePlayableUnderCeilingSQL renders, for the episode whose content ID is
+// episodeExpr, the condition that a present file linked to it or spanning it
+// passes FileAllowedByAccess, or "" when the filter sets no playback-quality
+// ceiling. An episode that fails it has no version the viewer may play, so
+// episode lists leave it out rather than offer a title that cannot start.
+// bind records a value and returns its placeholder position, as for
+// mediaFileAccessConditions.
+func EpisodePlayableUnderCeilingSQL(episodeExpr string, filter AccessFilter, bind func(any) int) string {
+	if MediaFileQualityCeilingSQL("mf", filter.MaxPlaybackQuality) == "" {
+		return ""
+	}
+	fileAccess := strings.Join(mediaFileAccessConditions("mf", filter, bind), " AND ")
+	return `(EXISTS (
+		SELECT 1 FROM media_files mf
+		WHERE mf.episode_id = ` + episodeExpr + `
+		  AND mf.missing_since IS NULL
+		  AND ` + fileAccess + `
+	) OR ` + SpanningEpisodeFileExistsSQL(episodeExpr, fileAccess) + `)`
+}
+
 // MediaFileAccessSQL renders FileAllowedByAccess as SQL conditions over the
 // given media_files alias, appending any bind values to args and numbering
 // placeholders from the resulting argument positions. Callers must append the
@@ -276,19 +484,36 @@ func MediaFileQualityCeilingSQL(alias string, maxPlaybackQuality string) string 
 // it exists so queries that would otherwise ship every candidate file to Go can
 // filter and reduce inside PostgreSQL instead.
 func MediaFileAccessSQL(alias string, filter AccessFilter, args []any) ([]string, []any) {
-	conditions := make([]string, 0, 3)
+	conditions := mediaFileAccessConditions(alias, filter, func(value any) int {
+		args = append(args, value)
+		return len(args)
+	})
+	return conditions, args
+}
 
+// mediaFileAccessConditions is MediaFileAccessSQL for callers that number
+// placeholders themselves: bind records a value and returns its position.
+func mediaFileAccessConditions(alias string, filter AccessFilter, bind func(any) int) []string {
+	conditions := make([]string, 0, 3)
 	if filter.AllowedLibraryIDs != nil {
-		args = append(args, filter.AllowedLibraryIDs)
-		conditions = append(conditions, fmt.Sprintf("%s.media_folder_id = ANY($%d)", alias, len(args)))
+		conditions = append(conditions, fmt.Sprintf("%s.media_folder_id = ANY($%d)", alias, bind(filter.AllowedLibraryIDs)))
 	}
 	if len(filter.DisabledLibraryIDs) > 0 {
-		args = append(args, filter.DisabledLibraryIDs)
-		conditions = append(conditions, fmt.Sprintf("NOT (%s.media_folder_id = ANY($%d))", alias, len(args)))
+		conditions = append(conditions, fmt.Sprintf("NOT (%s.media_folder_id = ANY($%d))", alias, bind(filter.DisabledLibraryIDs)))
 	}
 	if ceiling := MediaFileQualityCeilingSQL(alias, filter.MaxPlaybackQuality); ceiling != "" {
 		conditions = append(conditions, ceiling)
 	}
+	return conditions
+}
 
-	return conditions, args
+// ImageSizeFor is the size to resolve one artwork slot at: the slot's target
+// width when the client gave one, else ImageSize.
+func (f AccessFilter) ImageSizeFor(slot imagesize.Slot) imagesize.Size {
+	return f.Artwork().For(slot)
+}
+
+// Artwork is the client's artwork preference for this request.
+func (f AccessFilter) Artwork() imagesize.Request {
+	return imagesize.Request{Size: f.ImageSize, Widths: f.ImageWidths}
 }

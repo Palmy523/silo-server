@@ -1,16 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { t } from "@/i18n";
 
 import {
   captureProfileRequestContext,
   isCapturedProfileAuthorityActive,
   StaleApiRequestContextError,
 } from "@/api/client";
-import { v2 } from "@/api/v2/request";
-import {
-  SERIES_SUBTITLE_SETTING_KEYS,
-  seriesSubtitleSettingIdentity,
-} from "@/lib/seriesSubtitleSettings";
+import { readableErrorText, v2 } from "@/api/v2/request";
 import type { PrePlaySubtitleSelection } from "@/player/types";
 import { derivePersistedSubtitleMode } from "@/player/utils/subtitleMode";
 import type {
@@ -22,8 +19,9 @@ import type {
   SubtitleUploadRequest,
 } from "@/api/types";
 
-import { itemKeys, settingsKeys, subtitleKeys } from "./keys";
-import { isSettingValueMissing } from "./settingValues";
+import { settingsKeys, subtitleKeys } from "./keys";
+import { settingWriteOptions, toastSettingWriteError } from "./settingWriteOffline";
+import { invalidateItemDetails, runOrderedPreferenceWrite } from "./trackPreferences";
 import { canonicalLanguageWireValue } from "@/lib/languageNames";
 
 interface DownloadSubtitleResponse {
@@ -44,7 +42,7 @@ export async function fetchDownloadedSubtitles(
     const id = Number(subtitle.id);
     const fileId = Number(subtitle.media_file_id);
     if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(fileId) || fileId <= 0) {
-      throw new Error("Unsupported subtitle identifier");
+      throw new Error(t("web.common.subtitles.unsupportedIdentifier"));
     }
     return { ...subtitle, id, media_file_id: fileId };
   });
@@ -93,7 +91,7 @@ export async function downloadSubtitle(
     fileId !== request.media_file_id ||
     String(fileId) !== response.subtitle.media_file_id
   ) {
-    throw new Error("Unsupported subtitle identifier");
+    throw new Error(t("web.common.subtitles.unsupportedIdentifier"));
   }
   return { subtitle: { ...response.subtitle, id, media_file_id: fileId } };
 }
@@ -127,7 +125,7 @@ export async function uploadSubtitle(
     fileId !== request.media_file_id ||
     String(fileId) !== response.subtitle.media_file_id
   )
-    throw new Error("Unsupported subtitle identifier");
+    throw new Error(t("web.common.subtitles.unsupportedIdentifier"));
   return { subtitle: { ...response.subtitle, id, media_file_id: fileId } };
 }
 
@@ -155,13 +153,16 @@ export function useDownloadedSubtitles(mediaFileId: number | undefined) {
   });
 }
 
-// Subtitle preferences feed the effective defaults on item details; a
-// series-keyed preference feeds every episode's detail, so invalidate broadly.
-function invalidateItemDetails(queryClient: ReturnType<typeof useQueryClient>): Promise<unknown> {
-  return Promise.all([
-    queryClient.invalidateQueries({ queryKey: itemKeys.details() }),
-    queryClient.invalidateQueries({ queryKey: ["catalog", "items"] }),
-  ]);
+/**
+ * Whether this server can search online subtitle providers. Callers should hide
+ * online search only when the server explicitly answers `enabled: false`; an
+ * unresolved or failed probe (e.g. an older server) fails open.
+ */
+export function useSubtitleProviderStatus() {
+  return useQuery({
+    queryKey: subtitleKeys.providerStatus(),
+    queryFn: () => v2("GET /api/v2/subtitles/providers/status"),
+  });
 }
 
 /**
@@ -171,39 +172,31 @@ function invalidateItemDetails(queryClient: ReturnType<typeof useQueryClient>): 
  *
  * A manual selection writes two stores: the specialized per-series row holding
  * the concrete track, and the canonical language/mode settings at
- * profile_series. Resetting has to clear both. profile_series is the first
- * scope in the manifest's resolution order for those keys, so leaving the
- * canonical rows behind would keep resolving the abandoned language for every
- * episode of the series with nothing in the UI able to remove it.
+ * profile_series. The server's DELETE clears both in one transaction, so a
+ * reset either fully happens or reports that it did not.
  */
 export function useDeleteSubtitlePreference() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: async (prefId: string) => {
-      await v2("DELETE /api/v2/subtitle-prefs/{series_id}", { path: { series_id: prefId } });
-      await Promise.all(
-        SERIES_SUBTITLE_SETTING_KEYS.map((key) =>
-          v2("DELETE /api/v2/settings/values/{key}", {
-            path: { key },
-            query: seriesSubtitleSettingIdentity(prefId),
-          }).catch((error: unknown) => {
-            // Nothing stored at this scope is the state a reset asks for.
-            if (isSettingValueMissing(error)) return;
-            throw error;
-          }),
-        ),
-      );
+    ...settingWriteOptions,
+    mutationFn: (prefId: string) =>
+      runOrderedPreferenceWrite("subtitle", prefId, (profileContext) =>
+        v2("DELETE /api/v2/subtitle-prefs/{series_id}", {
+          path: { series_id: prefId },
+          profileContext,
+        }),
+      ),
+    // Not awaited: the write has landed, and a caller waiting on mutateAsync
+    // to learn that should not also wait for these refetches.
+    onSuccess: () => {
+      void invalidateItemDetails(queryClient);
+      // The player and the settings screens read these keys through the
+      // effective endpoint, so the cleared rows have to leave that cache too.
+      void queryClient.invalidateQueries({ queryKey: [...settingsKeys.all, "values"] });
     },
-    onSuccess: () =>
-      Promise.all([
-        invalidateItemDetails(queryClient),
-        // The player and the settings screens read these keys through the
-        // effective endpoint, so the cleared rows have to leave that cache too.
-        queryClient.invalidateQueries({ queryKey: [...settingsKeys.all, "values"] }),
-      ]),
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to reset subtitle preference");
+      toastSettingWriteError(err, t("web.common.toast.subtitles.resetPreferenceFailed"));
     },
   });
 }
@@ -213,8 +206,6 @@ interface SetSubtitlePreferenceInput {
   prefId: string;
   /** The chosen track, or null to persist "subtitles off". */
   selection: PrePlaySubtitleSelection | null;
-  /** Preserve the effective forced-subtitle behavior in the replaced row. */
-  showForcedSubtitles?: boolean;
 }
 
 /**
@@ -226,33 +217,41 @@ export function useSetSubtitlePreference() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ prefId, selection, showForcedSubtitles }: SetSubtitlePreferenceInput) =>
-      v2("PUT /api/v2/subtitle-prefs/{series_id}", {
-        path: { series_id: prefId },
-        body: {
-          subtitle_language: selection?.language ?? "",
-          // -1 is the "no track" sentinel the contract admits for "off".
-          subtitle_track_index: selection?.track_index ?? -1,
-          subtitle_mode: derivePersistedSubtitleMode(
-            selection ? (selection.track_index ?? -1) : null,
-          ),
-          // The contract spells "no signature" as an absent member, not null.
-          track_signature: selection
-            ? {
-                source: selection.source,
-                language: selection.language,
-                codec: selection.codec,
-                label: selection.label,
-                forced: selection.forced,
-                hearing_impaired: selection.hearing_impaired,
-              }
-            : undefined,
-          show_forced_subtitles: showForcedSubtitles,
-        },
-      }),
-    onSuccess: () => invalidateItemDetails(queryClient),
+    ...settingWriteOptions,
+    mutationFn: ({ prefId, selection }: SetSubtitlePreferenceInput) =>
+      runOrderedPreferenceWrite("subtitle", prefId, (profileContext) =>
+        v2("PUT /api/v2/subtitle-prefs/{series_id}", {
+          path: { series_id: prefId },
+          profileContext,
+          body: {
+            subtitle_language: selection?.language ?? "",
+            // -1 is the "no track" sentinel the contract admits for "off".
+            subtitle_track_index: selection?.track_index ?? -1,
+            subtitle_mode: derivePersistedSubtitleMode(
+              selection ? (selection.track_index ?? -1) : null,
+            ),
+            // The contract spells "no signature" as an absent member, not null.
+            track_signature: selection
+              ? {
+                  source: selection.source,
+                  language: selection.language,
+                  codec: selection.codec,
+                  label: selection.label,
+                  forced: selection.forced,
+                  hearing_impaired: selection.hearing_impaired,
+                }
+              : undefined,
+            // show_forced_subtitles is left out so the series keeps following
+            // the profile's "Show forced subtitles" toggle.
+          },
+        }),
+      ),
+    // Not awaited, as in useDeleteSubtitlePreference.
+    onSuccess: () => {
+      void invalidateItemDetails(queryClient);
+    },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save subtitle preference");
+      toastSettingWriteError(err, t("web.common.toast.subtitles.savePreferenceFailed"));
     },
   });
 }
@@ -265,14 +264,14 @@ export function useDownloadSubtitle() {
     retry: false,
     networkMode: "always",
     onSuccess: async (_response, request) => {
-      toast.success("Subtitle downloaded");
+      toast.success(t("web.common.toast.subtitles.downloaded"));
       await queryClient.invalidateQueries({
         queryKey: subtitleKeys.downloaded(request.media_file_id),
       });
     },
     onError: (err) => {
       if (!(err instanceof StaleApiRequestContextError))
-        toast.error(err instanceof Error ? err.message : "Failed to download subtitle");
+        toast.error(readableErrorText(err, t("web.common.toast.subtitles.downloadFailed")));
     },
   });
 }
@@ -285,14 +284,14 @@ export function useUploadSubtitle() {
     retry: false,
     networkMode: "always",
     onSuccess: async (_response, request) => {
-      toast.success("Subtitle uploaded");
+      toast.success(t("web.common.toast.subtitles.uploaded"));
       await queryClient.invalidateQueries({
         queryKey: subtitleKeys.downloaded(request.media_file_id),
       });
     },
     onError: (err) => {
       if (!(err instanceof StaleApiRequestContextError))
-        toast.error(err instanceof Error ? err.message : "Failed to upload subtitle");
+        toast.error(readableErrorText(err, t("web.common.toast.subtitles.uploadFailed")));
     },
   });
 }

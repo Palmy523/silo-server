@@ -1,4 +1,5 @@
 import type { PersonalizedSorts } from "@/lib/querySortOptions";
+import type { Ref } from "react";
 import { Loader2, SlidersHorizontal } from "lucide-react";
 
 import type { GuidedFormState } from "@/components/collections/CollectionGuidedRulesEditor";
@@ -12,10 +13,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { getCollectionSortOptions } from "@/components/collections/collectionBuilderFields";
+import { useShownRatingSources } from "@/hooks/queries/ratingsCapability";
+import { numberText, useT, type MessageKey } from "@/i18n";
 import {
   getDefaultQuerySortOrder,
   getQuerySortOptions,
   normalizeQuerySortForScope,
+  querySortScopeForMediaScope,
   type QuerySortRelevanceScope,
 } from "@/lib/querySortOptions";
 
@@ -24,6 +28,8 @@ interface CatalogFilterBarProps {
   onUpdate: (patch: Partial<GuidedFormState>) => void;
   activeFilterCount: number;
   onOpenFilters: () => void;
+  /** The Filters button, so the sheet can return focus to it on close. */
+  filtersButtonRef?: Ref<HTMLButtonElement>;
   showMediaScopeSelector?: boolean;
   allowPersonalizedSorts?: PersonalizedSorts;
   sortRelevanceScope?: QuerySortRelevanceScope;
@@ -35,22 +41,23 @@ interface CatalogFilterBarProps {
 
 export const CATALOG_SOURCE_ORDER_SORT_FIELD = "__source_order";
 
-export const CATALOG_MEDIA_SCOPE_OPTIONS = [
-  { value: "all", label: "All Media" },
-  { value: "video", label: "Movies & Series" },
-  { value: "movie", label: "Movies" },
-  { value: "series", label: "Series" },
-  { value: "episode", label: "Episodes" },
-  { value: "audiobook", label: "Audiobooks" },
-  { value: "ebook", label: "Ebooks" },
-  { value: "manga", label: "Manga" },
-] as const;
+const CATALOG_MEDIA_SCOPE_OPTIONS = [
+  { value: "all", label: "web.catalog.mediaType.allMedia" },
+  { value: "video", label: "web.catalog.mediaType.moviesAndSeries" },
+  { value: "movie", label: "web.catalog.mediaType.movies" },
+  { value: "series", label: "web.catalog.mediaType.series" },
+  { value: "episode", label: "web.catalog.mediaType.episodes" },
+  { value: "audiobook", label: "web.catalog.mediaType.audiobooks" },
+  { value: "ebook", label: "web.catalog.mediaType.ebooks" },
+  { value: "manga", label: "web.catalog.mediaType.manga" },
+] as const satisfies ReadonlyArray<{ value: string; label: MessageKey }>;
 
 export default function CatalogFilterBar({
   state,
   onUpdate,
   activeFilterCount,
   onOpenFilters,
+  filtersButtonRef,
   showMediaScopeSelector = true,
   allowPersonalizedSorts = false,
   sortRelevanceScope,
@@ -59,7 +66,13 @@ export default function CatalogFilterBar({
   sourceOrderLabel,
   allowEpisodeMediaScope = true,
 }: CatalogFilterBarProps) {
-  const sortOptions = getCollectionSortOptions(allowPersonalizedSorts, sortRelevanceScope);
+  const t = useT();
+  const shownRatingSources = useShownRatingSources();
+  const sortOptions = getCollectionSortOptions(
+    allowPersonalizedSorts,
+    sortRelevanceScope,
+    shownRatingSources,
+  );
   const mediaScopeOptions = allowEpisodeMediaScope
     ? CATALOG_MEDIA_SCOPE_OPTIONS
     : CATALOG_MEDIA_SCOPE_OPTIONS.filter((option) => option.value !== "episode");
@@ -70,7 +83,11 @@ export default function CatalogFilterBar({
     ? { field: CATALOG_SOURCE_ORDER_SORT_FIELD, order: state.sortOrder }
     : normalizeQuerySortForScope(
         { field: state.sortField, order: state.sortOrder },
-        { includePersonalized: allowPersonalizedSorts, relevanceScope: sortRelevanceScope },
+        {
+          includePersonalized: allowPersonalizedSorts,
+          relevanceScope: sortRelevanceScope,
+          shownRatingSources,
+        },
       );
 
   return (
@@ -79,14 +96,6 @@ export default function CatalogFilterBar({
         <Select
           value={state.mediaScope}
           onValueChange={(v) => {
-            // "video" spans movie+series, so sorts valid for "all" stay valid.
-            // Manga reuses the ebook sort universe (no dedicated sort scope).
-            const nextRelevanceScope: QuerySortRelevanceScope =
-              v === "all" || v === "video"
-                ? "all"
-                : v === "manga"
-                  ? "ebook"
-                  : (v as QuerySortRelevanceScope);
             if (usesSourceOrder) {
               onUpdate({ mediaScope: v as GuidedFormState["mediaScope"] });
               return;
@@ -95,7 +104,7 @@ export default function CatalogFilterBar({
               { field: state.sortField, order: state.sortOrder },
               {
                 includePersonalized: allowPersonalizedSorts,
-                relevanceScope: nextRelevanceScope,
+                relevanceScope: querySortScopeForMediaScope(v),
               },
             );
             onUpdate({
@@ -111,7 +120,7 @@ export default function CatalogFilterBar({
           <SelectContent>
             {mediaScopeOptions.map((option) => (
               <SelectItem key={option.value} value={option.value}>
-                {option.label}
+                {t(option.label)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -185,26 +194,32 @@ export default function CatalogFilterBar({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="desc">Descending</SelectItem>
-            <SelectItem value="asc">Ascending</SelectItem>
+            <SelectItem value="desc">{t("web.catalog.sort.descending")}</SelectItem>
+            <SelectItem value="asc">{t("web.catalog.sort.ascending")}</SelectItem>
           </SelectContent>
         </Select>
       )}
 
       {/* Filters button */}
-      <Button variant="outline" size="sm" onClick={onOpenFilters} className="gap-2">
+      <Button
+        ref={filtersButtonRef}
+        variant="outline"
+        size="sm"
+        onClick={onOpenFilters}
+        className="gap-2"
+      >
         <SlidersHorizontal className="h-4 w-4" />
-        Filters
+        {t("web.catalog.filters.open")}
         {activeFilterCount > 0 && (
-          <Badge variant="default" className="ml-1 px-1.5 py-0 text-[10px]">
-            {activeFilterCount}
+          <Badge variant="default" className="ms-1 px-1.5 py-0 text-[0.625rem]">
+            {numberText(activeFilterCount)}
           </Badge>
         )}
       </Button>
       {resultCountLoading ? (
         <Loader2
           className="text-muted-foreground size-4 animate-spin"
-          aria-label="Loading item count"
+          aria-label={t("web.catalog.filters.loadingCount")}
         />
       ) : resultCountLabel ? (
         <span className="text-muted-foreground text-sm tabular-nums" aria-live="polite">

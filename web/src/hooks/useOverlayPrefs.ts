@@ -1,5 +1,5 @@
 import { useMemo, useCallback } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
 import { v2 } from "@/api/v2/request";
 import {
   effectiveSettingsQueryKey,
@@ -8,13 +8,27 @@ import {
   useClearSettingValue,
   useEffectiveSettings,
   useSetSettingValue,
+  useSettingsCapabilities,
   type EffectiveSettingsMap,
 } from "@/hooks/queries/settingValues";
 import type { SettingIdentity } from "@/hooks/queries/settingValues";
-import { SETTING_KEYS, type SettingKey } from "@/lib/settingsContract";
-import { settingsKeys } from "@/hooks/queries/keys";
+import { reportOfflineSettingFailure } from "@/hooks/queries/settingWriteOffline";
+import { SETTING_KEYS, SETTINGS_API_VERSION, type SettingKey } from "@/lib/settingsContract";
+import { catalogKeys, sectionKeys, settingsKeys } from "@/hooks/queries/keys";
 import { storage } from "@/utils/storage";
-import { parseOverlayPrefs, serializeOverlayPrefs, type CardOverlayPrefs } from "@/lib/overlays";
+import {
+  isOverlaySupportedBy,
+  overlayPrefsForServer,
+  parseOverlayPrefs,
+  serializeOverlayPrefs,
+  storedOverlayIds,
+  supportsOverlayStyles,
+  withoutUnlistedImages,
+  type CardOverlayPrefs,
+  type OverlayId,
+  type OverlayImage,
+  type OverlayServerSupport,
+} from "@/lib/overlays";
 import {
   normalizeCardQuickActionMode,
   type EnabledCardQuickActionMode,
@@ -23,12 +37,20 @@ import {
 /** Card overlay preferences are profile-wide in the contract (no device scope). */
 const PROFILE_SCOPE: SettingIdentity = { scope: "profile" };
 
-const OVERLAY_KEYS = [
-  SETTING_KEYS.UI_CARD_OVERLAYS,
-  SETTING_KEYS.UI_CARD_OVERLAYS_ENABLED,
+const BADGE_KEYS = [SETTING_KEYS.UI_CARD_OVERLAYS, SETTING_KEYS.UI_CARD_OVERLAYS_ENABLED] as const;
+const QUICK_ACTION_KEYS = [
   SETTING_KEYS.UI_CARD_QUICK_ACTIONS,
   SETTING_KEYS.UI_CARD_QUICK_ACTIONS_ENABLED,
 ] as const;
+const OVERLAY_KEYS = [...BADGE_KEYS, ...QUICK_ACTION_KEYS] as const;
+
+/** The independently resettable halves of the card overlay preferences. */
+export type OverlayPrefsPart = "badges" | "quickActions";
+
+const PART_KEYS: Record<OverlayPrefsPart, readonly SettingKey[]> = {
+  badges: BADGE_KEYS,
+  quickActions: QUICK_ACTION_KEYS,
+};
 
 // Overlay booleans are inherit-with-override, not a policy gate: the server
 // setting is only the default for profiles that have not chosen, and an
@@ -37,10 +59,12 @@ function inheritBoolean(userValue: unknown, serverDefault: boolean): boolean {
   return typeof userValue === "boolean" ? userValue : serverDefault;
 }
 
+const NO_IMAGES: readonly OverlayImage[] = [];
+
 // The server-wide overlay defaults live in server_settings, not the
 // user-settings contract, so this endpoint stays alongside the canonical
-// values API.
-function useOverlayConfig() {
+// values API. It also lists the images an administrator uploaded.
+export function useOverlayConfig() {
   return useQuery({
     queryKey: settingsKeys.overlayConfig(),
     queryFn: () => v2("GET /api/v2/settings/overlay-config"),
@@ -58,6 +82,9 @@ export function useOverlayPrefs() {
     enabled: hasProfile,
   });
   const { data: config, isLoading: configLoading } = useOverlayConfig();
+  const { data: capabilities } = useSettingsCapabilities({ enabled: hasProfile });
+  const manifestRevision =
+    capabilities?.api_version === SETTINGS_API_VERSION ? capabilities.manifest_revision : undefined;
   const { mutate: setSettingValue } = useSetSettingValue();
   const clearValue = useClearSettingValue();
   const queryClient = useQueryClient();
@@ -69,24 +96,39 @@ export function useOverlayPrefs() {
     [profileId],
   );
 
+  // The server counts seasons and episodes for cards only while the profile
+  // draws the availability badge. Cards cached before it was turned on carry
+  // no counts, so they are read again once the choice is saved.
+  const refetchAvailabilityCards = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: catalogKeys.all });
+    void queryClient.invalidateQueries({ queryKey: sectionKeys.all });
+  }, [queryClient]);
+
   const setProfileValue = useCallback(
-    (key: SettingKey, value: unknown) => {
+    (key: SettingKey, value: unknown, onSaved?: () => void) => {
       // Writing a stored value back unchanged is a no-op: skip the network
       // round-trip and the downstream re-render cascade.
       if (effective?.[key]?.value === value) return;
-      queryClient.setQueryData<EffectiveSettingsMap>(effectiveQueryKey, (current) => ({
-        ...current,
-        [key]: { key, value, source: "profile", scope: "profile" },
-      }));
+      // Offline the write is refused unsent, so the change isn't shown: left in
+      // the cache, it would ride along in the next whole-document save.
+      if (onlineManager.isOnline()) {
+        queryClient.setQueryData<EffectiveSettingsMap>(effectiveQueryKey, (current) => ({
+          ...current,
+          [key]: { key, value, source: "profile", scope: "profile" },
+        }));
+      }
       setSettingValue(
         { key, value, identity: PROFILE_SCOPE },
         {
+          onSuccess: onSaved,
           // The shared mutation invalidates on success and ambiguous errors.
           // A definitive rejection never reached storage, so refetch instead of
           // restoring a snapshot: rapid successive writes make any snapshot an
           // unpersisted optimistic value, while a refetch reconciles the cache
           // with what the server actually stored.
           onError: (error) => {
+            // Refused offline, nothing was shown or stored: say the change is lost.
+            if (reportOfflineSettingFailure(error)) return;
             if (isDefinitiveSettingMutationRejection(error)) {
               void queryClient.invalidateQueries({ queryKey: effectiveQueryKey });
             }
@@ -100,6 +142,10 @@ export function useOverlayPrefs() {
   // The contract default is null — "no preference expressed" — which is what
   // lets the server-wide admin default apply; a stored value wins outright.
   const userValue = effective?.[SETTING_KEYS.UI_CARD_OVERLAYS]?.value ?? null;
+  const serverSupport = useMemo<OverlayServerSupport>(
+    () => ({ manifestRevision, storedIds: storedOverlayIds(userValue) }),
+    [manifestRevision, userValue],
+  );
   const overlaysEnabledUserValue = effective?.[SETTING_KEYS.UI_CARD_OVERLAYS_ENABLED]?.value;
   const quickActionUserValue = effective?.[SETTING_KEYS.UI_CARD_QUICK_ACTIONS]?.value ?? null;
   const quickActionsEnabledUserValue =
@@ -110,6 +156,11 @@ export function useOverlayPrefs() {
     const source = userValue ?? config?.defaults ?? null;
     return parseOverlayPrefs(source);
   }, [userValue, config?.defaults]);
+  const images = config?.images ?? NO_IMAGES;
+  const renderPrefs = useMemo(
+    () => withoutUnlistedImages(prefs, new Set(images.map((image) => image.ref))),
+    [prefs, images],
+  );
 
   // Absent server config (including while it loads), overlays are on — the
   // shipped default — and quick actions are off.
@@ -124,23 +175,44 @@ export function useOverlayPrefs() {
 
   const setPrefs = useCallback(
     (next: CardOverlayPrefs) => {
+      // The server rejects the whole document over one overlay id it does not
+      // accept, so those ids never reach it.
+      const storable = overlayPrefsForServer(next, serverSupport);
       // Avoid a network round-trip and downstream re-render cascade when
       // the user toggles a control to its current value. Comparison goes
       // through the parser so key ordering in the stored JSON is irrelevant.
       if (
         userValue != null &&
-        serializeOverlayPrefs(parseOverlayPrefs(userValue)) === serializeOverlayPrefs(next)
+        serializeOverlayPrefs(
+          overlayPrefsForServer(parseOverlayPrefs(userValue), serverSupport),
+        ) === serializeOverlayPrefs(storable)
       ) {
         return;
       }
-      setProfileValue(SETTING_KEYS.UI_CARD_OVERLAYS, next);
+      const turnsAvailabilityOn =
+        storable.items.availability?.enabled === true && !prefs.items.availability?.enabled;
+      setProfileValue(
+        SETTING_KEYS.UI_CARD_OVERLAYS,
+        storable,
+        turnsAvailabilityOn ? refetchAvailabilityCards : undefined,
+      );
     },
-    [userValue, setProfileValue],
+    [serverSupport, userValue, prefs, setProfileValue, refetchAvailabilityCards],
+  );
+
+  const isOverlaySupported = useCallback(
+    (id: OverlayId) => isOverlaySupportedBy(id, serverSupport),
+    [serverSupport],
   );
 
   const setOverlaysEnabled = useCallback(
-    (next: boolean) => setProfileValue(SETTING_KEYS.UI_CARD_OVERLAYS_ENABLED, next),
-    [setProfileValue],
+    (next: boolean) =>
+      setProfileValue(
+        SETTING_KEYS.UI_CARD_OVERLAYS_ENABLED,
+        next,
+        next && prefs.items.availability?.enabled ? refetchAvailabilityCards : undefined,
+      ),
+    [prefs, setProfileValue, refetchAvailabilityCards],
   );
 
   const setQuickActionMode = useCallback(
@@ -159,21 +231,29 @@ export function useOverlayPrefs() {
     [setProfileValue],
   );
 
-  const resetPrefs = useCallback(async () => {
-    await Promise.all(
-      OVERLAY_KEYS.map(async (key) => {
-        try {
-          await clearValue.mutateAsync({ key, identity: PROFILE_SCOPE });
-        } catch (error) {
-          // A missing scoped value already means this part of the preference
-          // is inheriting from the server default.
-          if (!isSettingValueMissing(error)) throw error;
-        }
-      }),
-    );
-  }, [clearValue]);
+  const resetPrefs = useCallback(
+    async (part: OverlayPrefsPart) => {
+      await Promise.all(
+        PART_KEYS[part].map(async (key) => {
+          try {
+            await clearValue.mutateAsync({ key, identity: PROFILE_SCOPE });
+          } catch (error) {
+            // A missing scoped value already means this part of the preference
+            // is inheriting from the server default.
+            if (!isSettingValueMissing(error)) throw error;
+          }
+        }),
+      );
+      // The server-wide default the profile now follows may draw the badge.
+      if (part === "badges") refetchAvailabilityCards();
+    },
+    [clearValue, refetchAvailabilityCards],
+  );
 
-  const hasOverride = OVERLAY_KEYS.some((key) => effective?.[key]?.source === "profile");
+  const overrides = (keys: readonly SettingKey[]) =>
+    keys.some((key) => effective?.[key]?.source === "profile");
+  const hasBadgeOverride = overrides(BADGE_KEYS);
+  const hasQuickActionOverride = overrides(QUICK_ACTION_KEYS);
 
   // While either query is in flight, report null prefs instead of built-in
   // defaults: rendering defaults first would flash badges that vanish (or
@@ -181,8 +261,14 @@ export function useOverlayPrefs() {
   const isLoading = (hasProfile && userLoading) || configLoading;
 
   return {
-    prefs: overlaysEnabled && !isLoading ? prefs : null,
+    prefs: overlaysEnabled && !isLoading ? renderPrefs : null,
+    // The full document, badges on or off, for settings screens.
+    editablePrefs: prefs,
+    images,
+    imageUploadsAvailable: config?.image_uploads_available === true,
+    supportsStyles: supportsOverlayStyles(serverSupport),
     setPrefs,
+    isOverlaySupported,
     overlaysEnabled,
     setOverlaysEnabled,
     quickActionMode:
@@ -192,7 +278,8 @@ export function useOverlayPrefs() {
     quickActionsEnabled,
     setQuickActionsEnabled,
     resetPrefs,
-    hasOverride,
+    hasBadgeOverride,
+    hasQuickActionOverride,
     isResetting: clearValue.isPending,
     isLoading,
   };

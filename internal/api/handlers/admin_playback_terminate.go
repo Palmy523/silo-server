@@ -26,8 +26,17 @@ import (
 //  3. The receipt carries authority_revoked and client_notified separately; it
 //     never promises that buffered media stops instantly.
 //
-// Repeating terminate on a session this replica no longer holds is unknown
-// (404), as on the bridge.
+// A terminate of a session whose attempt row the server already stopped for
+// an administrator (an earlier terminate, the fallback for a stop the player
+// did not confirm, or the player's socket confirmation of a stop when it
+// reached the row first) converges: 200 with already_revoked and delivery
+// "none", and nothing is dispatched. The row stays readable for at least 24
+// hours after the play started (playback.MaxTokenTTL; a replan onto a new
+// stream extends it). After it lapses, the session is unknown (404), as it is
+// when the row records the player's own stop (including a player whose HTTP
+// stop beat its confirmation of an administrator's stop), when it expired, or
+// when it has no attempt row (a Jellyfin play). In a cluster the terminate runs on the replica holding the
+// session's control lane (see Terminate).
 
 const (
 	AdminTerminateDeliveryDispatched  = "dispatched"
@@ -68,8 +77,26 @@ func (h *AdminPlaybackControlHandler) AdminTerminateAvailable() bool {
 	return h != nil && h.playback != nil && h.playback.sessionMgr != nil
 }
 
-// Terminate stops first, then notifies best effort.
+// Terminate stops first, then notifies best effort. It runs on the replica
+// holding the session's control lane, so that replica ends its live session
+// and the player is told; a request that lands elsewhere is relayed there
+// (admin_playback_relay.go). Without a reachable lane owner it revokes from
+// here.
 func (h *AdminPlaybackControlHandler) Terminate(ctx context.Context, in AdminTerminateInput) (AdminTerminateView, error) {
+	if !h.AdminTerminateAvailable() {
+		return AdminTerminateView{}, ErrAdminTerminateUnavailable
+	}
+	if in.SessionID == "" || in.ActorID <= 0 {
+		return AdminTerminateView{}, ErrAdminPlaybackCommandInvalid
+	}
+	if view, relayed, err := h.relayTerminate(ctx, in); relayed {
+		return view, err
+	}
+	return h.terminateLocal(ctx, in)
+}
+
+// terminateLocal terminates the session from this replica.
+func (h *AdminPlaybackControlHandler) terminateLocal(ctx context.Context, in AdminTerminateInput) (AdminTerminateView, error) {
 	if !h.AdminTerminateAvailable() {
 		return AdminTerminateView{}, ErrAdminTerminateUnavailable
 	}
@@ -83,20 +110,24 @@ func (h *AdminPlaybackControlHandler) Terminate(ctx context.Context, in AdminTer
 	unlock := h.terminateLock(in.SessionID)
 	defer unlock()
 
-	// 1. Stop the session (user-initiated: the recipe card is deleted, the
-	// stop/history writer runs) and deny its tokens everywhere. The attempt
-	// row is stopped too, under the server-minted stop id, so progress after
-	// a terminate is refused and a start replay reports session_expired on
-	// every replica, not just the one that held the live session.
-	if err := h.playback.stopPlaybackSessionByID(ctx, in.SessionID, true); err != nil {
-		if !errors.Is(err, playback.ErrSessionNotFound) || !h.playback.attemptLive(ctx, in.SessionID) {
-			return AdminTerminateView{}, err
-		}
-		// No live copy here, but the attempt row is live: another replica
-		// holds the session. Revoke durably; that replica's copy is reaped
-		// by the deny marker and the stopped row.
+	// 1. End the session and deny its tokens everywhere. The attempt row is
+	// stopped under the administrator stop id first, so progress and replan
+	// after a terminate answer 410 and a start replay reports
+	// session_expired on every replica. The play is recorded from this
+	// replica's copy, or from the attempt row when another replica holds the
+	// copy; that replica's copy is then reaped by the deny marker and the
+	// stopped row.
+	err := h.playback.endSessionAsAdmin(ctx, in.SessionID)
+	if errors.Is(err, ErrSessionEndedByAdmin) {
+		// An earlier administrator end already revoked it: the call
+		// converges on that outcome and tells the player nothing.
+		view.AuthorityRevoked, view.AlreadyRevoked = true, true
+		h.dropCommandLedger(in.SessionID)
+		return view, nil
 	}
-	h.playback.markAttemptStoppedServerSide(ctx, in.SessionID)
+	if err != nil {
+		return AdminTerminateView{}, err
+	}
 	view.AuthorityRevoked = true
 	// The session is gone on this replica; its sequenced command ledger
 	// goes with it (a later command finds no session and answers 404).

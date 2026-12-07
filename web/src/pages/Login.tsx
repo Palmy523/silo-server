@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import QRCode from "react-qr-code";
-import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
+import { Link, Navigate, useSearchParams } from "react-router";
+import { useQuery } from "@tanstack/react-query";
 import { sessionFromTokenPair } from "@/api/v2/account";
-import { v2, type V2Result } from "@/api/v2/request";
-import { listProfiles } from "@/hooks/queries/profiles";
-import { getBootstrapProfile, useAuth } from "@/hooks/useAuth";
+import { v2, V2ProblemError, type V2Result } from "@/api/v2/request";
+import { useAuth } from "@/hooks/useAuth";
+import { usePasswordResetAvailable } from "@/hooks/queries/passwordReset";
+import { CHANGE_PASSWORD_PATH, usePostSignInNavigation } from "@/hooks/usePostSignInNavigation";
 import { Button } from "@/components/ui/button";
 import { PasswordInput } from "@/components/PasswordInput";
 import { Input } from "@/components/ui/input";
@@ -22,10 +24,26 @@ import {
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useServerBranding } from "@/hooks/useServerBranding";
 import { AuthBackground } from "@/components/auth/AuthBackground";
+import { AuthLanguagePicker } from "@/components/auth/AuthLanguagePicker";
 import { sanitizeAuthRedirect } from "@/lib/authRedirect";
+import { formatDeviceCode, spokenDeviceCode } from "@/lib/deviceCode";
+import {
+  clearSignedOut,
+  leaveForProvider,
+  networkIdentityName,
+  networkSignInRefusalText,
+  oauthFailureText,
+  oauthStartHref,
+  wasSignedOut,
+  sessionEndReason,
+} from "@/lib/externalSignIn";
 import { toast } from "sonner";
+import { useT, type MessageKey } from "@/i18n";
+import { hasArabicScript } from "@/lib/direction";
 
 type DeviceLoginSession = V2Result<"POST /api/v2/auth/device/start">;
+// The phone sign-in status line: a catalog message, or an error's own text.
+type DeviceStatus = { key: MessageKey } | { text: string };
 
 function detectPlatform() {
   const ua = navigator.userAgent;
@@ -67,6 +85,20 @@ function buildDevicePayload() {
   };
 }
 
+// Picker value for "let the server route by account" (no provider sent).
+const AUTO_PROVIDER = "auto";
+
+/**
+ * Withdraws a pairing request nobody will finish (D4), so the approver's
+ * phone shows it as canceled instead of a live code. Best effort: the
+ * request expires on its own anyway.
+ */
+function cancelDeviceLogin(deviceCode: string) {
+  void v2("POST /api/v2/auth/device/cancel", { body: { device_code: deviceCode } }).catch(
+    () => undefined,
+  );
+}
+
 export default function Login() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -74,27 +106,70 @@ export default function Login() {
   const [submitting, setSubmitting] = useState(false);
   const [startingDeviceLogin, setStartingDeviceLogin] = useState(false);
   const [deviceSession, setDeviceSession] = useState<DeviceLoginSession | null>(null);
-  const [deviceStatusMessage, setDeviceStatusMessage] = useState("");
+  const [deviceStatus, setDeviceStatus] = useState<DeviceStatus | null>(null);
   const [devicePolling, setDevicePolling] = useState(false);
-  const [showDeviceFallback, setShowDeviceFallback] = useState(false);
+  // The device code of a request still waiting for approval, which leaving
+  // the page or starting over withdraws.
+  const pendingDeviceCode = useRef<string | null>(null);
+  const providerPickerId = useId();
+  const providerPickerHintId = useId();
+  const [loginRefusal, setLoginRefusal] = useState<string | null>(null);
+  // Read once: a sign-out in this tab keeps the page from sending the person
+  // straight back to the provider (see markSignedOut).
+  const [signedOutHere] = useState(wasSignedOut);
+  const [endedSession] = useState(sessionEndReason);
+  const autoRedirected = useRef(false);
+  const [providersReady, setProvidersReady] = useState(false);
   const {
     login,
     completeLogin,
     profile,
-    selectProfile,
     user,
+    pendingPasswordChange,
     loading,
     setupLoading,
     setupRequired,
     providers = [],
+    refreshSignInProviders,
+    sessionRestoreUnavailable = false,
+    sessionRestoreProviderUnavailable = false,
+    retrySessionRestore,
   } = useAuth();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { serverName, loginSubtitle } = useServerBranding();
+  // Always refetch on mount so a cached answer from before an admin closed
+  // signups can't show the link, and show it only from that fresh result.
+  const signupStatusQuery = useQuery({
+    queryKey: ["auth", "signup-status"],
+    queryFn: () => v2("GET /api/v2/auth/signup"),
+    refetchOnMount: "always",
+  });
+  const signupOpen =
+    signupStatusQuery.isSuccess &&
+    signupStatusQuery.isFetchedAfterMount &&
+    signupStatusQuery.data.enabled;
+  const { available: passwordResetAvailable } = usePasswordResetAvailable();
+  const t = useT();
 
-  useDocumentTitle("Sign In");
+  useDocumentTitle(t("web.auth.login.documentTitle"));
 
   const redirectTarget = sanitizeAuthRedirect(searchParams.get("redirect"));
+
+  // Another browser may have changed the server's provider since this tab
+  // started. Read it again before choosing a form or redirecting automatically.
+  useEffect(() => {
+    let canceled = false;
+    if (!refreshSignInProviders) {
+      setProvidersReady(true);
+      return;
+    }
+    void refreshSignInProviders().finally(() => {
+      if (!canceled) setProvidersReady(true);
+    });
+    return () => {
+      canceled = true;
+    };
+  }, [refreshSignInProviders]);
 
   const credentialProviders = useMemo(
     () => providers.filter((entry) => entry.mode === "credentials"),
@@ -104,36 +179,81 @@ export default function Login() {
     () => providers.filter((entry) => entry.mode === "oauth" && entry.installation_id),
     [providers],
   );
+  // A network provider (such as Tailscale) is listed only when this browser
+  // reached the server through it, with the device owner's name.
+  const networkProviders = useMemo(
+    () => providers.filter((entry) => entry.mode === "network" && entry.installation_id),
+    [providers],
+  );
+  const [networkSigningIn, setNetworkSigningIn] = useState<string | null>(null);
 
   const oauthError =
-    searchParams.get("error") === "oauth_failed" ? searchParams.get("reason") : null;
-  const nextParam = redirectTarget ? `?next=${encodeURIComponent(redirectTarget)}` : "";
+    searchParams.get("error") === "oauth_failed"
+      ? searchParams.get("reason") || "login_failed"
+      : null;
+  // /login?local=1 shows the password form even while local password sign-in
+  // is off, for break-glass admins.
+  const localBypass = searchParams.get("local") === "1";
+  // Set by "Not you? Switch account": the provider is asked to let the
+  // person pick another provider account instead of reusing its session.
+  const switchingAccount = searchParams.get("switch_account") === "1";
+  // With a directory (LDAP) provider the server routes a password sign-in
+  // that names no provider by account: accounts with a local password sign in
+  // locally (their password never reaches the directory), everyone else goes
+  // to the directory. Default to that instead of preselecting one provider,
+  // which would fail directory users on Local, or send a break-glass admin's
+  // password to the directory while local sign-in is off.
+  const hasDirectoryProvider = credentialProviders.some((entry) => entry.id !== "local");
   const selectedProvider =
     provider ||
+    (hasDirectoryProvider ? AUTO_PROVIDER : undefined) ||
     credentialProviders.find((entry) => entry.default)?.id ||
     credentialProviders[0]?.id ||
     "";
 
-  const navigateAfterLogin = useCallback(async () => {
-    if (redirectTarget) {
-      navigate(redirectTarget, { replace: true });
-      return;
-    }
+  // With local password sign-in off and no directory, only the OAuth or
+  // network provider can sign anyone in, so the password form is hidden. It
+  // stays when the provider list could not be read (no provider at all).
+  const passwordFormShown =
+    localBypass ||
+    credentialProviders.length > 0 ||
+    (oauthProviders.length === 0 && networkProviders.length === 0);
+  const startHref = (installationId: string) =>
+    oauthStartHref(installationId, { next: redirectTarget, selectAccount: switchingAccount });
+  // The only way in is one OAuth provider: go there directly, unless the
+  // person asked for the password form, just came back from a failure, is
+  // switching account or signed out in this tab (the provider may still
+  // have its own session and would sign them straight back in).
+  const autoRedirectProvider =
+    !passwordFormShown &&
+    oauthProviders.length === 1 &&
+    networkProviders.length === 0 &&
+    !searchParams.has("error") &&
+    !switchingAccount &&
+    !signedOutHere &&
+    !sessionRestoreUnavailable
+      ? oauthProviders[0]
+      : null;
+  const autoRedirectHref = autoRedirectProvider?.installation_id
+    ? startHref(autoRedirectProvider.installation_id)
+    : null;
+  const readyToRedirect =
+    providersReady &&
+    !loading &&
+    !setupLoading &&
+    !setupRequired &&
+    !user &&
+    !pendingPasswordChange;
 
-    try {
-      const profileList = await listProfiles();
-      const soleProfile = getBootstrapProfile(profileList.profiles ?? []);
-      if (soleProfile) {
-        selectProfile(soleProfile);
-        navigate("/");
-        return;
-      }
-    } catch {
-      navigate("/profiles");
+  useEffect(() => {
+    if (!autoRedirectHref || !readyToRedirect || autoRedirected.current) {
       return;
     }
-    navigate("/profiles");
-  }, [navigate, redirectTarget, selectProfile]);
+    autoRedirected.current = true;
+    leaveForProvider(autoRedirectHref);
+  }, [autoRedirectHref, readyToRedirect]);
+
+  const navigateAfterLogin = usePostSignInNavigation(redirectTarget);
 
   useEffect(() => {
     if (!deviceSession) {
@@ -158,30 +278,47 @@ export default function Login() {
 
         if (result.status === "approved" && result.tokens) {
           shouldPollAgain = false;
-          completeLogin(sessionFromTokenPair(result.tokens));
-          setDeviceStatusMessage("Signed in. Loading profiles...");
-          void navigateAfterLogin();
+          pendingDeviceCode.current = null;
+          const session = sessionFromTokenPair(result.tokens);
+          completeLogin(session);
+          setDeviceStatus({ key: "web.auth.login.device.signedIn" });
+          void navigateAfterLogin(session.user);
           return;
         }
 
         if (result.status === "denied") {
           shouldPollAgain = false;
-          setDeviceStatusMessage("Approval was denied. Start a new code to try again.");
+          pendingDeviceCode.current = null;
+          setDeviceStatus({ key: "web.auth.login.device.denied" });
           setDeviceSession(null);
           return;
         }
 
-        if (result.status === "expired" || result.status === "consumed") {
+        if (
+          result.status === "expired" ||
+          result.status === "consumed" ||
+          result.status === "canceled"
+        ) {
           shouldPollAgain = false;
-          setDeviceStatusMessage("This code is no longer valid. Start a new one.");
+          pendingDeviceCode.current = null;
+          setDeviceStatus({ key: "web.auth.login.device.invalid" });
           setDeviceSession(null);
           return;
         }
 
-        setDeviceStatusMessage("Waiting for approval on your phone...");
+        // Someone opened the link on a phone: the person carries on there.
+        setDeviceStatus({
+          key: result.opened
+            ? "web.auth.login.device.continueOnPhone"
+            : "web.auth.login.device.waiting",
+        });
       } catch (error) {
         if (!cancelled) {
-          setDeviceStatusMessage(error instanceof Error ? error.message : "Device sign-in failed");
+          setDeviceStatus(
+            error instanceof Error
+              ? { text: error.message }
+              : { key: "web.auth.login.device.failed" },
+          );
         }
       } finally {
         if (!cancelled) {
@@ -202,14 +339,22 @@ export default function Login() {
     };
   }, [completeLogin, deviceSession, navigateAfterLogin]);
 
-  if (loading || setupLoading) {
+  // Leaving the page withdraws a request still waiting for approval.
+  useEffect(
+    () => () => {
+      if (pendingDeviceCode.current) cancelDeviceLogin(pendingDeviceCode.current);
+    },
+    [],
+  );
+
+  if (loading || setupLoading || !providersReady) {
     return (
       <main className="auth-shell">
         <AuthBackground />
         <div
           className="border-primary h-8 w-8 animate-spin rounded-full border-b-2"
           role="status"
-          aria-label="Loading"
+          aria-label={t("common.loading")}
         />
       </main>
     );
@@ -222,17 +367,59 @@ export default function Login() {
   if (user) {
     return <Navigate to={redirectTarget || (profile ? "/" : "/profiles")} replace />;
   }
+  if (pendingPasswordChange) {
+    const redirect = redirectTarget ? `?redirect=${encodeURIComponent(redirectTarget)}` : "";
+    return <Navigate to={`${CHANGE_PASSWORD_PATH}${redirect}`} replace />;
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setSubmitting(true);
+    setLoginRefusal(null);
     try {
-      await login(username, password, selectedProvider || undefined);
-      await navigateAfterLogin();
+      const signedIn = await login(
+        username,
+        password,
+        selectedProvider && selectedProvider !== AUTO_PROVIDER ? selectedProvider : undefined,
+      );
+      await navigateAfterLogin(signedIn);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Login failed");
+      const refusal = err instanceof V2ProblemError ? passwordLoginRefusal(err.problemType) : null;
+      if (refusal) {
+        setLoginRefusal(refusal);
+      } else {
+        toast.error(err instanceof Error ? err.message : t("web.auth.login.loginFailed"));
+      }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleNetworkSignIn(entry: (typeof networkProviders)[number]) {
+    setNetworkSigningIn(entry.id);
+    setLoginRefusal(null);
+    try {
+      const pair = await v2("POST /api/v2/auth/network/{id}/sign-in", {
+        path: { id: entry.installation_id ?? "" },
+        body: {},
+        retryAuthentication: false,
+      });
+      clearSignedOut();
+      const session = sessionFromTokenPair(pair);
+      completeLogin(session);
+      await navigateAfterLogin(session.user);
+    } catch (err) {
+      const refusal =
+        err instanceof V2ProblemError
+          ? networkSignInRefusalText(err.problemType, entry.display_name)
+          : null;
+      if (refusal) {
+        setLoginRefusal(refusal);
+      } else {
+        toast.error(err instanceof Error ? err.message : t("web.auth.login.signInFailed"));
+      }
+    } finally {
+      setNetworkSigningIn(null);
     }
   }
 
@@ -240,11 +427,11 @@ export default function Login() {
     setStartingDeviceLogin(true);
     try {
       const data = await v2("POST /api/v2/auth/device/start", { body: buildDevicePayload() });
+      pendingDeviceCode.current = data.device_code;
       setDeviceSession(data);
-      setDeviceStatusMessage("Waiting for approval on your phone...");
-      setShowDeviceFallback(false);
+      setDeviceStatus({ key: "web.auth.login.device.waiting" });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to start device login");
+      toast.error(error instanceof Error ? error.message : t("web.auth.login.device.startFailed"));
     } finally {
       setStartingDeviceLogin(false);
     }
@@ -253,94 +440,261 @@ export default function Login() {
   const signupHref = redirectTarget
     ? `/signup?redirect=${encodeURIComponent(redirectTarget)}`
     : "/signup";
+  // Only a local password can be reset here; an external provider owns its
+  // own. So the link shows only while the form is explicitly the local one:
+  // the local provider picked (or the only one), or /login?local=1 with no
+  // password provider listed. Automatic routing may send the name to a
+  // directory, and there is no form when the provider is the only way in.
+  const forgotPasswordShown =
+    passwordResetAvailable &&
+    passwordFormShown &&
+    (!selectedProvider || selectedProvider === "local");
+  const providerNames = oauthProviders.map((entry) => entry.display_name);
+  // "A or B or C": each name joins the list through the catalog's "or".
+  const oauthProviderNames = providerNames.length
+    ? providerNames.reduce((first, next) =>
+        t("web.auth.login.providerAlternatives", { first, next }),
+      )
+    : "";
+  function passwordLoginRefusal(problemType: string): string | null {
+    switch (problemType) {
+      case "local_login_disabled":
+        return oauthProviderNames
+          ? t("web.auth.login.passwordDisabledUseProvider", { providers: oauthProviderNames })
+          : t("web.auth.login.passwordDisabled");
+      case "password_expired":
+        return t("web.auth.login.passwordExpired");
+      case "permission_denied":
+        // Sign-in has no caller yet, so the only denial is a disabled account.
+        return oauthFailureText("account_disabled");
+      case "not_permitted":
+      case "account_required":
+      case "email_in_use":
+      case "identity_linked_elsewhere":
+      case "provider_unavailable":
+        return oauthFailureText(problemType);
+      default:
+        return null;
+    }
+  }
+  const forgotPasswordHref = username.trim()
+    ? `/forgot-password?login=${encodeURIComponent(username.trim())}`
+    : "/forgot-password";
 
   return (
     <main className="auth-shell">
       <AuthBackground />
-      <h1 className="sr-only">Sign in to {serverName}</h1>
+      <AuthLanguagePicker />
+      <h1 className="sr-only">{t("web.auth.login.heading", { server: serverName })}</h1>
       <Card className="auth-card glass panel-border w-full max-w-md border-0">
         <CardHeader>
-          <CardTitle className="text-3xl font-extrabold tracking-[-0.04em]">{serverName}</CardTitle>
+          <CardTitle
+            className="text-3xl font-extrabold tracking-[-0.04em]"
+            data-cursive={hasArabicScript(serverName) || undefined}
+          >
+            {serverName}
+          </CardTitle>
           <CardDescription className="mt-2 text-sm leading-6">{loginSubtitle}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
+          {endedSession && (
+            <div
+              role="status"
+              className="border-border bg-muted/40 space-y-1 rounded-md border p-3 text-sm"
+            >
+              <p className="font-medium">
+                {t(
+                  endedSession === "signed-out"
+                    ? "web.auth.login.signedOutTitle"
+                    : "web.auth.login.sessionEndedTitle",
+                )}
+              </p>
+              <p className="text-muted-foreground">
+                {t(
+                  endedSession === "signed-out"
+                    ? "web.auth.login.signedOutBody"
+                    : "web.auth.login.sessionEndedBody",
+                )}
+              </p>
+            </div>
+          )}
+          {sessionRestoreUnavailable && (
+            <div
+              role="alert"
+              className="border-border bg-muted/40 space-y-2 rounded-md border p-3 text-sm"
+            >
+              <p>
+                {/* Only a 503 provider_unavailable is the provider's; any
+                    other outage is the server's or the network's. */}
+                {t(
+                  sessionRestoreProviderUnavailable
+                    ? "web.auth.login.restoreProviderUnavailable"
+                    : "web.auth.login.restoreUnavailable",
+                )}
+              </p>
+              <Button type="button" variant="outline" size="sm" onClick={retrySessionRestore}>
+                {t("common.tryAgain")}
+              </Button>
+            </div>
+          )}
           {oauthError && (
-            <div className="border-destructive/30 bg-destructive/10 text-destructive rounded-md border p-3 text-sm">
-              Sign-in failed: {decodeURIComponent(oauthError)}
+            <div
+              role="alert"
+              className="border-destructive/30 bg-destructive/10 text-destructive-label rounded-md border p-3 text-sm"
+            >
+              {oauthFailureText(oauthError)}
+            </div>
+          )}
+          {loginRefusal && (
+            <div
+              role="alert"
+              className="border-destructive/30 bg-destructive/10 text-destructive-label rounded-md border p-3 text-sm"
+            >
+              {loginRefusal}
+            </div>
+          )}
+          {autoRedirectProvider && readyToRedirect && (
+            <p className="text-muted-foreground text-sm" role="status">
+              {t("web.auth.login.takingYouTo", { provider: autoRedirectProvider.display_name })}
+            </p>
+          )}
+          {switchingAccount && oauthProviders.length > 0 && (
+            <p className="text-muted-foreground text-sm">{t("web.auth.login.switchAccountHint")}</p>
+          )}
+          {networkProviders.length > 0 && (
+            <div className="space-y-2">
+              {networkProviders.map((entry) => {
+                const owner = networkIdentityName(entry);
+                let label = t("web.auth.login.network.continueWith", {
+                  provider: entry.display_name,
+                });
+                if (networkSigningIn === entry.id) label = t("web.auth.login.network.signingIn");
+                else if (owner) label = t("web.auth.login.network.continueAs", { name: owner });
+                return (
+                  <Button
+                    key={entry.id}
+                    type="button"
+                    className="h-auto w-full justify-start gap-3 py-2"
+                    disabled={networkSigningIn !== null}
+                    onClick={() => void handleNetworkSignIn(entry)}
+                  >
+                    {entry.icon_url && <img src={entry.icon_url} alt="" className="h-5 w-5" />}
+                    <span className="flex flex-col items-start text-start">
+                      <span>{label}</span>
+                      {owner && (
+                        <span className="text-xs font-normal">
+                          {t("web.auth.login.network.via", { provider: entry.display_name })}
+                        </span>
+                      )}
+                    </span>
+                  </Button>
+                );
+              })}
+              {(passwordFormShown || oauthProviders.length > 0) && (
+                <div className="text-muted-foreground flex items-center gap-2 pt-2 text-xs">
+                  <div className="bg-border h-px flex-1" />
+                  <span>{t("web.auth.login.or")}</span>
+                  <div className="bg-border h-px flex-1" />
+                </div>
+              )}
             </div>
           )}
           {oauthProviders.length > 0 && (
             <div className="space-y-2">
               {oauthProviders.map((entry) => (
-                <form
-                  key={entry.id}
-                  method="post"
-                  action={`/api/v2/auth/oauth/${entry.installation_id}/init${nextParam}`}
-                >
-                  <Button type="submit" variant="outline" className="w-full justify-start gap-3">
+                <Button key={entry.id} asChild variant="outline" className="w-full gap-3">
+                  <a href={startHref(entry.installation_id ?? "")} onClick={() => clearSignedOut()}>
                     {entry.icon_url && <img src={entry.icon_url} alt="" className="h-5 w-5" />}
-                    <span>{entry.display_name}</span>
-                  </Button>
-                </form>
+                    <span>{t("signIn.withProvider", { provider: entry.display_name })}</span>
+                  </a>
+                </Button>
               ))}
-              <div className="text-muted-foreground flex items-center gap-2 pt-2 text-xs">
-                <div className="bg-border h-px flex-1" />
-                <span>or</span>
-                <div className="bg-border h-px flex-1" />
-              </div>
+              {passwordFormShown && (
+                <div className="text-muted-foreground flex items-center gap-2 pt-2 text-xs">
+                  <div className="bg-border h-px flex-1" />
+                  <span>{t("web.auth.login.or")}</span>
+                  <div className="bg-border h-px flex-1" />
+                </div>
+              )}
             </div>
           )}
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="username">Username</Label>
-              <Input
-                id="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                autoComplete="username"
-                autoFocus
-                required
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="password">Password</Label>
-              <PasswordInput
-                id="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-                required
-              />
-            </div>
-            {credentialProviders.length > 1 && (
+          {passwordFormShown && (
+            <form onSubmit={handleSubmit} className="space-y-4">
               <div className="space-y-2">
-                <Label>Sign in with</Label>
-                <Select value={selectedProvider} onValueChange={setProvider}>
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {credentialProviders.map((entry) => (
-                      <SelectItem key={entry.id} value={entry.id}>
-                        {entry.display_name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Label htmlFor="username">{t("web.auth.username")}</Label>
+                <Input
+                  id="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  autoComplete="username"
+                  autoFocus
+                  required
+                />
               </div>
-            )}
-            <Button type="submit" className="w-full" disabled={submitting}>
-              {submitting ? "Signing in..." : "Sign in"}
-            </Button>
-          </form>
+              <div className="space-y-2">
+                <Label htmlFor="password">{t("web.auth.password")}</Label>
+                <PasswordInput
+                  id="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                />
+                {forgotPasswordShown && (
+                  <div className="flex justify-end">
+                    <Link
+                      to={forgotPasswordHref}
+                      className="text-muted-foreground hover:text-foreground text-xs underline-offset-4 hover:underline"
+                    >
+                      {t("web.auth.login.forgotPassword")}
+                    </Link>
+                  </div>
+                )}
+              </div>
+              {(credentialProviders.length > 1 || hasDirectoryProvider) && (
+                <div className="space-y-2">
+                  <Label htmlFor={providerPickerId}>{t("web.auth.login.providerLabel")}</Label>
+                  <Select value={selectedProvider} onValueChange={setProvider}>
+                    <SelectTrigger
+                      id={providerPickerId}
+                      className="w-full"
+                      aria-describedby={hasDirectoryProvider ? providerPickerHintId : undefined}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {hasDirectoryProvider && (
+                        <SelectItem value={AUTO_PROVIDER}>
+                          {t("web.auth.login.providerAutomatic")}
+                        </SelectItem>
+                      )}
+                      {credentialProviders.map((entry) => (
+                        <SelectItem key={entry.id} value={entry.id}>
+                          {entry.display_name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {hasDirectoryProvider ? (
+                    <p id={providerPickerHintId} className="text-muted-foreground text-xs">
+                      {t("web.auth.login.providerAutomaticHint")}
+                    </p>
+                  ) : null}
+                </div>
+              )}
+              <Button type="submit" className="w-full" disabled={submitting}>
+                {submitting ? t("web.auth.login.signingIn") : t("web.auth.signIn")}
+              </Button>
+            </form>
+          )}
 
           <div className="space-y-4">
             <Separator />
             <div className="space-y-3">
               <div>
-                <h2 className="text-sm font-semibold">Use your phone instead</h2>
+                <h2 className="text-sm font-semibold">{t("web.auth.login.device.title")}</h2>
                 <p className="text-muted-foreground mt-1 text-sm">
-                  Scan a code, sign in there, and approve this device.
+                  {t("web.auth.login.device.description")}
                 </p>
               </div>
               {!deviceSession ? (
@@ -351,44 +705,33 @@ export default function Login() {
                   disabled={startingDeviceLogin}
                   onClick={() => void handleStartDeviceLogin()}
                 >
-                  {startingDeviceLogin ? "Generating code..." : "Show QR code"}
+                  {startingDeviceLogin
+                    ? t("web.auth.login.device.generatingCode")
+                    : t("web.auth.login.device.showQrCode")}
                 </Button>
               ) : (
                 <div className="border-border/60 bg-background/50 space-y-4 rounded-md border p-4">
                   <div className="flex justify-center rounded-md bg-white p-3">
                     <QRCode value={deviceSession.verification_uri_complete} size={176} />
                   </div>
-                  <div className="space-y-2 text-center">
-                    <div>
-                      <div className="text-muted-foreground text-xs tracking-[0.12em] uppercase">
-                        Match code
-                      </div>
-                      <div className="text-lg font-semibold">{deviceSession.match_code}</div>
+                  <div className="space-y-1 text-center">
+                    <p className="text-muted-foreground text-sm">
+                      {t("web.auth.login.device.goToAndEnter", {
+                        url: deviceSession.verification_uri,
+                        address: (chunks) => (
+                          <code className="text-foreground [font-family:inherit] break-all">
+                            {chunks}
+                          </code>
+                        ),
+                      })}
+                    </p>
+                    <div
+                      className="font-mono text-2xl font-semibold tracking-[0.12em]"
+                      aria-hidden="true"
+                    >
+                      {formatDeviceCode(deviceSession.user_code)}
                     </div>
-                    {showDeviceFallback ? (
-                      <div className="space-y-2">
-                        <div>
-                          <div className="text-muted-foreground text-xs tracking-[0.12em] uppercase">
-                            Enter this code if needed
-                          </div>
-                          <div className="font-mono text-lg font-semibold">
-                            {deviceSession.user_code}
-                          </div>
-                        </div>
-                        <p className="text-muted-foreground text-xs break-all">
-                          {deviceSession.verification_uri}
-                        </p>
-                      </div>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        className="text-muted-foreground hover:text-foreground mx-auto h-auto px-0 py-1 text-xs"
-                        onClick={() => setShowDeviceFallback(true)}
-                      >
-                        Can&apos;t scan the QR code?
-                      </Button>
-                    )}
+                    <span className="sr-only">{spokenDeviceCode(deviceSession.user_code)}</span>
                   </div>
                   <div className="space-y-2">
                     <Button
@@ -396,15 +739,21 @@ export default function Login() {
                       variant="outline"
                       className="w-full"
                       onClick={() => {
+                        if (pendingDeviceCode.current) {
+                          cancelDeviceLogin(pendingDeviceCode.current);
+                          pendingDeviceCode.current = null;
+                        }
                         setDeviceSession(null);
-                        setDeviceStatusMessage("");
-                        setShowDeviceFallback(false);
+                        setDeviceStatus(null);
                       }}
                     >
-                      Start over
+                      {t("web.auth.login.device.startOver")}
                     </Button>
                     <p className="text-muted-foreground text-center text-sm">
-                      {devicePolling ? "Checking for approval..." : deviceStatusMessage}
+                      {devicePolling
+                        ? t("web.auth.login.device.checking")
+                        : deviceStatus &&
+                          ("key" in deviceStatus ? t(deviceStatus.key) : deviceStatus.text)}
                     </p>
                   </div>
                 </div>
@@ -412,12 +761,17 @@ export default function Login() {
             </div>
           </div>
 
-          <p className="text-muted-foreground text-center text-sm">
-            Don&apos;t have an account?{" "}
-            <Link to={signupHref} className="text-foreground underline hover:no-underline">
-              Sign up
-            </Link>
-          </p>
+          {signupOpen && (
+            <p className="text-muted-foreground text-center text-sm">
+              {t("web.auth.login.noAccount", {
+                link: (chunks) => (
+                  <Link to={signupHref} className="text-foreground underline hover:no-underline">
+                    {chunks}
+                  </Link>
+                ),
+              })}
+            </p>
+          )}
         </CardContent>
       </Card>
     </main>

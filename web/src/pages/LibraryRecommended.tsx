@@ -1,14 +1,23 @@
 import { buildLibraryCollectionCatalogHref } from "./catalogSearchParams";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSectionTitle } from "@/lib/sectionTitle";
 import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router";
+import { LayoutDashboard } from "lucide-react";
 import type { HomeSectionItemsResponse, ResolvedSection } from "@/api/types";
+import { useLibraryHasItems } from "@/hooks/queries/catalog";
 import { useLibraryCollectionItems } from "@/hooks/queries/libraryCollections";
 import { fetchLibrarySectionItems, useLibraryLayout } from "@/hooks/queries/sections";
 import { useSidebarPins } from "@/hooks/queries/sidebarPins";
+import { usePinLabel } from "@/hooks/queries/pinLabels";
 import MediaCarousel from "@/components/MediaCarousel";
 import ItemCard from "@/components/ItemCard";
 import { useOverlayPrefs } from "@/hooks/useOverlayPrefs";
 import HeroBanner from "@/components/HeroBanner";
+import LibraryEmptyState from "@/components/LibraryEmptyState";
+import { loadErrorDescription } from "@/components/loadErrorDescription";
+import PageUnavailable from "@/components/PageUnavailable";
+import RefreshFailedNotice from "@/components/RefreshFailedNotice";
 import NowListeningHero from "@/components/NowListeningHero";
 import SectionRow from "@/components/SectionRow";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -17,10 +26,13 @@ import { sectionKeys } from "@/hooks/queries/keys";
 import { planNextHomeSectionBatch } from "./homeSectionQueue";
 import { buildHomeSectionViewModel, type HomeSectionSlot } from "./homeSectionState";
 import { collectCachedHomeSections } from "./homeSectionCache";
+import { useDedupedSections } from "./sectionDedupe";
 import { isAudiobookLibraryType } from "./libraryPageSearchParams";
 import { useUICustomization } from "@/hooks/useUICustomization";
 import { carouselCardWidthClasses } from "@/lib/uiCustomization";
 import { useSectionRefreshSignal } from "./homeSurfaceRefresh";
+import { useIsActingAdmin } from "@/hooks/useIsActingAdmin";
+import { useT, type Translate } from "@/i18n";
 
 interface LibraryRecommendedProps {
   libraryId: number;
@@ -42,14 +54,28 @@ export default function LibraryRecommended({
   libraryType = "",
   onHeroStateChange,
 }: LibraryRecommendedProps) {
+  const t = useT();
   const queryClient = useQueryClient();
-  const { data, isLoading } = useLibraryLayout(libraryId);
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    refetch,
+    isFetching: layoutFetching,
+    // The library page owns this read and starts it on its own mount (see
+    // LibraryPage). A failure that landed while the page waited for its saved
+    // state is shown as it is, rather than starting a second deadline here.
+  } = useLibraryLayout(libraryId, { retryOnMount: false });
   const { data: sectionRefreshSignal = 0 } = useSectionRefreshSignal();
+  const sectionTitle = useSectionTitle();
   const [loadedSections, setLoadedSections] = useState<Map<string, ResolvedSection>>(new Map());
   const [failedIds, setFailedIds] = useState<Set<string>>(new Set());
   const [inFlightIds, setInFlightIds] = useState<Set<string>>(new Set());
   const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
-  const activeSectionIdsRef = useRef<Set<string>>(new Set());
+  // Every reset below starts a new load generation. A request only reports
+  // back into the generation that started it.
+  const loadGenerationRef = useRef(0);
 
   const layout = useMemo(() => data?.sections ?? [], [data?.sections]);
   const layoutResetKey = layout
@@ -61,7 +87,6 @@ export default function LibraryRecommended({
 
   useEffect(() => {
     const activeIds = layout.map((section) => section.id);
-    activeSectionIdsRef.current = new Set(activeIds);
     setLoadedSections(
       collectCachedHomeSections(layout, (sectionId) =>
         queryClient.getQueryData<HomeSectionItemsResponse>(
@@ -74,7 +99,10 @@ export default function LibraryRecommended({
     setCompletedIds(new Set());
 
     return () => {
-      activeSectionIdsRef.current = new Set();
+      // Cancelling settles each in-flight request with its pre-fetch data, or
+      // a CancelledError when there was none. Neither answers the next
+      // generation, which re-requests these sections itself.
+      loadGenerationRef.current += 1;
       activeIds.forEach((sectionId) => {
         void queryClient.cancelQueries({
           queryKey: sectionKeys.libraryItems(libraryId, sectionId),
@@ -95,6 +123,7 @@ export default function LibraryRecommended({
 
     if (nextIds.length === 0) return;
 
+    const generation = loadGenerationRef.current;
     setInFlightIds((prev) => {
       const next = new Set(prev);
       nextIds.forEach((id) => next.add(id));
@@ -102,14 +131,16 @@ export default function LibraryRecommended({
     });
 
     nextIds.forEach((sectionId) => {
+      const featured = layout.some((section) => section.id === sectionId && section.featured);
       void queryClient
         .fetchQuery<HomeSectionItemsResponse>({
           queryKey: sectionKeys.libraryItems(libraryId, sectionId),
-          queryFn: ({ signal }) => fetchLibrarySectionItems(libraryId, sectionId, { signal }),
+          queryFn: ({ signal }) =>
+            fetchLibrarySectionItems(libraryId, sectionId, { signal, featured }),
           staleTime: SECTION_STALE_TIME,
         })
         .then((response) => {
-          if (!activeSectionIdsRef.current.has(sectionId)) return;
+          if (loadGenerationRef.current !== generation) return;
 
           setLoadedSections((prev) => {
             const next = new Map(prev);
@@ -129,7 +160,7 @@ export default function LibraryRecommended({
           });
         })
         .catch(() => {
-          if (!activeSectionIdsRef.current.has(sectionId)) return;
+          if (loadGenerationRef.current !== generation) return;
 
           setFailedIds((prev) => {
             const next = new Set(prev);
@@ -143,7 +174,7 @@ export default function LibraryRecommended({
           });
         })
         .finally(() => {
-          if (!activeSectionIdsRef.current.has(sectionId)) return;
+          if (loadGenerationRef.current !== generation) return;
 
           setInFlightIds((prev) => {
             if (!prev.has(sectionId)) return prev;
@@ -155,9 +186,10 @@ export default function LibraryRecommended({
     });
   }, [completedIds, inFlightIds, layout, libraryId, queryClient]);
 
+  const visibleSections = useDedupedSections(layout, loadedSections);
   const viewModel = buildHomeSectionViewModel({
     layout,
-    loadedSections,
+    loadedSections: visibleSections,
     failedIds,
   });
 
@@ -170,6 +202,38 @@ export default function LibraryRecommended({
   useEffect(() => {
     onHeroStateChange?.(hasRenderedHero);
   }, [hasRenderedHero, onHeroStateChange]);
+
+  // Every section resolving empty is not proof on its own (watch-state rows are
+  // empty for a new viewer), so confirm the library holds nothing before
+  // replacing the blank page with the empty-library state.
+  const layoutUnavailable = isError && !data;
+  const sectionsSettledEmpty =
+    !isLoading &&
+    !layoutUnavailable &&
+    (viewModel.hero === null || viewModel.hero.state === "empty") &&
+    viewModel.rows.every((slot) => slot.state === "empty");
+  const { data: libraryHasItems } = useLibraryHasItems(libraryId, {
+    enabled: sectionsSettledEmpty,
+  });
+
+  // Refetches one section in place through the regular loader, keeping its
+  // current items on screen; the Featured hero uses it while an on-view
+  // translation runs.
+  const refreshSection = (sectionId: string) => {
+    void queryClient
+      .invalidateQueries({
+        queryKey: sectionKeys.libraryItems(libraryId, sectionId),
+        refetchType: "none",
+      })
+      .then(() =>
+        setCompletedIds((prev) => {
+          if (!prev.has(sectionId)) return prev;
+          const next = new Set(prev);
+          next.delete(sectionId);
+          return next;
+        }),
+      );
+  };
 
   const retrySection = (sectionId: string) => {
     queryClient.removeQueries({ queryKey: sectionKeys.libraryItems(libraryId, sectionId) });
@@ -191,26 +255,71 @@ export default function LibraryRecommended({
     return null;
   }
 
+  // Without a layout there are no sections to show, so a failed layout read
+  // would otherwise leave the tab blank. A failed refetch keeps the cached one.
+  if (layoutUnavailable) {
+    return (
+      <PageUnavailable
+        title={t("web.library.recommended.loadFailed")}
+        description={loadErrorDescription(error)}
+        onRetry={() => void refetch()}
+        retrying={layoutFetching}
+      />
+    );
+  }
+
+  if (sectionsSettledEmpty && libraryHasItems === false) {
+    return (
+      <div className="px-4 py-4 sm:px-6 sm:py-6 lg:px-10 xl:px-12">
+        <LibraryEmptyState libraryId={libraryId} />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-10 sm:space-y-12">
-      {renderHeroSlot(viewModel.hero, retrySection, libraryId, libraryType)}
+      {renderHeroSlot(t, viewModel.hero, retrySection, refreshSection, libraryId, libraryType)}
+      {/* A layout refetch (after playback, a library change, a reconnect)
+          failed: the cached layout stays, and the layout can be retried. */}
+      {isError ? (
+        <div className="px-4 sm:px-6 lg:px-10 xl:px-12">
+          <RefreshFailedNotice
+            message={t("web.library.recommended.refreshFailed")}
+            error={error}
+            onRetry={() => void refetch()}
+            retrying={layoutFetching}
+          />
+        </div>
+      ) : null}
+      {layout.length === 0 && libraryHasItems ? (
+        <div className="px-4 py-4 sm:px-6 sm:py-6 lg:px-10 xl:px-12">
+          <NoSectionsState />
+        </div>
+      ) : null}
       {viewModel.rows.map((slot) => {
         if (slot.state === "empty") {
           return null;
         }
         if (slot.state === "ready" && slot.section) {
-          return <SectionRow key={slot.layout.id} section={slot.section} libraryId={libraryId} />;
+          return (
+            <SectionRow
+              key={slot.layout.id}
+              section={slot.section}
+              libraryId={libraryId}
+              pinLabel={slot.layout.title}
+            />
+          );
         }
         if (slot.state === "error") {
           return (
             <SectionErrorRow
               key={slot.layout.id}
-              title={slot.layout.title}
+              title={sectionTitle(slot.layout)}
               onRetry={() => retrySection(slot.layout.id)}
             />
           );
         }
-        return <SectionLoadingRow key={slot.layout.id} title={slot.layout.title} />;
+        return <SectionLoadingRow key={slot.layout.id} title={sectionTitle(slot.layout)} />;
       })}
 
       {/* Pinned Collections */}
@@ -220,8 +329,10 @@ export default function LibraryRecommended({
 }
 
 function renderHeroSlot(
+  t: Translate,
   hero: HomeSectionSlot | null,
   retrySection: (sectionId: string) => void,
+  refreshSection: (sectionId: string) => void,
   libraryId: number,
   libraryType: string,
 ) {
@@ -242,6 +353,7 @@ function renderHeroSlot(
         bleed
         reserveHeaderSpace
         libraryId={libraryId}
+        onRefreshItems={() => refreshSection(hero.layout.id)}
       />
     );
   }
@@ -250,15 +362,13 @@ function renderHeroSlot(
     return (
       <section className="px-4 pt-24 sm:px-6 lg:px-10 xl:px-12">
         <div className="surface-panel flex items-center justify-between rounded-[1.8rem] border-0 px-5 py-6">
-          <p className="text-muted-foreground text-sm">
-            The featured section could not be loaded right now.
-          </p>
+          <p className="text-muted-foreground text-sm">{t("web.library.recommended.heroFailed")}</p>
           <button
             type="button"
             onClick={() => retrySection(hero.layout.id)}
             className="border-border hover:bg-muted/40 rounded-lg border px-4 py-2 text-sm font-medium"
           >
-            Retry section
+            {t("web.library.recommended.retrySection")}
           </button>
         </div>
       </section>
@@ -272,6 +382,40 @@ function renderHeroSlot(
   return <Skeleton className={`w-full rounded-none ${HERO_BANNER_SIZE_TALL}`} />;
 }
 
+// The library has media but this page has no sections. Settings > Home Screen
+// edits a library page once that library is picked as its scope.
+function NoSectionsState() {
+  const t = useT();
+  const actingAdmin = useIsActingAdmin();
+
+  return (
+    <div className="surface-panel flex min-h-64 flex-col items-center justify-center gap-3 rounded-[1.8rem] border-0 px-6 py-10 text-center">
+      <LayoutDashboard className="text-muted-foreground h-10 w-10" aria-hidden="true" />
+      <div className="space-y-1">
+        <p className="text-sm font-medium">{t("web.library.recommended.noSections")}</p>
+        <p className="text-muted-foreground max-w-sm text-sm">
+          {actingAdmin
+            ? t("web.library.recommended.noSectionsAdmin")
+            : t("web.library.recommended.noSectionsBody")}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-4">
+        {actingAdmin ? (
+          <Link to="/admin/sections" className="text-primary text-sm font-medium hover:underline">
+            {t("web.library.recommended.manageSections")}
+          </Link>
+        ) : null}
+        <Link
+          to="/settings/home-screen"
+          className="text-primary text-sm font-medium hover:underline"
+        >
+          {t("web.library.recommended.customize")}
+        </Link>
+      </div>
+    </div>
+  );
+}
+
 function SectionLoadingRow({ title }: { title: string }) {
   return (
     <MediaCarousel title={title} loading>
@@ -281,17 +425,20 @@ function SectionLoadingRow({ title }: { title: string }) {
 }
 
 function SectionErrorRow({ title, onRetry }: { title: string; onRetry: () => void }) {
+  const t = useT();
   return (
     <section className="space-y-3 px-4 sm:px-6 lg:px-10 xl:px-12">
       <h2 className="text-foreground text-xl font-semibold tracking-tight">{title}</h2>
       <div className="surface-panel flex items-center justify-between rounded-[1.4rem] border-0 px-5 py-4">
-        <p className="text-muted-foreground text-sm">This section could not be loaded right now.</p>
+        <p className="text-muted-foreground text-sm">
+          {t("web.library.recommended.sectionFailed")}
+        </p>
         <button
           type="button"
           onClick={onRetry}
           className="border-border hover:bg-muted/40 rounded-lg border px-4 py-2 text-sm font-medium"
         >
-          Retry
+          {t("common.retry")}
         </button>
       </div>
     </section>
@@ -300,9 +447,15 @@ function SectionErrorRow({ title, onRetry }: { title: string; onRetry: () => voi
 
 function PinnedCollections({ libraryId }: { libraryId: number }) {
   const { pins } = useSidebarPins();
-  const pinnedCollections = (pins[String(libraryId)] ?? []).filter(
-    (pin) => pin.type === "collection",
+  const pinnedCollections = useMemo(
+    () =>
+      (pins[String(libraryId)] ?? []).flatMap((pin) =>
+        pin.type === "collection" ? [{ ...pin, libraryId }] : [],
+      ),
+    [libraryId, pins],
   );
+  // Named like the sidebar names the pin: by the collection's current title.
+  const pinLabel = usePinLabel(pinnedCollections);
 
   return (
     <>
@@ -311,7 +464,7 @@ function PinnedCollections({ libraryId }: { libraryId: number }) {
           key={collection.id}
           libraryId={libraryId}
           collectionId={collection.id}
-          name={collection.label}
+          name={pinLabel(collection)}
         />
       ))}
     </>

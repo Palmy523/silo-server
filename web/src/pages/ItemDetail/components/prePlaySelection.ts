@@ -15,7 +15,8 @@ import { getLanguageName } from "@/player/utils/languageNames";
 import { normalizeSubtitleMode } from "@/player/utils/subtitleMode";
 import { resolveSubtitleAutoSelect } from "@/player/utils/subtitleSort";
 import { getSubtitleFormatLabel } from "@/player/utils/subtitleCodecs";
-import { formatChannels, mapAudioLabel } from "@/lib/mediaFormat";
+import { audioTrackLabel, formatChannels } from "@/lib/mediaFormat";
+import { t } from "@/i18n";
 import {
   buildVersionSubtitleInventory,
   type VersionSubtitleInventoryRow,
@@ -33,6 +34,8 @@ export interface PrePlaySubtitleCandidateSections {
   all: PrePlaySubtitleCandidate[];
 }
 
+// These labels are part of a saved subtitle preference's track signature, which is matched
+// exactly later, so they stay the same in every interface language.
 function normalizeTrackLabel(track: VersionSubtitleTrack, fallbackIndex: number): string {
   return (
     track.title?.trim() ||
@@ -50,12 +53,6 @@ function normalizeDownloadedLabel(subtitle: DownloadedSubtitle): string {
     return `${releaseName} (${provider})`;
   }
   return releaseName || provider || getLanguageName(subtitle.language?.trim() || "unknown");
-}
-
-export function formatSubtitleCandidateSummary(
-  row: Pick<VersionSubtitleInventoryRow, "languageLabel" | "forced" | "hearingImpaired">,
-): string {
-  return row.languageLabel;
 }
 
 export function inferSubtitleFlagsFromTitle(title: string | undefined): {
@@ -83,10 +80,12 @@ export interface SubtitlePillSummarySource {
  * stay in the open selector, where meaningful details have room to display.
  */
 export function formatSubtitlePillSummary(source: SubtitlePillSummarySource): string {
-  const name = source.languageLabel?.trim() || source.label?.trim() || "Unknown";
+  const name =
+    source.languageLabel?.trim() || source.label?.trim() || t("web.detail.subtitles.unknown");
   const parts = [name];
-  if (source.hearingImpaired && !/\b(?:sdh|cc|hi)\b/i.test(name)) parts.push("(SDH)");
-  if (source.forced && !/forced/i.test(name)) parts.push("(Forced)");
+  if (source.hearingImpaired && !/\b(?:sdh|cc|hi)\b/i.test(name))
+    parts.push(t("web.detail.subtitles.sdhMarker"));
+  if (source.forced && !/forced/i.test(name)) parts.push(t("web.detail.subtitles.forcedMarker"));
   const text = parts.join(" ");
   const codec = source.codec?.trim();
   const format = getSubtitleFormatLabel(codec) || codec?.toUpperCase();
@@ -144,11 +143,11 @@ export function resolveSelectedAudioLanguage(
 
 export function formatAudioTrackSummary(track: VersionAudioTrack | undefined): string {
   if (!track) {
-    return "Unknown";
+    return t("web.detail.audio.unknown");
   }
 
-  const language = getLanguageName(track.language ?? "") || "Unknown";
-  const codec = track.codec ? mapAudioLabel(track.codec) : "";
+  const language = getLanguageName(track.language ?? "") || t("web.detail.audio.unknown");
+  const codec = audioTrackLabel(track);
   const channels = formatChannels(track.channels);
   return [language, codec, channels].filter(Boolean).join(" · ");
 }
@@ -210,7 +209,7 @@ export function buildPrePlaySubtitleCandidates(
           hearing_impaired: row.hearingImpaired,
           track_index: row.index,
         },
-        summary: formatSubtitleCandidateSummary(row),
+        summary: row.languageLabel,
       };
       all.push(candidate);
       return candidate;
@@ -232,7 +231,7 @@ export function buildPrePlaySubtitleCandidates(
         hearing_impaired: row.hearingImpaired,
         downloaded_subtitle_id: row.downloadedSubtitleId,
       },
-      summary: formatSubtitleCandidateSummary(row),
+      summary: row.languageLabel,
     };
     all.push(candidate);
     return candidate;
@@ -253,7 +252,6 @@ export function resolveAutoSubtitleSelection(options: {
   subtitleMode?: SubtitleMode;
   showForcedSubtitles?: boolean;
   audioLanguage?: string | null;
-  profileLanguage?: string | null;
 }): PrePlaySubtitleCandidate | null {
   const {
     candidates,
@@ -262,7 +260,6 @@ export function resolveAutoSubtitleSelection(options: {
     subtitleMode,
     showForcedSubtitles = true,
     audioLanguage,
-    profileLanguage,
   } = options;
 
   if (candidates.length === 0) {
@@ -286,7 +283,6 @@ export function resolveAutoSubtitleSelection(options: {
     preferredLanguage: preferredSubtitleLanguage ?? null,
     preferredTrackSignature: preferredSubtitleTrackSignature ?? null,
     audioLanguage: audioLanguage ?? null,
-    profileLanguage: profileLanguage ?? null,
     showForcedSubtitles,
   });
 

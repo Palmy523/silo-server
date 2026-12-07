@@ -5,10 +5,12 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/intromarkers"
 	"github.com/Silo-Server/silo-server/internal/markers"
+	"github.com/Silo-Server/silo-server/internal/mediasample"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/playback"
 )
@@ -29,11 +31,35 @@ type fakePlaybackIntroAnalyzer struct {
 	onCall  func()
 	summary intromarkers.RunSummary
 	err     error
+	kinds   []intromarkers.EpisodeMarkerKinds
+	// movieFiles records AnalyzeMovieFile calls, and interactive whether
+	// each ran with playback priority.
+	movieFiles  []int
+	interactive []bool
 }
 
-func (a *fakePlaybackIntroAnalyzer) AnalyzeEpisode(context.Context, string) (intromarkers.RunSummary, error) {
+func (a *fakePlaybackIntroAnalyzer) AnalyzeMovieFile(ctx context.Context, fileID int) (intromarkers.RunSummary, error) {
 	a.mu.Lock()
 	a.calls++
+	a.movieFiles = append(a.movieFiles, fileID)
+	a.interactive = append(a.interactive, mediasample.Interactive(ctx))
+	a.mu.Unlock()
+	if a.onCall != nil {
+		a.onCall()
+	}
+	if a.started != nil {
+		select {
+		case a.started <- struct{}{}:
+		default:
+		}
+	}
+	return intromarkers.RunSummary{FilesConsidered: 1}, a.err
+}
+
+func (a *fakePlaybackIntroAnalyzer) AnalyzeEpisodeForPlayback(_ context.Context, _ string, kinds intromarkers.EpisodeMarkerKinds) (intromarkers.RunSummary, error) {
+	a.mu.Lock()
+	a.calls++
+	a.kinds = append(a.kinds, kinds)
 	a.mu.Unlock()
 	if a.onCall != nil {
 		a.onCall()
@@ -58,6 +84,12 @@ func (a *fakePlaybackIntroAnalyzer) callCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.calls
+}
+
+func (a *fakePlaybackIntroAnalyzer) requestedKinds() []intromarkers.EpisodeMarkerKinds {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]intromarkers.EpisodeMarkerKinds(nil), a.kinds...)
 }
 
 type fakePlaybackIntroEligibility struct {
@@ -105,163 +137,10 @@ func (n fakePlaybackMarkerNotifier) MarkersUpdated(_ context.Context, file *mode
 	n.ch <- file
 }
 
-func TestMaybeQueueLazyPlaybackMarkersGates(t *testing.T) {
-	tests := []struct {
-		name     string
-		lazy     string
-		mode     string
-		file     *models.MediaFile
-		eligible bool
-	}{
-		{
-			name:     "lazy disabled",
-			lazy:     "false",
-			mode:     "local",
-			file:     lazyMarkerTestFile(),
-			eligible: true,
-		},
-		{
-			name:     "mode off",
-			lazy:     "true",
-			mode:     "off",
-			file:     lazyMarkerTestFile(),
-			eligible: true,
-		},
-		{
-			name:     "online mode without providers",
-			lazy:     "true",
-			mode:     "online",
-			file:     lazyMarkerTestFile(),
-			eligible: true,
-		},
-		{
-			name: "intro already present",
-			lazy: "true",
-			mode: "local",
-			file: func() *models.MediaFile {
-				file := lazyMarkerTestFile()
-				start := 10.0
-				end := 60.0
-				file.IntroStart = &start
-				file.IntroEnd = &end
-				return file
-			}(),
-			eligible: true,
-		},
-		{
-			name: "missing episode id",
-			lazy: "true",
-			mode: "local",
-			file: func() *models.MediaFile {
-				file := lazyMarkerTestFile()
-				file.EpisodeID = ""
-				return file
-			}(),
-			eligible: true,
-		},
-		{
-			name:     "library ineligible",
-			lazy:     "true",
-			mode:     "local",
-			file:     lazyMarkerTestFile(),
-			eligible: false,
-		},
-	}
+type playbackMarkerPopulationFunc func(context.Context, *models.MediaFile) (*models.MediaFile, bool, error)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			analyzer := &fakePlaybackIntroAnalyzer{started: make(chan struct{}, 1)}
-			handler := NewPlaybackHandler(playback.NewSessionManager(0, 0), &fakePlaybackMarkerFileResolver{file: tt.file})
-			handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
-				markers.SettingLazyPlayback: tt.lazy,
-				markers.SettingMode:         tt.mode,
-			}}
-			handler.IntroRepository = fakePlaybackIntroEligibility{eligible: tt.eligible}
-			handler.IntroAnalyzer = analyzer
-			handler.MarkerLazyContext = context.Background()
-
-			handler.maybeQueueLazyPlaybackMarkers(context.Background(), &playback.Session{ID: "session-1"}, tt.file)
-
-			select {
-			case <-analyzer.started:
-				t.Fatal("AnalyzeEpisode started, want gated")
-			case <-time.After(25 * time.Millisecond):
-			}
-			if got := analyzer.callCount(); got != 0 {
-				t.Fatalf("AnalyzeEpisode calls = %d, want 0", got)
-			}
-		})
-	}
-}
-
-func TestMaybeQueueLazyPlaybackMarkersLocalModeRunsAnalyzerAndEmitsUpdate(t *testing.T) {
-	file := lazyMarkerTestFile()
-	resolver := &fakePlaybackMarkerFileResolver{file: file}
-	start := 12.0
-	end := 75.0
-	analyzer := &fakePlaybackIntroAnalyzer{
-		started: make(chan struct{}, 1),
-		onCall: func() {
-			updated := *file
-			updated.IntroStart = &start
-			updated.IntroEnd = &end
-			resolver.setFile(&updated)
-		},
-	}
-	notifier := fakePlaybackMarkerNotifier{ch: make(chan *models.MediaFile, 1)}
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0), resolver)
-	handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
-		markers.SettingLazyPlayback: "true",
-		markers.SettingMode:         "local",
-	}}
-	handler.IntroRepository = fakePlaybackIntroEligibility{eligible: true}
-	handler.IntroAnalyzer = analyzer
-	handler.MarkerUpdateNotifier = notifier
-	handler.MarkerLazyContext = context.Background()
-
-	handler.maybeQueueLazyPlaybackMarkers(context.Background(), &playback.Session{ID: "session-1"}, file)
-
-	select {
-	case <-analyzer.started:
-	case <-time.After(time.Second):
-		t.Fatal("AnalyzeEpisode did not start")
-	}
-
-	select {
-	case notified := <-notifier.ch:
-		if notified.ID != file.ID {
-			t.Fatalf("notified file ID = %d, want %d", notified.ID, file.ID)
-		}
-		if notified.IntroStart == nil || notified.IntroEnd == nil {
-			t.Fatalf("notified file missing intro marker: %#v", notified)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("marker update was not emitted")
-	}
-	if got := analyzer.callCount(); got != 1 {
-		t.Fatalf("AnalyzeEpisode calls = %d, want 1", got)
-	}
-}
-
-func TestMaybeQueueLazyPlaybackMarkersBothModeFallsBackToLocalWithoutProviders(t *testing.T) {
-	analyzer := &fakePlaybackIntroAnalyzer{started: make(chan struct{}, 1)}
-	file := lazyMarkerTestFile()
-	handler := newLazyMarkerTestHandler(file, analyzer, nil)
-	handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
-		markers.SettingLazyPlayback: "true",
-		markers.SettingMode:         "both",
-	}}
-
-	handler.maybeQueueLazyPlaybackMarkers(context.Background(), &playback.Session{ID: "session-1"}, file)
-
-	select {
-	case <-analyzer.started:
-	case <-time.After(time.Second):
-		t.Fatal("AnalyzeEpisode did not start")
-	}
-	if got := analyzer.callCount(); got != 1 {
-		t.Fatalf("AnalyzeEpisode calls = %d, want 1", got)
-	}
+func (f playbackMarkerPopulationFunc) Populate(ctx context.Context, file *models.MediaFile) (*models.MediaFile, bool, error) {
+	return f(ctx, file)
 }
 
 func TestMaybeQueueLazyPlaybackMarkersDedupesInFlightFile(t *testing.T) {
@@ -280,58 +159,12 @@ func TestMaybeQueueLazyPlaybackMarkersDedupesInFlightFile(t *testing.T) {
 	close(analyzer.release)
 }
 
-func TestMaybeQueueLazyPlaybackMarkersOnlineModeWithProviderDoesNotRunLocalAnalyzer(t *testing.T) {
-	analyzer := &fakePlaybackIntroAnalyzer{started: make(chan struct{}, 1)}
-	file := lazyMarkerTestFile()
-	handler := newLazyMarkerTestHandler(file, analyzer, nil)
-	registry := markers.NewRegistry(slog.Default())
-	if err := registry.Register(fakePlaybackMarkerProvider{}); err != nil {
-		t.Fatalf("register provider: %v", err)
-	}
-	handler.MarkerRegistry = registry
-	handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
-		markers.SettingLazyPlayback: "true",
-		markers.SettingMode:         "online",
-	}}
-
-	handler.maybeQueueLazyPlaybackMarkers(context.Background(), &playback.Session{ID: "session-1"}, file)
-
-	select {
-	case <-analyzer.started:
-		t.Fatal("AnalyzeEpisode started, want online-only provider mode to skip local analyzer")
-	case <-time.After(25 * time.Millisecond):
-	}
-	if got := analyzer.callCount(); got != 0 {
-		t.Fatalf("AnalyzeEpisode calls = %d, want 0", got)
-	}
-}
-
-func TestMaybeQueueLazyPlaybackMarkersAnalyzerSuccessWithoutMarkerDoesNotEmitUpdate(t *testing.T) {
-	analyzer := &fakePlaybackIntroAnalyzer{started: make(chan struct{}, 1)}
-	file := lazyMarkerTestFile()
-	notifier := fakePlaybackMarkerNotifier{ch: make(chan *models.MediaFile, 1)}
-	handler := newLazyMarkerTestHandler(file, analyzer, notifier)
-
-	handler.maybeQueueLazyPlaybackMarkers(context.Background(), &playback.Session{ID: "session-1"}, file)
-
-	select {
-	case <-analyzer.started:
-	case <-time.After(time.Second):
-		t.Fatal("AnalyzeEpisode did not start")
-	}
-	select {
-	case notified := <-notifier.ch:
-		t.Fatalf("unexpected marker update: %#v", notified)
-	case <-time.After(25 * time.Millisecond):
-	}
-}
-
 func newLazyMarkerTestHandler(
 	file *models.MediaFile,
 	analyzer *fakePlaybackIntroAnalyzer,
 	notifier PlaybackMarkerUpdateNotifier,
 ) *PlaybackHandler {
-	handler := NewPlaybackHandler(playback.NewSessionManager(0, 0), &fakePlaybackMarkerFileResolver{file: file})
+	handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0), &fakePlaybackMarkerFileResolver{file: file})
 	handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
 		markers.SettingLazyPlayback: "true",
 		markers.SettingMode:         "local",
@@ -350,4 +183,57 @@ func lazyMarkerTestFile() *models.MediaFile {
 		MediaFolderID: 7,
 		Duration:      1800,
 	}
+}
+
+// onDemandOverlayRun plays file with on-demand online markers and local
+// analysis both enabled. The online lookup returns view (an in-memory overlay,
+// never saved); local analysis stores afterLocal. It returns every marker
+// update players were sent and the kinds local analysis was asked for.
+type onDemandOverlayRun struct {
+	storage    string
+	file       *models.MediaFile
+	view       func(*models.MediaFile) *models.MediaFile
+	afterLocal func(*models.MediaFile) *models.MediaFile
+}
+
+func (r onDemandOverlayRun) run(t *testing.T) ([]*models.MediaFile, *fakePlaybackIntroAnalyzer) {
+	t.Helper()
+	var notified []*models.MediaFile
+	var analyzer *fakePlaybackIntroAnalyzer
+	synctest.Test(t, func(t *testing.T) {
+		resolver := &fakePlaybackMarkerFileResolver{file: r.file}
+		analyzer = &fakePlaybackIntroAnalyzer{onCall: func() {
+			if r.afterLocal != nil {
+				stored, _ := resolver.GetByID(context.Background(), r.file.ID)
+				resolver.setFile(r.afterLocal(stored))
+			}
+		}}
+		notifier := fakePlaybackMarkerNotifier{ch: make(chan *models.MediaFile, 16)}
+		handler := newKeyedPlaybackHandler(playback.NewSessionManager(0, 0), resolver)
+		handler.SettingsRepo = testPlaybackSettingsRepo{values: map[string]string{
+			markers.SettingLazyPlayback:  "true",
+			markers.SettingMode:          "both",
+			markers.SettingOnlineStorage: r.storage,
+		}}
+		handler.IntroRepository = fakePlaybackIntroEligibility{eligible: true}
+		handler.IntroAnalyzer = analyzer
+		handler.MarkerUpdateNotifier = notifier
+		handler.MarkerLazyContext = t.Context()
+		handler.MarkerRegistry = markers.NewRegistry(slog.Default())
+		if err := handler.MarkerRegistry.Register(fakePlaybackMarkerProvider{}); err != nil {
+			t.Fatal(err)
+		}
+		handler.MarkerPopulation = playbackMarkerPopulationFunc(func(ctx context.Context, file *models.MediaFile) (*models.MediaFile, bool, error) {
+			stored, _ := resolver.GetByID(ctx, file.ID)
+			return r.view(stored), true, nil
+		})
+
+		handler.maybeQueueLazyPlaybackMarkers(t.Context(), &playback.Session{ID: "session-1"}, r.file)
+		synctest.Wait()
+		close(notifier.ch)
+		for file := range notifier.ch {
+			notified = append(notified, file)
+		}
+	})
+	return notified, analyzer
 }

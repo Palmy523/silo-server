@@ -51,6 +51,10 @@ func (f *fakeStreamDenyClient) Get(ctx context.Context, key string) *redis.Strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.gets++
+	if err := ctx.Err(); err != nil {
+		cmd.SetErr(err)
+		return cmd
+	}
 	if f.err != nil {
 		cmd.SetErr(f.err)
 		return cmd
@@ -125,17 +129,6 @@ func newTestStreamDeny(t *testing.T) (*StreamDeny, *fakeStreamDenyClient, *strea
 	return deny, client, clock, handler
 }
 
-func TestStreamDenyNilIsNoOp(t *testing.T) {
-	var deny *StreamDeny
-	deny.Deny(t.Context(), "session")
-	if deny.Denied(t.Context(), "session") {
-		t.Fatal("nil StreamDeny reported a session denied")
-	}
-	if NewStreamDeny(nil) != nil {
-		t.Fatal("NewStreamDeny(nil) must return nil so callers can keep the no-op path")
-	}
-}
-
 func TestStreamDenyWritesMarkerWithTokenLifetime(t *testing.T) {
 	deny, client, _, _ := newTestStreamDeny(t)
 	deny.Deny(t.Context(), "sid-1")
@@ -148,6 +141,9 @@ func TestStreamDenyWritesMarkerWithTokenLifetime(t *testing.T) {
 	}
 	if !deny.Denied(t.Context(), "sid-1") {
 		t.Fatal("denied session reported as allowed")
+	}
+	if gets, sets := client.counts(); gets != 0 || sets != 1 {
+		t.Fatalf("gets = %d, sets = %d; want the deny to prime the cache with no lookup", gets, sets)
 	}
 	if deny.Denied(t.Context(), "sid-2") {
 		t.Fatal("unrelated session reported as denied")
@@ -186,17 +182,6 @@ func TestStreamDenyCachesLookupsPerSession(t *testing.T) {
 	}
 	if gets, _ := client.counts(); gets != 3 {
 		t.Fatalf("gets = %d, want a lookup for the second session", gets)
-	}
-}
-
-func TestStreamDenyLocalDenyIsVisibleWithoutLookup(t *testing.T) {
-	deny, client, _, _ := newTestStreamDeny(t)
-	deny.Deny(t.Context(), "sid-1")
-	if !deny.Denied(t.Context(), "sid-1") {
-		t.Fatal("local deny not visible")
-	}
-	if gets, sets := client.counts(); gets != 0 || sets != 1 {
-		t.Fatalf("gets = %d, sets = %d; want the deny to prime the cache with no lookup", gets, sets)
 	}
 }
 
@@ -244,6 +229,19 @@ func TestStreamDenyFailsOpenAndRateLimitsWarnings(t *testing.T) {
 	}
 }
 
+func TestStreamDenyLeavesAbandonedLookupsUncached(t *testing.T) {
+	deny, client, _, _ := newTestStreamDeny(t)
+	client.keys[StreamDenyKey("sid-1")] = fakeStreamDenyKey{value: "deny", ttl: MaxTokenTTL}
+
+	abandoned, cancel := context.WithCancel(t.Context())
+	cancel()
+	deny.Denied(abandoned, "sid-1")
+
+	if !deny.Denied(t.Context(), "sid-1") {
+		t.Fatal("a lookup the caller abandoned was cached as not denied")
+	}
+}
+
 func TestStreamDenySweepsExpiredCacheEntries(t *testing.T) {
 	deny, _, clock, _ := newTestStreamDeny(t)
 	for i := range streamDenyCacheSweepAt {
@@ -256,5 +254,36 @@ func TestStreamDenySweepsExpiredCacheEntries(t *testing.T) {
 	deny.mu.Unlock()
 	if size != 1 {
 		t.Fatalf("cache size = %d, want expired entries swept on insert", size)
+	}
+}
+
+// TestStreamDenyLookupSkipsTheCache pins that a writer acting for another
+// replica's stop reads Redis itself: a "not denied" answer cached a moment
+// before the stop must not hide it, and a failed read is reported.
+func TestStreamDenyLookupSkipsTheCache(t *testing.T) {
+	deny, client, _, _ := newTestStreamDeny(t)
+	if deny.Denied(t.Context(), "session") {
+		t.Fatal("unmarked session reported denied")
+	}
+	// Another replica stops the session.
+	client.mu.Lock()
+	client.keys[StreamDenyKey("session")] = fakeStreamDenyKey{value: streamDenyValue}
+	client.mu.Unlock()
+	if deny.Denied(t.Context(), "session") {
+		t.Fatal("cached answer expected before the cache window ends")
+	}
+	if denied, err := deny.Lookup(t.Context(), "session"); err != nil || !denied {
+		t.Fatalf("Lookup = %v, %v; want the marker another replica wrote", denied, err)
+	}
+	if denied, err := deny.Lookup(t.Context(), "other"); err != nil || denied {
+		t.Fatalf("Lookup of an unmarked session = %v, %v", denied, err)
+	}
+	client.setErr(errors.New("redis down"))
+	if _, err := deny.Lookup(t.Context(), "other"); err == nil {
+		t.Fatal("a failed read was not reported")
+	}
+	var none *StreamDeny
+	if denied, err := none.Lookup(t.Context(), "session"); err != nil || denied {
+		t.Fatalf("nil store Lookup = %v, %v", denied, err)
 	}
 }

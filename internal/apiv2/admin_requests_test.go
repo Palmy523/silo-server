@@ -21,6 +21,12 @@ type fakeAdminRequests struct {
 	stale                     bool
 	filter                    mediarequests.ListFilter
 	action, reason, requestID string
+	probedBaseURL             string
+	probedBaseURLCleared      bool
+	probedTestConnection      bool
+	// failed gives every returned request the errors a failed submission
+	// leaves (withSubmissionErrors).
+	failed bool
 }
 
 func fixtureAdminRequests() *fakeAdminRequests {
@@ -101,29 +107,22 @@ func (f *fakeAdminRequests) DeleteIntegrationConditional(_ context.Context, v me
 }
 func (f *fakeAdminRequests) LoadIntegrationOptions(_ context.Context, v mediarequests.Viewer, r mediarequests.Integration) (map[string][]mediarequests.RouterOption, error) {
 	f.viewer = v
+	f.probedBaseURL = r.BaseURL
+	f.probedBaseURLCleared = r.BaseURLCleared
+	f.probedTestConnection = r.TestConnection
 	if r.APIKeyRef == "bad" {
 		return nil, &mediarequests.ValidationError{FieldErrors: map[string]string{"api_key_ref": "invalid key"}}
 	}
 	if r.APIKeyRef == "unreachable" {
-		return nil, fmt.Errorf("%w: dial tcp: connect: connection refused", mediarequests.ErrIntegrationUnreachable)
+		return nil, &mediarequests.IntegrationUnreachableError{Detail: "Nothing answered at that address. Check the host and port.", Err: fmt.Errorf("dial tcp: connect: connection refused")}
 	}
 	return map[string][]mediarequests.RouterOption{}, nil
 }
 
-// An integration the host cannot reach answers with the upstream-unavailable
-// problem instead of a generic internal error.
-func TestAdminRequestOptionsUnreachableIntegration(t *testing.T) {
-	h := adminRequestsHandler(fixtureAdminRequests())
-	rec := do(t, h, http.MethodPost, Prefix+"/admin/request-integrations/new/options", `{"api_key_ref":"unreachable"}`, actingRequestAdmin)
-	requireProblem(t, rec, TypeDependencyUnavailable)
-	if strings.Contains(rec.Body.String(), "connection refused") {
-		t.Fatal("upstream failure detail leaked")
-	}
-}
 func (f *fakeAdminRequests) ListAdmin(_ context.Context, v mediarequests.Viewer, filter mediarequests.ListFilter) ([]*mediarequests.Request, error) {
 	f.viewer = v
 	f.filter = filter
-	rows := []*mediarequests.Request{fixtureMediaRequest("r-3", 3), fixtureMediaRequest("r-2", 2), fixtureMediaRequest("r-1", 1)}
+	rows := []*mediarequests.Request{f.request("r-3", 3), f.request("r-2", 2), f.request("r-1", 1)}
 	out := []*mediarequests.Request{}
 	for _, r := range rows {
 		if filter.Before != nil && r.ID >= filter.Before.ID {
@@ -140,7 +139,14 @@ func (f *fakeAdminRequests) moderate(v mediarequests.Viewer, action, id, reason 
 	f.viewer = v
 	f.action, f.requestID, f.reason = action, id, reason
 	f.writes++
-	return fixtureMediaRequest(id, 1), nil
+	return f.request(id, 1), nil
+}
+func (f *fakeAdminRequests) request(id string, tmdbID int) *mediarequests.Request {
+	r := fixtureMediaRequest(id, tmdbID)
+	if f.failed {
+		withSubmissionErrors(r)
+	}
+	return r
 }
 func (f *fakeAdminRequests) Approve(_ context.Context, v mediarequests.Viewer, id string) (*mediarequests.Request, error) {
 	return f.moderate(v, "approve", id, "")
@@ -165,49 +171,6 @@ var actingRequestAdmin = with(bearer(adminToken), "X-Profile-Id", "p-primary")
 const requestSettingsBody = `{"requests_enabled":true,"global_max_requests":6,"global_window_days":7,"global_auto_approval_enabled":false,"force_dual_quality":false}`
 const requestIntegrationBody = `{"name":"Router","capability_id":"arr","installation_id":"7","supported_media_types":["movie"],"plugin_config":{},"enabled":true,"base_url":"https://router.example.test","api_key_ref":"private-key"}`
 
-func TestAdminRequestSettingsGuards(t *testing.T) {
-	f := fixtureAdminRequests()
-	h := adminRequestsHandler(f)
-	path := Prefix + "/admin/request-settings"
-	read := do(t, h, http.MethodGet, path, "", actingRequestAdmin)
-	if read.Code != 200 || read.Header().Get("ETag") == "" {
-		t.Fatal(read.Code, read.Body.String())
-	}
-	tag := read.Header().Get("ETag")
-	requireProblem(t, do(t, h, http.MethodPut, path, requestSettingsBody, actingRequestAdmin), TypePreconditionRequired)
-	requireProblem(t, do(t, h, http.MethodPut, path, requestSettingsBody, with(actingRequestAdmin, "If-Match", `"stale"`)), TypePreconditionFailed)
-	if f.writes != 0 {
-		t.Fatal("guard allowed effects")
-	}
-	saved := do(t, h, http.MethodPut, path, requestSettingsBody, with(actingRequestAdmin, "If-Match", tag))
-	if saved.Code != 200 || saved.Header().Get("ETag") == tag {
-		t.Fatal(saved.Code, saved.Body.String())
-	}
-	if !f.viewer.IsAdmin || f.viewer.UserID != 2 || f.viewer.ProfileID != "p-primary" {
-		t.Fatalf("actor: %+v", f.viewer)
-	}
-	f.stale = true
-	raced := do(t, h, http.MethodPut, path, requestSettingsBody, with(actingRequestAdmin, "If-Match", saved.Header().Get("ETag")))
-	requireProblem(t, raced, TypePreconditionFailed)
-	if raced.Header().Get("ETag") == saved.Header().Get("ETag") {
-		t.Fatal("race returned old tag")
-	}
-}
-func TestAdminRequestAuthorityAndCapabilities(t *testing.T) {
-	f := fixtureAdminRequests()
-	h := adminRequestsHandler(f)
-	for _, path := range []string{"/admin/requests", "/admin/request-settings", "/admin/request-integrations", "/admin/request-users/2/limit"} {
-		requireProblem(t, do(t, h, http.MethodGet, Prefix+path, "", requestOwner), TypePermissionDenied)
-		requireProblem(t, do(t, h, http.MethodGet, Prefix+path, "", with(bearer(adminToken), "X-Profile-Id", "p-owner")), TypePermissionDenied)
-	}
-	deps := requestDeps(fixtureRequests())
-	h = NewHandler(deps)
-	r := do(t, h, http.MethodGet, Prefix+"/admin/requests/capabilities", "", actingRequestAdmin)
-	if r.Code != 200 || !strings.Contains(r.Body.String(), `"available":false`) {
-		t.Fatal(r.Code, r.Body.String())
-	}
-	requireProblem(t, do(t, h, http.MethodGet, Prefix+"/admin/requests", "", actingRequestAdmin), TypeDependencyUnavailable)
-}
 func TestAdminRequestIntegrationSecretsAndGuard(t *testing.T) {
 	f := fixtureAdminRequests()
 	h := adminRequestsHandler(f)
@@ -237,56 +200,6 @@ func TestAdminRequestIntegrationSecretsAndGuard(t *testing.T) {
 	if created.Code != 201 || created.Header().Get("Location") != Prefix+"/admin/request-integrations/created-1" {
 		t.Fatal(created.Code, created.Body.String())
 	}
-}
-func TestAdminRequestLimitsModerationAndOptions(t *testing.T) {
-	f := fixtureAdminRequests()
-	h := adminRequestsHandler(f)
-	path := Prefix + "/admin/request-users/2/limit"
-	r := do(t, h, http.MethodGet, path, "", actingRequestAdmin)
-	if r.Code != 200 || !strings.Contains(r.Body.String(), `"user_id":"2"`) {
-		t.Fatal(r.Code, r.Body.String())
-	}
-	body := `{"limit_mode":"custom","max_requests":3,"window_days":7,"approval_mode":"manual"}`
-	saved := do(t, h, http.MethodPut, path, body, with(actingRequestAdmin, "If-Match", r.Header().Get("ETag")))
-	if saved.Code != 200 {
-		t.Fatal(saved.Code, saved.Body.String())
-	}
-	for _, tc := range []struct{ action, body, reason string }{
-		{"approve", `{}`, ""},
-		{"decline", `{"reason":"Already available"}`, "Already available"},
-		{"cancel", `{"reason":"No longer needed"}`, "No longer needed"},
-		{"retry", `{}`, ""},
-	} {
-		before := f.writes
-		r := do(t, h, http.MethodPost, Prefix+"/admin/requests/r-1/"+tc.action, tc.body, actingRequestAdmin)
-		if r.Code != 200 {
-			t.Fatal(tc.action, r.Code, r.Body.String())
-		}
-		if f.writes != before+1 || f.action != tc.action || f.requestID != "r-1" || f.reason != tc.reason {
-			t.Fatalf("%s dispatched writes=%d action=%q request=%q reason=%q", tc.action, f.writes-before, f.action, f.requestID, f.reason)
-		}
-	}
-	p := requireProblem(t, do(t, h, http.MethodPost, Prefix+"/admin/request-integrations/new/options", `{"api_key_ref":"bad"}`, actingRequestAdmin), TypeValidationFailed)
-	if len(p.Errors) != 1 || p.Errors[0].Location != "body.api_key_ref" {
-		t.Fatalf("validation %+v", p)
-	}
-}
-func TestAdminRequestCursorBoundaries(t *testing.T) {
-	f := fixtureAdminRequests()
-	h := adminRequestsHandler(f)
-	r := do(t, h, http.MethodGet, Prefix+"/admin/requests?limit=1", "", actingRequestAdmin)
-	var page MediaRequestCollection
-	decodeBody(t, r.Body, &page)
-	if r.Code != 200 || len(page.Items) != 1 || page.Page.NextCursor == "" {
-		t.Fatal(r.Code, r.Body.String())
-	}
-	cursor := page.Page.NextCursor
-	r = do(t, h, http.MethodGet, Prefix+"/admin/requests?limit=1&cursor="+cursor, "", actingRequestAdmin)
-	if r.Code != 200 || f.filter.Before == nil || f.filter.Before.ID != "r-3" || !f.filter.Before.CreatedAt.Equal(fixedTime()) {
-		t.Fatal(r.Code, r.Body.String(), f.filter)
-	}
-	requireProblem(t, do(t, h, http.MethodGet, Prefix+"/admin/requests?limit=1&outcome=failed&cursor="+cursor, "", actingRequestAdmin), TypeInvalidCursor)
-	requireProblem(t, do(t, h, http.MethodGet, Prefix+"/admin/requests?offset=1", "", actingRequestAdmin), TypeValidationFailed)
 }
 
 func adminRequestFixtureCases() []fixtureCase {

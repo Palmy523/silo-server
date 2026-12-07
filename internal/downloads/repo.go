@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
+	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,16 +14,17 @@ import (
 
 const downloadColumns = `id, user_id, profile_id, device_id, media_file_id, content_id, episode_id, batch_id,
 	kind, status, format, quality, effective_quality, target_bitrate_kbps, revision, artifact_id, file_size, bytes_sent, error_message,
-	created_at, updated_at, completed_at, status_event_at`
-
-const insertDownloadSQL = `INSERT INTO downloads (id, user_id, profile_id, device_id, media_file_id, content_id,
-		episode_id, batch_id, kind, status, format, quality, effective_quality, target_bitrate_kbps, revision, artifact_id, file_size, bytes_sent, error_message,
-		created_at, updated_at, completed_at)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`
+	created_at, updated_at, completed_at, status_event_at, created_client_ip, last_client_ip, last_client_ip_at`
 
 // Repository provides CRUD operations for the downloads table.
 type Repository struct {
 	pool *pgxpool.Pool
+
+	// preparations is the latest preparation queue snapshot (see
+	// attachPreparations); prepMu also makes concurrent readers share one
+	// refresh.
+	prepMu       sync.Mutex
+	preparations *preparationSnapshot
 }
 
 // NewRepository creates a new Repository backed by the given pool.
@@ -40,7 +41,7 @@ type managedQueryer interface {
 }
 type managedRegistryStore struct{ db managedQueryer }
 type managedRegistrationRepository interface {
-	GetManagedEntriesByKeys(context.Context, int, string, string, []ManagedEntryKey) (map[ManagedEntryKey]*Download, error)
+	MonitorEntriesToRegister(context.Context, *Subscription, []ManagedEntryKey) (map[ManagedEntryKey]bool, error)
 	CreateManagedEntriesBatch(context.Context, []*Download) ([]*Download, error)
 	SumManagedFileSize(context.Context, int, string, string) (int64, error)
 }
@@ -56,30 +57,54 @@ const downloadQuotaLockClassID = 0x646c6f61 // "dloa"
 // used only as its holder — fn's own statements run through the pool and
 // commit before the lock releases, so the next holder sees them.
 func (r *Repository) WithUserQuotaLock(ctx context.Context, userID int, fn func(ctx context.Context) error) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin download quota lock: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	// Do not wait on pg_advisory_xact_lock while holding a pool connection.
+	// Concurrent callers would each occupy a connection while waiting, leaving
+	// the callback unable to acquire one from a small pool and deadlocking the
+	// quota path. Polling with pg_try_advisory_xact_lock releases the connection
+	// between attempts while preserving the transaction-scoped lock once won.
+	for {
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("begin download quota lock: %w", err)
+		}
 
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, downloadQuotaLockClassID, userID); err != nil {
-		return fmt.Errorf("acquiring download quota lock for user %d: %w", userID, err)
+		var acquired bool
+		err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`, downloadQuotaLockClassID, userID).Scan(&acquired)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return fmt.Errorf("acquiring download quota lock for user %d: %w", userID, err)
+		}
+		if acquired {
+			defer func() { _ = tx.Rollback(ctx) }() //nolint:gocritic,revive // returns next; the lock transaction must outlive fn
+			return fn(ctx)
+		}
+		_ = tx.Rollback(ctx)
+
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return fn(ctx)
 }
 
 // scanInto scans a single download row's columns (in downloadColumns order)
 // into d, mapping nullable text columns to empty strings.
 func scanInto(row pgx.Row, d *Download) error {
 	var profileID, deviceID, episodeID, batchID, artifactID *string
+	var createdIP, lastIP *netip.Addr
 	err := row.Scan(
 		&d.ID, &d.UserID, &profileID, &deviceID, &d.MediaFileID, &d.ContentID, &episodeID, &batchID,
 		&d.Kind, &d.Status, &d.Format, &d.Quality, &d.EffectiveQuality, &d.TargetBitrateKbps, &d.Revision, &artifactID, &d.FileSize, &d.BytesSent, &d.ErrorMessage,
-		&d.CreatedAt, &d.UpdatedAt, &d.CompletedAt, &d.StatusEventAt,
+		&d.CreatedAt, &d.UpdatedAt, &d.CompletedAt, &d.StatusEventAt, &createdIP, &lastIP, &d.LastClientIPAt,
 	)
 	if err != nil {
 		return err
 	}
+	d.CreatedClientIP = addrString(createdIP)
+	d.LastClientIP = addrString(lastIP)
 	d.ProfileID = deref(profileID)
 	d.DeviceID = deref(deviceID)
 	d.EpisodeID = deref(episodeID)
@@ -111,59 +136,6 @@ func scanDownloads(rows pgx.Rows) ([]*Download, error) {
 	return downloads, rows.Err()
 }
 
-func downloadInsertArgs(d *Download) []any {
-	format := d.Format
-	if format == "" {
-		format = FormatOriginal
-	}
-	quality := d.Quality
-	if quality == "" {
-		quality = QualityOriginal
-	}
-	effectiveQuality := d.EffectiveQuality
-	if effectiveQuality == "" {
-		effectiveQuality = quality
-	}
-	revision := d.Revision
-	if revision <= 0 {
-		revision = 1
-	}
-	return []any{
-		d.ID, d.UserID, nilIfEmpty(d.ProfileID), nilIfEmpty(d.DeviceID), d.MediaFileID, d.ContentID,
-		nilIfEmpty(d.EpisodeID), nilIfEmpty(d.BatchID), d.Kind, d.Status, format, quality, effectiveQuality,
-		d.TargetBitrateKbps, revision, nilIfEmpty(d.ArtifactID), d.FileSize, d.BytesSent, d.ErrorMessage,
-		d.CreatedAt, d.UpdatedAt, d.CompletedAt,
-	}
-}
-
-// Create inserts a new download record.
-func (r *Repository) Create(ctx context.Context, d *Download) error {
-	if _, err := r.pool.Exec(ctx, insertDownloadSQL, downloadInsertArgs(d)...); err != nil {
-		return fmt.Errorf("inserting download: %w", err)
-	}
-	return nil
-}
-
-// CreateBatch inserts multiple download records in a single transaction.
-func (r *Repository) CreateBatch(ctx context.Context, downloads []*Download) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("beginning batch insert: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for _, d := range downloads {
-		if _, err := tx.Exec(ctx, insertDownloadSQL, downloadInsertArgs(d)...); err != nil {
-			return fmt.Errorf("inserting batch download: %w", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("committing batch insert: %w", err)
-	}
-	return nil
-}
-
 // GetByID retrieves a download by its ID.
 func (r *Repository) GetByID(ctx context.Context, id string) (*Download, error) {
 	query := `SELECT ` + downloadColumns + ` FROM downloads WHERE id = $1`
@@ -184,14 +156,36 @@ func (r *Repository) PruneEphemeralOlderThan(ctx context.Context, cutoff time.Ti
 	return tag.RowsAffected(), nil
 }
 
-// CountActiveByUser returns the number of active downloads for a user.
-// 'preparing' counts: an artifact-backed row holds encode work in flight, so
-// it must consume the concurrent quota like a live transfer does.
-func (r *Repository) CountActiveByUser(ctx context.Context, userID int) (int, error) {
+// An account-level transfer is served by one API process, which renews its
+// row when serving starts and every transferLeaseRenewal after that
+// (Service.ServeFile). A row that has gone unrenewed for transferLease belongs
+// to a process that died mid-transfer: it no longer holds a concurrent slot,
+// and a later request fails it instead of serving it. The lease spans several
+// renewals so a slow database write doesn't drop a live transfer.
+const (
+	transferLeaseRenewal = time.Minute
+	transferLease        = 5 * transferLeaseRenewal
+)
+
+// concurrentSlotPredicate matches the download rows that count toward an
+// account's concurrent limit: an entry whose file is being prepared, and an
+// account-level row that is queued or transferring, whose transitions the
+// server makes itself (a transferring row only while its transfer lease
+// holds; $3 is transferLease in seconds). A device entry is downloading
+// because its device said so, and nothing ends that report when the transfer
+// fails, is paused, or the app is removed, so it holds no slot.
+const concurrentSlotPredicate = `(status = 'preparing' OR (device_id IS NULL AND (status = 'queued'
+	OR (status = 'downloading' AND updated_at >= now() - make_interval(secs => $3)))))`
+
+// CountActiveByUser returns how many of a user's downloads hold a slot of the
+// concurrent limit, leaving out the downloads named in except.
+func (r *Repository) CountActiveByUser(ctx context.Context, userID int, except ...string) (int, error) {
 	var count int
 	err := r.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM downloads WHERE user_id = $1 AND status IN ('queued', 'downloading', 'preparing')`,
-		userID,
+		`SELECT COUNT(*) FROM downloads WHERE user_id = $1 AND `+concurrentSlotPredicate+`
+		   AND id <> ALL($2::text[])`,
+		userID, append([]string{}, except...), // never nil: a NULL array would match no row
+		transferLease.Seconds(),
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("counting active downloads: %w", err)
@@ -228,6 +222,38 @@ func (r *Repository) UpdateStatus(ctx context.Context, id, status string, bytesS
 	return nil
 }
 
+// RenewTransferLease marks an account-level row's transfer as still running
+// and reports whether it did. It renews only a 'downloading' row whose lease
+// still holds; a lapsed or finished transfer is left as it is.
+func (r *Repository) RenewTransferLease(ctx context.Context, id string) (bool, error) {
+	tag, err := r.pool.Exec(ctx,
+		`UPDATE downloads SET updated_at = now()
+		 WHERE id = $1 AND device_id IS NULL AND status = 'downloading'
+		   AND updated_at >= now() - make_interval(secs => $2)`,
+		id, transferLease.Seconds(),
+	)
+	if err != nil {
+		return false, fmt.Errorf("renewing download transfer lease: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// FailLapsedTransfer marks an account-level row 'failed' when its transfer
+// lease has lapsed, and reports whether it did. A live transfer's row is left
+// alone.
+func (r *Repository) FailLapsedTransfer(ctx context.Context, id string) (bool, error) {
+	tag, err := r.pool.Exec(ctx,
+		`UPDATE downloads SET status = 'failed', updated_at = now()
+		 WHERE id = $1 AND device_id IS NULL AND status = 'downloading'
+		   AND updated_at < now() - make_interval(secs => $2)`,
+		id, transferLease.Seconds(),
+	)
+	if err != nil {
+		return false, fmt.Errorf("failing lapsed download transfer: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // TransitionStatus atomically transitions a download from expectedStatus to newStatus.
 // Returns ErrStatusConflict if the row is not in expectedStatus (another request
 // already transitioned it).
@@ -242,6 +268,22 @@ func (r *Repository) TransitionStatus(ctx context.Context, id, expectedStatus, n
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrStatusConflict
+	}
+	return nil
+}
+
+// RecordLastClientIP sets a row's last_client_ip unless it already holds ip
+// or was written less than lastClientIPInterval ago, the bound that holds
+// across API servers whatever each one last read.
+func (r *Repository) RecordLastClientIP(ctx context.Context, id, ip string) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE downloads SET last_client_ip = $2::inet, last_client_ip_at = now()
+		 WHERE id = $1 AND last_client_ip IS DISTINCT FROM $2::inet
+		   AND (last_client_ip_at IS NULL OR last_client_ip_at <= now() - make_interval(secs => $3))`,
+		id, ip, lastClientIPInterval.Seconds(),
+	)
+	if err != nil {
+		return fmt.Errorf("recording download client address: %w", err)
 	}
 	return nil
 }
@@ -334,6 +376,9 @@ func (r *Repository) GetManagedEntry(ctx context.Context, userID int, profileID,
 // Callers have already classified the item as new.
 func (r *Repository) CreateManagedEntry(ctx context.Context, d *Download) (*Download, error) {
 	if err := r.Create(ctx, d); err != nil {
+		if errors.Is(err, errFileNotRegistrable) {
+			return nil, err
+		}
 		if existing, gerr := r.GetManagedEntry(ctx, d.UserID, d.ProfileID, d.DeviceID, d.ContentID, d.EpisodeID); gerr == nil {
 			return existing, nil
 		}
@@ -395,84 +440,45 @@ func (r managedRegistryStore) GetManagedEntriesByKeys(ctx context.Context, userI
 	return out, nil
 }
 
-// CreateManagedEntriesBatch inserts managed rows in one statement, skipping
-// identities that already exist (including concurrent-insert races) via ON
-// CONFLICT DO NOTHING on the managed-entry unique index. Returns only the rows
-// actually inserted, so callers can report an honest newly-registered count.
-func (r *Repository) CreateManagedEntriesBatch(ctx context.Context, ds []*Download) ([]*Download, error) {
-	return (managedRegistryStore{r.pool}).CreateManagedEntriesBatch(ctx, ds)
-}
-
-func (r managedRegistryStore) CreateManagedEntriesBatch(ctx context.Context, ds []*Download) ([]*Download, error) {
-	if len(ds) == 0 {
-		return nil, nil
+// MonitorEntriesToRegister returns which of keys the monitor may register on
+// its device: the device holds no entry with that key, and the monitor has no
+// exclusion for the episode (see Repository.DeleteManaged). One statement
+// reads both, so a concurrent delete, which removes the row and records its
+// exclusion in one commit, is seen as one or the other.
+func (r managedRegistryStore) MonitorEntriesToRegister(ctx context.Context, sub *Subscription, keys []ManagedEntryKey) (map[ManagedEntryKey]bool, error) {
+	out := make(map[ManagedEntryKey]bool, len(keys))
+	if len(keys) == 0 {
+		return out, nil
 	}
-	const insertCols = 22
-	var sb strings.Builder
-	sb.WriteString(`INSERT INTO downloads (id, user_id, profile_id, device_id, media_file_id, content_id,
-		episode_id, batch_id, kind, status, format, quality, effective_quality, target_bitrate_kbps, revision, artifact_id, file_size, bytes_sent, error_message,
-		created_at, updated_at, completed_at) VALUES `)
-	args := make([]any, 0, len(ds)*insertCols)
-	for i, d := range ds {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteByte('(')
-		for j := 0; j < insertCols; j++ {
-			if j > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteByte('$')
-			sb.WriteString(strconv.Itoa(i*insertCols + j + 1))
-		}
-		sb.WriteByte(')')
-		args = append(args, downloadInsertArgs(d)...)
+	contentIDs := make([]string, len(keys))
+	episodeIDs := make([]string, len(keys))
+	for i, k := range keys {
+		contentIDs[i], episodeIDs[i] = k.ContentID, k.EpisodeID
 	}
-	sb.WriteString(` ON CONFLICT (user_id, profile_id, device_id, content_id, (COALESCE(episode_id, ''))) WHERE device_id IS NOT NULL DO NOTHING RETURNING ` + downloadColumns)
-	rows, err := r.db.Query(ctx, sb.String(), args...)
+	rows, err := r.db.Query(ctx,
+		`SELECT k.content_id, k.episode_id
+		 FROM unnest($4::text[], $5::text[]) AS k(content_id, episode_id)
+		 WHERE NOT EXISTS (
+		         SELECT 1 FROM downloads d
+		         WHERE d.user_id = $1 AND d.profile_id = $2 AND d.device_id = $3
+		           AND d.content_id = k.content_id AND COALESCE(d.episode_id, '') = k.episode_id)
+		   AND NOT EXISTS (
+		         SELECT 1 FROM download_subscription_exclusions x
+		         WHERE x.subscription_id = $6 AND x.episode_id = k.episode_id)`,
+		sub.UserID, sub.ProfileID, sub.DeviceID, contentIDs, episodeIDs, sub.ID,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("batch inserting managed entries: %w", err)
+		return nil, fmt.Errorf("listing monitor entries to register: %w", err)
 	}
 	defer rows.Close()
-	return scanDownloads(rows)
-}
-
-// ReplaceManagedEntry updates an existing managed row to a new file/quality
-// target, incrementing its revision so clients can replace stale local bytes.
-func (r *Repository) ReplaceManagedEntry(ctx context.Context, existing *Download, replacement *Download) (*Download, error) {
-	query := `UPDATE downloads SET
-			media_file_id = $6,
-			batch_id = $7,
-			kind = $8,
-			status = $9,
-			format = $10,
-			quality = $11,
-			effective_quality = $12,
-			target_bitrate_kbps = $13,
-			artifact_id = $14,
-			file_size = $15,
-			bytes_sent = 0,
-			error_message = '',
-			completed_at = NULL,
-			revision = revision + 1,
- status_event_at = NULL,
-			updated_at = now()
-		WHERE id = $1 AND user_id = $2 AND profile_id = $3 AND device_id = $4 AND revision = $5
-		RETURNING ` + downloadColumns
-	row := r.pool.QueryRow(ctx, query,
-		existing.ID, existing.UserID, existing.ProfileID, existing.DeviceID, existing.Revision,
-		replacement.MediaFileID, nilIfEmpty(replacement.BatchID), replacement.Kind, replacement.Status,
-		replacement.Format, replacement.Quality, replacement.EffectiveQuality, replacement.TargetBitrateKbps,
-		nilIfEmpty(replacement.ArtifactID), replacement.FileSize,
-	)
-	d, err := scanDownload(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return r.GetManagedEntry(ctx, existing.UserID, existing.ProfileID, existing.DeviceID, existing.ContentID, existing.EpisodeID)
+	for rows.Next() {
+		var k ManagedEntryKey
+		if err := rows.Scan(&k.ContentID, &k.EpisodeID); err != nil {
+			return nil, fmt.Errorf("scanning monitor entry to register: %w", err)
 		}
-		return nil, fmt.Errorf("replacing managed download: %w", err)
+		out[k] = true
 	}
-	return d, nil
+	return out, rows.Err()
 }
 
 // UpdateManagedBatch moves an otherwise unchanged managed row into the latest
@@ -603,18 +609,104 @@ func (r *Repository) UpdateManagedStatus(ctx context.Context, id string, userID 
 	return nil
 }
 
+// deleteManagedSQL is DeleteManaged's statement: it returns the number of rows
+// deleted. Tests run it inside an open transaction to hold a delete between its
+// statement and its commit.
+const deleteManagedSQL = `WITH deleted AS (
+	DELETE FROM downloads WHERE id = $1 AND user_id = $2 AND profile_id = $3 AND device_id = $4
+	RETURNING id, user_id, profile_id, device_id, content_id, episode_id, status, file_size, completed_at
+), monitor AS (
+	SELECT s.id, d.episode_id FROM deleted d
+	JOIN download_subscriptions s
+	  ON s.user_id = $2 AND s.profile_id = $3 AND s.device_id = $4 AND s.series_id = d.content_id
+	WHERE d.episode_id IS NOT NULL
+	FOR KEY SHARE OF s
+), excluded AS (
+	INSERT INTO download_subscription_exclusions (subscription_id, episode_id)
+	SELECT id, episode_id FROM monitor
+	ON CONFLICT DO NOTHING
+), removed AS (
+	-- A device confirming a revoked row is the copy leaving the device. One
+	-- history row per device per hour groups a sync's confirmations. Only a
+	-- copy the device finished takes space there, as in the revoke event. It
+	-- comes last so the statement's text leads with the delete and the
+	-- exclusion.
+	INSERT INTO download_storage_events
+		(batch_id, reason, location_key, location_name, download_id, user_id, content_id, episode_id, title, bytes)
+	SELECT 'removed:' || d.user_id || ':' || d.profile_id || ':' || d.device_id || ':' || to_char(now(), 'YYYYMMDDHH24'),
+	       'device_removed', 'device', COALESCE(u.device_name, ''), d.id, d.user_id, d.content_id, COALESCE(d.episode_id, ''),
+	       ` + storageEventTitleSQL + `, CASE WHEN d.completed_at IS NULL THEN 0 ELSE GREATEST(d.file_size, 0) END
+	FROM deleted d
+	LEFT JOIN user_devices u ON u.user_id = d.user_id AND u.profile_id = d.profile_id AND u.device_id = d.device_id
+	LEFT JOIN episodes ep ON ep.content_id = d.episode_id
+	LEFT JOIN media_items mi ON mi.content_id = d.content_id
+	WHERE d.status = 'revoked'
+)
+SELECT count(*) FROM deleted`
+
 // DeleteManaged removes a managed entry, authorized on (user, profile, device).
-// Returns ErrNotFound when nothing matches.
+// Deleting an episode of a series this device monitors also records a monitor
+// exclusion in the same statement, so later syncs do not register the episode
+// again. The row and its exclusion commit together, so a sync, which reads
+// both in one statement (MonitorEntriesToRegister), sees one or the other.
+// The statement locks the monitor FOR KEY SHARE, waiting out a sync or edit
+// that holds it, so a monitor deleted meanwhile yields no row and the delete
+// records nothing instead of failing the exclusion's foreign key. It deletes
+// the downloads row before locking the monitor. A device delete cascades in
+// the same order when the downloads cascade trigger fires first; Postgres
+// fires triggers in name order, and the cascade triggers' names end in their
+// OIDs compared as text, so a database can get the opposite order. There a
+// device delete racing this one can fail one of them with a deadlock error,
+// which a retry resolves. Returns ErrNotFound when nothing matches.
 func (r *Repository) DeleteManaged(ctx context.Context, id string, userID int, profileID, deviceID string) error {
-	tag, err := r.pool.Exec(ctx,
-		`DELETE FROM downloads WHERE id = $1 AND user_id = $2 AND profile_id = $3 AND device_id = $4`,
-		id, userID, profileID, deviceID,
-	)
+	var deleted int
+	err := r.pool.QueryRow(ctx, deleteManagedSQL, id, userID, profileID, deviceID).Scan(&deleted)
 	if err != nil {
 		return fmt.Errorf("deleting managed download: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if deleted == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearMonitorExclusions forgets the device's monitor exclusions for episodes
+// of seriesID that the user downloaded explicitly: an explicit download
+// overrides the earlier delete. It runs after the download commits, so it
+// forgets an episode only while the device still holds the episode's row. A
+// delete that removed the row in between came after the download, so its
+// exclusion stays. The row is locked FOR KEY SHARE SKIP LOCKED: a delete that
+// has run its statement but not committed still holds the row, and a plain
+// read would see the row and erase that delete's exclusion. The exclusion is
+// locked FOR UPDATE SKIP LOCKED. The clear is best-effort cleanup after the
+// download succeeded, so it never makes the download wait on another
+// transaction's row lock, such as a delete of the row that is itself waiting
+// on the monitor behind a sync. A skipped row or exclusion keeps the
+// exclusion, the direction forgetMonitorDeletes already tolerates.
+func (r *Repository) ClearMonitorExclusions(ctx context.Context, userID int, profileID, deviceID, seriesID string, episodeIDs []string) error {
+	if profileID == "" || deviceID == "" || len(episodeIDs) == 0 {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx,
+		`WITH forgotten AS (
+			SELECT x.subscription_id, x.episode_id
+			FROM download_subscription_exclusions x
+			JOIN download_subscriptions s ON s.id = x.subscription_id
+			WHERE s.user_id = $1 AND s.profile_id = $2 AND s.device_id = $3 AND s.series_id = $4
+			  AND x.episode_id = ANY($5)
+			  AND EXISTS (
+			        SELECT 1 FROM downloads d
+			        WHERE d.user_id = $1 AND d.profile_id = $2 AND d.device_id = $3
+			          AND d.content_id = $4 AND COALESCE(d.episode_id, '') = x.episode_id
+			        FOR KEY SHARE SKIP LOCKED)
+			FOR UPDATE OF x SKIP LOCKED
+		)
+		DELETE FROM download_subscription_exclusions x USING forgotten f
+		WHERE x.subscription_id = f.subscription_id AND x.episode_id = f.episode_id`,
+		userID, profileID, deviceID, seriesID, episodeIDs,
+	)
+	if err != nil {
+		return fmt.Errorf("clearing monitor exclusions: %w", err)
 	}
 	return nil
 }
@@ -652,6 +744,82 @@ func (r *Repository) MarkLinkedDownloadsFailed(ctx context.Context, artifactID, 
 	return scanDownloads(rows)
 }
 
+// ConfirmArtifactLink reconciles a just-created or reused download with its
+// artifact and returns the stored row. Missing-output recovery can requeue
+// the artifact after the create read it: a 'ready' row linked afterwards is
+// returned to 'preparing' here, and a row that existed earlier was already
+// reset by the requeue, so the caller's copy is stale either way. The row
+// lock waits for an in-flight requeue to commit, so either this read sees the
+// queued artifact or the requeue's linked-download reset sees this row. It is
+// FOR NO KEY UPDATE, not FOR SHARE, because the expired case below updates
+// the row: two confirms sharing the lock would each wait on the other. The
+// reset is fenced on the artifact so a concurrent create that relinked the
+// row elsewhere is left alone. A preparing row whose artifact is gone was
+// linked to a job an administrator canceled meanwhile; it fails as the
+// cancel's own downloads did, since no job will ever finish it. A preparing
+// row whose job was retired as abandoned meanwhile queues that job again;
+// requeued reports it, so the caller can start preparation.
+func (r *Repository) ConfirmArtifactLink(ctx context.Context, d *Download) (*Download, bool, error) {
+	if d == nil || d.ArtifactID == "" {
+		return d, false, nil
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("beginning artifact link check: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var artifactStatus string
+	err = tx.QueryRow(ctx, `SELECT status FROM download_artifacts WHERE id = $1 FOR NO KEY UPDATE`, d.ArtifactID).Scan(&artifactStatus)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, fmt.Errorf("checking linked artifact status: %w", err)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, err := tx.Exec(ctx,
+			`UPDATE downloads SET status = 'failed', error_message = $3, updated_at = now()
+			 WHERE id = $1 AND artifact_id = $2 AND status = 'preparing'`,
+			d.ID, d.ArtifactID, PreparationCanceledMessage,
+		); err != nil {
+			return nil, false, fmt.Errorf("failing download of canceled artifact: %w", err)
+		}
+	}
+	requeued := false
+	switch artifactStatus {
+	case ArtifactExpired:
+		// The job was retired as abandoned after the create read it. This
+		// download needs it, so prepare it again.
+		tag, err := tx.Exec(ctx,
+			`UPDATE download_artifacts a SET `+requeueArtifactAssignment+`, last_used_at = now()
+			 WHERE a.id = $2 AND a.status = 'expired'
+			   AND EXISTS (SELECT 1 FROM downloads d WHERE d.id = $1 AND d.artifact_id = a.id AND d.status = 'preparing')`,
+			d.ID, d.ArtifactID,
+		)
+		if err != nil {
+			return nil, false, fmt.Errorf("requeuing expired artifact of a new download: %w", err)
+		}
+		requeued = tag.RowsAffected() > 0
+	case "queued", "tone_map_queued", "audio_v2_queued", "tracks_v1_queued", "running", "tone_map_running", "audio_v2_running", "tracks_v1_running":
+		if _, err := tx.Exec(ctx,
+			`UPDATE downloads SET status = 'preparing', bytes_sent = 0, completed_at = NULL,
+			     error_message = '', updated_at = now()
+			 WHERE id = $1 AND artifact_id = $2 AND status = 'ready'`,
+			d.ID, d.ArtifactID,
+		); err != nil {
+			return nil, false, fmt.Errorf("resetting download of requeued artifact: %w", err)
+		}
+	}
+	current, err := scanDownload(tx.QueryRow(ctx, `SELECT `+downloadColumns+` FROM downloads WHERE id = $1`, d.ID))
+	if errors.Is(err, ErrNotFound) {
+		return d, false, nil // deleted concurrently; the caller's copy is all that remains
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("committing artifact link check: %w", err)
+	}
+	return current, requeued, nil
+}
+
 // ReconcileLinkedDownloads repairs downloads stranded in 'preparing' against a
 // terminal artifact state. It covers the crash window between an artifact's
 // MarkReady and its MarkLinkedDownloadsReady (the two are not one transaction),
@@ -660,14 +828,16 @@ func (r *Repository) MarkLinkedDownloadsFailed(ctx context.Context, artifactID, 
 // linked to a ready artifact (recording the artifact size), and preparing→failed
 // for rows linked to a failed artifact. Returns the rows it changed so the
 // caller can publish state events. Idempotent — only 'preparing' rows are
-// touched, so re-running it is a no-op.
+// touched, so re-running it is a no-op. A preparing row whose artifact no
+// longer exists (its job was canceled) also fails, so no ordering of a
+// cancel and a create can leave a download waiting forever.
 func (r *Repository) ReconcileLinkedDownloads(ctx context.Context) (ready []*Download, failed []*Download, err error) {
 	readyRows, err := r.pool.Query(ctx,
 		`UPDATE downloads SET status = 'ready',
 		     file_size = COALESCE((SELECT a.file_size FROM download_artifacts a WHERE a.id = downloads.artifact_id), file_size),
 		     updated_at = now()
 		 WHERE status = 'preparing' AND artifact_id IS NOT NULL
-		   AND artifact_id IN (SELECT id FROM download_artifacts WHERE status IN ('ready', 'tone_map_ready', 'audio_v2_ready'))
+		   AND artifact_id IN (SELECT id FROM download_artifacts WHERE status IN ('ready', 'tone_map_ready', 'audio_v2_ready', 'tracks_v1_ready'))
 		 RETURNING `+downloadColumns,
 	)
 	if err != nil {
@@ -695,7 +865,23 @@ func (r *Repository) ReconcileLinkedDownloads(ctx context.Context) (ready []*Dow
 	if err != nil {
 		return nil, nil, err
 	}
-	return ready, failed, nil
+
+	orphanRows, err := r.pool.Query(ctx,
+		`UPDATE downloads SET status = 'failed', error_message = $1, updated_at = now()
+		 WHERE status = 'preparing' AND artifact_id IS NOT NULL
+		   AND NOT EXISTS (SELECT 1 FROM download_artifacts a WHERE a.id = downloads.artifact_id)
+		 RETURNING `+downloadColumns,
+		PreparationCanceledMessage,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reconciling downloads of canceled artifacts: %w", err)
+	}
+	orphaned, err := scanDownloads(orphanRows)
+	orphanRows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	return ready, append(failed, orphaned...), nil
 }
 
 func nilIfEmpty(s string) *string {

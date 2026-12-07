@@ -21,10 +21,12 @@ type fakeAdminAccounts struct {
 	allowImpersonation bool
 	race               bool
 	err                error
+	transferredTo      int
+	transferErr        error
 }
 
 func fixtureAdminAccounts() *fakeAdminAccounts {
-	return &fakeAdminAccounts{snapshot: handlers.AdminAccountView{User: handlers.AdminUserView{ID: 7, Username: "sample", Email: "sample@example.test", Role: "user", Enabled: true, MaxProfiles: 5, CreatedAt: fixedTime(), UpdatedAt: fixedTime()}, Revision: 10, GroupRevision: 3}}
+	return &fakeAdminAccounts{snapshot: handlers.AdminAccountView{User: handlers.AdminUserView{ID: 7, Username: "sample", Email: "sample@example.test", Role: "user", Enabled: true, MaxProfiles: 5, EffectivePolicy: handlers.EffectivePolicyView{MaxProfiles: 5}, CreatedAt: fixedTime(), UpdatedAt: fixedTime()}, Revision: 10, GroupRevision: 3}}
 }
 func (*fakeAdminAccounts) AdminAccountCapabilities() (bool, bool) { return true, true }
 func (f *fakeAdminAccounts) GetAdminAccount(context.Context, int) (handlers.AdminAccountView, error) {
@@ -44,24 +46,49 @@ func (f *fakeAdminAccounts) UpdateAdminAccount(_ context.Context, _ int, rev, gr
 	f.snapshot.Revision++
 	return f.snapshot.Revision, nil
 }
-func (f *fakeAdminAccounts) DeleteAdminAccount(_ context.Context, _ int, rev, group int64) error {
+
+// fixtureLastBreakGlassID is the account the fakes treat as the last
+// usable break-glass admin while local password sign-in is off.
+const fixtureLastBreakGlassID = 8
+
+func (f *fakeAdminAccounts) DeleteAdminAccount(_ context.Context, id int, rev, group int64) error {
 	if f.race || (rev != -1 && rev != f.snapshot.Revision) || group != f.snapshot.GroupRevision {
 		return auth.ErrAdminUserRevision
+	}
+	if id == fixtureLastBreakGlassID {
+		return &handlers.APIError{Status: http.StatusConflict, Code: "break_glass_required", Message: "Local password sign-in is off, and this is the last break-glass admin that can still sign in with a password"}
 	}
 	f.writes++
 	return nil
 }
+func (f *fakeAdminAccounts) TransferAdminOwnership(_ context.Context, id int) error {
+	f.transferredTo = id
+	return f.transferErr
+}
 func (f *fakeAdminAccounts) ImpersonateAdminAccount(context.Context, int, string, string) (handlers.TokenPairView, error) {
+	if f.err != nil {
+		return handlers.TokenPairView{}, f.err
+	}
 	if f.allowImpersonation {
 		return handlers.TokenPairView{AccessToken: "fixture-access", RefreshToken: "fixture-refresh", ExpiresIn: 3600, User: handlers.UserView{ID: 7, Username: "sample", Role: "user"}}, nil
 	}
 	return handlers.TokenPairView{}, auth.ErrImpersonationNotAllowed
 }
 func (*fakeAdminAccounts) ListAdminAccountProfiles(context.Context, int) ([]handlers.AdminProfileView, error) {
-	return []handlers.AdminProfileView{{ID: "profile-1", Name: "Parent"}}, nil
+	seen := fixedTime()
+	return []handlers.AdminProfileView{
+		{ID: "profile-1", Name: "Parent", Avatar: "preset:avatar-3", AvatarURL: "/profile-avatars/avatar-3.svg", AvatarSource: "preset", HasPIN: true, IsPrimary: true, LastSeenAt: &seen},
+		{ID: "profile-2", Name: "Guest", AvatarSource: "none", IsChild: true},
+	}, nil
 }
 
 func TestAdminAccountEffectiveLibraryAccess(t *testing.T) {
+	f := fixtureAdminAccounts()
+	users := new(fakeAdminUsers)
+	deps := requestDeps(fixtureRequests())
+	deps.AdminAccounts = f
+	deps.AdminUsers = users
+	h := NewHandler(deps)
 	for _, tc := range []struct {
 		name string
 		ids  []int
@@ -72,12 +99,9 @@ func TestAdminAccountEffectiveLibraryAccess(t *testing.T) {
 		{name: "restricted", ids: []int{3, 7}, want: `["3","7"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := fixtureAdminAccounts()
+			*f = *fixtureAdminAccounts()
 			f.snapshot.User.EffectivePolicy.LibraryIDs = tc.ids
-			deps := requestDeps(fixtureRequests())
-			deps.AdminAccounts = f
-			deps.AdminUsers = fakeAdminUsers{users: []handlers.AdminUserView{f.snapshot.User}}
-			h := NewHandler(deps)
+			*users = fakeAdminUsers{users: []handlers.AdminUserView{f.snapshot.User}}
 			for _, path := range []string{Prefix + "/admin/users/7", Prefix + "/admin/users"} {
 				reply := do(t, h, http.MethodGet, path, "", actingRequestAdmin)
 				if reply.Code != http.StatusOK {
@@ -164,8 +188,20 @@ func TestAdminAccountCreateAndErrors(t *testing.T) {
 	if f.create.DefaultProfile.Enabled || f.create.User.LibraryIDs == nil || f.create.User.DownloadAllowed == nil || *f.create.User.DownloadAllowed {
 		t.Fatalf("creation lost explicit values: %+v", f.create)
 	}
+	// An unknown library is named at the member the account body sends.
+	unknown := requireProblem(t, do(t, h, http.MethodPost, path, strings.Replace(body, `"library_ids":[]`, `"library_ids":["9"]`, 1), actingRequestAdmin), TypeValidationFailed)
+	if len(unknown.Errors) != 1 || unknown.Errors[0].Location != locationLibraryIDs {
+		t.Fatalf("unknown library errors = %+v", unknown.Errors)
+	}
 	f.err = auth.ErrDuplicate
 	requireProblem(t, do(t, h, http.MethodPost, path, body, actingRequestAdmin), TypeConflict)
+	// A password the policy refuses is named at the password member, as on
+	// every other path that sets a password.
+	f.err = auth.PasswordPolicy{RequireUppercase: true}.Check("new-password")
+	refused := requireProblem(t, do(t, h, http.MethodPost, path, body, actingRequestAdmin), TypeValidationFailed)
+	if len(refused.Errors) != 1 || refused.Errors[0].Location != "body.password" || refused.Errors[0].Code != codePasswordNeedsUppercase || refused.Errors[0].Detail != "Include at least one capital letter." {
+		t.Fatalf("policy errors = %+v", refused.Errors)
+	}
 	f.err = errors.New("storage down")
 	requireProblem(t, do(t, h, http.MethodGet, path+"/7", "", actingRequestAdmin), TypeInternalError)
 	f.err = auth.ErrNotFound

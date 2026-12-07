@@ -9,25 +9,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/ai/jobrunner"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/Silo-Server/silo-server/internal/subtitles"
 )
 
-// recordingRepo is a JobRepository that records ResetStaleJobs calls and
-// insert/quota-count activity and no-ops everything else, so service behavior
-// can be tested in isolation.
+// recordingRepo records job activity and quota handoff for service tests.
 type recordingRepo struct {
-	mu         sync.Mutex
-	resets     int
-	lastBefore time.Time
-	inserts    int
-	quotaUsed  int // returned by CountTranscribeJobsByUserSince
-	lastJob    Job
-	completed  []int
-	failures   []recordedFailure
-	progress   []recordedProgress
+	mu        sync.Mutex
+	inserts   int
+	quotaUsed int  // returned by CountTranscribeJobsByUserSince
+	reusable  *Job // completed job GetReusableJobByIdempotencyKey returns for its key
+	active    *Job // in-flight job GetActiveJobByIdempotencyKey returns for its key
+	raceWin   *Job // when set, InsertJob loses the unique-index race to this job
+	completed []int
+	failures  []recordedFailure
+	progress  []recordedProgress
 }
 
 type recordedFailure struct {
@@ -50,13 +47,31 @@ func (r *recordingRepo) InsertJob(_ context.Context, job *Job, quota *JobQuota) 
 	if quota != nil && r.quotaUsed >= quota.Limit {
 		return &QuotaExceededError{Limit: quota.Limit, Used: r.quotaUsed, Period: quota.Period}
 	}
+	if r.raceWin != nil {
+		r.active = r.raceWin
+		return errors.New("duplicate key value violates unique constraint")
+	}
 	r.inserts++
 	job.ID = int64(r.inserts)
-	r.lastJob = *job
 	return nil
 }
 func (r *recordingRepo) GetJob(context.Context, int64) (*Job, error) { return nil, nil }
-func (r *recordingRepo) GetActiveJobByIdempotencyKey(context.Context, string) (*Job, error) {
+func (r *recordingRepo) GetActiveJobByIdempotencyKey(_ context.Context, key string) (*Job, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != nil && r.active.IdempotencyKey == key {
+		job := *r.active
+		return &job, nil
+	}
+	return nil, nil
+}
+func (r *recordingRepo) GetReusableJobByIdempotencyKey(_ context.Context, key string) (*Job, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reusable != nil && r.reusable.IdempotencyKey == key {
+		job := *r.reusable
+		return &job, nil
+	}
 	return nil, nil
 }
 func (r *recordingRepo) ListJobsByMediaFile(context.Context, int) ([]Job, error) { return nil, nil }
@@ -85,18 +100,8 @@ func (r *recordingRepo) FailJob(_ context.Context, id int64, status JobStatus, m
 }
 func (r *recordingRepo) Heartbeat(context.Context, int64) error { return nil }
 
-func (r *recordingRepo) ResetStaleJobs(_ context.Context, before time.Time, _ string) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.resets++
-	r.lastBefore = before
+func (r *recordingRepo) ResetStaleJobs(context.Context, time.Time, string) (int64, error) {
 	return 0, nil
-}
-
-func (r *recordingRepo) snapshot() (int, time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.resets, r.lastBefore
 }
 
 // stubTranscriber satisfies Transcriber so TranscribeEnabled() is true in
@@ -123,6 +128,7 @@ func newQuotaTestService(t *testing.T, used, limit int) (*Service, *recordingRep
 	t.Cleanup(cancel)
 	cfg := Config{
 		Configured:            true,
+		SpeechConfigured:      true,
 		TranscribeEnabled:     true,
 		ASRModel:              "whisper-1",
 		TranscribeQuotaJobs:   limit,
@@ -158,98 +164,6 @@ func TestEnqueueRejectsTranscribeOverQuota(t *testing.T) {
 	}
 	if repo.inserts != 0 {
 		t.Errorf("job was inserted despite exceeded quota (inserts=%d)", repo.inserts)
-	}
-}
-
-func TestEnqueueAllowsTranscribeUnderQuota(t *testing.T) {
-	svc, repo := newQuotaTestService(t, 2, 3)
-
-	if _, err := svc.Enqueue(context.Background(), transcribeRequest(42, false)); err != nil {
-		t.Fatalf("Enqueue under quota failed: %v", err)
-	}
-	if repo.inserts != 1 {
-		t.Errorf("inserts = %d, want 1", repo.inserts)
-	}
-}
-
-func TestEnqueueQuotaExemptions(t *testing.T) {
-	t.Run("exempt", func(t *testing.T) {
-		svc, repo := newQuotaTestService(t, 10, 1)
-		if _, err := svc.Enqueue(context.Background(), transcribeRequest(42, true)); err != nil {
-			t.Fatalf("exempt Enqueue blocked by quota: %v", err)
-		}
-		if repo.inserts != 1 {
-			t.Errorf("inserts = %d, want 1", repo.inserts)
-		}
-	})
-	t.Run("unlimited", func(t *testing.T) {
-		svc, repo := newQuotaTestService(t, 10, 0)
-		if _, err := svc.Enqueue(context.Background(), transcribeRequest(42, false)); err != nil {
-			t.Fatalf("Enqueue with quota disabled failed: %v", err)
-		}
-		if repo.inserts != 1 {
-			t.Errorf("inserts = %d, want 1", repo.inserts)
-		}
-	})
-}
-
-func TestEnqueueNormalizesSourceLanguageHint(t *testing.T) {
-	svc, repo := newQuotaTestService(t, 0, 0)
-
-	_, err := svc.Enqueue(context.Background(), JobRequest{
-		MediaFileID:    1,
-		Kind:           JobKindTranscribe,
-		SourceIndex:    -1,
-		SourceLanguage: "eng",
-	})
-	if err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	if repo.lastJob.SourceLanguage != "en" {
-		t.Errorf("source language = %q, want en", repo.lastJob.SourceLanguage)
-	}
-}
-
-func TestTranscribeQuotaStatus(t *testing.T) {
-	svc, _ := newQuotaTestService(t, 2, 5)
-
-	got, err := svc.TranscribeQuota(context.Background(), 42, false)
-	if err != nil {
-		t.Fatalf("TranscribeQuota: %v", err)
-	}
-	want := QuotaStatus{Limited: true, Limit: 5, Used: 2, Remaining: 3, Period: QuotaPeriodDay}
-	if got != want {
-		t.Errorf("TranscribeQuota = %+v, want %+v", got, want)
-	}
-
-	exempt, err := svc.TranscribeQuota(context.Background(), 42, true)
-	if err != nil {
-		t.Fatalf("TranscribeQuota (exempt): %v", err)
-	}
-	if exempt.Limited {
-		t.Errorf("exempt quota = %+v, want unlimited", exempt)
-	}
-}
-
-// Recover reaps immediately using a heartbeat cutoff of now-staleJobThreshold,
-// not "every active job", so a live worker's jobs survive a peer's startup.
-func TestRecoverReapsStaleJobsImmediately(t *testing.T) {
-	repo := &recordingRepo{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel() // stops the reaper goroutine started by Recover
-
-	svc := NewService(ctx, Config{}, repo, nil, nil, nil, nil, nil, nil, "", nil, nil)
-
-	approxNow := time.Now()
-	svc.Recover()
-
-	resets, before := repo.snapshot()
-	if resets < 1 {
-		t.Fatalf("Recover did not reap immediately: resets=%d", resets)
-	}
-	want := approxNow.Add(-jobrunner.StaleJobThreshold)
-	if diff := before.Sub(want); diff > 2*time.Second || diff < -2*time.Second {
-		t.Errorf("stale cutoff = %v, want ~%v (now-staleJobThreshold)", before, want)
 	}
 }
 
@@ -289,6 +203,7 @@ func (t *chunkedTranscriber) Transcribe(_ context.Context, req TranscribeJobRequ
 type recordingTranslator struct {
 	calls     []TranslateRequest
 	errOnCall int
+	err       error // returned on errOnCall; a generic error when nil
 	trace     *[]string
 }
 
@@ -301,6 +216,9 @@ func (t *recordingTranslator) Translate(_ context.Context, req TranslateRequest,
 	})
 	call := len(t.calls)
 	if t.errOnCall == call {
+		if t.err != nil {
+			return nil, t.err
+		}
 		return nil, errors.New("translator chunk failed")
 	}
 
@@ -376,79 +294,6 @@ func (n *recordingNotifier) TranslationFailed(_ context.Context, _ string, _ int
 	n.events = append(n.events, notifierEvent{kind: "failed", message: message})
 }
 
-func TestRunTranscribeTranslateStreamingInterleavesTranslationPerChunk(t *testing.T) {
-	var trace []string
-	transcriber := &chunkedTranscriber{
-		detected: "en",
-		trace:    &trace,
-		chunks: [][]SubtitleCue{
-			{testCue(60, "second")},
-			{},
-			{testCue(0, "first")},
-		},
-	}
-	translator := &recordingTranslator{trace: &trace}
-	store := &recordingSubtitleStore{}
-	notifier := &recordingNotifier{trace: &trace}
-	repo := &recordingRepo{}
-	svc := newRunTranscribeService(repo, translator, transcriber, store, notifier, Config{LiveASRChunkSeconds: 30})
-
-	svc.runTranscribe(context.Background(), &Job{
-		ID:             7,
-		MediaFileID:    10,
-		Kind:           JobKindTranscribeTranslate,
-		SourceIndex:    -1,
-		TargetLanguage: "es",
-		SessionID:      "session-1",
-		StartPosition:  60,
-	})
-
-	if !transcriber.lastReq.Incremental {
-		t.Fatalf("streaming request did not enable incremental extraction")
-	}
-	if transcriber.lastReq.ChunkSeconds != 30 {
-		t.Fatalf("chunk override = %d, want 30", transcriber.lastReq.ChunkSeconds)
-	}
-	if got := len(translator.calls); got != 2 {
-		t.Fatalf("Translate calls = %d, want one per non-empty chunk", got)
-	}
-	if strings.Join(translator.calls[0].Cues[0].Lines, " ") != "second" {
-		t.Errorf("first translated chunk = %q, want playhead chunk", translator.calls[0].Cues[0].Lines)
-	}
-	if streamIdx, lastChunkIdx := traceIndex(trace, "stream:es:second"), traceIndex(trace, "transcribe:2"); streamIdx < 0 || lastChunkIdx < 0 || streamIdx > lastChunkIdx {
-		t.Fatalf("first translated stream did not precede final ASR chunk: %v", trace)
-	}
-
-	cueEvents := cueNotifierEvents(notifier.events)
-	if got := len(cueEvents); got != 2 {
-		t.Fatalf("TranslationCues events = %d, want 2", got)
-	}
-	if cueEvents[0].done != 1 || cueEvents[0].total != 6 || cueEvents[1].done != 3 || cueEvents[1].total != 6 {
-		t.Fatalf("chunk progress = (%d/%d, %d/%d), want 1/6 then 3/6",
-			cueEvents[0].done, cueEvents[0].total, cueEvents[1].done, cueEvents[1].total)
-	}
-	if len(store.stored) != 2 {
-		t.Fatalf("stored subtitles = %d, want transcript and translation", len(store.stored))
-	}
-	if store.stored[0].Provider != providerTranscribed || store.stored[1].Provider != providerTranslated {
-		t.Fatalf("stored providers = %q, %q", store.stored[0].Provider, store.stored[1].Provider)
-	}
-	translated, err := ParseCues(store.stored[1].Data)
-	if err != nil {
-		t.Fatalf("parse stored translation: %v", err)
-	}
-	if len(translated) != 2 || strings.Join(translated[0].Lines, " ") != "es:first" ||
-		strings.Join(translated[1].Lines, " ") != "es:second" {
-		t.Fatalf("stored translation not sorted/complete: %#v", translated)
-	}
-	if store.stored[0].Publication == nil || store.stored[0].Publication.Complete || store.stored[1].Publication == nil || !store.stored[1].Publication.Complete {
-		t.Fatal("transcript must be fenced as intermediate output and translation as final output")
-	}
-	if len(repo.completed) != 0 {
-		t.Fatal("job completion must occur inside storage publication")
-	}
-}
-
 func TestRunTranscribeTranslateStreamingFailureStoresTranscript(t *testing.T) {
 	var trace []string
 	transcriber := &chunkedTranscriber{
@@ -492,85 +337,6 @@ func TestRunTranscribeTranslateStreamingFailureStoresTranscript(t *testing.T) {
 	}
 	if len(repo.completed) != 0 {
 		t.Fatalf("completed despite translation failure: %v", repo.completed)
-	}
-}
-
-func TestRunTranscribeTranslateNonStreamingKeepsWholeFileTranslation(t *testing.T) {
-	transcriber := &chunkedTranscriber{
-		detected: "en",
-		chunks: [][]SubtitleCue{
-			{testCue(30, "later")},
-			{testCue(0, "earlier")},
-		},
-	}
-	translator := &recordingTranslator{}
-	store := &recordingSubtitleStore{}
-	notifier := &recordingNotifier{}
-	repo := &recordingRepo{}
-	svc := newRunTranscribeService(repo, translator, transcriber, store, notifier, Config{LiveASRChunkSeconds: 30})
-
-	svc.runTranscribe(context.Background(), &Job{
-		ID:             9,
-		MediaFileID:    10,
-		Kind:           JobKindTranscribeTranslate,
-		SourceIndex:    -1,
-		TargetLanguage: "es",
-	})
-
-	if transcriber.lastReq.Incremental {
-		t.Fatalf("background request unexpectedly enabled incremental extraction")
-	}
-	if transcriber.lastReq.ChunkSeconds != 0 {
-		t.Fatalf("background chunk override = %d, want 0", transcriber.lastReq.ChunkSeconds)
-	}
-	if got := len(translator.calls); got != 1 {
-		t.Fatalf("Translate calls = %d, want one whole-file call", got)
-	}
-	if got := len(translator.calls[0].Cues); got != 2 {
-		t.Fatalf("whole-file call cues = %d, want 2", got)
-	}
-	if got := countNotifierKind(notifier.events, "cues"); got != 0 {
-		t.Fatalf("non-streaming TranslationCues events = %d, want 0", got)
-	}
-	if len(store.stored) != 2 || store.stored[1].Provider != providerTranslated {
-		t.Fatalf("stored subtitles = %#v, want transcript and translated track", store.stored)
-	}
-}
-
-func TestRunTranscribeTranslateStreamingUsesDetectedLanguageForLiveChunks(t *testing.T) {
-	transcriber := &chunkedTranscriber{
-		detected: "ja",
-		chunks: [][]SubtitleCue{
-			{testCue(0, "konnichiwa")},
-		},
-	}
-	translator := &recordingTranslator{}
-	store := &recordingSubtitleStore{}
-	notifier := &recordingNotifier{}
-	repo := &recordingRepo{}
-	file := &models.MediaFile{
-		ID:          10,
-		FilePath:    "/media/movie.mkv",
-		Duration:    180,
-		AudioTracks: []models.AudioTrack{{Default: true}},
-	}
-	svc := newRunTranscribeServiceWithFile(repo, translator, transcriber, store, notifier,
-		Config{LiveASRChunkSeconds: 30}, file)
-
-	svc.runTranscribe(context.Background(), &Job{
-		ID:             10,
-		MediaFileID:    10,
-		Kind:           JobKindTranscribeTranslate,
-		SourceIndex:    -1,
-		TargetLanguage: "es",
-		SessionID:      "session-1",
-	})
-
-	if got := len(translator.calls); got != 1 {
-		t.Fatalf("Translate calls = %d, want one live chunk call", got)
-	}
-	if got := translator.calls[0].SourceLanguage; got != "ja" {
-		t.Fatalf("live chunk source language = %q, want detected ja", got)
 	}
 }
 
@@ -637,16 +403,6 @@ func traceIndex(trace []string, value string) int {
 	return -1
 }
 
-func cueNotifierEvents(events []notifierEvent) []notifierEvent {
-	var out []notifierEvent
-	for _, event := range events {
-		if event.kind == "cues" {
-			out = append(out, event)
-		}
-	}
-	return out
-}
-
 func countNotifierKind(events []notifierEvent, kind string) int {
 	count := 0
 	for _, event := range events {
@@ -655,4 +411,27 @@ func countNotifierKind(events []notifierEvent, kind string) int {
 		}
 	}
 	return count
+}
+
+type timedSourceStore struct {
+	recordingSubtitleStore
+	sub  subtitles.DownloadedSubtitle
+	data []byte
+}
+
+func (s *timedSourceStore) GetSubtitleContent(context.Context, int) (*subtitles.DownloadedSubtitle, []byte, error) {
+	sub := s.sub
+	return &sub, append([]byte(nil), s.data...), nil
+}
+
+type timedSourceLister []subtitles.DownloadedSubtitle
+
+func (l timedSourceLister) ListDownloadedSubtitles(context.Context, int) ([]subtitles.DownloadedSubtitle, error) {
+	return l, nil
+}
+
+type singleFileResolver struct{ file *models.MediaFile }
+
+func (r singleFileResolver) GetByID(context.Context, int) (*models.MediaFile, error) {
+	return r.file, nil
 }

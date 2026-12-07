@@ -9,6 +9,7 @@ import (
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
 	catalogsvc "github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/collectionutil"
+	"github.com/Silo-Server/silo-server/internal/mdblist"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
@@ -123,10 +124,17 @@ type AdminCollectionCapabilityOutput struct {
 
 type AdminCollectionCapabilityOutputBody struct {
 	Capability
-	Groups      bool `json:"groups"`
-	Imports     bool `json:"imports"`
-	Artwork     bool `json:"artwork"`
-	ItemReorder bool `json:"item_reorder"`
+	Groups  bool `json:"groups"`
+	Imports bool `json:"imports"`
+	// ImportSources lists the sources a new collection can be imported from.
+	ImportSources       []string                   `json:"import_sources" enum:"mdblist,tmdb,tmdb_list" doc:"Import sources a new collection can be created from; empty when imports is false" example:"[\"mdblist\",\"tmdb\",\"tmdb_list\"]"`
+	Artwork             bool                       `json:"artwork"`
+	ItemReorder         bool                       `json:"item_reorder"`
+	TemplateSummaries   bool                       `json:"template_summaries" doc:"listAdminCollectionTemplateBundles returns each bundle's templates" example:"true"`
+	MDBListSearch       bool                       `json:"mdblist_search" doc:"searchMDBListLists and listTopMDBListLists return lists; false when the server has no MDBList API key" example:"true"`
+	MDBListAccountLists bool                       `json:"mdblist_account_lists" doc:"listAdminMDBListLists returns the lists of the account that owns the server's MDBList API key, and server collections sync that account's private lists; false when the server has no MDBList API key" example:"true"`
+	ScheduleTimeZone    CollectionScheduleTimeZone `json:"schedule_time_zone"`
+	SectionReferences   bool                       `json:"section_references" doc:"listAdminCollectionSections lists the rows that show a collection, and listAdminCollections items carry home_row_count and row_count" example:"true"`
 }
 
 func adminCollectionOperation(method, path, id, summary string, guarded bool) Operation {
@@ -142,33 +150,53 @@ func adminCollectionOperation(method, path, id, summary string, guarded bool) Op
 	}
 	return op
 }
+
+// manualMembershipOperation is an adminCollectionOperation on a collection's
+// manual membership, which answers 409 for a collection that is not manual.
+func manualMembershipOperation(method, path, id, summary string, guarded bool) Operation {
+	op := adminCollectionOperation(method, path, id, summary, guarded)
+	op.Errors = append(op.Errors, http.StatusConflict)
+	return op
+}
 func registerAdminCollections(reg *Registry) {
 	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections", "listAdminCollections", "List administrator collections, including hidden entries.", false), reg.listAdminCollections)
 	Register(reg, adminCollectionOperation(http.MethodPost, "/admin/collections", opCreateAdminCollection, "Create a library collection. Artwork is uploaded separately.", false), reg.createAdminCollection)
 	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections/{id}", "getAdminCollection", "Read the canonical editor and strong validator.", false), reg.getAdminCollection)
 	Register(reg, adminCollectionOperation(http.MethodPatch, "/admin/collections/{id}", "updateAdminCollection", "Update a library collection using its observed validator.", true), reg.updateAdminCollection)
-	Register(reg, adminCollectionOperation(http.MethodDelete, "/admin/collections/{id}", "deleteAdminCollection", "Delete an unused collection using its observed validator.", true), reg.deleteAdminCollection)
+	del := adminCollectionOperation(http.MethodDelete, "/admin/collections/{id}", "deleteAdminCollection", "Delete an unused collection using its observed validator.", true)
+	// A collection a page section still uses is 409.
+	del.Errors = append(del.Errors, http.StatusConflict)
+	Register(reg, del, reg.deleteAdminCollection)
 	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections/order", "getAdminCollectionOrder", "Read complete manual ordering for one library and group.", false), reg.getAdminCollectionOrder)
 	Register(reg, adminCollectionOperation(http.MethodPut, "/admin/collections/order", "reorderAdminCollections", "Replace collection order within a library group.", true), reg.reorderAdminCollections)
-	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections/{id}/items/order", "getAdminCollectionItemsOrder", "Read at most 200 manual memberships. A partial window cannot be reordered.", false), reg.getAdminCollectionItemsOrder)
-	Register(reg, adminCollectionOperation(http.MethodPut, "/admin/collections/{id}/items/order", "reorderAdminCollectionItems", "Replace the complete manual membership order.", true), reg.reorderAdminCollectionItems)
+	Register(reg, manualMembershipOperation(http.MethodGet, "/admin/collections/{id}/items/order", "getAdminCollectionItemsOrder", "Read at most 200 manual memberships. A partial window cannot be reordered.", false), reg.getAdminCollectionItemsOrder)
+	Register(reg, manualMembershipOperation(http.MethodPut, "/admin/collections/{id}/items/order", "reorderAdminCollectionItems", "Replace the complete manual membership order.", true), reg.reorderAdminCollectionItems)
 	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections/capabilities", "getAdminCollectionCapabilities", "Read configured administrator collection capabilities.", false), func(ctx context.Context, _ *CapabilityInput) (*AdminCollectionCapabilityOutput, error) {
 		svc, ok := reg.deps.AdminCollections.(interface {
 			AdminCollectionFeatures(context.Context) userstore.CollectionFeatures
 		})
+		out := &AdminCollectionCapabilityOutput{}
+		out.Body.MDBListSearch = reg.mdblistSearch()
+		out.Body.MDBListAccountLists = reg.serverMDBListAccountLists() != nil
+		out.Body.ScheduleTimeZone = reg.scheduleTimeZone()
+		out.Body.SectionReferences = reg.adminCollectionSections() != nil
 		if !ok {
-			return &AdminCollectionCapabilityOutput{Body: AdminCollectionCapabilityOutputBody{Capability: Capability{State: StateNotConfigured}}}, nil
+			out.Body.State = StateNotConfigured
+			return out, nil
 		}
 		v := svc.AdminCollectionFeatures(ctx)
-		out := &AdminCollectionCapabilityOutput{}
 		out.Body.Groups = v.Groups
 		out.Body.Imports = v.Imports
+		out.Body.ImportSources = collectionImportSources(v.Imports)
 		out.Body.Artwork = v.Artwork
 		out.Body.ItemReorder = v.ItemReorder
+		out.Body.TemplateSummaries = true
 		return out, nil
 	})
+	Register(reg, adminCollectionOperation(http.MethodGet, "/admin/collections/mdblist/lists", "listAdminMDBListLists", "List the lists of the MDBList account that owns the server's MDBList API key, private ones included, to sync as server collections.", false), reg.listAdminMDBListLists)
 	registerAdminCollectionGroups(reg)
 	registerAdminCollectionExtras(reg)
+	registerAdminCollectionSections(reg)
 }
 func adminGroupOf(g handlers.AdminCollectionGroupView) AdminCollectionGroup {
 	return AdminCollectionGroup{ID: ID(g.ID), LibraryID: IDFromInt(int64(g.LibraryID)), Name: g.Name, Slug: g.Slug, Kind: g.Kind, DefaultSortMode: g.DefaultSortMode, SortOrder: g.SortOrder}
@@ -194,7 +222,7 @@ func adminCollectionError(err error) *Problem {
 		return NewProblem(TypeValidationFailed, "ordered_ids must include every collection in the target group.")
 	}
 	switch {
-	case errors.Is(err, catalogsvc.ErrLibraryCollectionSyncModeUnsupported):
+	case errors.Is(err, catalogsvc.ErrLibraryCollectionSyncModeUnsupported), errors.Is(err, catalogsvc.ErrLibraryCollectionSyncUnsupported):
 		return NewProblem(TypeValidationFailed, "This collection has no import source to synchronize.")
 	case errors.Is(err, catalogsvc.ErrLibraryCollectionNotManual):
 		return NewProblem(TypeConflict, "Only manual collections support manual items.")
@@ -243,6 +271,9 @@ func (reg *Registry) listAdminCollections(ctx context.Context, in *AdminCollecti
 	groups := make([]AdminCollectionGroup, 0, len(v.Groups))
 	for _, c := range v.Collections {
 		items = append(items, adminCollectionOf(c))
+	}
+	if e := reg.withAdminCollectionRowCounts(ctx, items); e != nil {
+		return nil, adminCollectionError(e)
 	}
 	for _, g := range v.Groups {
 		groups = append(groups, adminGroupOf(g))
@@ -414,3 +445,29 @@ func (reg *Registry) reorderAdminCollectionItems(ctx context.Context, in *AdminC
 }
 
 func (c AdminCollectionCapabilityOutputBody) capabilityState() string { return StateAvailable }
+
+// serverMDBListAccountLists returns the service that lists the server key
+// account's MDBList lists, or nil when the server has no MDBList API key.
+func (reg *Registry) serverMDBListAccountLists() interface {
+	ServerMDBListAccountLists(context.Context) (handlers.MDBListAccountListsView, error)
+} {
+	svc, ok := reg.deps.CollectionImports.(interface {
+		ServerMDBListAccountLists(context.Context) (handlers.MDBListAccountListsView, error)
+	})
+	if !ok || !reg.mdblistSearch() {
+		return nil
+	}
+	return svc
+}
+
+func (reg *Registry) listAdminMDBListLists(ctx context.Context, _ *struct{}) (*MDBListAccountListCollectionOutput, error) {
+	svc := reg.serverMDBListAccountLists()
+	if svc == nil {
+		return mdblistAccountListsOf(handlers.MDBListAccountListsView{Lists: []mdblist.AccountList{}}), nil
+	}
+	view, err := svc.ServerMDBListAccountLists(ctx)
+	if err != nil {
+		return nil, collectionProblem(err)
+	}
+	return mdblistAccountListsOf(view), nil
+}

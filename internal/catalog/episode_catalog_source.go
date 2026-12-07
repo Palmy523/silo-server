@@ -21,15 +21,23 @@ const episodeCatalogSelectBody = `(
 	SELECT
 		e.content_id,
 		e.air_date AS episode_air_date,
+		e.series_id AS episode_series_id,
+		si.title AS episode_series_title,
+		LOWER(COALESCE(NULLIF(BTRIM(si.sort_title), ''), si.title)) AS episode_series_sort_key,
+		e.season_number AS episode_season_number,
+		e.episode_number,
 		'episode'::text AS type,
 		COALESCE(NULLIF(BTRIM(e.title), ''), 'Episode ' || e.episode_number::text) AS title,
-		COALESCE(NULLIF(BTRIM(e.title), ''), 'Episode ' || e.episode_number::text) AS sort_title,
-		LOWER(COALESCE(NULLIF(BTRIM(e.title), ''), 'Episode ' || e.episode_number::text)) AS sort_key,
+		COALESCE(NULLIF(BTRIM(e.sort_title), ''), NULLIF(BTRIM(e.title), ''), 'Episode ' || e.episode_number::text) AS sort_title,
+		LOWER(COALESCE(NULLIF(BTRIM(e.sort_title), ''), NULLIF(BTRIM(e.title), ''), 'Episode ' || e.episode_number::text)) AS sort_key,
 		COALESCE(NULLIF(BTRIM(e.default_metadata_language), ''), COALESCE(si.default_metadata_language, '')) AS default_metadata_language,
 		''::text AS original_title,
 		COALESCE(si.year, EXTRACT(YEAR FROM e.air_date)::integer, 0) AS year,
 		COALESCE(si.genres, '{}'::text[]) AS genres,
 		COALESCE(si.content_rating, '') AS content_rating,
+		si.content_rating_age,
+		si.advisory_age,
+		COALESCE(si.advisory_source, '') AS advisory_source,
 		COALESCE(NULLIF(e.runtime, 0), COALESCE(si.runtime, 0)) AS runtime,
 		COALESCE(e.overview, '') AS overview,
 		''::text AS tagline,
@@ -48,6 +56,16 @@ const episodeCatalogSelectBody = `(
 		COALESCE(si.backdrop_thumbhash, '') AS backdrop_thumbhash,
 		COALESCE(si.logo_path, '') AS logo_path,
 		COALESCE(si.logo_source_path, '') AS logo_source_path,
+		''::text AS banner_path,
+		''::text AS banner_source_path,
+		''::text AS banner_thumbhash,
+		''::text AS thumb_path,
+		''::text AS thumb_source_path,
+		''::text AS thumb_thumbhash,
+		''::text AS clearart_path,
+		''::text AS clearart_source_path,
+		''::text AS disc_path,
+		''::text AS disc_source_path,
 		COALESCE(e.metadata_s3_path, '') AS metadata_s3_path,
 		COALESCE(e.metadata_etag, '') AS metadata_etag,
 		NULL::integer AS season_count,
@@ -57,12 +75,17 @@ const episodeCatalogSelectBody = `(
 		COALESCE(si.keywords, '{}'::text[]) AS keywords,
 		COALESCE(si.original_language, '') AS original_language,
 		CASE WHEN e.air_date IS NULL THEN NULL ELSE e.air_date::text END AS release_date,
+		NULL::date AS digital_release_date,
+		NULL::date AS physical_release_date,
 		NULL::text AS first_air_date,
 		NULL::text AS last_air_date,
 		e.air_date AS last_air_date_at,
+		e.air_date AS latest_available_episode_air_date_at,
+		NULL::timestamptz AS latest_episode_added_at,
 		si.air_time,
 		si.air_timezone,
 		COALESCE(si.show_status, '') AS show_status,
+		COALESCE(si.episode_labels, '') AS episode_labels,
 		si.matched_at,
 		si.last_refreshed,
 		si.refresh_failures,
@@ -102,11 +125,14 @@ func isEpisodeCatalogScope(scope string) bool {
 	return scope == "episode"
 }
 
+// mediaItemsBaseRelation is the catalog's default base relation.
+const mediaItemsBaseRelation = "media_items mi"
+
 func catalogBaseRelationForScope(scope string) string {
 	if isEpisodeCatalogScope(scope) {
 		return episodeCatalogBaseRelation
 	}
-	return "media_items mi"
+	return mediaItemsBaseRelation
 }
 
 func episodeCatalogBaseRelationForLibraries(

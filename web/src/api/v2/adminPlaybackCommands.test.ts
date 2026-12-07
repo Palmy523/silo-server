@@ -9,9 +9,7 @@ import {
 import {
   allocateAdminPlaybackCommand,
   captureAdminPlaybackCommandAuthority,
-  LATEST_SEQUENCE_HEADER,
   latestSequenceOf,
-  observeAdminPlaybackSequence,
   sendAdminPlaybackCommand,
 } from "./adminPlaybackCommands";
 
@@ -110,21 +108,6 @@ it("surfaces a replayed receipt and refuses a mismatched command identity", asyn
   ).rejects.toThrow("different command identity");
 });
 
-it("throws the stale and conflict problems without retrying", async () => {
-  const fetch = vi
-    .fn<typeof globalThis.fetch>()
-    .mockImplementation(async () => response(staleProblem, 409));
-  vi.stubGlobal("fetch", fetch);
-  await expect(
-    sendAdminPlaybackCommand({
-      sessionId: "s-1",
-      action: "resume",
-      identity: { command_id: receipt.command_id, sequence: 3 },
-    }),
-  ).rejects.toMatchObject({ status: 409, problemType: "conflict" });
-  expect(fetch).toHaveBeenCalledTimes(1);
-});
-
 it("allocates above the latest sequence another administrator applied", async () => {
   // Another browser, with a clock far ahead of this one, already applied a
   // command at a sequence this allocator's clock will not reach for a while.
@@ -132,9 +115,11 @@ it("allocates above the latest sequence another administrator applied", async ()
   const fetch = vi
     .fn<typeof globalThis.fetch>()
     .mockImplementationOnce(async () =>
-      response(staleProblem, 409, { [LATEST_SEQUENCE_HEADER]: String(ahead) }),
+      response(staleProblem, 409, { "X-Silo-Latest-Sequence": String(ahead) }),
     )
-    .mockImplementation(async () => response(receipt));
+    .mockImplementationOnce(async () =>
+      response(staleProblem, 409, { "X-Silo-Latest-Sequence": String(ahead - 30 * 60 * 1000) }),
+    );
   vi.stubGlobal("fetch", fetch);
   const refused = allocateAdminPlaybackCommand("s-skew");
   expect(refused.sequence).toBeLessThan(ahead);
@@ -143,22 +128,115 @@ it("allocates above the latest sequence another administrator applied", async ()
     action: "pause",
     identity: refused,
   }).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ status: 409, problemType: "conflict" });
   expect(latestSequenceOf(failure)).toBe(ahead);
-  // The refusal raised the floor: the next click lands above the winner and
-  // the same intent is applied.
+  expect(latestSequenceOf(new Error("plain"))).toBeNull();
+  // The refusal raises the next allocation above the applied command.
   const next = allocateAdminPlaybackCommand("s-skew");
   expect(next.sequence).toBeGreaterThan(ahead);
   expect(allocateAdminPlaybackCommand("s-other").sequence).toBeLessThan(ahead);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  // A delayed refusal with a lower floor must not move this browser backward.
+  await expect(
+    sendAdminPlaybackCommand({ sessionId: "s-skew", action: "pause", identity: next }),
+  ).rejects.toMatchObject({ status: 409, problemType: "conflict" });
+  expect(allocateAdminPlaybackCommand("s-skew").sequence).toBeGreaterThan(next.sequence);
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
-it("ignores a floor that is not a positive integer or is behind the allocator", () => {
-  const before = allocateAdminPlaybackCommand("s-floor").sequence;
-  observeAdminPlaybackSequence("s-floor", 1);
-  observeAdminPlaybackSequence("s-floor", -5);
-  observeAdminPlaybackSequence("s-floor", Number.NaN);
-  expect(allocateAdminPlaybackCommand("s-floor").sequence).toBeGreaterThan(before);
-  expect(latestSequenceOf(new Error("plain"))).toBeNull();
+it("repeats a command whose outcome is unknown with the same identity, and only that command", async () => {
+  const noReply = {
+    type: "https://siloserver.org/docs/api/v2/problems/dependency_unavailable",
+    title: "Service Unavailable",
+    status: 503,
+    detail: "The server holding this playback session did not answer in time.",
+  };
+  // 503: the replica holding the lane did not answer; 200/202: a receipt.
+  const statuses = [503, 200, 503, 202, 503, 202, 503, 202];
+  const bodies: Array<{ command_id: string; sequence: number }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      const status = statuses.shift()!;
+      return status === 503 ? response(noReply, 503) : response({ ...receipt, ...body }, status);
+    }),
+  );
+  const pause = { sessionId: "s-retry", action: "pause" } as const;
+  const send = (request: Parameters<typeof sendAdminPlaybackCommand>[0]) =>
+    sendAdminPlaybackCommand(request).catch((error: unknown) => error);
+
+  // The owner did not answer: the repeat carries the same identity.
+  await send(pause);
+  await send(pause);
+  expect(bodies[1]).toEqual(bodies[0]);
+
+  // That answer settled it; the next pause is a new command.
+  await send(pause);
+  expect(bodies[2]!.command_id).not.toBe(bodies[0]!.command_id);
+  expect(bodies[2]!.sequence).toBeGreaterThan(bodies[0]!.sequence);
+
+  // A different command for the session is not a repeat of the unknown one.
+  await send({ ...pause, action: "resume" });
+  expect(bodies[3]!.command_id).not.toBe(bodies[2]!.command_id);
+
+  // Nor is the same command under another profile.
+  await send(pause);
+  setProfileId("someone-else");
+  await send(pause);
+  expect(bodies[5]!.command_id).not.toBe(bodies[4]!.command_id);
+
+  // Switching away and back installs the profile's proof again: also a change.
+  await send(pause);
+  setProfileId("owner");
+  setProfileToken(null);
+  setProfileId("someone-else");
+  setProfileToken(null);
+  await send(pause);
+  expect(bodies[7]!.command_id).not.toBe(bodies[6]!.command_id);
+});
+
+it("does not reopen a command that another request already settled", async () => {
+  const noReply = {
+    type: "https://siloserver.org/docs/api/v2/problems/dependency_unavailable",
+    title: "Service Unavailable",
+    status: 503,
+  };
+  const bodies: Array<{ command_id: string; sequence: number }> = [];
+  let answerLate!: () => void;
+  const late = new Promise<void>((resolve) => (answerLate = resolve));
+  const plan = [
+    async () => response(noReply, 503),
+    // Two pages repeat the unknown pause at once: one is answered, then the
+    // other's 503 arrives late.
+    async () => {
+      await late;
+      return response(noReply, 503);
+    },
+    async (body: object) => response({ ...receipt, ...body }, 200),
+    async (body: object) => response({ ...receipt, ...body }, 202),
+  ];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      return plan.shift()!(body);
+    }),
+  );
+  const pause = { sessionId: "s-late", action: "pause" } as const;
+  const send = () => sendAdminPlaybackCommand(pause).catch((error: unknown) => error);
+
+  await send();
+  const lateRepeat = send();
+  await send();
+  answerLate();
+  await lateRepeat;
+  expect(bodies[1]).toEqual(bodies[0]);
+  expect(bodies[2]).toEqual(bodies[0]);
+
+  await send();
+  expect(bodies[3]!.command_id).not.toBe(bodies[0]!.command_id);
 });
 
 it("refuses a superseded authority before and after the request", async () => {

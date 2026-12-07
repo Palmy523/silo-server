@@ -1,14 +1,22 @@
-import { useState } from "react";
-import { Check, Copy, Plus, Trash2 } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Check, Copy } from "lucide-react";
 import { toast } from "sonner";
 
 import type { AutoscanWebhookProvider } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useT, type Translate } from "@/i18n";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
-import type { MappingDraft } from "./webhookSetup";
-import { expandedRootsFor, newMapping, settingsPathFor, triggersFor } from "./webhookSetup";
+import { settingsPathFor, triggersFor } from "./webhookSetup";
 
 /**
  * The copy-the-URL-into-your-arr half of webhook setup.
@@ -26,26 +34,28 @@ export function WebhookInstructions({
   url: string;
   provider: AutoscanWebhookProvider | "auto";
 }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const triggers = triggersFor(provider);
 
   async function copyURL() {
     try {
-      await navigator.clipboard.writeText(url);
+      await copyTextToClipboard(url);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      toast.error("Couldn't copy — select the URL and copy it manually.");
+      toast.error(t("web.admin.autoscan.webhook.instructions.copyFailed"));
     }
   }
 
   return (
     <div className="space-y-4">
       <div className="space-y-1.5">
-        <Label htmlFor="webhook-url">1. Copy this URL</Label>
+        <Label htmlFor="webhook-url">{t("web.admin.autoscan.webhook.instructions.copyStep")}</Label>
         <div className="flex gap-2">
           <Input
             id="webhook-url"
+            dir="ltr"
             readOnly
             value={url}
             className="font-mono text-xs"
@@ -53,25 +63,25 @@ export function WebhookInstructions({
           />
           <Button type="button" variant="outline" size="sm" onClick={copyURL}>
             {copied ? <Check className="text-success" /> : <Copy />}
-            {copied ? "Copied" : "Copy"}
+            {copied
+              ? t("web.admin.autoscan.webhook.instructions.copied")
+              : t("web.admin.autoscan.webhook.copyButton")}
           </Button>
         </div>
       </div>
 
       <div className="space-y-1.5">
-        <Label>2. In your download manager, go to</Label>
+        <Label>{t("web.admin.autoscan.webhook.instructions.settingsStep")}</Label>
         <p className="border-border bg-muted/30 rounded-md border px-3 py-2 font-mono text-xs">
           {settingsPathFor(provider)}
         </p>
         <p className="text-muted-foreground text-xs">
-          Paste the URL into <span className="font-medium">Webhook URL</span> and leave the method
-          as <span className="font-medium">POST</span>. No username or password is needed. For an
-          existing connection, replace its saved URL with this one.
+          {t("web.admin.autoscan.webhook.instructions.pasteURL", { b: medium })}
         </p>
       </div>
 
       <div className="space-y-2">
-        <Label>3. Tick these triggers</Label>
+        <Label>{t("web.admin.autoscan.webhook.instructions.triggersStep")}</Label>
         <ul className="space-y-2">
           {triggers.map((trigger) => (
             <li key={trigger.label} className="flex items-start gap-2 text-sm">
@@ -82,148 +92,92 @@ export function WebhookInstructions({
                 <Check className="size-3" />
               </span>
               <span className="min-w-0">
-                <span className="font-medium">{trigger.label}</span>
-                {!trigger.required && <span className="text-muted-foreground"> (optional)</span>}
-                <span className="text-muted-foreground block text-xs">{trigger.reason}</span>
+                {trigger.required ? (
+                  <span className="font-medium">{trigger.label}</span>
+                ) : (
+                  t("web.admin.autoscan.webhook.instructions.optionalTrigger", {
+                    trigger: trigger.label,
+                    b: medium,
+                    muted: (chunks) => <span className="text-muted-foreground">{chunks}</span>,
+                  })
+                )}
+                <span className="text-muted-foreground block text-xs">{t(trigger.reason)}</span>
               </span>
             </li>
           ))}
         </ul>
         <p className="text-muted-foreground text-xs">
-          Leave every other trigger unchecked — Silo ignores them.
+          {t("web.admin.autoscan.webhook.instructions.otherTriggers")}
         </p>
       </div>
 
       <p className="text-muted-foreground text-xs">
-        Save the connection in your download manager. You can use its
-        <span className="font-medium"> Test </span> button — Silo accepts test payloads and will
-        show the delivery on this source.
+        {t("web.admin.autoscan.webhook.instructions.testDelivery", { b: medium })}
       </p>
     </div>
   );
 }
 
+function medium(chunks: ReactNode[]) {
+  return <span className="font-medium">{chunks}</span>;
+}
+
+/** "A, B, C and D" */
+function joinAnd(t: Translate, items: string[]): string {
+  if (items.length <= 1) return items.join("");
+  return t("web.admin.autoscan.webhook.triggerHint.listAnd", {
+    items: items.slice(0, -1).join(", "),
+    last: items[items.length - 1]!,
+  });
+}
+
 /**
- * Path mapping editor for webhook sources.
- *
- * A webhook source has no connection, so the host's /suggest endpoint (which
- * reads an arr's root folders over its API) cannot run. The `to` side is
- * therefore pre-filled from real Silo library paths and the operator supplies
- * what their arr reports. Without at least one row, deliveries arrive and
- * resolve to nothing.
+ * The same instructions as WebhookInstructions, as one sentence: for a source
+ * that is already set up, where the reader only needs a reminder.
  */
-export function WebhookMappingEditor({
-  mappings,
-  onChange,
-  libraryPaths = [],
-}: {
-  mappings: MappingDraft[];
-  onChange: (next: MappingDraft[]) => void;
-  /**
-   * Every library path the seeded rows were derived from. Used to offer a
-   * per-branch breakdown when a row was collapsed to a shared root but the
-   * operator's arr exposes those branches under different roots.
-   */
-  libraryPaths?: readonly string[];
-}) {
-  function update(index: number, patch: Partial<MappingDraft>) {
-    onChange(mappings.map((row, i) => (i === index ? { ...row, ...patch } : row)));
-  }
-
-  /** Replace a collapsed row with one row per child directory. */
-  function expand(index: number, children: string[]) {
-    const row = mappings[index];
-    if (!row) return;
-    onChange([
-      ...mappings.slice(0, index),
-      ...children.map((to) => newMapping(to, row.from)),
-      ...mappings.slice(index + 1),
-    ]);
-  }
-
+export function WebhookTriggerHint({ provider }: { provider: AutoscanWebhookProvider | "auto" }) {
+  const t = useT();
+  const triggers = triggersFor(provider).map((trigger) => trigger.label);
   return (
-    <div className="space-y-3">
-      <div className="space-y-1">
-        <Label>Match its paths to yours</Label>
-        <p className="text-muted-foreground text-xs">
-          Sonarr/Radarr report the path of the <em>imported library file</em> — their root folder,
-          not the download client&apos;s working directory. If that root differs from the path Silo
-          sees, map it here. Same path on both sides? Enter it twice.
-        </p>
-      </div>
+    <p className="text-muted-foreground text-xs">
+      {t("web.admin.autoscan.webhook.triggerHint.text", {
+        settings_path: settingsPathFor(provider),
+        triggers: joinAnd(t, triggers),
+      })}
+    </p>
+  );
+}
 
-      {mappings.length === 0 ? (
-        <p className="text-muted-foreground text-xs">
-          No libraries found to map. Add a library first, or add a row manually.
-        </p>
-      ) : (
-        <div className="space-y-2">
-          {mappings.map((row, index) => {
-            const children = expandedRootsFor(row.to, libraryPaths);
-            return (
-              <div key={row.id} className="space-y-1">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <Label htmlFor={`map-from-${index}`} className="text-muted-foreground text-xs">
-                      Sonarr/Radarr root folder
-                    </Label>
-                    <Input
-                      id={`map-from-${index}`}
-                      placeholder="/tv"
-                      className="font-mono text-xs"
-                      value={row.from}
-                      onChange={(e) => update(index, { from: e.target.value })}
-                    />
-                  </div>
-                  <span className="text-muted-foreground hidden pb-2 text-xs sm:block">→</span>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <Label htmlFor={`map-to-${index}`} className="text-muted-foreground text-xs">
-                      Path Silo uses
-                    </Label>
-                    <Input
-                      id={`map-to-${index}`}
-                      placeholder="/mnt/media/tv"
-                      className="font-mono text-xs"
-                      value={row.to}
-                      onChange={(e) => update(index, { to: e.target.value })}
-                    />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Remove mapping ${index + 1}`}
-                    className="sm:mb-1"
-                    onClick={() => onChange(mappings.filter((_, i) => i !== index))}
-                  >
-                    <Trash2 className="text-destructive" />
-                  </Button>
-                </div>
-                {children.length > 0 && (
-                  <button
-                    type="button"
-                    className="text-muted-foreground hover:text-foreground text-xs underline-offset-4 hover:underline"
-                    onClick={() => expand(index, children)}
-                  >
-                    Does your download manager use a different folder per type? Split into{" "}
-                    {children.length} rows
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+const SONARR = "Sonarr";
+const RADARR = "Radarr";
 
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={() => onChange([...mappings, newMapping()])}
-      >
-        <Plus />
-        Add a mapping
-      </Button>
+/** Which arr posts to a webhook source; drives the instructions and payload parsing. */
+export function WebhookProviderSelect({
+  id,
+  value,
+  onChange,
+}: {
+  id: string;
+  value: AutoscanWebhookProvider;
+  onChange: (next: AutoscanWebhookProvider) => void;
+}) {
+  const t = useT();
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>{t("web.admin.autoscan.webhook.provider.label")}</Label>
+      <Select value={value} onValueChange={(next) => onChange(next as AutoscanWebhookProvider)}>
+        <SelectTrigger id={id} className="w-full sm:w-56">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="auto">{t("web.admin.autoscan.webhook.provider.auto")}</SelectItem>
+          <SelectItem value="sonarr">{SONARR}</SelectItem>
+          <SelectItem value="radarr">{RADARR}</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="text-muted-foreground text-xs">
+        {t("web.admin.autoscan.webhook.provider.autoHelp")}
+      </p>
     </div>
   );
 }

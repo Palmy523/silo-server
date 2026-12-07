@@ -3,24 +3,39 @@ package playback
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/Silo-Server/silo-server/internal/fspath"
 )
 
 const (
-	maxConcurrentCopySeekProbes = 4
-	copySeekProbeTimeout        = 15 * time.Second
+	maxConcurrentCopySeekProbes   = 4
+	copySeekProbeTimeout          = 15 * time.Second
+	maxCopySeekAnchorCacheEntries = 2048
 )
 
+type copySeekAnchorCacheKey struct {
+	ffmpegPath      string
+	inputPath       string
+	fileSize        int64
+	modTimeNS       int64
+	seekMillis      int64
+	segmentDuration int
+}
+
 var (
-	copySeekProbeGroup singleflight.Group
-	copySeekProbeSlots = make(chan struct{}, maxConcurrentCopySeekProbes)
+	copySeekProbeGroup    singleflight.Group
+	copySeekProbeSlots    = make(chan struct{}, maxConcurrentCopySeekProbes)
+	copySeekAnchorCacheMu sync.RWMutex
+	copySeekAnchorCache   = map[copySeekAnchorCacheKey]copySeekAnchor{}
 )
 
 type copySeekAnchor struct {
@@ -38,7 +53,8 @@ type copySeekAnchor struct {
 // Matroska pre-roll at an exact keyframe boundary, while FFmpeg stream copy
 // emits that preceding packet. Running FFmpeg with the transport's real seek
 // and timestamp policy observes the packet the HLS muxer will actually receive
-// without decoding or writing media output.
+// without decoding or writing media output. start_at_zero matches the transport
+// and makes the returned origin relative to the source start, not raw input PTS.
 func ResolveCopySeekAnchor(
 	ctx context.Context,
 	ffmpegPath string,
@@ -57,6 +73,25 @@ func ResolveCopySeekAnchor(
 	}
 
 	resolvedFFmpegPath := ResolveFFmpegPath(ffmpegPath)
+	var cacheKey copySeekAnchorCacheKey
+	canCache := false
+	if info, statErr := fspath.StatContext(ctx, inputPath); statErr == nil && info != nil {
+		cacheKey = copySeekAnchorCacheKey{
+			ffmpegPath:      resolvedFFmpegPath,
+			inputPath:       inputPath,
+			fileSize:        info.Size(),
+			modTimeNS:       info.ModTime().UnixNano(),
+			seekMillis:      int64(math.Round(requestedSeekSeconds * 1000)),
+			segmentDuration: segmentDuration,
+		}
+		canCache = true
+		copySeekAnchorCacheMu.RLock()
+		if cached, ok := copySeekAnchorCache[cacheKey]; ok {
+			copySeekAnchorCacheMu.RUnlock()
+			return cached.seconds, cached.segment, nil
+		}
+		copySeekAnchorCacheMu.RUnlock()
+	}
 	key := strings.Join([]string{
 		resolvedFFmpegPath,
 		inputPath,
@@ -73,7 +108,16 @@ func ResolveCopySeekAnchor(
 			return copySeekAnchor{}, probeCtx.Err()
 		}
 		seconds, segment, err := resolveCopySeekAnchor(probeCtx, resolvedFFmpegPath, inputPath, requestedSeekSeconds, segmentDuration)
-		return copySeekAnchor{seconds: seconds, segment: segment}, err
+		anchor := copySeekAnchor{seconds: seconds, segment: segment}
+		if err == nil && canCache {
+			copySeekAnchorCacheMu.Lock()
+			if len(copySeekAnchorCache) >= maxCopySeekAnchorCacheEntries {
+				clear(copySeekAnchorCache)
+			}
+			copySeekAnchorCache[cacheKey] = anchor
+			copySeekAnchorCacheMu.Unlock()
+		}
+		return anchor, err
 	})
 
 	select {
@@ -83,7 +127,7 @@ func ResolveCopySeekAnchor(
 		if result.Err != nil {
 			return 0, 0, result.Err
 		}
-		anchor := result.Val.(copySeekAnchor)
+		anchor := result.Val.(copySeekAnchor) //nolint:errcheck,forcetypeassert // every DoChan closure under a copy-seek key returns a copySeekAnchor
 		return anchor.seconds, anchor.segment, nil
 	}
 }
@@ -96,11 +140,12 @@ func resolveCopySeekAnchor(
 	segmentDuration int,
 ) (float64, int, error) {
 
-	cmd := exec.CommandContext(ctx, ffmpegPath,
+	analyzeDuration, probeSize := inputProbeBudget(inputPath, false)
+	cmd := fspath.CommandContext(ctx, ffmpegPath,
 		"-v", "error",
 		"-fflags", "+genpts+fastseek",
-		"-analyzeduration", "3000000",
-		"-probesize", "5000000",
+		"-analyzeduration", analyzeDuration,
+		"-probesize", probeSize,
 		"-ss", fmt.Sprintf("%.3f", requestedSeekSeconds),
 		"-i", inputPath,
 		// Match the remux transport's 0:V:0 map. Uppercase V excludes attached
@@ -108,6 +153,7 @@ func resolveCopySeekAnchor(
 		"-map", "0:V:0",
 		"-c:v", "copy",
 		"-copyts",
+		"-start_at_zero",
 		"-avoid_negative_ts", "disabled",
 		"-frames:v", "1",
 		"-f", "framecrc",
@@ -124,8 +170,20 @@ func resolveCopySeekAnchor(
 		return 0, 0, fmt.Errorf("resolve copy seek anchor: ffmpeg failed: %w", err)
 	}
 
+	anchor, ok := firstFramecrcTimestamp(stdout.Bytes())
+	if !ok {
+		return 0, 0, errors.New("resolve copy seek anchor: ffmpeg returned no video packet timestamp")
+	}
+	anchor = math.Max(0, anchor)
+	return anchor, int(anchor / float64(segmentDuration)), nil
+}
+
+// firstFramecrcTimestamp returns the presentation time, in seconds, of the
+// first stream-0 packet a framecrc report lists (its decode time when the
+// packet has none).
+func firstFramecrcTimestamp(report []byte) (float64, bool) {
 	timeBaseNumerator, timeBaseDenominator := int64(0), int64(0)
-	for line := range bytes.SplitSeq(stdout.Bytes(), []byte("\n")) {
+	for line := range bytes.SplitSeq(report, []byte("\n")) {
 		trimmed := strings.TrimSpace(string(line))
 		if strings.HasPrefix(trimmed, "#tb 0:") {
 			parts := strings.Split(strings.TrimSpace(strings.TrimPrefix(trimmed, "#tb 0:")), "/")
@@ -152,9 +210,7 @@ func resolveCopySeekAnchor(
 		if err != nil || math.IsNaN(anchor) || math.IsInf(anchor, 0) {
 			continue
 		}
-		anchor = math.Max(0, anchor)
-		return anchor, int(anchor / float64(segmentDuration)), nil
+		return anchor, true
 	}
-
-	return 0, 0, fmt.Errorf("resolve copy seek anchor: ffmpeg returned no video packet timestamp")
+	return 0, false
 }

@@ -1,4 +1,7 @@
-import type { SectionItem } from "@/api/types";
+import type { DisplayRating, SectionItem } from "@/api/types";
+import { episodeAirDateLabel } from "@/lib/episodeCardLabels";
+import { primaryCardRating } from "@/components/ratings/ratings";
+import { codeNumber, numberText, t } from "@/i18n";
 
 function isPositiveFinite(value: number | undefined | null): value is number {
   return value != null && Number.isFinite(value) && value > 0;
@@ -21,15 +24,19 @@ function formatRuntime(seconds: number | undefined | null): string | null {
   if (!isPositiveFinite(seconds)) return null;
   const minutes = Math.round(seconds / 60);
   if (minutes <= 0) return null;
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60) return t("web.home.hero.runtimeMinutes", { minutes: minutes });
   const hours = Math.floor(minutes / 60);
   const remaining = minutes % 60;
-  return remaining === 0 ? `${hours}h` : `${hours}h ${remaining}m`;
+  return remaining === 0
+    ? t("web.home.hero.runtimeHours", { hours: hours })
+    : t("web.home.hero.runtimeHoursMinutes", { hours: hours, minutes: remaining });
 }
 
 export interface HeroMetadataEntry {
   key: string;
   label: string;
+  /** Set on the rating entry, which renders as its source mark and score. */
+  rating?: DisplayRating;
 }
 
 function isNonNegativeInteger(value: number | undefined | null): value is number {
@@ -42,10 +49,19 @@ export function formatHeroMetadata(item: SectionItem): HeroMetadataEntry[] {
   const contentRating = item.content_rating?.trim().toUpperCase();
 
   if (item.type === "episode") {
-    if (isNonNegativeInteger(item.season_number) && isNonNegativeInteger(item.episode_number)) {
+    const airDateLabel = episodeAirDateLabel(item.episode_labels, item.air_date);
+    if (airDateLabel) {
+      entries.push({ key: "episode-identity", label: airDateLabel });
+    } else if (
+      isNonNegativeInteger(item.season_number) &&
+      isNonNegativeInteger(item.episode_number)
+    ) {
       entries.push({
         key: "episode-identity",
-        label: `S${item.season_number} · E${item.episode_number}`,
+        label: t("web.home.hero.episodeIdentity", {
+          season: codeNumber(item.season_number),
+          episode: codeNumber(item.episode_number),
+        }),
       });
     }
     if (runtime) entries.push({ key: "runtime", label: runtime });
@@ -54,16 +70,12 @@ export function formatHeroMetadata(item: SectionItem): HeroMetadataEntry[] {
   }
 
   if (Number.isInteger(item.year) && item.year > 0) {
-    entries.push({ key: "year", label: String(item.year) });
+    entries.push({ key: "year", label: numberText(item.year) });
   }
   if (runtime) entries.push({ key: "runtime", label: runtime });
-  if (
-    item.rating_imdb != null &&
-    Number.isFinite(item.rating_imdb) &&
-    item.rating_imdb > 0 &&
-    item.rating_imdb <= 10
-  ) {
-    entries.push({ key: "imdb", label: `IMDb ${item.rating_imdb.toFixed(1)}` });
+  const rating = primaryCardRating(item);
+  if (rating) {
+    entries.push({ key: "rating", label: `${rating.name} ${rating.display}`, rating });
   }
 
   const genres = [...new Set((item.genres ?? []).map((genre) => genre.trim()).filter(Boolean))];

@@ -2,7 +2,24 @@
 
 **Date:** 2026-07-06
 **Requested by:** Apple client team (silo-apple)
-**Status:** Proposed — server implementation needed
+**Status:** Historical — not implemented. The server does not emit
+`account.capabilities_changed`.
+
+The `/api/v1` routes this proposal names (`/api/v1/events/ws`,
+`/api/v1/downloads/capability`) are retired. The current events transport is the ticketed
+`GET /api/v2/events/ws` socket in [realtime-api.md](../realtime-api.md), which also
+documents the `access_changed` signal a socket receives when the viewer's access changes.
+
+**Note (2026-10-25):** The event hub's delivery rules have changed since this was
+written. `user_state` now reaches a connection only when the event carries both the
+connection's account and its bound profile, for administrators too, so an event
+targeted as described below (by `UserID` alone, or with no `UserID`) reaches no one.
+Nor is `user_state` the only user-scoped channel non-admins can subscribe to:
+`notifications`, `history_import` and, since this was written, `user_settings` are
+open to them too. The channel and targeting described under *Existing
+infrastructure*, *Proposed contract* and *Acceptance checks* are historical; don't
+build them as written. Choose the channel and targeting against
+[Personal event recipients](../realtime-api.md#personal-event-recipients).
 
 ## Problem
 
@@ -55,7 +72,7 @@ when in doubt publish `"all"`.
   connections receive it.
 - Server-wide setting change → publish once with no `UserID` (fan-out to all
   connected users). Verify `allowsEventForClaims` passes envelopes with
-  `UserID == 0` to non-admins — it does today (`env.UserID > 0` guard).
+  `UserID == 0` to non-admins — it did when this was written (`env.UserID > 0` guard).
 
 ## Publish sites
 

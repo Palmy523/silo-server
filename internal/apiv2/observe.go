@@ -3,9 +3,12 @@ package apiv2
 import (
 	"bufio"
 	"context"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -14,9 +17,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
+	"github.com/Silo-Server/silo-server/internal/activitylog"
 	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/database/queryattr"
+	"github.com/Silo-Server/silo-server/internal/httpstream"
+	"github.com/Silo-Server/silo-server/internal/logredact"
 	"github.com/Silo-Server/silo-server/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -28,7 +35,7 @@ import (
 // logged once, here, with labels that are stable across releases and bounded
 // in cardinality: the operation ID (never the raw path), the method folded
 // into the fixed standard set, the status class, the problem type
-// identifier, the credential class, and a fixed client family. The v1 request logger and metrics middleware skip the /api/v2/
+// identifier, the credential class, and a fixed client family. The listener-wide request logger and metrics middleware skip the /api/v2/
 // subtree so a v2 request is not recorded twice with two label vocabularies.
 //
 // Nothing here logs a URL, a query string, a header value other than the
@@ -57,11 +64,9 @@ const (
 	// authClassAnonymous labels a gated operation that established no identity
 	// (no credential, or one the gate refused).
 	authClassAnonymous = "anonymous"
-	// labelOther replaces unknown client names and methods outside the standard set.
-	labelOther          = "other"
-	metricClientWeb     = "web"
-	metricClientApple   = "apple"
-	metricClientAndroid = "android"
+	// labelOther replaces methods outside the standard set and unknown
+	// credential kinds. Client names fold through telemetry.ClientLabel.
+	labelOther = "other"
 	// maxClientNameLen and maxClientVersionLen clamp the X-Silo-Client and
 	// X-Silo-Client-Version values before they reach a label or a log line.
 	maxClientNameLen    = 64
@@ -87,9 +92,8 @@ var (
 	}, []string{labelOperationID})
 
 	// v1TombstoneRequests counts requests answered by the v1 retirement
-	// tombstone. It is registered now so dashboards and release gates can
-	// reference it before the tombstone exists; RecordV1Tombstone increments
-	// it once the listener serves one.
+	// tombstone (RecordV1Tombstone), so operators can see which clients still
+	// call /api/v1.
 	v1TombstoneRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "streamapp_apiv1_tombstone_requests_total",
 		Help: "Requests answered by the API v1 retirement tombstone, by method.",
@@ -105,11 +109,16 @@ func RecordV1Tombstone(method string) { v1TombstoneRequests.WithLabelValues(meth
 // request moves through the router, and the observe middleware reports once
 // the response is written.
 type observation struct {
+	db          *queryattr.Request
 	operationID string
 	pathPattern string
 	errorCode   string
 	authClass   string
 	userID      *int
+	// clientName and clientVersion are the clamped X-Silo-Client identity,
+	// read once when the request arrives.
+	clientName    string
+	clientVersion string
 }
 
 type observationKey struct{}
@@ -121,7 +130,8 @@ func observationFrom(ctx context.Context) *observation {
 
 // observe is the outermost v2 chi middleware after requestID: it records the
 // request once, whatever answered it (an operation, a gate, the 404/405
-// fallbacks, or the panic recovery inside bufferResponse).
+// fallbacks, the panic recovery inside bufferResponse, or recoverRaw for a
+// panic that reached no Huma operation).
 func observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -130,49 +140,159 @@ func observe(next http.Handler) http.Handler {
 			span.SetAttributes(attribute.String("http.request.method", methodLabel(r.Method)))
 		}
 		defer span.End()
+		ctx, db := queryattr.StartRequest(ctx)
 		r = r.WithContext(ctx)
-		o := &observation{operationID: labelNone, errorCode: labelNone, authClass: authClassAnonymous}
+		o := &observation{db: db, operationID: labelNone, errorCode: labelNone, authClass: authClassAnonymous}
+		o.clientName, o.clientVersion = clientIdentity(r)
 		r = r.WithContext(context.WithValue(r.Context(), observationKey{}, o))
 		sw := &statusRecorder{ResponseWriter: w}
-		next.ServeHTTP(sw, r)
-		if span.IsRecording() {
-			span.SetAttributes(attribute.String("operation", o.operationID), attribute.String("error.type", o.errorCode))
-			if sw.status != 0 {
-				span.SetAttributes(attribute.Int("http.response.status_code", sw.status))
-			} else if sw.hijacked {
-				span.SetAttributes(attribute.String("http.response.outcome", "hijacked"))
-			} else {
-				span.SetAttributes(attribute.String("http.response.outcome", "abandoned"))
+		httpstream.Serve(recoverRaw(next, sw), sw, r, func(aborted bool) {
+			status := sw.status
+			if activitylog.RecordedStatus(r, status, status != 0) == activitylog.StatusClientClosedRequest {
+				// The client went away, and its server error is recorded as
+				// abandoned, as the activity log records it as 499. The error is
+				// still written: net/http also cancels the context of a client
+				// that only half-closed, and an unwritten response would reach
+				// that client as an empty 200.
+				status = 0
 			}
-			if sw.status >= 500 {
-				span.SetStatus(codes.Error, "server_error")
+			if span.IsRecording() {
+				span.SetAttributes(attribute.String("operation", o.operationID), attribute.String("error.type", o.errorCode))
+				if status != 0 {
+					span.SetAttributes(attribute.Int("http.response.status_code", status))
+				}
+				switch {
+				case aborted:
+					span.SetAttributes(attribute.String("http.response.outcome", "aborted"))
+					span.SetStatus(codes.Error, "aborted")
+				case status == 0 && sw.hijacked:
+					span.SetAttributes(attribute.String("http.response.outcome", "hijacked"))
+				case status == 0:
+					span.SetAttributes(attribute.String("http.response.outcome", "abandoned"))
+				case status >= 500:
+					span.SetStatus(codes.Error, "server_error")
+				}
 			}
-		}
-		report(r, o, sw.status, sw.hijacked, time.Since(start))
+			report(r, o, status, aborted, sw.hijacked, sw.bytes, time.Since(start))
+		})
 	})
 }
 
-// statusRecorder captures structured and raw response statuses. Unwrap lets
+// recoverRaw answers a panic that bufferResponse did not catch: one from a raw
+// registration or from a v2 chi middleware. Without it the panic would unwind
+// past observe unrecorded, to the listener-wide recoverer, whose empty 500
+// differs from the internal_error problem every Huma operation answers with.
+// A response that is already committed cannot be replaced, so it is broken
+// with http.ErrAbortHandler and recorded as aborted, as a handler that aborts
+// itself is. A hijacked connection is recorded the same way, but it belongs to
+// the handler: net/http does not close it, so the handler's own cleanup must.
+// That sentinel passes through untouched.
+func recoverRaw(next http.Handler, sw *statusRecorder) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			if rec == http.ErrAbortHandler { //nolint:errorlint // sentinel compared by identity, as net/http does
+				panic(rec)
+			}
+			logHandlerPanic(r, rec)
+			if sw.status != 0 || sw.hijacked {
+				panic(http.ErrAbortHandler)
+			}
+			// Drop the headers that describe the handler's unsent body. The
+			// rest stay: the listener's and the route's (request ID, nosniff,
+			// media CORS), so a cross-origin player can still read the problem.
+			h := w.Header()
+			for _, name := range rawRepresentationHeaders {
+				h.Del(name)
+			}
+			writeProblem(w, r, NewProblem(TypeInternalError, "An unexpected error occurred."))
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// rawRepresentationHeaders describe a raw handler's own body. writeProblem
+// replaces Content-Type and Cache-Control itself.
+//
+//nolint:goconst // plain header names; the package's constants are named for other features
+var rawRepresentationHeaders = []string{
+	"Accept-Ranges", "Content-Disposition", "Content-Encoding", "Content-Language",
+	"Content-Length", "Content-Range", "Content-Security-Policy", "ETag",
+	"Last-Modified", "Location", "Trailer",
+}
+
+// logHandlerPanic logs a recovered v2 handler panic with its stack. The panic
+// value is free text that may quote a credential, so it is masked first.
+func logHandlerPanic(r *http.Request, rec any) {
+	slog.ErrorContext(r.Context(), "apiv2 handler panic",
+		"component", "apiv2",
+		"request_id", requestIDFrom(r.Context()),
+		"panic", logredact.SanitizeText(fmt.Sprint(rec)),
+		"stack", string(debug.Stack()))
+}
+
+// statusRecorder captures structured and raw response statuses and counts the
+// body bytes the handler wrote, before any compression (the compression
+// middleware wraps the v2 router from outside). Unwrap lets
 // http.ResponseController reach streaming capabilities on the original writer.
 type statusRecorder struct {
 	http.ResponseWriter
 	status   int
 	hijacked bool
+	bytes    int64
 }
 
+// WriteHeader records the first final status the writer below accepted. An
+// informational 1xx (other than 101) commits nothing, and net/http panics on an
+// invalid code before sending any header; neither may make a panic that
+// follows look like it broke a committed response.
 func (s *statusRecorder) WriteHeader(status int) {
-	if s.status == 0 {
+	s.ResponseWriter.WriteHeader(status)
+	if s.status == 0 && (status >= 200 || status == http.StatusSwitchingProtocols) {
 		s.status = status
 	}
-	s.ResponseWriter.WriteHeader(status)
 }
 
 func (s *statusRecorder) Write(p []byte) (int, error) {
 	if s.status == 0 {
 		s.status = http.StatusOK
 	}
-	return s.ResponseWriter.Write(p)
+	n, err := s.ResponseWriter.Write(p)
+	s.bytes += int64(n)
+	return n, err
 }
+
+// ReadFrom keeps the zero-copy path for media responses. io.Copy finds
+// io.ReaderFrom only by direct assertion, and chi's response wrapper offers it
+// only when the writer it wraps does, so without this a managed download file
+// is copied through a 32 KB buffer instead of sendfile.
+func (s *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
+	// Bytes that fall back to Write are counted there.
+	return httpstream.ForwardReadFrom(s.ResponseWriter, s, src, 0, func(n int64, _ error) {
+		// net/http commits the header only once the source yields bytes, so
+		// a handler whose copy failed at once can still send an error status.
+		if n > 0 && s.status == 0 {
+			s.status = http.StatusOK
+		}
+		s.bytes += n
+	})
+}
+
+// FlushError commits the headers like the writer it wraps would, and passes
+// that writer's flush error to http.ResponseController callers.
+func (s *statusRecorder) FlushError() error {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return http.NewResponseController(s.ResponseWriter).Flush()
+}
+
+// Flush serves http.Flusher callers, chi's wrapper among them: it offers
+// ReadFrom only when the writer it wraps can also flush.
+func (s *statusRecorder) Flush() { _ = s.FlushError() }
 
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
@@ -188,15 +308,19 @@ func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-func report(r *http.Request, o *observation, status int, hijacked bool, elapsed time.Duration) {
-	name, version := clientIdentity(r)
+func report(r *http.Request, o *observation, status int, aborted, hijacked bool, bodyBytes int64, elapsed time.Duration) {
+	name, version := o.clientName, o.clientVersion
 	major := strconv.Itoa(APIMajor)
 	method := methodLabel(r.Method)
 	class := statusClass(status)
-	if status == 0 && hijacked {
+	switch {
+	case aborted:
+		// The handler broke the response after sending its status.
+		class = "aborted"
+	case status == 0 && hijacked:
 		class = "hijacked"
 	}
-	requestsTotal.WithLabelValues(major, o.operationID, method, class, o.errorCode, o.authClass, clientLabel(name)).Inc()
+	requestsTotal.WithLabelValues(major, o.operationID, method, class, o.errorCode, o.authClass, telemetry.ClientLabel(name)).Inc()
 	requestDuration.WithLabelValues(major, o.operationID, method).Observe(elapsed.Seconds())
 	if o.errorCode == TypeValidationFailed.ID {
 		validationFailures.WithLabelValues(o.operationID).Inc()
@@ -214,6 +338,7 @@ func report(r *http.Request, o *observation, status int, hijacked bool, elapsed 
 		labelErrorCode, o.errorCode,
 		labelAuthClass, o.authClass,
 		"duration_ms", elapsed.Milliseconds(),
+		"body_bytes", bodyBytes,
 		"client_ip", clientip.FromContext(r.Context()),
 	}
 	if name != "" {
@@ -225,6 +350,7 @@ func report(r *http.Request, o *observation, status int, hijacked bool, elapsed 
 	if o.userID != nil {
 		attrs = append(attrs, "user_id", *o.userID)
 	}
+	attrs = append(attrs, o.db.LogAttrs()...)
 	slog.InfoContext(r.Context(), "apiv2 request", attrs...)
 }
 
@@ -243,8 +369,8 @@ func methodLabel(method string) string {
 }
 
 // statusClass buckets a status for the metric label. A response that was
-// never written (the client left before the buffered body flushed) is
-// "abandoned" rather than a fabricated code.
+// never written, or a server error whose client went away, is "abandoned"
+// rather than a fabricated code.
 func statusClass(status int) string {
 	if status == 0 {
 		return "abandoned"
@@ -271,24 +397,6 @@ func clampLabel(v string, limit int) string {
 		v = v[:limit]
 	}
 	return v
-}
-
-// clientLabel maps only recognized first-party product names into fixed families.
-// Arbitrary self-reported names cannot create metric series or store private text
-// in Prometheus. Logs retain the existing clamped client identity for diagnosis.
-func clientLabel(name string) string {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "":
-		return labelNone
-	case "silo web":
-		return metricClientWeb
-	case "silo apple", "silo apple tv", "silo ios", "silo tvos", "silo macos", "silo ipados":
-		return metricClientApple
-	case "silo android", "silo android tv":
-		return metricClientAndroid
-	default:
-		return labelOther
-	}
 }
 
 // observeOperation is the first Huma middleware: the request matched an

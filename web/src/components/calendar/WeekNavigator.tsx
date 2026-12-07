@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useAppLanguage, useT } from "@/i18n";
 import { getWeekDays, formatShortDay, formatWeekRangeLabel, isToday } from "@/lib/calendarWeek";
 import type { CalendarDay } from "@/hooks/queries/calendar";
 
@@ -22,6 +23,9 @@ export default function WeekNavigator({
   onNext,
   onToday,
 }: WeekNavigatorProps) {
+  const t = useT();
+  // The labels come from plain helpers; this re-renders them on a language change.
+  useAppLanguage();
   const weekDays = getWeekDays(weekStart);
   const datesWithEvents = new Set(days.map((d) => d.date));
   const rangeLabel = formatWeekRangeLabel(weekStart);
@@ -32,7 +36,7 @@ export default function WeekNavigator({
     <div
       className="glass-dark border-border/50 rounded-2xl border p-2 shadow-[0_18px_40px_-28px_rgba(0,0,0,0.7)] sm:p-3"
       role="navigation"
-      aria-label={`Week of ${rangeLabel}`}
+      aria-label={t("web.calendar.weekOf", { range: rangeLabel })}
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
@@ -41,11 +45,11 @@ export default function WeekNavigator({
             size="icon"
             className="h-8 w-8 shrink-0 rounded-full"
             onClick={onPrev}
-            aria-label="Previous week"
+            aria-label={t("web.calendar.previousWeek")}
           >
             <ChevronLeft className="h-4 w-4" />
           </Button>
-          <p className="text-foreground/90 truncate px-1 text-[12px] font-semibold tracking-wide tabular-nums sm:text-sm">
+          <p className="text-foreground/90 truncate px-1 text-[0.75rem] font-semibold tracking-wide tabular-nums sm:text-sm">
             {rangeLabel}
           </p>
           <Button
@@ -53,7 +57,7 @@ export default function WeekNavigator({
             size="icon"
             className="h-8 w-8 shrink-0 rounded-full"
             onClick={onNext}
-            aria-label="Next week"
+            aria-label={t("web.calendar.nextWeek")}
           >
             <ChevronRight className="h-4 w-4" />
           </Button>
@@ -61,16 +65,16 @@ export default function WeekNavigator({
         <Button
           variant="outline"
           size="sm"
-          className="h-8 shrink-0 rounded-full px-3 text-[11px] font-semibold sm:text-[12px]"
+          className="h-8 shrink-0 rounded-full px-3 text-[0.6875rem] font-semibold sm:text-[0.75rem]"
           onClick={onToday}
         >
-          Today
+          {t("web.calendar.todayButton")}
         </Button>
       </div>
 
       <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
         {weekDays.map((dateStr) => {
-          const { label, day } = formatShortDay(dateStr);
+          const { label, compactLabel, day } = formatShortDay(dateStr);
           const today = isToday(dateStr);
           const hasEvents = datesWithEvents.has(dateStr);
           const isSelected = selectedDay === dateStr;
@@ -87,19 +91,21 @@ export default function WeekNavigator({
               type="button"
               aria-pressed={isSelected}
               aria-current={today ? "date" : undefined}
-              aria-label={`${label} ${day}${hasEvents ? " (has events)" : ""}`}
+              aria-label={t(
+                hasEvents ? "web.calendar.dayLabelWithEvents" : "web.calendar.dayLabel",
+                { weekday: label, day: day },
+              )}
               onClick={() => onSelectDay(dateStr)}
               className={`group/day focus-visible:ring-primary/50 flex min-h-[3.25rem] flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-2 transition-all duration-150 outline-none focus-visible:ring-2 active:scale-[0.97] sm:min-h-[3.5rem] sm:gap-1 sm:px-2 sm:py-2.5 ${variant}`}
             >
-              <span
-                className={`text-[10px] font-medium tracking-wide uppercase sm:text-[11px] ${
-                  isSelected ? "text-primary-foreground/85" : ""
-                }`}
-              >
-                {label}
+              <span className="text-[0.625rem] font-medium tracking-wide uppercase sm:text-[0.6875rem]">
+                {/* Phone-width buttons are too narrow for long short names
+                    (pt-PT "segunda"); the button's name keeps the short one. */}
+                <span className="md:hidden">{compactLabel}</span>
+                <span className="hidden md:inline">{label}</span>
               </span>
               <span
-                className={`text-[14px] font-bold tabular-nums sm:text-base ${
+                className={`text-[0.875rem] font-bold tabular-nums sm:text-base ${
                   isSelected
                     ? "text-primary-foreground"
                     : today

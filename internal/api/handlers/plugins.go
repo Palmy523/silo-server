@@ -3,21 +3,22 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
+	sdkcapability "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/capability"
+
+	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/logredact"
 	"github.com/Silo-Server/silo-server/internal/metadata"
 	"github.com/Silo-Server/silo-server/internal/plugins"
 	"github.com/Silo-Server/silo-server/internal/uploads"
@@ -34,12 +35,91 @@ type PluginHandler struct {
 	installations *plugins.InstallationStore
 	configs       *plugins.RuntimeConfigStore
 	service       *plugins.Service
+	// stopForTest replaces service.Stop in tests that must see whether a
+	// refused change stopped the plugin; nil in production.
+	stopForTest   func(installationID int) error
 	userConfig    *plugins.UserConfigStore
 	proxy         *plugins.HTTPProxy
 	chainRepo     *metadata.ChainRepository
 	imageResolver *metadata.PluginImageResolver
 	uploads       *uploads.Manager
 	restartStatus *ServerRestartStatusTracker
+	// authProvidersChanged rebuilds the sign-in provider registry on every
+	// node after an auth binding write; nil when sign-in is not wired.
+	authProvidersChanged func(context.Context)
+	// groupMappings moves the accounts a sign-in provider's group rules
+	// placed to its fallback access group when the provider stops signing
+	// people in (auth.ProviderRecheck); nil when sign-in is not wired.
+	groupMappings GroupMappingReleaser
+	// pluginTasksChanged re-syncs plugin tasks on every API server after a
+	// task binding write; nil when no task manager is wired, and then a
+	// binding applies at the next restart.
+	pluginTasksChanged func(context.Context)
+	// seedPlacement resolves a provider's chain placement; nil uses
+	// metadata.LookupSeedPlacementChecked. Tests replace it.
+	seedPlacement seedPlacementLookup
+}
+
+// SetAuthProvidersChanged registers the callback an auth binding write runs
+// so sign-in providers change without a restart.
+func (h *PluginHandler) SetAuthProvidersChanged(fn func(context.Context)) {
+	if h != nil {
+		h.authProvidersChanged = fn
+	}
+}
+
+// GroupMappingReleaser empties a sign-in provider's access-group tiers
+// (auth.ProviderRecheck).
+type GroupMappingReleaser interface {
+	ReleaseGroupMapping(ctx context.Context, installationID int) error
+	GroupMappingInUse(ctx context.Context, installationID int) (bool, error)
+}
+
+// SetGroupMappingRelease registers the release a sign-in provider's
+// group-mapped accounts get when the provider is disabled or removed.
+func (h *PluginHandler) SetGroupMappingRelease(releaser GroupMappingReleaser) {
+	if h != nil {
+		h.groupMappings = releaser
+	}
+}
+
+// releaseProviderGroups empties the provider's access-group tiers once a
+// change that stops it signing people in has committed, so no tier outlives
+// the provider that granted it. The change stands if this fails; the error
+// asks the administrator to turn the rules off by hand.
+func (h *PluginHandler) releaseProviderGroups(ctx context.Context, id int) error {
+	if h == nil || h.groupMappings == nil {
+		return nil
+	}
+	if err := h.groupMappings.ReleaseGroupMapping(ctx, id); err != nil {
+		return fmt.Errorf("the change was saved, but moving the accounts the provider's group rules placed failed; turn the rules off to retry: %w", err)
+	}
+	return nil
+}
+
+func (h *PluginHandler) notifyAuthProvidersChanged(ctx context.Context) {
+	if h != nil && h.authProvidersChanged != nil {
+		h.authProvidersChanged(ctx)
+	}
+}
+
+// SetPluginTasksChanged registers the callback a task binding write runs so
+// the binding applies without a restart.
+func (h *PluginHandler) SetPluginTasksChanged(fn func(context.Context)) {
+	if h != nil {
+		h.pluginTasksChanged = fn
+	}
+}
+
+// applyTaskBinding applies a stored task binding and reports whether a
+// restart is still needed for it to take effect.
+func (h *PluginHandler) applyTaskBinding(ctx context.Context) (restartRequired bool) {
+	if h.pluginTasksChanged == nil {
+		h.restartStatus.MarkRequired("plugin_task_binding")
+		return true
+	}
+	h.pluginTasksChanged(ctx)
+	return false
 }
 
 func NewPluginHandler(
@@ -68,69 +148,6 @@ func NewPluginHandler(
 			MaxChunkSize: maxPluginUploadChunkSize,
 		}),
 	}
-}
-
-type pluginRepositoryRequest struct {
-	URL         string `json:"url"`
-	DisplayName string `json:"display_name"`
-	Enabled     *bool  `json:"enabled,omitempty"`
-}
-
-type pluginCatalogSettingsRequest struct {
-	IncludeApprovedCommunityPlugins *bool `json:"include_approved_community_plugins"`
-}
-
-type pluginInstallationCreateRequest struct {
-	RepositoryID *int   `json:"repository_id,omitempty"`
-	PluginID     string `json:"plugin_id,omitempty"`
-	Version      string `json:"version,omitempty"`
-	ArchiveURL   string `json:"archive_url,omitempty"`
-}
-
-type pluginInstallationUpdateRequest struct {
-	Enabled      *bool   `json:"enabled,omitempty"`
-	UpdatePolicy *string `json:"update_policy,omitempty"`
-}
-
-type pluginConfigRequest struct {
-	Key          string         `json:"key"`
-	Value        map[string]any `json:"value"`
-	ClearSecrets []string       `json:"clear_secrets,omitempty"`
-}
-
-type pluginAuthBindingRequest struct {
-	CapabilityID  string `json:"capability_id"`
-	Enabled       bool   `json:"enabled"`
-	DisplayOrder  int    `json:"display_order"`
-	AutoProvision bool   `json:"auto_provision"`
-	DefaultLogin  bool   `json:"default_login"`
-}
-
-type pluginTaskBindingRequest struct {
-	Enabled bool           `json:"enabled"`
-	Trigger map[string]any `json:"trigger"`
-}
-
-type userPluginSettingsRequest struct {
-	Values map[string]string `json:"values"`
-}
-
-type pluginChunkedUploadCreateRequest struct {
-	Filename  string `json:"filename"`
-	SizeBytes int64  `json:"size_bytes"`
-	ChunkSize int64  `json:"chunk_size,omitempty"`
-}
-
-type pluginRepositoryResponse struct {
-	ID            int        `json:"id"`
-	URL           string     `json:"url"`
-	DisplayName   string     `json:"display_name"`
-	Enabled       bool       `json:"enabled"`
-	SourceKind    string     `json:"source_kind"`
-	Managed       bool       `json:"managed"`
-	LastFetchedAt *time.Time `json:"last_fetched_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 type PluginCatalogEntryView struct {
@@ -176,14 +193,34 @@ type PluginInstallationView struct {
 	TaskBindings       []PluginTaskBindingView  `json:"task_bindings"`
 	CreatedAt          time.Time                `json:"created_at"`
 	UpdatedAt          time.Time                `json:"updated_at"`
+	// Runtime is the process state the v2 contract exposes as `runtime`. The
+	// frozen v1 bridge does not carry it.
+	Runtime *PluginRuntimeView `json:"-"`
+	// UpdateFailure is the last refused automatic update, exposed by v2 as
+	// `update_failure`. The frozen v1 bridge does not carry it.
+	UpdateFailure *plugins.UpdateFailure `json:"-"`
+	// Signature is the release signature check recorded at install, exposed
+	// by v2 as `signature`. The frozen v1 bridge does not carry it.
+	Signature plugins.Signature `json:"-"`
+	// ConnectionCheckSupported reports whether the config test endpoint has
+	// a check to run for this plugin, exposed by v2 as
+	// `connection_check_supported`. The frozen v1 bridge does not carry it.
+	ConnectionCheckSupported bool                       `json:"-"`
+	ProvisionOwnership       plugins.ProvisionOwnership `json:"-"`
 }
 
-type pluginCatalogSettingsResponse struct {
-	IncludeApprovedCommunityPlugins bool `json:"include_approved_community_plugins"`
-	ApprovedCommunityPluginCount    int  `json:"approved_community_plugin_count"`
-	InstalledCommunityPluginCount   int  `json:"installed_community_plugin_count"`
-	MigratedPluginCount             int  `json:"migrated_plugin_count"`
-	CommunityUpdatesPaused          bool `json:"community_updates_paused"`
+// PluginRuntimeView is one installation's process state. Resident marks a
+// plugin the supervisor keeps running (network access providers); State is
+// the supervisor's machine for those and running, stopped, or failed (the
+// last launch on this host failed, LastError says why) for lazily started
+// plugins.
+type PluginRuntimeView struct {
+	Resident      bool
+	State         string
+	RestartCount  int
+	LastError     string
+	LastStartedAt *time.Time
+	NextRestartAt *time.Time
 }
 
 type PluginPresentationView struct {
@@ -201,9 +238,6 @@ type PluginPresentationView struct {
 }
 
 type PluginConfigSchemaView = plugins.ConfigSchemaView
-type pluginAdminFormJSON = plugins.AdminFormView
-type pluginAdminFormFieldJSON = plugins.AdminFormFieldView
-type pluginAdminFormSectionJSON = plugins.AdminFormSectionView
 
 type PluginCapabilityView struct {
 	Type          string                   `json:"type"`
@@ -213,6 +247,19 @@ type PluginCapabilityView struct {
 	Subscriptions []string                 `json:"subscriptions,omitempty"`
 	ConfigSchema  []PluginConfigSchemaView `json:"config_schema,omitempty"`
 	Metadata      map[string]any           `json:"metadata,omitempty"`
+	// AuthModes are an auth_provider.v1 capability's sign-in modes. The v2
+	// admin view derives the binding's sign-in URLs from them; the frozen
+	// v1 projection does not carry them.
+	AuthModes []string `json:"-"`
+	// RequestRouter is a request_router.v1 capability's descriptor, nil when
+	// the manifest declares none. The v2 admin view reads which connection
+	// fields the plugin can do without from it; the frozen v1 projection does
+	// not carry it.
+	RequestRouter *pluginv1.RequestRouterDescriptor `json:"-"`
+	// ScheduledTask is a scheduled_task.v1 capability's descriptor, nil when
+	// the manifest declares none. The v2 admin view reports its default
+	// schedule; the frozen v1 projection does not carry it.
+	ScheduledTask *pluginv1.ScheduledTaskDescriptor `json:"-"`
 }
 
 type PluginRouteView struct {
@@ -239,6 +286,7 @@ type PluginConfigValueView struct {
 }
 
 type PluginAuthBindingView struct {
+	CallbackMode  string    `json:"-"`
 	CapabilityID  string    `json:"capability_id"`
 	Enabled       bool      `json:"enabled"`
 	DisplayOrder  int       `json:"display_order"`
@@ -268,187 +316,6 @@ type PluginUserSettingsView struct {
 	// user-facing Apps navigation. Empty (omitted) when the manifest
 	// declares no category. Additive-only per v1 API rules.
 	Category string `json:"category,omitempty"`
-}
-
-type pluginUserSettingsListResponse struct {
-	Installations []PluginUserSettingsView `json:"installations"`
-}
-
-type pluginTaskBindingUpdateResponse struct {
-	RestartRequired bool `json:"restart_required"`
-}
-
-type pluginChunkedUploadSessionResponse struct {
-	UploadID       string    `json:"upload_id"`
-	Filename       string    `json:"filename"`
-	SizeBytes      int64     `json:"size_bytes"`
-	ChunkSize      int64     `json:"chunk_size"`
-	TotalChunks    int       `json:"total_chunks"`
-	ReceivedChunks int       `json:"received_chunks"`
-	ReceivedBytes  int64     `json:"received_bytes"`
-	Complete       bool      `json:"complete"`
-	ExpiresAt      time.Time `json:"expires_at"`
-}
-
-func (h *PluginHandler) HandleListRepositories(w http.ResponseWriter, r *http.Request) {
-	repositories, err := h.repositories.List(r.Context())
-	if err != nil {
-		slog.ErrorContext(r.Context(), "listing plugin repositories", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list plugin repositories")
-		return
-	}
-
-	response := make([]pluginRepositoryResponse, 0, len(repositories))
-	for _, repository := range repositories {
-		response = append(response, toPluginRepositoryResponse(repository))
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *PluginHandler) HandleCreateRepository(w http.ResponseWriter, r *http.Request) {
-	var req pluginRepositoryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if strings.TrimSpace(req.URL) == "" || strings.TrimSpace(req.DisplayName) == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "url and display_name are required")
-		return
-	}
-	if req.URL == plugins.DefaultRepositoryURL || req.URL == plugins.ApprovedCommunityRepositoryURL {
-		writeError(w, http.StatusBadRequest, "managed_repository", "Use catalog settings to manage built-in plugin repositories")
-		return
-	}
-
-	repository, err := h.repositories.Create(r.Context(), plugins.CreateRepositoryInput{
-		URL:         req.URL,
-		DisplayName: req.DisplayName,
-		Enabled:     req.Enabled,
-	})
-	if err != nil {
-		slog.ErrorContext(r.Context(), "creating plugin repository", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to create plugin repository")
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, toPluginRepositoryResponse(repository))
-}
-
-func (h *PluginHandler) HandleUpdateRepository(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid repository ID")
-		return
-	}
-
-	var req pluginRepositoryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	input := plugins.UpdateRepositoryInput{
-		Enabled: req.Enabled,
-	}
-	if strings.TrimSpace(req.URL) != "" {
-		input.URL = &req.URL
-	}
-	if strings.TrimSpace(req.DisplayName) != "" {
-		input.DisplayName = &req.DisplayName
-	}
-
-	if err := h.repositories.Update(r.Context(), id, input); err != nil {
-		if errors.Is(err, plugins.ErrRepositoryNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "Plugin repository not found")
-			return
-		}
-		if errors.Is(err, plugins.ErrManagedRepositoryReadOnly) {
-			writeError(w, http.StatusConflict, "managed_repository", "Managed plugin repositories are controlled by catalog settings")
-			return
-		}
-		slog.ErrorContext(r.Context(), "updating plugin repository", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to update plugin repository")
-		return
-	}
-
-	repository, err := h.repositories.GetByID(r.Context(), id)
-	if err != nil {
-		slog.ErrorContext(r.Context(), "loading updated plugin repository", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load plugin repository")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, toPluginRepositoryResponse(repository))
-}
-
-func (h *PluginHandler) HandleDeleteRepository(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid repository ID")
-		return
-	}
-
-	if err := h.repositories.Delete(r.Context(), id); err != nil {
-		if errors.Is(err, plugins.ErrRepositoryNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "Plugin repository not found")
-			return
-		}
-		if errors.Is(err, plugins.ErrManagedRepositoryReadOnly) {
-			writeError(w, http.StatusConflict, "managed_repository", "Managed plugin repositories cannot be deleted")
-			return
-		}
-		slog.ErrorContext(r.Context(), "deleting plugin repository", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to delete plugin repository")
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *PluginHandler) HandleGetCatalogSettings(w http.ResponseWriter, r *http.Request) {
-	settings, err := h.repositories.GetCatalogSettings(r.Context())
-	if err != nil {
-		slog.ErrorContext(r.Context(), "loading plugin catalog settings", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load plugin catalog settings")
-		return
-	}
-	writeJSON(w, http.StatusOK, toPluginCatalogSettingsResponse(settings))
-}
-
-func (h *PluginHandler) HandlePutCatalogSettings(w http.ResponseWriter, r *http.Request) {
-	var req pluginCatalogSettingsRequest
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "bad_request", "Request body must contain one JSON object")
-		return
-	}
-	if req.IncludeApprovedCommunityPlugins == nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "include_approved_community_plugins is required")
-		return
-	}
-
-	settings, err := h.repositories.SetIncludeApprovedCommunity(r.Context(), *req.IncludeApprovedCommunityPlugins)
-	if err != nil {
-		slog.ErrorContext(r.Context(), "updating plugin catalog settings", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to update plugin catalog settings")
-		return
-	}
-	writeJSON(w, http.StatusOK, toPluginCatalogSettingsResponse(settings))
-}
-
-func (h *PluginHandler) HandleCatalog(w http.ResponseWriter, r *http.Request) {
-	response, err := h.ListAdminPluginCatalog(r.Context())
-	if err != nil {
-		slog.ErrorContext(r.Context(), "fetching plugin catalog", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to fetch plugin catalog")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
 }
 
 // ListAdminPluginCatalog fetches every enabled repository index and returns
@@ -494,16 +361,6 @@ func pluginCatalogEntryView(entry plugins.CatalogEntry) PluginCatalogEntryView {
 	}
 }
 
-func (h *PluginHandler) HandleListInstallations(w http.ResponseWriter, r *http.Request) {
-	response, err := h.ListAdminPluginInstallations(r.Context())
-	if err != nil {
-		slog.ErrorContext(r.Context(), "listing plugin installations", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list plugin installations")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
 // ListAdminPluginInstallations returns every manageable installation with its
 // manifest surface, redacted global configuration and bindings. The reserved
 // builtin row is excluded. Both listeners read this one projection, so the
@@ -519,92 +376,12 @@ func (h *PluginHandler) ListAdminPluginInstallations(ctx context.Context) ([]Plu
 	return h.buildInstallationResponses(ctx, installations)
 }
 
-func (h *PluginHandler) HandleCreateInstallation(w http.ResponseWriter, r *http.Request) {
-	var req pluginInstallationCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	response, err := h.CreateAdminPluginInstallation(r.Context(), PluginInstallationCreateInput(req))
-	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest {
-			writeError(w, http.StatusBadRequest, "bad_request", apiErr.Message)
-			return
-		}
-		writePluginLifecycleError(w, r, err, "install")
-		return
-	}
-	writeJSON(w, http.StatusCreated, response)
-}
-
-func (h *PluginHandler) HandleUploadInstallation(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxPluginUploadSize)
-	response, err := h.InstallAdminPluginUpload(r.Context(), r)
-	if err != nil {
-		// Frozen bridge: every multipart parse failure, including an oversize
-		// body, is the v1 400 bad_request. Only v2 distinguishes 413.
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusRequestEntityTooLarge) {
-			writeError(w, http.StatusBadRequest, "bad_request", "Invalid plugin upload")
-			return
-		}
-		writePluginUploadError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, response)
-}
-
-func (h *PluginHandler) HandleCreateChunkedUpload(w http.ResponseWriter, r *http.Request) {
-	var req pluginChunkedUploadCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	session, err := h.CreateAdminPluginUpload(r.Context(), PluginChunkedUploadCreateInput(req))
-	if err != nil {
-		writePluginUploadError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, toPluginChunkedUploadSessionResponse(session))
-}
-
-func (h *PluginHandler) HandleUploadChunk(w http.ResponseWriter, r *http.Request) {
-	uploadID := chi.URLParam(r, "upload_id")
-	chunkIndex, err := strconv.Atoi(chi.URLParam(r, "chunk_index"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid chunk index")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, h.uploads.MaxChunkSize()+1)
-	defer r.Body.Close()
-	session, err := h.PutAdminPluginUploadChunk(r.Context(), uploadID, chunkIndex, r.Body, r.ContentLength)
-	if err != nil {
-		writePluginUploadError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, toPluginChunkedUploadSessionResponse(session))
-}
-
-func (h *PluginHandler) HandleCompleteChunkedUpload(w http.ResponseWriter, r *http.Request) {
-	response, err := h.CompleteAdminPluginUpload(r.Context(), chi.URLParam(r, "upload_id"))
-	if err != nil {
-		writePluginUploadError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, response)
-}
-
-func (h *PluginHandler) HandleCancelChunkedUpload(w http.ResponseWriter, r *http.Request) {
-	if err := h.CancelAdminPluginUpload(r.Context(), chi.URLParam(r, "upload_id")); err != nil {
-		writePluginUploadError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *PluginHandler) installUploadedPlugin(ctx context.Context, path string) (*plugins.InstallResult, error) {
-	zipUpload, err := isZipUploadFile(path)
+// installUploadedPlugin installs the upload in file. A zip archive is
+// installed from path, which names the same file, because the archive
+// installer reads by path; a bare binary is read from file itself, so the
+// binary that gets executed is the one that was uploaded.
+func (h *PluginHandler) installUploadedPlugin(ctx context.Context, file *os.File, path string) (*plugins.InstallResult, error) {
+	zipUpload, err := isZipUploadFile(file)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +391,7 @@ func (h *PluginHandler) installUploadedPlugin(ctx context.Context, path string) 
 		})
 	}
 
-	uploadData, err := os.ReadFile(path)
+	uploadData, err := io.ReadAll(io.NewSectionReader(file, 0, math.MaxInt64))
 	if err != nil {
 		return nil, fmt.Errorf("read uploaded plugin binary: %w", err)
 	}
@@ -650,6 +427,38 @@ func (h *PluginHandler) syncMetadataProviders(ctx context.Context, installation 
 	}
 }
 
+// addMetadataProvidersToChains is the restore's provider-chain sync: unlike
+// an admin upload's best-effort syncMetadataProviders, a placement lookup
+// that fails appends nothing and is returned, so the restore keeps its
+// follow-up and retries instead of saving a fallback placement.
+func (h *PluginHandler) addMetadataProvidersToChains(ctx context.Context, installation *plugins.Installation) error {
+	if h.chainRepo == nil {
+		return nil
+	}
+
+	caps, err := h.installations.ListCapabilities(ctx, installation.ID)
+	if err != nil {
+		return fmt.Errorf("listing capabilities for metadata provider sync: %w", err)
+	}
+
+	lookup := h.seedPlacement
+	if lookup == nil {
+		lookup = metadata.LookupSeedPlacementChecked
+	}
+	var errs []error
+	for _, cap := range caps {
+		if cap.Type != "metadata_provider.v1" {
+			continue
+		}
+		if err := h.chainRepo.AppendProviderToAllChainsChecked(ctx, installation.ID, cap.ID, func(level string) (metadata.SeedPlacement, error) {
+			return lookup(ctx, h.chainRepo.Pool(), installation.ID, cap.ID, level)
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("appending provider %s to library chains: %w", cap.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func isZipUpload(data []byte) bool {
 	if len(data) < 4 {
 		return false
@@ -660,33 +469,13 @@ func isZipUpload(data []byte) bool {
 		bytes.Equal(data[:4], []byte("PK\x07\x08"))
 }
 
-func isZipUploadFile(path string) (bool, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return false, fmt.Errorf("open uploaded plugin file: %w", err)
-	}
-	defer file.Close()
-
+func isZipUploadFile(file io.ReaderAt) (bool, error) {
 	var header [4]byte
-	n, err := io.ReadFull(file, header[:])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	n, err := file.ReadAt(header[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false, fmt.Errorf("read uploaded plugin header: %w", err)
 	}
 	return isZipUpload(header[:n]), nil
-}
-
-func toPluginChunkedUploadSessionResponse(session uploads.SessionInfo) pluginChunkedUploadSessionResponse {
-	return pluginChunkedUploadSessionResponse{
-		UploadID:       session.ID,
-		Filename:       session.Filename,
-		SizeBytes:      session.SizeBytes,
-		ChunkSize:      session.ChunkSize,
-		TotalChunks:    session.TotalChunks,
-		ReceivedChunks: session.ReceivedChunks,
-		ReceivedBytes:  session.ReceivedBytes,
-		Complete:       session.Complete,
-		ExpiresAt:      session.ExpiresAt,
-	}
 }
 
 func uploadErrorResponse(err error) (int, string) {
@@ -711,223 +500,6 @@ func uploadErrorResponse(err error) (int, string) {
 	}
 }
 
-func (h *PluginHandler) HandleUpdateInstallation(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-	var req pluginInstallationUpdateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	response, err := h.UpdateAdminPluginInstallation(r.Context(), id, PluginInstallationUpdateInput(req))
-	if err != nil {
-		writePluginLifecycleError(w, r, err, "update")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *PluginHandler) HandleApplyUpdate(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-	response, err := h.ApplyAdminPluginUpdate(r.Context(), id)
-	if err != nil {
-		writePluginLifecycleError(w, r, err, "update")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *PluginHandler) HandlePutInstallationConfig(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-
-	var req pluginConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	if h.service == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Plugin service not configured")
-		return
-	}
-	if h.rejectBuiltinInstallation(w, r, id) {
-		return
-	}
-
-	if err := h.service.SetGlobalConfigWithClears(
-		r.Context(), id, req.Key, req.Value, req.ClearSecrets,
-	); err != nil {
-		var validationErr *plugins.ConfigValidationError
-		switch {
-		case errors.As(err, &validationErr):
-			writeError(w, http.StatusBadRequest, "bad_request", validationErr.Error())
-		case errors.Is(err, plugins.ErrInstallationNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Plugin installation not found")
-		default:
-			slog.ErrorContext(r.Context(), "setting plugin global config", "component", "api", "installation_id", id, "error", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save plugin config")
-		}
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *PluginHandler) HandleTestInstallationConfig(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-	if h.service == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Plugin service not configured")
-		return
-	}
-
-	var req pluginConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if strings.TrimSpace(req.Key) == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "key is required")
-		return
-	}
-	if h.rejectBuiltinInstallation(w, r, id) {
-		return
-	}
-
-	if err := h.service.TestGlobalConfigWithClears(
-		r.Context(), id, req.Key, req.Value, req.ClearSecrets,
-	); err != nil {
-		if errors.Is(err, plugins.ErrInstallationNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "Plugin installation not found")
-			return
-		}
-
-		var connectionErr *plugins.ConnectionTestError
-		if errors.As(err, &connectionErr) {
-			writeJSON(w, http.StatusOK, connectionCheckResponse{
-				Success: false,
-				Message: connectionErr.Error(),
-			})
-			return
-		}
-
-		slog.ErrorContext(r.Context(), "testing plugin config", "component", "api", "installation_id", id, "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to test plugin config")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, connectionCheckResponse{
-		Success: true,
-		Message: "Connection successful.",
-	})
-}
-
-func (h *PluginHandler) HandlePutAuthBinding(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-
-	if h.rejectBuiltinInstallation(w, r, id) {
-		return
-	}
-
-	var req pluginAuthBindingRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if strings.TrimSpace(req.CapabilityID) == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "capability_id is required")
-		return
-	}
-
-	if err := h.configs.UpsertAuthBinding(r.Context(), plugins.AuthBinding{
-		InstallationID: id,
-		CapabilityID:   req.CapabilityID,
-		Enabled:        req.Enabled,
-		DisplayOrder:   req.DisplayOrder,
-		AutoProvision:  req.AutoProvision,
-		DefaultLogin:   req.DefaultLogin,
-	}); err != nil {
-		slog.ErrorContext(r.Context(), "saving plugin auth binding", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save auth binding")
-		return
-	}
-
-	h.restartStatus.MarkRequired("plugin_auth_binding")
-	w.Header().Set("X-Silo-Restart-Required", "true")
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *PluginHandler) HandlePutTaskBinding(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-
-	if h.rejectBuiltinInstallation(w, r, id) {
-		return
-	}
-
-	capabilityID := chi.URLParam(r, "capability_id")
-	if strings.TrimSpace(capabilityID) == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "capability_id is required")
-		return
-	}
-
-	var req pluginTaskBindingRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	if err := h.configs.UpsertTaskBinding(r.Context(), plugins.TaskBinding{
-		InstallationID: id,
-		CapabilityID:   capabilityID,
-		Enabled:        req.Enabled,
-		Trigger:        req.Trigger,
-	}); err != nil {
-		slog.ErrorContext(r.Context(), "saving plugin task binding", "component", "api", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save task binding")
-		return
-	}
-
-	h.restartStatus.MarkRequired("plugin_task_binding")
-	writeJSON(w, http.StatusOK, pluginTaskBindingUpdateResponse{RestartRequired: true})
-}
-
-// rejectBuiltinInstallation writes a 409 and returns true when the target
-// installation is the reserved builtin row, which no plugin-management
-// endpoint may mutate. Lookup errors are left to the caller's own handling.
-func (h *PluginHandler) rejectBuiltinInstallation(w http.ResponseWriter, r *http.Request, id int) bool {
-	installation, err := h.installations.GetByID(r.Context(), id)
-	if err != nil {
-		return false
-	}
-	if !installation.IsBuiltin() {
-		return false
-	}
-	writeError(w, http.StatusConflict, "builtin_installation", "Built-in host providers cannot be modified")
-	return true
-}
-
 // ErrPluginBuiltinInstallation reports a mutation aimed at the reserved
 // builtin-host row, which no plugin-management route may modify (409).
 var ErrPluginBuiltinInstallation = errors.New("builtin installation cannot be modified")
@@ -949,6 +521,7 @@ type PluginConnectionCheckResult struct {
 
 // PluginAuthBindingInput is the whole-row auth binding assignment.
 type PluginAuthBindingInput struct {
+	CallbackMode  string
 	CapabilityID  string
 	Enabled       bool
 	DisplayOrder  int
@@ -1021,9 +594,10 @@ func (h *PluginHandler) TestAdminPluginConfig(ctx context.Context, id int, in Pl
 	}
 }
 
-// SetAdminPluginAuthBinding replaces one auth binding row and marks a
-// server restart required. Errors: plugins.ErrInstallationNotFound,
-// ErrPluginBuiltinInstallation.
+// SetAdminPluginAuthBinding replaces one auth binding row; the sign-in
+// providers rebuild on every node without a restart. Errors:
+// plugins.ErrInstallationNotFound, ErrPluginBuiltinInstallation,
+// plugins.ErrAuthProviderAlreadyEnabled.
 func (h *PluginHandler) SetAdminPluginAuthBinding(ctx context.Context, id int, in PluginAuthBindingInput) error {
 	if h == nil || h.configs == nil {
 		return apiError(http.StatusServiceUnavailable, "unavailable", "Plugin stores not configured")
@@ -1031,40 +605,58 @@ func (h *PluginHandler) SetAdminPluginAuthBinding(ctx context.Context, id int, i
 	if err := h.pluginMutationTarget(ctx, id); err != nil {
 		return err
 	}
-	if err := h.configs.UpsertAuthBinding(ctx, plugins.AuthBinding{InstallationID: id, CapabilityID: in.CapabilityID, Enabled: in.Enabled, DisplayOrder: in.DisplayOrder, AutoProvision: in.AutoProvision, DefaultLogin: in.DefaultLogin}); err != nil {
+	if err := h.configs.UpsertAuthBinding(ctx, plugins.AuthBinding{InstallationID: id, CapabilityID: in.CapabilityID, Enabled: in.Enabled, DisplayOrder: in.DisplayOrder, AutoProvision: in.AutoProvision, DefaultLogin: in.DefaultLogin, CallbackMode: in.CallbackMode}); err != nil {
 		return err
 	}
-	h.restartStatus.MarkRequired("plugin_auth_binding")
+	h.notifyAuthProvidersChanged(ctx)
+	if !in.Enabled {
+		return h.releaseProviderGroups(ctx, id)
+	}
 	return nil
 }
 
-// SetAdminPluginTaskBinding replaces one task binding row and marks a
-// server restart required. Errors as SetAdminPluginAuthBinding.
-func (h *PluginHandler) SetAdminPluginTaskBinding(ctx context.Context, id int, capabilityID string, in PluginTaskBindingInput) error {
-	if h == nil || h.configs == nil {
-		return apiError(http.StatusServiceUnavailable, "unavailable", "Plugin stores not configured")
+// TestAdminPluginAuthConnection runs the auth plugin's connection test on
+// staged configuration. Errors: plugins.ErrInstallationNotFound,
+// ErrPluginBuiltinInstallation, plugins.ErrInstallationDisabled,
+// plugins.ErrAuthConnectionTestUnsupported, *plugins.ConfigValidationError.
+func (h *PluginHandler) TestAdminPluginAuthConnection(ctx context.Context, id int, capabilityID string, staged []plugins.StagedConfig) (plugins.AuthConnectionTestResult, error) {
+	if h == nil || h.service == nil {
+		return plugins.AuthConnectionTestResult{}, apiError(http.StatusServiceUnavailable, "unavailable", "Plugin service not configured")
 	}
 	if err := h.pluginMutationTarget(ctx, id); err != nil {
-		return err
+		return plugins.AuthConnectionTestResult{}, err
 	}
-	if err := h.configs.UpsertTaskBinding(ctx, plugins.TaskBinding{InstallationID: id, CapabilityID: capabilityID, Enabled: in.Enabled, Trigger: in.Trigger}); err != nil {
-		return err
+	result, err := h.service.TestAuthProviderConnection(ctx, id, capabilityID, staged)
+	if err != nil || h.configs == nil || auth.ProviderModeForAuthModes(result.AuthModes) != auth.ProviderModeOAuth {
+		return result, err
 	}
-	h.restartStatus.MarkRequired("plugin_task_binding")
-	return nil
+	binding, err := h.configs.GetAuthBinding(ctx, id, result.CapabilityID)
+	if err != nil && !errors.Is(err, plugins.ErrAuthBindingNotFound) {
+		// The probe already ran. Return its verdict without guessing a callback URL.
+		slog.WarnContext(ctx, "could not read callback mode after plugin connection test", "installation_id", id)
+		return result, nil
+	}
+	result.CallbackMode = plugins.AuthCallbackInstallation
+	if binding != nil && binding.CallbackMode != "" {
+		result.CallbackMode = binding.CallbackMode
+	}
+	return result, nil
 }
 
-func (h *PluginHandler) HandleDeleteInstallation(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
+// SetAdminPluginTaskBinding replaces one task binding row and applies it to
+// the task manager of every API server, reporting whether a restart is still
+// needed instead. Errors as SetAdminPluginAuthBinding.
+func (h *PluginHandler) SetAdminPluginTaskBinding(ctx context.Context, id int, capabilityID string, in PluginTaskBindingInput) (restartRequired bool, err error) {
+	if h == nil || h.configs == nil {
+		return false, apiError(http.StatusServiceUnavailable, "unavailable", "Plugin stores not configured")
 	}
-	if err := h.DeleteAdminPluginInstallation(r.Context(), id); err != nil {
-		writePluginLifecycleError(w, r, err, "uninstall")
-		return
+	if err := h.pluginMutationTarget(ctx, id); err != nil {
+		return false, err
 	}
-	w.WriteHeader(http.StatusNoContent)
+	if err := h.configs.UpsertTaskBinding(ctx, plugins.TaskBinding{InstallationID: id, CapabilityID: capabilityID, Enabled: in.Enabled, Trigger: in.Trigger}); err != nil {
+		return false, err
+	}
+	return h.applyTaskBinding(ctx), nil
 }
 
 // manifestHasUserNavigableRoute returns true if the manifest declares any
@@ -1078,15 +670,6 @@ func manifestHasUserNavigableRoute(manifest *pluginv1.PluginManifest) bool {
 		}
 	}
 	return false
-}
-
-func (h *PluginHandler) HandleListUserPluginSettings(w http.ResponseWriter, r *http.Request) {
-	views, err := h.ListUserPluginSettings(r.Context())
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, pluginUserSettingsListResponse{Installations: views})
 }
 
 // ListUserPluginSettings lists the enabled, non-builtin installations that
@@ -1107,6 +690,19 @@ func (h *PluginHandler) ListUserPluginSettings(ctx context.Context) ([]PluginUse
 			continue
 		}
 		manifest, err := plugins.LoadManifestFile(plugins.InstalledManifestPath(installation.InstallPath))
+		if errors.Is(err, plugins.ErrInvalidPluginIdentity) {
+			// A row admitted before the identity check never loads; it has
+			// no settings to offer and must not hide the other plugins.
+			slog.WarnContext(ctx, "skipping plugin with an invalid identity", "component", "api", "installation_id", installation.ID, "error", err)
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			// Its files are missing, for example because a damaged stored
+			// archive couldn't restore them. It has no settings to read and
+			// must not hide the other plugins either.
+			slog.WarnContext(ctx, "skipping plugin with no installed manifest", "component", "api", "installation_id", installation.ID, "error", err)
+			continue
+		}
 		if err != nil {
 			slog.ErrorContext(ctx, "loading plugin manifest", "component", "api", "installation_id", installation.ID, "error", err)
 			return nil, apiError(http.StatusInternalServerError, "internal_error", "Failed to load plugin settings")
@@ -1117,22 +713,6 @@ func (h *PluginHandler) ListUserPluginSettings(ctx context.Context) ([]PluginUse
 		views = append(views, toUserPluginSettingsSummary(installation, manifest))
 	}
 	return views, nil
-}
-
-func (h *PluginHandler) HandleGetUserPluginSettings(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "installation_id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-
-	view, err := h.GetUserPluginSettings(r.Context(), apimw.GetUserID(r.Context()), id)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, view)
 }
 
 // PluginUserSettingsDetailView is one installation's user settings surface
@@ -1147,61 +727,41 @@ type PluginUserSettingsDetailView struct {
 // getPluginSettings both answer from it; an installation that is unknown,
 // disabled, builtin, or without user settings is a 404.
 func (h *PluginHandler) GetUserPluginSettings(ctx context.Context, userID, installationID int) (PluginUserSettingsDetailView, error) {
+	view, _, err := h.userPluginSettings(ctx, userID, installationID)
+	return view, err
+}
+
+// userPluginSettings is GetUserPluginSettings plus the manifest the surface
+// was read from.
+func (h *PluginHandler) userPluginSettings(ctx context.Context, userID, installationID int) (PluginUserSettingsDetailView, *pluginv1.PluginManifest, error) {
 	installation, manifest, err := h.loadUserConfigInstallation(ctx, installationID)
 	if err != nil {
-		return PluginUserSettingsDetailView{}, err
+		return PluginUserSettingsDetailView{}, nil, err
 	}
 
 	values, err := h.userConfig.Get(ctx, userID, installationID)
 	if err != nil {
 		slog.ErrorContext(ctx, "loading plugin user config", "component", "api", "installation_id", installationID, "error", err)
-		return PluginUserSettingsDetailView{}, apiError(http.StatusInternalServerError, "internal_error", "Failed to load plugin settings")
+		return PluginUserSettingsDetailView{}, nil, apiError(http.StatusInternalServerError, "internal_error", "Failed to load plugin settings")
 	}
 
 	return PluginUserSettingsDetailView{
 		Installation: toUserPluginSettingsSummary(installation, manifest),
 		Values:       values,
-	}, nil
-}
-
-func (h *PluginHandler) HandlePutUserPluginSettings(w http.ResponseWriter, r *http.Request) {
-	id, err := parseNamedIDParam(r, "installation_id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid installation ID")
-		return
-	}
-
-	if _, _, err := h.loadUserConfigInstallation(r.Context(), id); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	var req userPluginSettingsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	if err := h.SetUserPluginSettings(r.Context(), apimw.GetUserID(r.Context()), id, req.Values); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	}, manifest, nil
 }
 
 // SetUserPluginSettings replaces the account's values for the installation
 // after the same installation checks the read performs. v1 PUT
 // /settings/plugins/{installation_id} and v2 updatePluginSettings both go
-// through it; a value the plugin's schema rejects is a 400 naming values.
+// through it; a value the plugin's schema rejects is a 400 naming values,
+// and a failure to store is a 500.
 func (h *PluginHandler) SetUserPluginSettings(ctx context.Context, userID, installationID int, values map[string]string) error {
 	if _, _, err := h.loadUserConfigInstallation(ctx, installationID); err != nil {
 		return err
 	}
-	if err := h.userConfig.Set(ctx, userID, installationID, values); err != nil {
-		return fieldError("values", err.Error())
-	}
-	return nil
+	err := h.userConfig.Set(ctx, userID, installationID, values)
+	return userConfigWriteError(ctx, installationID, err, false)
 }
 
 // loadUserConfigInstallation resolves an installation that exposes user
@@ -1257,6 +817,10 @@ func (h *PluginHandler) buildInstallationResponses(
 	if err != nil {
 		return nil, err
 	}
+	ownership, err := h.installations.ListProvisionOwnership(ctx)
+	if err != nil {
+		return nil, err
+	}
 	response := make([]PluginInstallationView, 0, len(installations))
 	for _, installation := range installations {
 		// The reserved builtin row is not a manageable plugin: old web builds
@@ -1272,7 +836,23 @@ func (h *PluginHandler) buildInstallationResponses(
 			authBindings,
 			taskBindings,
 			repositoriesByID,
+			ownership[installation.ID],
 		)
+		if errors.Is(err, plugins.ErrInstallationChanged) {
+			// A peer replaced this release during the list. Reload this item
+			// with its current ownership and bindings before rendering it.
+			current, readErr := h.installations.GetByID(ctx, installation.ID)
+			if errors.Is(readErr, plugins.ErrInstallationNotFound) {
+				continue
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+			item, err = h.buildInstallationResponse(ctx, current, nil)
+			if errors.Is(err, plugins.ErrInstallationChanged) {
+				continue // Still changing. Serve the rest of the inventory.
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1305,6 +885,10 @@ func (h *PluginHandler) buildInstallationResponse(
 	if err != nil {
 		return PluginInstallationView{}, err
 	}
+	ownership, err := h.installations.GetProvisionOwnership(ctx, installation.ID)
+	if err != nil {
+		return PluginInstallationView{}, err
+	}
 	return h.buildInstallationResponseWithBindings(
 		ctx,
 		installation,
@@ -1312,7 +896,19 @@ func (h *PluginHandler) buildInstallationResponse(
 		authBindings,
 		taskBindings,
 		repositoriesByID,
+		ownership,
 	)
+}
+
+// installationSource reports where an installation came from and whether its
+// update checks are paused. Silo checks a repository only while it is enabled
+// and refuses installs from a disabled one, so a recorded update can't be
+// applied until the repository is enabled again.
+func installationSource(repository *plugins.Repository) (sourceKind, repositoryName string, updatesPaused bool) {
+	if repository == nil {
+		return plugins.RepositorySourceExternal, "", false
+	}
+	return repository.SourceKind, repository.DisplayName, !repository.Enabled
 }
 
 func (h *PluginHandler) buildInstallationResponseWithBindings(
@@ -1322,11 +918,27 @@ func (h *PluginHandler) buildInstallationResponseWithBindings(
 	authBindings []*plugins.AuthBinding,
 	taskBindings []*plugins.TaskBinding,
 	repositoriesByID map[int]*plugins.Repository,
+	ownership plugins.ProvisionOwnership,
 ) (PluginInstallationView, error) {
+	var unreadableArchive string
 	if manifest == nil {
 		var err error
 		manifest, err = h.loadInstallationManifest(ctx, installation)
-		if err != nil && !errors.Is(err, plugins.ErrArchiveNotFound) {
+		// A row admitted before the identity check, or one whose stored
+		// archive is damaged, never loads. List it without its manifest so
+		// one broken plugin doesn't fail the whole list and the admin can
+		// still turn it off or uninstall it.
+		// An archive whose own manifest has an invalid identity matches both
+		// sentinels, so check the archive first; a row with an invalid identity
+		// fails before its archive is read and matches only the second.
+		switch {
+		case errors.Is(err, plugins.ErrArchiveUnreadable):
+			// The message can quote the archive's own contents; mask any
+			// credential assignment before it is logged or returned.
+			unreadableArchive = logredact.SanitizeText(err.Error())
+			slog.WarnContext(ctx, "listing plugin without its manifest", "component", "api", "installation_id", installation.ID, "plugin_id", installation.PluginID, "error", unreadableArchive)
+		case err == nil, errors.Is(err, plugins.ErrArchiveNotFound), errors.Is(err, plugins.ErrInvalidPluginIdentity):
+		default:
 			return PluginInstallationView{}, err
 		}
 	}
@@ -1346,18 +958,12 @@ func (h *PluginHandler) buildInstallationResponseWithBindings(
 		routes             []PluginRouteView
 		assets             []PluginAssetView
 		metadata           map[string]any
-		sourceKind         = plugins.RepositorySourceExternal
-		repositoryName     string
-		updatesPaused      bool
 	)
+	var repository *plugins.Repository
 	if installation.RepositoryID != nil {
-		repository := repositoriesByID[*installation.RepositoryID]
-		if repository != nil {
-			sourceKind = repository.SourceKind
-			repositoryName = repository.DisplayName
-			updatesPaused = repository.SourceKind == plugins.RepositorySourceApprovedCommunity && !repository.Enabled
-		}
+		repository = repositoriesByID[*installation.RepositoryID]
 	}
+	sourceKind, repositoryName, updatesPaused := installationSource(repository)
 	if manifest != nil {
 		globalConfigSchema = configSchemasToJSON(manifest.GetGlobalConfigSchema())
 		userConfigSchema = configSchemasToJSON(manifest.GetUserConfigSchema())
@@ -1369,6 +975,29 @@ func (h *PluginHandler) buildInstallationResponseWithBindings(
 	repoURL := ""
 	if presentation != nil {
 		repoURL = presentation.SourceURL
+	}
+	var runtime *PluginRuntimeView
+	if h.service != nil {
+		state := h.service.RuntimeStateOf(installation)
+		runtime = &PluginRuntimeView{Resident: state.Resident, State: string(state.State), RestartCount: state.RestartCount, LastError: state.LastError, LastStartedAt: state.LastStartedAt, NextRestartAt: state.NextRestartAt}
+		// Before the supervisor arms (boot) the capability says what will be
+		// resident. Once armed, its entries are the truth: an enabled
+		// installation it deliberately does not own (a duplicate provider
+		// slug) is not resident, so the page must not offer a restart that
+		// would be a no-op.
+		if !state.Resident && !h.service.ResidentsArmed() {
+			for _, capability := range capabilities {
+				if plugins.IsResidentCapabilityType(capability.Type) {
+					runtime.Resident = true
+				}
+			}
+		}
+		// A plugin that isn't running can't start from an archive that won't
+		// load, so show it as failed and say why.
+		if unreadableArchive != "" && state.State == plugins.ResidentStopped {
+			runtime.State = string(plugins.ResidentFailed)
+			runtime.LastError = unreadableArchive
+		}
 	}
 
 	return PluginInstallationView{
@@ -1397,6 +1026,12 @@ func (h *PluginHandler) buildInstallationResponseWithBindings(
 		TaskBindings:       taskBindingsForInstallation(installation.ID, taskBindings),
 		CreatedAt:          installation.CreatedAt,
 		UpdatedAt:          installation.UpdatedAt,
+		Runtime:            runtime,
+		UpdateFailure:      installation.UpdateFailure,
+		Signature:          installation.Signature,
+
+		ConnectionCheckSupported: plugins.SupportsConnectionCheck(manifest),
+		ProvisionOwnership:       ownership,
 	}, nil
 }
 
@@ -1419,30 +1054,6 @@ func toPluginPresentationJSON(presentation *pluginv1.PluginPresentation) *Plugin
 	}
 }
 
-func toPluginRepositoryResponse(repository *plugins.Repository) pluginRepositoryResponse {
-	return pluginRepositoryResponse{
-		ID:            repository.ID,
-		URL:           repository.URL,
-		DisplayName:   repository.DisplayName,
-		Enabled:       repository.Enabled,
-		SourceKind:    repository.SourceKind,
-		Managed:       repository.ManagedKey != nil,
-		LastFetchedAt: repository.LastFetchedAt,
-		CreatedAt:     repository.CreatedAt,
-		UpdatedAt:     repository.UpdatedAt,
-	}
-}
-
-func toPluginCatalogSettingsResponse(settings plugins.CatalogSettings) pluginCatalogSettingsResponse {
-	return pluginCatalogSettingsResponse{
-		IncludeApprovedCommunityPlugins: settings.IncludeApprovedCommunityPlugins,
-		ApprovedCommunityPluginCount:    settings.ApprovedCommunityPluginCount,
-		InstalledCommunityPluginCount:   settings.InstalledCommunityPluginCount,
-		MigratedPluginCount:             settings.MigratedPluginCount,
-		CommunityUpdatesPaused:          settings.CommunityUpdatesPaused,
-	}
-}
-
 func toUserPluginSettingsSummary(
 	installation *plugins.Installation,
 	manifest *pluginv1.PluginManifest,
@@ -1462,10 +1073,6 @@ func configSchemasToJSON(schemas []*pluginv1.ConfigSchema) []PluginConfigSchemaV
 	return plugins.ConfigSchemaViews(schemas)
 }
 
-func adminFormToJSON(form *pluginv1.AdminFormDescriptor) *pluginAdminFormJSON {
-	return plugins.AdminFormViewFromProto(form)
-}
-
 func capabilitiesToJSON(descriptors []*pluginv1.CapabilityDescriptor) []PluginCapabilityView {
 	response := make([]PluginCapabilityView, 0, len(descriptors))
 	for _, descriptor := range descriptors {
@@ -1480,6 +1087,9 @@ func capabilitiesToJSON(descriptors []*pluginv1.CapabilityDescriptor) []PluginCa
 			Subscriptions: append([]string(nil), descriptor.GetSubscriptions()...),
 			ConfigSchema:  configSchemasToJSON(descriptor.GetConfigSchema()),
 			Metadata:      structToMap(descriptor.GetMetadata()),
+			AuthModes:     append([]string(nil), descriptor.GetAuthModes()...),
+			RequestRouter: descriptor.GetRequestRouter(),
+			ScheduledTask: descriptor.GetScheduledTask(),
 		})
 	}
 	return response
@@ -1579,6 +1189,7 @@ func authBindingsForInstallation(installationID int, bindings []*plugins.AuthBin
 			DisplayOrder:  binding.DisplayOrder,
 			AutoProvision: binding.AutoProvision,
 			DefaultLogin:  binding.DefaultLogin,
+			CallbackMode:  binding.CallbackMode,
 			CreatedAt:     binding.CreatedAt,
 			UpdatedAt:     binding.UpdatedAt,
 		})
@@ -1611,16 +1222,7 @@ func (h *PluginHandler) loadInstallationManifest(
 		return nil, errors.New("plugin installation is required")
 	}
 	if h.service != nil {
-		manifest, err := h.service.ManifestForInstallation(ctx, installation.ID)
-		if err == nil {
-			return manifest, nil
-		}
-		if errors.Is(err, plugins.ErrArchiveNotFound) {
-			return nil, plugins.ErrArchiveNotFound
-		}
-		if !errors.Is(err, plugins.ErrArchiveNotFound) {
-			return nil, err
-		}
+		return h.service.ReadInstalledManifest(ctx, installation)
 	}
 	manifest, err := loadPluginManifest(installation)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
@@ -1635,7 +1237,8 @@ func (h *PluginHandler) loadInstallationCapabilities(
 	manifest *pluginv1.PluginManifest,
 ) ([]PluginCapabilityView, error) {
 	if manifest != nil {
-		return capabilitiesToJSON(manifest.GetCapabilities()), nil
+		views := capabilitiesToJSON(manifest.GetCapabilities())
+		return views, h.useStoredRequestRouters(ctx, installation, views)
 	}
 
 	records, err := h.installations.ListCapabilities(ctx, installation.ID)
@@ -1654,6 +1257,44 @@ func (h *PluginHandler) loadInstallationCapabilities(
 	return response, nil
 }
 
+// useStoredRequestRouters gives each request_router.v1 capability the
+// descriptor stored when the plugin was installed, which is what the requests
+// service reads. The installed manifest can declare flags that a host built on
+// an older SDK dropped when it stored the capability, and the admin form must
+// not offer a server setup that routing then refuses.
+func (h *PluginHandler) useStoredRequestRouters(ctx context.Context, installation *plugins.Installation, views []PluginCapabilityView) error {
+	if !slices.ContainsFunc(views, func(v PluginCapabilityView) bool { return v.Type == sdkcapability.RequestRouter }) {
+		return nil
+	}
+	records, err := h.installations.ListCapabilities(ctx, installation.ID)
+	if err != nil {
+		return err
+	}
+	return applyStoredRequestRouters(views, records)
+}
+
+// applyStoredRequestRouters sets each request_router.v1 view's descriptor to
+// the stored record's with the same ID, or none when no record has one.
+func applyStoredRequestRouters(views []PluginCapabilityView, records []*plugins.Capability) error {
+	stored := map[string]*pluginv1.RequestRouterDescriptor{}
+	for _, record := range records {
+		if record == nil || record.Type != sdkcapability.RequestRouter {
+			continue
+		}
+		descriptor, err := plugins.DecodeCapability(record)
+		if err != nil {
+			return err
+		}
+		stored[record.ID] = descriptor.GetRequestRouter()
+	}
+	for i := range views {
+		if views[i].Type == sdkcapability.RequestRouter {
+			views[i].RequestRouter = stored[views[i].ID]
+		}
+	}
+	return nil
+}
+
 func loadPluginManifest(installation *plugins.Installation) (*pluginv1.PluginManifest, error) {
 	return plugins.LoadManifestFile(plugins.InstalledManifestPath(installation.InstallPath))
 }
@@ -1663,8 +1304,4 @@ func structToMap(value interface{ AsMap() map[string]any }) map[string]any {
 		return nil
 	}
 	return value.AsMap()
-}
-
-func parseNamedIDParam(r *http.Request, name string) (int, error) {
-	return strconv.Atoi(chi.URLParam(r, name))
 }

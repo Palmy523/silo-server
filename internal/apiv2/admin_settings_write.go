@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strconv"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
 )
 
 type AdminSettingsWriteService interface {
+	SnapshotAdminSettings(map[string]string) handlers.AdminSettingsSnapshot
 	InspectAdminSettingsSnapshot(context.Context) (handlers.AdminSettingsSnapshot, error)
 	UpdateAdminSettings(context.Context, map[string]string, func(handlers.AdminSettingsSnapshot) error) (handlers.AdminSettingsUpdateResult, error)
 	UpdateAdminSetting(context.Context, string, string, func(handlers.AdminSettingsSnapshot) error) (handlers.AdminSettingUpdateResult, error)
@@ -22,7 +24,8 @@ func (reg *Registry) adminSettingsSnapshotTag(ctx context.Context, s handlers.Ad
 	if len(reg.deps.CursorSecret) == 0 {
 		return EntityTag{}, unavailable("settings validator")
 	}
-	raw, err := json.Marshal(struct{ Stored, Effective map[string]string }{s.Stored, s.Effective})
+	stored, effective := s.ValidatorValues()
+	raw, err := json.Marshal(struct{ Stored, Effective map[string]string }{stored, effective})
 	if err != nil {
 		return EntityTag{}, err
 	}
@@ -84,6 +87,10 @@ func adminSettingsWriteProblem(err error) error {
 		return p
 	}
 	if e, ok := errors.AsType[*handlers.APIError](err); ok && e.Status == 400 {
+		if e.Field != "" {
+			return NewProblem(TypeValidationFailed, validationSummary).
+				WithErrors(ProblemError{Location: locationBody + "." + e.Field, Code: codeInvalid, Detail: e.Message})
+		}
 		if e.Code == "storage_unavailable" {
 			return NewProblem(TypeValidationFailed, "Storage prerequisites could not be verified.")
 		}
@@ -95,6 +102,10 @@ func registerAdminSettingsWrite(reg *Registry) {
 	op := func(path, id, summary string) Operation {
 		o := Operation{Operation: humaOp("PUT", Prefix+"/admin/settings"+path, id, "admin-settings", summary), Class: ClassActingAdmin, DemoRestricted: true, ServiceBacked: true, Guarded: true, RetrySafety: RetrySafetyNonRetryable}
 		o.MaxBodyBytes = 1 << 20
+		// Turning auth.local_password_login off without a usable
+		// break-glass admin, or without a sign-in provider, is refused.
+		o.Description = "Turning auth.local_password_login off while no enabled break-glass admin can sign in with a password is 409 break_glass_required, and while no OIDC or LDAP provider people can sign in with is on it is 409 sign_in_provider_required (an OpenID Connect provider counts only with server.public_url set, so clearing server.public_url while auth.local_password_login is off and it is the only provider is refused the same way). Otherwise the change applies at once; listAdminLocalPasswordOffAccounts tells beforehand which accounts lose their way in."
+		o.Errors = append(o.Errors, http.StatusConflict)
 		return o
 	}
 	Register(reg, op("", "updateAdminSettings", "Validate and merge captured settings under the existing transaction guard; prerequisite probes and runtime notifications are not replayable receipts."), func(ctx context.Context, in *AdminSettingsUpdateInput) (*AdminSettingsUpdateOutput, error) {

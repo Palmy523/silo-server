@@ -8,8 +8,15 @@ import (
 	"testing"
 	"time"
 
-	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	sdkmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
+
+	"github.com/Silo-Server/silo-server/internal/pluginhost"
 )
 
 type fakeServiceConfigStore struct {
@@ -25,43 +32,6 @@ type putGlobalConfigCall struct {
 	installationID int
 	key            string
 	value          map[string]any
-}
-
-func TestPreserveStoredSecretsKeepsRedactedBlankAndAcceptsReplacement(t *testing.T) {
-	store := &fakeServiceConfigStore{configsByInstallation: map[int][]*RuntimeConfig{
-		7: {
-			{InstallationID: 7, Key: "account", Value: map[string]any{"api_key": "saved", "region": "old"}},
-		},
-	}}
-	service := &Service{configs: store}
-
-	merged, err := service.preserveStoredSecrets(
-		context.Background(),
-		7,
-		"account",
-		map[string]any{"api_key": "", "region": "new"},
-		[][]string{{"api_key"}},
-	)
-	if err != nil {
-		t.Fatalf("preserveStoredSecrets: %v", err)
-	}
-	if merged["api_key"] != "saved" || merged["region"] != "new" {
-		t.Fatalf("merged = %#v", merged)
-	}
-
-	replaced, err := service.preserveStoredSecrets(
-		context.Background(),
-		7,
-		"account",
-		map[string]any{"api_key": "clawrouter-e2e-secret"},
-		[][]string{{"api_key"}},
-	)
-	if err != nil {
-		t.Fatalf("preserveStoredSecrets replacement: %v", err)
-	}
-	if replaced["api_key"] != "clawrouter-e2e-secret" {
-		t.Fatalf("replacement = %#v", replaced)
-	}
 }
 
 func TestPreserveStoredSecretsMergesNestedObjectsWithoutMutatingInputs(t *testing.T) {
@@ -90,7 +60,7 @@ func TestPreserveStoredSecretsMergesNestedObjectsWithoutMutatingInputs(t *testin
 	}}
 	service := &Service{configs: store}
 
-	merged, err := service.preserveStoredSecrets(
+	merged, _, err := service.preserveStoredSecrets(
 		context.Background(),
 		7,
 		"account",
@@ -125,7 +95,7 @@ func TestPreserveStoredSecretsMergesNestedObjectsWithoutMutatingInputs(t *testin
 		t.Fatalf("incoming input mutated: got %#v want %#v", incomingConnection, wantIncoming)
 	}
 
-	replacement, err := service.preserveStoredSecrets(
+	replacement, _, err := service.preserveStoredSecrets(
 		context.Background(),
 		7,
 		"account",
@@ -141,77 +111,6 @@ func TestPreserveStoredSecretsMergesNestedObjectsWithoutMutatingInputs(t *testin
 	replacementCredentials := replacementConnection["credentials"].(map[string]any)
 	if replacementCredentials["api_key"] != "test-auth-token" {
 		t.Fatalf("replacement credentials = %#v", replacementCredentials)
-	}
-}
-
-func TestSetGlobalConfigWithClearsValidatesTheClearedResult(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		required  bool
-		wantError bool
-	}{
-		{name: "required field is rejected", required: true, wantError: true},
-		{name: "optional field is removed", required: false, wantError: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manifest := connectionTestManifest(t, "silo.metadb", "0.0.36")
-			if tc.required {
-				manifest.GlobalConfigSchema[0].JsonSchema = `{"type":"object","properties":{"api_key":{"type":"string","format":"password"}},"required":["api_key"],"additionalProperties":false}`
-			} else {
-				manifest.GlobalConfigSchema[0].JsonSchema = `{"type":"object","properties":{"api_key":{"type":"string","format":"password"}},"additionalProperties":false}`
-			}
-			installPath := writeInstalledPluginManifest(t, manifest)
-			store := &fakeServiceConfigStore{configsByInstallation: map[int][]*RuntimeConfig{
-				7: {{
-					InstallationID: 7,
-					Key:            "connection",
-					Value: map[string]any{
-						"api_key":      "clawrouter-e2e-secret",
-						"plugin_owned": "retained",
-					},
-				}},
-			}}
-			service := &Service{
-				installations: newFakeServiceInstallationStore(&Installation{
-					ID:          7,
-					PluginID:    manifest.GetPluginId(),
-					Version:     manifest.GetVersion(),
-					InstallPath: installPath,
-					Enabled:     true,
-				}),
-				configs: store,
-			}
-
-			err := service.SetGlobalConfigWithClears(
-				context.Background(),
-				7,
-				"connection",
-				map[string]any{},
-				[]string{"api_key"},
-			)
-			if tc.wantError {
-				var validationErr *ConfigValidationError
-				if !errors.As(err, &validationErr) {
-					t.Fatalf("error = %v, want ConfigValidationError", err)
-				}
-				if len(store.puts) != 0 {
-					t.Fatalf("persisted invalid cleared config: %#v", store.puts)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(store.puts) != 1 {
-				t.Fatalf("put calls = %d, want 1", len(store.puts))
-			}
-			if _, present := store.puts[0].value["api_key"]; present {
-				t.Fatalf("cleared field remained in config: %#v", store.puts[0].value)
-			}
-			if store.puts[0].value["plugin_owned"] != "retained" {
-				t.Fatalf("plugin-owned field was not retained: %#v", store.puts[0].value)
-			}
-		})
 	}
 }
 
@@ -233,30 +132,13 @@ func TestSetGlobalConfigWithClearsPreservesAndExplicitlyClearsNestedSecretObject
 		"additionalProperties":false
 	}`
 	manifest.GlobalConfigSchema[0].AdminForm = nil
-	installPath := writeInstalledPluginManifest(t, manifest)
-	store := &fakeServiceConfigStore{configsByInstallation: map[int][]*RuntimeConfig{
-		7: {{
-			InstallationID: 7,
-			Key:            "connection",
-			Value: map[string]any{
-				"connection": map[string]any{
-					"api_key":  "clawrouter-e2e-secret",
-					"endpoint": "https://old.example.invalid",
-				},
-				"region": "old",
-			},
-		}},
-	}}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          7,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		configs: store,
-	}
+	service, store := connectionConfigService(t, manifest, map[string]any{
+		"connection": map[string]any{
+			"api_key":  "clawrouter-e2e-secret",
+			"endpoint": "https://old.example.invalid",
+		},
+		"region": "old",
+	})
 
 	err := service.SetGlobalConfigWithClears(
 		context.Background(),
@@ -301,6 +183,324 @@ func TestSetGlobalConfigWithClearsPreservesAndExplicitlyClearsNestedSecretObject
 	}
 }
 
+// TestSetGlobalConfigClearsEmptiedNonSecretFields: an admin who empties a
+// declared non-secret field (an explicit "" or null) clears what was stored,
+// even when the field's schema would refuse an empty value, while a blank
+// secret keeps the stored one and undeclared plugin-owned fields stay.
+func TestSetGlobalConfigClearsEmptiedNonSecretFields(t *testing.T) {
+	manifest := connectionTestManifest(t, "silo.auth.oidc", "0.1.0")
+	manifest.GlobalConfigSchema[0].JsonSchema = `{
+		"type":"object",
+		"properties":{
+			"issuer_url":{"type":"string"},
+			"client_secret":{"type":"string","writeOnly":true},
+			"allowed_groups":{"type":"string"},
+			"scopes":{"type":"string"},
+			"ca_pem":{"type":"string"},
+			"refresh_token_lifetime":{"type":"string","pattern":"^[0-9]+d$"},
+			"max_age":{"type":"integer","minimum":1}
+		},
+		"additionalProperties":false
+	}`
+	manifest.GlobalConfigSchema[0].AdminForm = nil
+	service, store := connectionConfigService(t, manifest, map[string]any{
+		"issuer_url":             "https://idp.example.invalid",
+		"client_secret":          "stored-secret",
+		"allowed_groups":         "silo-users",
+		"scopes":                 "openid groups",
+		"ca_pem":                 "-----BEGIN CERTIFICATE-----",
+		"refresh_token_lifetime": "30d",
+		"max_age":                float64(60),
+		"plugin_owned":           "retained",
+	})
+	submitted := map[string]any{
+		"issuer_url":             "https://idp.example.invalid",
+		"client_secret":          "",
+		"allowed_groups":         "",
+		"scopes":                 "   ",
+		"ca_pem":                 nil,
+		"refresh_token_lifetime": "",
+		"max_age":                nil,
+	}
+
+	// A connection test sees the cleared draft too.
+	staged, err := service.prepareStagedGlobalConfig(context.Background(), 7, manifest, "connection", submitted, nil, func(err error) error { return err })
+	if err != nil {
+		t.Fatalf("staged: %v", err)
+	}
+	if err := service.SetGlobalConfigWithClears(context.Background(), 7, "connection", submitted, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.puts) != 1 {
+		t.Fatalf("put calls = %d, want 1", len(store.puts))
+	}
+	want := map[string]any{
+		"issuer_url":    "https://idp.example.invalid",
+		"client_secret": "stored-secret",
+		"plugin_owned":  "retained",
+	}
+	if !reflect.DeepEqual(store.puts[0].value, want) {
+		t.Fatalf("saved config = %#v, want %#v", store.puts[0].value, want)
+	}
+	// The staged entry changed settings, so the test runs without the
+	// saved secret or undeclared stored fields
+	// (TestStagedConfigReusesSecretsOnlyWithSavedSettings).
+	delete(want, "client_secret")
+	delete(want, "plugin_owned")
+	if !reflect.DeepEqual(staged, want) {
+		t.Fatalf("staged config = %#v, want %#v", staged, want)
+	}
+
+	// Clearing an undeclared field is not a clear: it is validated (and
+	// refused) like any other undeclared value.
+	err = service.SetGlobalConfigWithClears(context.Background(), 7, "connection", map[string]any{"plugin_owned": nil}, nil)
+	var validationErr *ConfigValidationError
+	if !errors.As(err, &validationErr) || len(store.puts) != 1 {
+		t.Fatalf("undeclared clear: err = %v, puts = %d", err, len(store.puts))
+	}
+}
+
+// stagedSavedPassword is the stored bind_password in
+// TestStagedConfigReusesSecretsOnlyWithSavedSettings.
+const stagedSavedPassword = "saved-bind-password"
+
+type stagedSecretCase struct {
+	name         string
+	submitted    map[string]any
+	clearSecrets []string
+	requireToken bool
+	wantPassword any // nil: absent
+	wantToken    any
+	// wantServerKey is servers.main.key; the zero value means it was
+	// not checked, because the row leaves servers out.
+	wantServerKey any
+	wantErr       bool
+	// sameSettings rows keep undeclared stored fields.
+	sameSettings bool
+}
+
+func stagedSecretStored() map[string]any {
+	return map[string]any{
+		"urls":            "ldaps://directory.example.invalid",
+		"bind_dn":         "cn=silo,dc=example,dc=invalid",
+		"bind_password":   stagedSavedPassword,
+		"ca_pem":          "",
+		"start_tls":       false,
+		"connect_timeout": float64(10),
+		"plugin_owned":    "retained",
+		"service": map[string]any{
+			"endpoint": "https://api.example.invalid",
+			"token":    "saved-token",
+		},
+		"servers": map[string]any{
+			"main": map[string]any{"url": "https://api.example.invalid", "key": "saved-server-key"},
+		},
+	}
+}
+
+// stagedSecretSubmission is the stored entry as the admin form sends it back,
+// secrets left out, after edit.
+func stagedSecretSubmission(edit func(map[string]any)) map[string]any {
+	value := map[string]any{
+		"urls":            "ldaps://directory.example.invalid",
+		"bind_dn":         "cn=silo,dc=example,dc=invalid",
+		"ca_pem":          "",
+		"connect_timeout": 10,
+		"service":         map[string]any{"endpoint": "https://api.example.invalid"},
+	}
+	if edit != nil {
+		edit(value)
+	}
+	return value
+}
+
+func stagedSecretSchema(requireToken bool) string {
+	required := ""
+	if requireToken {
+		required = `,"required":["token"]`
+	}
+	return `{
+		"type":"object",
+		"properties":{
+			"urls":{"type":"string"},
+			"bind_dn":{"type":"string"},
+			"bind_password":{"type":"string","writeOnly":true},
+			"ca_pem":{"type":"string"},
+			"start_tls":{"type":"boolean","default":false},
+			"page_size":{"type":"number","default":100},
+			"connect_timeout":{"type":"number"},
+			"service":{
+				"type":"object",
+				"properties":{
+					"endpoint":{"type":"string"},
+					"token":{"type":"string","writeOnly":true}
+				}` + required + `
+			},
+			"servers":{
+				"type":"object",
+				"additionalProperties":{
+					"type":"object",
+					"properties":{
+						"url":{"type":"string"},
+						"key":{"type":"string","writeOnly":true}
+					}
+				}
+			}
+		}
+	}`
+}
+
+var stagedSecretCases = []stagedSecretCase{
+	{
+		name:         "saved settings with the secret left out",
+		sameSettings: true,
+		submitted:    stagedSecretSubmission(nil),
+		wantPassword: stagedSavedPassword,
+		wantToken:    "saved-token",
+	},
+	{
+		name:         "saved settings with a blank secret and the form default",
+		sameSettings: true,
+		submitted:    stagedSecretSubmission(func(v map[string]any) { v["bind_password"] = ""; v["page_size"] = 100 }),
+		wantPassword: stagedSavedPassword,
+		wantToken:    "saved-token",
+	},
+	{
+		name:      "stored value removed for its default",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["start_tls"] = nil }),
+	},
+	{
+		name:      "one secret typed, another left out",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["bind_password"] = "typed-password" }),
+		// The typed secret may itself be a destination, so the
+		// other stored secrets stay behind.
+		wantPassword: "typed-password",
+	},
+	{
+		name:      "changed server",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["urls"] = "ldap://elsewhere.example.invalid:389" }),
+	},
+	{
+		name:      "changed server with a blank secret",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["urls"] = "ldap://elsewhere.example.invalid"; v["bind_password"] = " " }),
+	},
+	{
+		name:      "changed CA",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["ca_pem"] = "-----BEGIN CERTIFICATE-----" }),
+	},
+	{
+		name:      "default replaced by another value",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["start_tls"] = true }),
+	},
+	{
+		name:      "changed nested endpoint",
+		submitted: stagedSecretSubmission(func(v map[string]any) { v["service"] = map[string]any{"endpoint": "https://elsewhere.example.invalid"} }),
+	},
+	{
+		name: "changed server with typed secrets",
+		submitted: stagedSecretSubmission(func(v map[string]any) {
+			v["urls"] = "ldap://elsewhere.example.invalid"
+			v["bind_password"] = "typed-password"
+			v["service"] = map[string]any{"endpoint": "https://api.example.invalid", "token": "typed-token"}
+		}),
+		wantPassword: "typed-password",
+		wantToken:    "typed-token",
+	},
+	{
+		name:         "saved settings with a cleared secret",
+		sameSettings: true,
+		submitted:    stagedSecretSubmission(nil),
+		clearSecrets: []string{"bind_password"},
+		wantToken:    "saved-token",
+	},
+	{
+		// The admin API never shows an object of secrets, so sending one
+		// is typing it, even with the stored URL and a blank key.
+		name: "same URL inside an object of secrets",
+		submitted: stagedSecretSubmission(func(v map[string]any) {
+			v["servers"] = map[string]any{"main": map[string]any{"url": "https://api.example.invalid", "key": ""}}
+		}),
+		wantServerKey: nil,
+	},
+	{
+		// Matching the stored key must not bring back the other stored
+		// secrets, or the result would confirm the guess.
+		name: "stored key guessed inside an object of secrets",
+		submitted: stagedSecretSubmission(func(v map[string]any) {
+			v["servers"] = map[string]any{"main": map[string]any{"url": "https://api.example.invalid", "key": "saved-server-key"}}
+		}),
+		wantServerKey: "saved-server-key",
+	},
+	{
+		name: "changed URL inside an object of secrets",
+		submitted: stagedSecretSubmission(func(v map[string]any) {
+			v["servers"] = map[string]any{"main": map[string]any{"url": "https://elsewhere.example.invalid", "key": ""}}
+		}),
+		wantServerKey: nil,
+	},
+	{
+		name: "changed server with a secret both typed and cleared",
+		submitted: stagedSecretSubmission(func(v map[string]any) {
+			v["urls"] = "ldap://elsewhere.example.invalid"
+			v["bind_password"] = "typed-password"
+		}),
+		clearSecrets: []string{"bind_password"},
+	},
+	{
+		name:         "changed server with a required secret left out",
+		submitted:    stagedSecretSubmission(func(v map[string]any) { v["urls"] = "ldap://elsewhere.example.invalid" }),
+		requireToken: true,
+		wantErr:      true,
+	},
+}
+
+// TestStagedConfigReusesSecretsOnlyWithSavedSettings: a connection test
+// fills a blank secret from the stored entry only while every other setting
+// matches what was saved, so a staged destination never receives a saved
+// credential (issue #2796).
+func TestStagedConfigReusesSecretsOnlyWithSavedSettings(t *testing.T) {
+	for _, tc := range stagedSecretCases {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := connectionTestManifest(t, "silo.auth.ldap", "0.1.0")
+			manifest.GlobalConfigSchema[0].JsonSchema = stagedSecretSchema(tc.requireToken)
+			manifest.GlobalConfigSchema[0].AdminForm = nil
+			service, _ := connectionConfigService(t, manifest, stagedSecretStored())
+
+			staged, err := service.prepareStagedGlobalConfig(t.Context(), 7, manifest, "connection", tc.submitted, tc.clearSecrets, func(err error) error { return err })
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("staged = %#v, want a validation error", staged)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, present := staged["bind_password"]; (tc.wantPassword == nil && present) || (tc.wantPassword != nil && got != tc.wantPassword) {
+				t.Fatalf("bind_password = %#v (present %v), want %#v", got, present, tc.wantPassword)
+			}
+			serviceValue, _ := staged["service"].(map[string]any)
+			if got, present := serviceValue["token"]; (tc.wantToken == nil && present) || (tc.wantToken != nil && got != tc.wantToken) {
+				t.Fatalf("service.token = %#v (present %v), want %#v", got, present, tc.wantToken)
+			}
+			if _, sent := tc.submitted["servers"]; sent {
+				servers, _ := staged["servers"].(map[string]any)
+				main, _ := servers["main"].(map[string]any)
+				got := main["key"]
+				if tc.wantServerKey == nil && got == "" {
+					got = nil // a blank key is no key
+				}
+				if got != tc.wantServerKey {
+					t.Fatalf("servers.main.key = %#v, want %#v", main["key"], tc.wantServerKey)
+				}
+			}
+			if got, present := staged["plugin_owned"]; present != tc.sameSettings {
+				t.Fatalf("undeclared stored field = %#v (present %v), want present %v", got, present, tc.sameSettings)
+			}
+		})
+	}
+}
+
 func TestSetGlobalConfigPreservesOmittedPluginOwnedFields(t *testing.T) {
 	manifest := connectionTestManifest(t, "silo.metadb", "0.0.36")
 	manifest.GlobalConfigSchema[0].JsonSchema = `{
@@ -316,35 +516,18 @@ func TestSetGlobalConfigPreservesOmittedPluginOwnedFields(t *testing.T) {
 		"additionalProperties":false
 	}`
 	manifest.GlobalConfigSchema[0].AdminForm = nil
-	installPath := writeInstalledPluginManifest(t, manifest)
 	pluginState := map[string]any{
 		"cursor":  "plugin-managed-cursor",
 		"options": []any{"one", "two"},
 	}
-	store := &fakeServiceConfigStore{configsByInstallation: map[int][]*RuntimeConfig{
-		7: {{
-			InstallationID: 7,
-			Key:            "connection",
-			Value: map[string]any{
-				"display_name": "old",
-				"plugin_state": pluginState,
-				"settings": map[string]any{
-					"endpoint":     "https://example.invalid",
-					"plugin_owned": "retained",
-				},
-			},
-		}},
-	}}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          7,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		configs: store,
-	}
+	service, store := connectionConfigService(t, manifest, map[string]any{
+		"display_name": "old",
+		"plugin_state": pluginState,
+		"settings": map[string]any{
+			"endpoint":     "https://example.invalid",
+			"plugin_owned": "retained",
+		},
+	})
 
 	err := service.SetGlobalConfig(
 		context.Background(),
@@ -402,32 +585,13 @@ func TestSetGlobalConfigRetriesConcurrentMerge(t *testing.T) {
 		"properties":{"display_name":{"type":"string"}}
 	}`
 	manifest.GlobalConfigSchema[0].AdminForm = nil
-	installPath := writeInstalledPluginManifest(t, manifest)
-	store := &fakeServiceConfigStore{
-		configsByInstallation: map[int][]*RuntimeConfig{
-			7: {{
-				InstallationID: 7,
-				Key:            "connection",
-				Value: map[string]any{
-					"display_name": "old",
-					"plugin_state": map[string]any{"cursor": "old"},
-				},
-			}},
-		},
-		casFailures: 1,
-		concurrentUpdates: map[string]any{
-			"plugin_state": map[string]any{"cursor": "concurrent"},
-		},
-	}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          7,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		configs: store,
+	service, store := connectionConfigService(t, manifest, map[string]any{
+		"display_name": "old",
+		"plugin_state": map[string]any{"cursor": "old"},
+	})
+	store.casFailures = 1
+	store.concurrentUpdates = map[string]any{
+		"plugin_state": map[string]any{"cursor": "concurrent"},
 	}
 
 	err := service.SetGlobalConfig(
@@ -543,28 +707,16 @@ func (f *fakeServiceConfigStore) CompareAndSwapGlobalConfig(
 }
 
 func TestServiceTestGlobalConfigUsesMergedDraftAndStopsTemporaryInstance(t *testing.T) {
-	originalProbe := runPluginConnectionCheck
-	t.Cleanup(func() {
-		runPluginConnectionCheck = originalProbe
-	})
-
-	probeCalls := 0
-	runPluginConnectionCheck = func(
-		_ context.Context,
-		client pluginClient,
-		manifest *pluginv1.PluginManifest,
-	) error {
-		probeCalls++
-		if client == nil {
-			t.Fatal("probe client = nil, want started client")
-		}
-		if manifest.GetPluginId() != "silo.metadb" {
-			t.Fatalf("manifest plugin id = %q, want silo.metadb", manifest.GetPluginId())
-		}
-		return nil
-	}
-
 	manifest := connectionTestManifest(t, "silo.metadb", "0.0.36")
+	metadata, err := structpb.NewStruct(map[string]any{
+		"default_priority": map[string]any{"audiobook": 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Capabilities = []*pluginv1.CapabilityDescriptor{{
+		Type: "metadata_provider.v1", Id: "audiobook-metadata", DisplayName: "Audiobook Metadata", Metadata: metadata,
+	}}
 	manifest.GlobalConfigSchema[0].JsonSchema = `{"type":"object","properties":{"api_key":{"type":"string","format":"password"}},"required":["api_key"],"additionalProperties":false}`
 	installPath := writeInstalledPluginManifest(t, manifest)
 	host := &fakeServiceHost{
@@ -607,9 +759,6 @@ func TestServiceTestGlobalConfigUsesMergedDraftAndStopsTemporaryInstance(t *test
 		t.Fatalf("TestGlobalConfig() returned error: %v", err)
 	}
 
-	if probeCalls != 1 {
-		t.Fatalf("probe calls = %d, want 1", probeCalls)
-	}
 	if len(host.started) != 1 {
 		t.Fatalf("start calls = %d, want 1", len(host.started))
 	}
@@ -639,7 +788,27 @@ func TestServiceTestGlobalConfigUsesMergedDraftAndStopsTemporaryInstance(t *test
 		t.Fatalf("secondary enabled = %#v, want true", got)
 	}
 
-	err := service.TestGlobalConfigWithClears(
+	if err := service.TestGlobalConfig(context.Background(), 42, "connection", map[string]any{
+		"api_key": "second",
+	}); err != nil {
+		t.Fatalf("second TestGlobalConfig() returned error: %v", err)
+	}
+	if len(host.started) != 2 || len(host.stopped) != 2 {
+		t.Fatalf("temporary instances: starts=%d stops=%d, want 2 each", len(host.started), len(host.stopped))
+	}
+	if host.started[0].InstallationID == host.started[1].InstallationID {
+		t.Fatalf("temporary installation ids matched: %d", host.started[0].InstallationID)
+	}
+	for i, request := range host.started {
+		if request.InstallationID >= 0 || host.stopped[i] != request.InstallationID {
+			t.Fatalf("temporary instance %d: start=%d stop=%d", i, request.InstallationID, host.stopped[i])
+		}
+	}
+	if calls := host.startResult.(*fakePluginClient).metadataProviderCalls; calls != 0 {
+		t.Fatalf("audiobook-only metadata provider calls = %d, want 0", calls)
+	}
+
+	err = service.TestGlobalConfigWithClears(
 		context.Background(),
 		42,
 		"connection",
@@ -650,37 +819,8 @@ func TestServiceTestGlobalConfigUsesMergedDraftAndStopsTemporaryInstance(t *test
 	if !errors.As(err, &connectionErr) {
 		t.Fatalf("cleared required secret error = %v, want ConnectionTestError", err)
 	}
-	if probeCalls != 1 || len(host.started) != 1 {
-		t.Fatalf("invalid cleared config reached probe: probes=%d starts=%d", probeCalls, len(host.started))
-	}
-}
-
-func TestRunPluginConnectionCheckSkipsMovieProbeForAudiobookOnlyProvider(t *testing.T) {
-	metadata, err := structpb.NewStruct(map[string]any{
-		"default_priority": map[string]any{
-			"audiobook": 2,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewStruct() error = %v", err)
-	}
-
-	manifest := connectionTestManifest(t, "silo.audiobook-metadata", "0.1.2")
-	manifest.Capabilities = []*pluginv1.CapabilityDescriptor{
-		{
-			Type:        "metadata_provider.v1",
-			Id:          "audiobook-metadata",
-			DisplayName: "Audiobook Metadata",
-			Metadata:    metadata,
-		},
-	}
-	client := &fakePluginClient{manifest: manifest}
-
-	if err := runPluginConnectionCheck(context.Background(), client, manifest); err != nil {
-		t.Fatalf("runPluginConnectionCheck() error = %v", err)
-	}
-	if client.metadataProviderCalls != 0 {
-		t.Fatalf("metadata provider calls = %d, want 0", client.metadataProviderCalls)
+	if len(host.started) != 2 || len(host.stopped) != 2 {
+		t.Fatalf("invalid cleared config started an instance: starts=%d stops=%d", len(host.started), len(host.stopped))
 	}
 }
 
@@ -693,18 +833,8 @@ func TestServiceTestGlobalConfigReturnsUnsupportedWithoutStartingPlugin(t *testi
 			DisplayName: "Refresh",
 		},
 	}
-	installPath := writeInstalledPluginManifest(t, manifest)
 	host := &fakeServiceHost{}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          7,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		host: host,
-	}
+	service := &Service{installations: installedPluginStore(t, 7, manifest), host: host}
 
 	err := service.TestGlobalConfig(context.Background(), 7, "connection", map[string]any{
 		"api_key": "draft",
@@ -728,100 +858,175 @@ func TestServiceTestGlobalConfigReturnsUnsupportedWithoutStartingPlugin(t *testi
 	}
 }
 
-func TestServiceTestGlobalConfigStopsTemporaryInstanceOnProbeFailure(t *testing.T) {
-	originalProbe := runPluginConnectionCheck
-	t.Cleanup(func() {
-		runPluginConnectionCheck = originalProbe
-	})
-
-	runPluginConnectionCheck = func(
-		_ context.Context,
-		_ pluginClient,
-		_ *pluginv1.PluginManifest,
-	) error {
-		return &ConnectionTestError{Message: "probe failed"}
+func TestSupportsConnectionCheck(t *testing.T) {
+	seriesOnly, err := structpb.NewStruct(map[string]any{"default_priority": map[string]any{"series": 2, "episode": 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name         string
+		capabilities []string
+		metadata     *structpb.Struct
+		want         bool
+	}{
+		{name: "metadata provider", capabilities: []string{"metadata_provider.v1", "image_resolver.v1"}, want: true},
+		{name: "metadata provider without movie priority", capabilities: []string{"metadata_provider.v1"}, metadata: seriesOnly},
+		{name: "marker provider", capabilities: []string{"marker_provider.v1"}, want: true},
+		{name: "sign-in provider", capabilities: []string{"auth_provider.v1", "http_routes.v1"}},
+		{name: "scan source", capabilities: []string{"scan_source.v1"}},
+		{name: "no capabilities"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest := &pluginv1.PluginManifest{}
+			for _, capabilityType := range tt.capabilities {
+				manifest.Capabilities = append(manifest.Capabilities, &pluginv1.CapabilityDescriptor{Type: capabilityType, Id: capabilityType, Metadata: tt.metadata})
+			}
+			if got := SupportsConnectionCheck(manifest); got != tt.want {
+				t.Fatalf("SupportsConnectionCheck(%v) = %v, want %v", tt.capabilities, got, tt.want)
+			}
+		})
+	}
+	if SupportsConnectionCheck(nil) {
+		t.Fatal("SupportsConnectionCheck(nil) = true, want false")
 	}
 
-	manifest := connectionTestManifest(t, "silo.metadb", "0.0.36")
-	installPath := writeInstalledPluginManifest(t, manifest)
-	host := &fakeServiceHost{
-		startResult: &fakePluginClient{manifest: manifest},
+	declaredMeta, err := structpb.NewStruct(map[string]any{sdkmanifest.ConfigurationCheckKey: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          19,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		host: host,
+	if !SupportsConnectionCheck(&pluginv1.PluginManifest{
+		Capabilities: []*pluginv1.CapabilityDescriptor{{Type: "watch_sync_provider.v1", Id: "sync"}},
+		Metadata:     declaredMeta,
+	}) {
+		t.Fatal("SupportsConnectionCheck with configuration_check=true = false, want true")
 	}
-
-	err := service.TestGlobalConfig(context.Background(), 19, "connection", map[string]any{
-		"api_key": "draft",
-	})
-	if err == nil {
-		t.Fatal("TestGlobalConfig() returned nil error, want probe failure")
+	falseMeta, err := structpb.NewStruct(map[string]any{sdkmanifest.ConfigurationCheckKey: false})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(host.started) != 1 {
-		t.Fatalf("start calls = %d, want 1", len(host.started))
-	}
-	if len(host.stopped) != 1 {
-		t.Fatalf("stop calls = %d, want 1", len(host.stopped))
-	}
-	if host.stopped[0] != host.started[0].InstallationID {
-		t.Fatalf("stopped installation id = %d, want %d", host.stopped[0], host.started[0].InstallationID)
+	if SupportsConnectionCheck(&pluginv1.PluginManifest{
+		Capabilities: []*pluginv1.CapabilityDescriptor{{Type: "watch_sync_provider.v1", Id: "sync"}},
+		Metadata:     falseMeta,
+	}) {
+		t.Fatal("SupportsConnectionCheck with configuration_check=false = true, want false")
 	}
 }
 
-func TestServiceTestGlobalConfigUsesUniqueTemporaryInstallationIDs(t *testing.T) {
-	originalProbe := runPluginConnectionCheck
-	t.Cleanup(func() {
-		runPluginConnectionCheck = originalProbe
+type fakeConfigurationChecksClient struct {
+	lastReq *pluginv1.TestConfigurationRequest
+	resp    *pluginv1.TestConfigurationResponse
+	err     error
+}
+
+func (f *fakeConfigurationChecksClient) TestConfiguration(
+	_ context.Context,
+	in *pluginv1.TestConfigurationRequest,
+	_ ...grpc.CallOption,
+) (*pluginv1.TestConfigurationResponse, error) {
+	f.lastReq = in
+	return f.resp, f.err
+}
+
+func TestServiceTestGlobalConfigUsesGenericConfigurationChecks(t *testing.T) {
+	declaredMeta, err := structpb.NewStruct(map[string]any{sdkmanifest.ConfigurationCheckKey: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setup := func(
+		t *testing.T,
+		id int,
+		capDesc *pluginv1.CapabilityDescriptor,
+		rpc *fakeConfigurationChecksClient,
+		stored []*RuntimeConfig,
+	) (*Service, *fakePluginClient) {
+		t.Helper()
+		manifest := connectionTestManifest(t, "silo.watchsync.example", "0.1.0")
+		manifest.Metadata = declaredMeta
+		manifest.Capabilities = []*pluginv1.CapabilityDescriptor{capDesc}
+		manifest.GlobalConfigSchema[0].JsonSchema = `{"type":"object","properties":{"api_key":{"type":"string","format":"password"}},"required":["api_key"],"additionalProperties":false}`
+		installPath := writeInstalledPluginManifest(t, manifest)
+		client := &fakePluginClient{
+			manifest:            manifest,
+			configurationChecks: pluginhost.NewConfigurationChecksClient(rpc),
+		}
+		var cfgByID map[int][]*RuntimeConfig
+		if len(stored) > 0 {
+			cfgByID = map[int][]*RuntimeConfig{id: stored}
+		}
+		service := &Service{
+			installations: newFakeServiceInstallationStore(&Installation{
+				ID: id, PluginID: manifest.GetPluginId(), Version: manifest.GetVersion(), InstallPath: installPath,
+			}),
+			configs: &fakeServiceConfigStore{configsByInstallation: cfgByID},
+			host:    &fakeServiceHost{startResult: client},
+		}
+		return service, client
+	}
+
+	t.Run("passes staged merged config and succeeds when ok is true", func(t *testing.T) {
+		rpc := &fakeConfigurationChecksClient{resp: &pluginv1.TestConfigurationResponse{Ok: true}}
+		service, client := setup(
+			t, 12,
+			&pluginv1.CapabilityDescriptor{Type: "metadata_provider.v1", Id: "meta", DisplayName: "Meta"},
+			rpc,
+			[]*RuntimeConfig{{InstallationID: 12, Key: "connection", Value: map[string]any{"api_key": "stored-secret"}}},
+		)
+
+		if err := service.TestGlobalConfig(context.Background(), 12, "connection", map[string]any{"api_key": ""}); err != nil {
+			t.Fatalf("TestGlobalConfig() = %v, want nil", err)
+		}
+		if client.metadataProviderCalls != 0 {
+			t.Fatalf("metadata provider probe ran (%d calls) instead of generic ConfigurationChecks", client.metadataProviderCalls)
+		}
+		if rpc.lastReq == nil || len(rpc.lastReq.GetConfig()) != 1 {
+			t.Fatalf("TestConfiguration request = %#v, want 1 config entry", rpc.lastReq)
+		}
+		if got := rpc.lastReq.GetConfig()[0].GetValue().AsMap()["api_key"]; got != "stored-secret" {
+			t.Fatalf("staged api_key = %#v, want stored-secret", got)
+		}
 	})
 
-	runPluginConnectionCheck = func(
-		_ context.Context,
-		_ pluginClient,
-		_ *pluginv1.PluginManifest,
-	) error {
-		return nil
-	}
+	t.Run("returns plugin failure message when ok is false", func(t *testing.T) {
+		rpc := &fakeConfigurationChecksClient{
+			resp: &pluginv1.TestConfigurationResponse{Ok: false, Message: "invalid client secret"},
+		}
+		service, _ := setup(
+			t, 13,
+			&pluginv1.CapabilityDescriptor{Type: "scheduled_task.v1", Id: "refresh", DisplayName: "Refresh"},
+			rpc, nil,
+		)
 
-	manifest := connectionTestManifest(t, "silo.metadb", "0.0.36")
-	installPath := writeInstalledPluginManifest(t, manifest)
-	host := &fakeServiceHost{
-		startResult: &fakePluginClient{manifest: manifest},
-	}
-	service := &Service{
-		installations: newFakeServiceInstallationStore(&Installation{
-			ID:          5,
-			PluginID:    manifest.GetPluginId(),
-			Version:     manifest.GetVersion(),
-			InstallPath: installPath,
-			Enabled:     true,
-		}),
-		host: host,
-	}
+		err := service.TestGlobalConfig(context.Background(), 13, "connection", map[string]any{"api_key": "bad"})
+		var connErr *ConnectionTestError
+		if !errors.As(err, &connErr) || connErr.Message != "invalid client secret" {
+			t.Fatalf("err = %v, want ConnectionTestError(%q)", err, "invalid client secret")
+		}
+	})
 
-	if err := service.TestGlobalConfig(context.Background(), 5, "connection", map[string]any{
-		"api_key": "first",
-	}); err != nil {
-		t.Fatalf("first TestGlobalConfig() returned error: %v", err)
-	}
-	if err := service.TestGlobalConfig(context.Background(), 5, "connection", map[string]any{
-		"api_key": "second",
-	}); err != nil {
-		t.Fatalf("second TestGlobalConfig() returned error: %v", err)
-	}
+	t.Run("maps Unimplemented to ErrConnectionTestUnsupported", func(t *testing.T) {
+		rpc := &fakeConfigurationChecksClient{err: status.Error(codes.Unimplemented, "not implemented")}
+		service, _ := setup(
+			t, 14,
+			&pluginv1.CapabilityDescriptor{Type: "scheduled_task.v1", Id: "refresh", DisplayName: "Refresh"},
+			rpc, nil,
+		)
 
-	if len(host.started) != 2 {
-		t.Fatalf("start calls = %d, want 2", len(host.started))
-	}
-	if host.started[0].InstallationID == host.started[1].InstallationID {
-		t.Fatalf("temporary installation ids matched: %d", host.started[0].InstallationID)
-	}
+		err := service.TestGlobalConfig(context.Background(), 14, "connection", map[string]any{"api_key": "draft"})
+		if !errors.Is(err, ErrConnectionTestUnsupported) {
+			t.Fatalf("err = %v, want ErrConnectionTestUnsupported", err)
+		}
+	})
+}
+
+// connectionConfigService serves manifest as installation 7 with stored saved
+// under its "connection" key.
+func connectionConfigService(t *testing.T, manifest *pluginv1.PluginManifest, stored map[string]any) (*Service, *fakeServiceConfigStore) {
+	t.Helper()
+	store := &fakeServiceConfigStore{configsByInstallation: map[int][]*RuntimeConfig{
+		7: {{InstallationID: 7, Key: "connection", Value: stored}},
+	}}
+	return &Service{installations: installedPluginStore(t, 7, manifest), configs: store}, store
 }
 
 func connectionTestManifest(t *testing.T, pluginID, version string) *pluginv1.PluginManifest {
@@ -837,4 +1042,31 @@ func connectionTestManifest(t *testing.T, pluginID, version string) *pluginv1.Pl
 		},
 	}
 	return manifest
+}
+
+// TestSetGlobalConfigClearsUseAdminFormSecrets: the clear rule takes the
+// public and secret fields from the JSON schema and the admin form alike, so
+// an emptied text field is cleared while a password control whose JSON
+// schema property carries no secret annotation keeps its stored value.
+func TestSetGlobalConfigClearsUseAdminFormSecrets(t *testing.T) {
+	manifest := connectionTestManifest(t, "silo.auth.oidc", "0.1.0")
+	manifest.GlobalConfigSchema[0].JsonSchema = `{"type":"object","properties":{"issuer_url":{"type":"string"},"button_label":{"type":"string"},"api_token":{"type":"string"}}}`
+	manifest.GlobalConfigSchema[0].AdminForm = &pluginv1.AdminFormDescriptor{Fields: []*pluginv1.AdminFormField{
+		{Key: "issuer_url"},
+		{Key: "button_label"},
+		{Key: "api_token", Control: pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_PASSWORD},
+	}}
+	service, store := connectionConfigService(t, manifest, map[string]any{
+		"issuer_url":   "https://idp.example.invalid",
+		"button_label": "Company SSO",
+		"api_token":    "stored-token",
+	})
+	submitted := map[string]any{"issuer_url": "https://idp.example.invalid", "button_label": "", "api_token": ""}
+	if err := service.SetGlobalConfigWithClears(context.Background(), 7, "connection", submitted, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"issuer_url": "https://idp.example.invalid", "api_token": "stored-token"}
+	if len(store.puts) != 1 || !reflect.DeepEqual(store.puts[0].value, want) {
+		t.Fatalf("saved = %#v, want %#v", store.puts, want)
+	}
 }

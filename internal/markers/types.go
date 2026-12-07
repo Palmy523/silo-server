@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -13,8 +14,30 @@ import (
 )
 
 const (
-	SettingMode         = "markers.mode"
-	SettingLazyPlayback = "markers.lazy_playback"
+	settingEnabled  = "true"
+	settingDisabled = "false"
+)
+
+const (
+	SettingMode          = "markers.mode"
+	SettingLazyPlayback  = "markers.lazy_playback"
+	SettingOnlineStorage = "markers.online_storage"
+	// SettingDetectIntros and SettingDetectCredits choose which marker kinds
+	// local detection finds. Each is independent; an unset value means enabled.
+	SettingDetectIntros  = "markers.detect_intros"
+	SettingDetectCredits = "markers.detect_credits"
+	// SettingShareByDefault lets a provider whose manifest declares
+	// default_contribute_enabled start with contribution on. Only an explicit
+	// true does: the setup wizard saves the admin's choice, and a new server
+	// that skipped it shares nothing by default.
+	SettingShareByDefault = "markers.share_by_default"
+)
+
+type OnlineStorage string
+
+const (
+	OnlineStorageStored   OnlineStorage = "stored"
+	OnlineStorageOnDemand OnlineStorage = "on_demand"
 )
 
 type Mode string
@@ -46,6 +69,10 @@ type ProviderDescriptor struct {
 	PluginID             string
 	PluginInstallationID int
 	CapabilityID         string
+	// DefaultContributeEnabled means the provider's manifest asks for
+	// contribution to start on, so the admin UI discloses what it shares and
+	// turning markers.share_by_default off stops it.
+	DefaultContributeEnabled bool
 }
 
 type DescribedProvider interface {
@@ -53,10 +80,17 @@ type DescribedProvider interface {
 }
 
 // SubmissionRequirements describes IDs the generic contribution path can
-// validate before calling a provider. Providers may still perform richer
-// validation inside SubmitMarker.
+// validate before calling a provider, and the optional submission behaviors
+// the provider declares. Providers may still perform richer validation inside
+// SubmitMarker. A submitter without requirements supports neither behavior.
 type SubmissionRequirements struct {
 	RequiredExternalIDs []string
+	// SupportsAmend means the provider replaces a server's earlier submission
+	// for the same file and kind, so a changed marker may be resubmitted.
+	SupportsAmend bool
+	// SupportsAbsent means the provider accepts submissions saying the item
+	// has no segment of a kind.
+	SupportsAbsent bool
 }
 
 type SubmissionRequirementProvider interface {
@@ -92,7 +126,17 @@ type Request struct {
 	ExternalIDs   map[string]string
 	SeasonNumber  int
 	EpisodeNumber int
-	Duration      time.Duration
+	// EpisodeExternalIDs, EpisodeNumbering, and EpisodeTitle describe the
+	// episode itself (see ExternalIDs); for an episode, ExternalIDs names its
+	// series. They are empty for movies.
+	EpisodeExternalIDs map[string]string
+	EpisodeNumbering   string
+	EpisodeTitle       string
+	Duration           time.Duration
+	// FileHash (OSHash, 16 lowercase hex) and FileSize identify the file's
+	// exact bytes. They are empty or zero when the host has none.
+	FileHash string
+	FileSize int64
 }
 
 type Result struct {
@@ -100,6 +144,9 @@ type Result struct {
 	ProviderID  string
 	Algorithm   string
 	Markers     []Marker
+	// RefreshedProviders includes successful misses, allowing the writer to
+	// remove obsolete ranges from those providers without clearing failed ones.
+	RefreshedProviders []string
 }
 
 type Marker struct {
@@ -111,24 +158,41 @@ type Marker struct {
 	SourceClass     string
 	// ProviderID and Algorithm identify the source of this individual marker.
 	// They are usually empty for a single-provider Result (the Result-level
-	// SourceClass/ProviderID/Algorithm apply); FetchMerged sets them per marker
+	// SourceClass/ProviderID/Algorithm apply); population sets them per marker
 	// so a merged result records correct per-segment provenance.
 	ProviderID string
 	Algorithm  string
+	// Absent is a provider's answer that the item has no segment of Kind.
+	// Start and End are zero, and Confidence applies to the absence.
+	Absent bool
 }
 
 // SubmissionRequest is a single-segment contribution to an online marker
 // source. Start is nil when the segment begins at the start of the file
-// (intro/recap); End is nil when it runs to the end (credits/preview).
+// (intro/recap); End is nil when it runs to the end (credits/preview). The
+// item fields follow Request.
 type SubmissionRequest struct {
-	Kind          ItemKind
-	ExternalIDs   map[string]string
-	SeasonNumber  int
-	EpisodeNumber int
-	Segment       MarkerKind
-	Start         *time.Duration
-	End           *time.Duration
-	Duration      time.Duration
+	Kind               ItemKind
+	ExternalIDs        map[string]string
+	SeasonNumber       int
+	EpisodeNumber      int
+	EpisodeExternalIDs map[string]string
+	EpisodeNumbering   string
+	EpisodeTitle       string
+	Segment            MarkerKind
+	Start              *time.Duration
+	End                *time.Duration
+	Duration           time.Duration
+	FileHash           string
+	FileSize           int64
+	// Source is the stored marker source (scanner or manual), Algorithm its
+	// stored algorithm ID, and Confidence its stored confidence (0 when none).
+	Source     string
+	Algorithm  string
+	Confidence float64
+	// Absent says the item has no segment of this kind; Start and End are
+	// nil. Only a manual clear is submitted this way.
+	Absent bool
 }
 
 // SubmissionStatus values returned by a Submitter.
@@ -146,8 +210,8 @@ type SubmissionResult struct {
 }
 
 // SubmissionConflictError marks a provider refusal that cannot succeed when
-// the exact same payload is retried. A changed marker produces a different
-// content hash and remains eligible for a later submission.
+// the exact same payload is retried. The refusal holds the provider target: a
+// changed marker is submitted again only to a provider that supports amend.
 type SubmissionConflictError struct {
 	Provider   string
 	HTTPStatus int
@@ -165,6 +229,28 @@ func (e *SubmissionConflictError) Error() string {
 		return fmt.Sprintf("%s: submission conflict", e.Provider)
 	}
 	return "submission conflict"
+}
+
+// SubmissionInvalidError marks a provider refusal of the submitted item itself,
+// such as an unknown season. Retrying the same target fails the same way until
+// the provider's catalog or our metadata changes.
+type SubmissionInvalidError struct {
+	Provider   string
+	HTTPStatus int
+	Message    string
+}
+
+func (e *SubmissionInvalidError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Provider != "" {
+		return fmt.Sprintf("%s: submission rejected as invalid", e.Provider)
+	}
+	return "submission rejected as invalid"
 }
 
 // UserStats is a contribution-account summary used to validate a key and show
@@ -294,118 +380,100 @@ func (r *Registry) SetProviders(providers []Provider) error {
 	return nil
 }
 
-func (r *Registry) FetchFirstHit(ctx context.Context, req Request) (Result, bool, error) {
-	providers := r.Providers()
-	if len(providers) == 0 {
-		return Result{}, false, nil
-	}
-
-	var lastErr error
-	for _, provider := range providers {
-		result, err := provider.FetchMarkers(ctx, req)
-		if err != nil {
-			lastErr = err
-			r.logProviderError(provider.ID(), req, err)
-			continue
-		}
-		if len(result.Markers) == 0 {
-			continue
-		}
-		if strings.TrimSpace(result.ProviderID) == "" {
-			result.ProviderID = provider.ID()
-		}
-		if strings.TrimSpace(result.SourceClass) == "" {
-			result.SourceClass = models.MarkerSourceOnline
-		}
-		return result, true, nil
-	}
-
-	return Result{}, false, lastErr
-}
-
-// UseConfigStore attaches a per-provider config store so FetchMerged consults
-// fetch_enabled / fetch_priority. Without one, all registered providers
-// participate in registration order.
+// UseConfigStore attaches the settings used for provider selection and priority.
+// Without one, all registered providers participate in registration order.
 func (r *Registry) UseConfigStore(store *ProviderConfigStore) {
 	if r != nil {
 		r.config = store
 	}
 }
 
-// FetchMerged queries every fetch-enabled provider concurrently and keeps, per
-// segment kind, the best candidate — ranked by provider fetch priority (lower
-// preferred), then submission count, then confidence, then provider id for
-// deterministic output. Submission count and confidence are provider-local
-// quality signals; explicit admin priority is the cross-provider winner rule.
-// The winning markers are stamped with source/provider/algorithm so the write
-// path records correct per-segment provenance. With a single enabled provider
-// this returns the same result as FetchFirstHit.
-func (r *Registry) FetchMerged(ctx context.Context, req Request) (Result, bool, error) {
-	if r == nil || len(r.Providers()) == 0 {
-		return Result{}, false, nil
-	}
+type providerResult struct {
+	entry     fetchEntry
+	result    Result
+	refreshed bool
+}
 
-	entries := r.fetchEntries()
-	if len(entries) == 0 {
-		return Result{}, false, nil
+// mergeProviderResults preserves every range from the winning provider for each
+// kind. Confidence selects across providers; fetch priority, then submission
+// count, breaks ties. A marker below its provider's minimum confidence takes no
+// part, so another provider, or local detection, can fill its kind. The
+// provider then counts as refreshed even when its answer came from the cache:
+// that answer is current for the file, so a stored marker of the provider it no
+// longer supports is withdrawn rather than kept.
+func mergeProviderResults(results []providerResult) Result {
+	type candidate struct {
+		rank   mergeCandidate
+		ranges []Marker
+		absent bool
 	}
-
-	type fetched struct {
-		entry  fetchEntry
-		result Result
-		err    error
-	}
-	out := make([]fetched, len(entries))
-	var wg sync.WaitGroup
-	for i, e := range entries {
-		wg.Add(1)
-		go func(i int, e fetchEntry) {
-			defer wg.Done()
-			res, err := e.provider.FetchMarkers(ctx, req)
-			out[i] = fetched{entry: e, result: res, err: err}
-		}(i, e)
-	}
-	wg.Wait()
-
-	best := make(map[MarkerKind]mergeCandidate)
-	var lastErr error
-	for _, f := range out {
-		if f.err != nil {
-			lastErr = f.err
-			r.logProviderError(f.entry.provider.ID(), req, f.err)
-			continue
+	best := make(map[MarkerKind]candidate)
+	merged := Result{SourceClass: models.MarkerSourceOnline}
+	for _, fetched := range results {
+		refreshed := fetched.refreshed
+		grouped := make(map[MarkerKind]candidate)
+		for _, m := range fetched.result.Markers {
+			if m.Kind < MarkerKindIntro || m.Kind > MarkerKindPreview || (!m.Absent && (m.Start < 0 || m.End <= m.Start)) {
+				continue
+			}
+			if m.Confidence < fetched.entry.minConfidence {
+				refreshed = true
+				continue
+			}
+			m.SourceClass = firstNonEmpty(m.SourceClass, fetched.result.SourceClass, models.MarkerSourceOnline)
+			m.ProviderID = fetched.entry.provider.ID()
+			m.Algorithm = firstNonEmpty(m.Algorithm, fetched.result.Algorithm)
+			rank := mergeCandidate{marker: m, priority: fetched.entry.priority}
+			group := grouped[m.Kind]
+			// An absent answer competes like a range. A provider that also
+			// returned a range for the kind answered with the range.
+			if m.Absent {
+				if len(group.ranges) == 0 || (group.absent && rank.better(group.rank)) {
+					grouped[m.Kind] = candidate{rank: rank, ranges: []Marker{m}, absent: true}
+				}
+				continue
+			}
+			if group.absent {
+				group = candidate{}
+			}
+			if len(group.ranges) == 0 || rank.better(group.rank) {
+				group.rank = rank
+			}
+			group.ranges = append(group.ranges, m)
+			grouped[m.Kind] = group
 		}
-		for _, m := range f.result.Markers {
-			m.SourceClass = firstNonEmpty(m.SourceClass, f.result.SourceClass, models.MarkerSourceOnline)
-			m.ProviderID = firstNonEmpty(m.ProviderID, f.result.ProviderID, f.entry.provider.ID())
-			m.Algorithm = firstNonEmpty(m.Algorithm, f.result.Algorithm)
-			cand := mergeCandidate{marker: m, priority: f.entry.priority}
-			if cur, ok := best[m.Kind]; !ok || cand.better(cur) {
-				best[m.Kind] = cand
+		for kind, group := range grouped {
+			if old, ok := best[kind]; !ok || group.rank.better(old.rank) {
+				best[kind] = group
 			}
 		}
-	}
-	if len(best) == 0 {
-		return Result{}, false, lastErr
-	}
-
-	merged := Result{SourceClass: models.MarkerSourceOnline}
-	for _, kind := range []MarkerKind{MarkerKindIntro, MarkerKindCredits, MarkerKindRecap, MarkerKindPreview} {
-		if cand, ok := best[kind]; ok {
-			merged.Markers = append(merged.Markers, cand.marker)
+		if refreshed {
+			merged.RefreshedProviders = append(merged.RefreshedProviders, fetched.entry.provider.ID())
 		}
 	}
-	return merged, true, nil
+	for _, kind := range []MarkerKind{MarkerKindIntro, MarkerKindCredits, MarkerKindRecap, MarkerKindPreview} {
+		ranges := best[kind].ranges
+		sort.SliceStable(ranges, func(i, j int) bool {
+			if ranges[i].Start != ranges[j].Start {
+				return ranges[i].Start < ranges[j].Start
+			}
+			return ranges[i].End < ranges[j].End
+		})
+		merged.Markers = append(merged.Markers, ranges...)
+	}
+	return merged
 }
 
 type fetchEntry struct {
-	provider Provider
-	priority int
+	provider      Provider
+	priority      int
+	minConfidence float64
 }
 
-// fetchEntries returns the providers to query with their priorities. When a
-// config store is set only fetch-enabled providers participate, ordered by
-// fetch_priority; otherwise all providers participate in registration order.
+// fetchEntries returns the providers to query with their priorities and
+// minimum confidences. When a config store is set only fetch-enabled providers
+// participate, ordered by fetch_priority; otherwise all providers participate
+// in registration order and keep every marker.
 func (r *Registry) fetchEntries() []fetchEntry {
 	providers := r.Providers()
 	if r.config == nil {
@@ -415,16 +483,22 @@ func (r *Registry) fetchEntries() []fetchEntry {
 		}
 		return entries
 	}
-	priority := make(map[string]int)
+	configs := make(map[string]ProviderConfig)
 	for _, c := range r.config.EnabledForFetch() {
-		priority[c.Provider] = c.FetchPriority
+		configs[c.Provider] = c
 	}
 	entries := make([]fetchEntry, 0, len(providers))
 	for _, p := range providers {
-		if prio, ok := priority[p.ID()]; ok {
-			entries = append(entries, fetchEntry{provider: p, priority: prio})
+		if c, ok := configs[p.ID()]; ok {
+			entries = append(entries, fetchEntry{provider: p, priority: c.FetchPriority, minConfidence: c.FetchMinConfidence})
 		}
 	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].priority != entries[j].priority {
+			return entries[i].priority < entries[j].priority
+		}
+		return entries[i].provider.ID() < entries[j].provider.ID()
+	})
 	return entries
 }
 
@@ -433,18 +507,19 @@ type mergeCandidate struct {
 	priority int
 }
 
-// better reports whether a should win over b for the same segment kind: more
-// preferred fetch priority, then more submissions, then higher confidence, then
-// deterministic provider id ordering.
+// better reports whether a should win over b for the same segment kind: higher
+// confidence, then more preferred fetch priority, then more submissions, then
+// deterministic provider id ordering. A marker without a confidence (zero)
+// loses to any rated one.
 func (a mergeCandidate) better(b mergeCandidate) bool {
+	if a.marker.Confidence != b.marker.Confidence {
+		return a.marker.Confidence > b.marker.Confidence
+	}
 	if a.priority != b.priority {
 		return a.priority < b.priority
 	}
 	if a.marker.SubmissionCount != b.marker.SubmissionCount {
 		return a.marker.SubmissionCount > b.marker.SubmissionCount
-	}
-	if a.marker.Confidence != b.marker.Confidence {
-		return a.marker.Confidence > b.marker.Confidence
 	}
 	return a.marker.ProviderID < b.marker.ProviderID
 }
@@ -458,12 +533,16 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (r *Registry) logProviderError(providerID string, req Request, err error) {
-	logger := slog.Default()
+// log returns the registry's logger, or the default logger when it has none.
+func (r *Registry) log() *slog.Logger {
 	if r != nil && r.logger != nil {
-		logger = r.logger
+		return r.logger
 	}
-	logger.Warn("marker provider fetch failed",
+	return slog.Default()
+}
+
+func (r *Registry) logProviderError(providerID string, req Request, err error) {
+	r.log().Warn("marker provider fetch failed",
 		"provider", providerID,
 		"kind", req.Kind,
 		"external_ids", sanitizeExternalIDs(req.ExternalIDs),
@@ -473,6 +552,8 @@ func (r *Registry) logProviderError(providerID string, req Request, err error) {
 
 func NormalizeMode(raw string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(raw))) {
+	case "":
+		return ModeBoth
 	case ModeOff:
 		return ModeOff
 	case ModeOnline:
@@ -490,6 +571,19 @@ func ShouldRunLocal(mode Mode) bool {
 	return mode == ModeLocal || mode == ModeBoth
 }
 
+// DetectionToggleEnabled reads a markers.detect_intros or
+// markers.detect_credits value. Only an explicit false turns detection off,
+// so servers that never saved the setting keep detecting.
+func DetectionToggleEnabled(raw string) bool {
+	return strings.ToLower(strings.TrimSpace(raw)) != settingDisabled
+}
+
+// ShareByDefaultEnabled reads a markers.share_by_default value. Only an
+// explicit true turns it on.
+func ShareByDefaultEnabled(raw string) bool {
+	return strings.ToLower(strings.TrimSpace(raw)) == settingEnabled
+}
+
 func NormalizeSetting(key, value string) (string, error) {
 	switch key {
 	case SettingMode:
@@ -498,10 +592,16 @@ func NormalizeSetting(key, value string) (string, error) {
 			return "", fmt.Errorf("%w: %s must be one of off, local, online, both", ErrInvalidSetting, SettingMode)
 		}
 		return normalized, nil
-	case SettingLazyPlayback:
+	case SettingLazyPlayback, SettingDetectIntros, SettingDetectCredits, SettingShareByDefault:
 		normalized := strings.ToLower(strings.TrimSpace(value))
-		if normalized != "true" && normalized != "false" {
-			return "", fmt.Errorf("%w: %s must be true or false", ErrInvalidSetting, SettingLazyPlayback)
+		if normalized != settingEnabled && normalized != settingDisabled {
+			return "", fmt.Errorf("%w: %s must be true or false", ErrInvalidSetting, key)
+		}
+		return normalized, nil
+	case SettingOnlineStorage:
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized != string(OnlineStorageStored) && normalized != string(OnlineStorageOnDemand) {
+			return "", fmt.Errorf("%w: %s must be stored or on_demand", ErrInvalidSetting, SettingOnlineStorage)
 		}
 		return normalized, nil
 	default:

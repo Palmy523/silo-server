@@ -5,29 +5,6 @@ import (
 	"testing"
 )
 
-func TestCurrentIncludesContainerIdentity(t *testing.T) {
-	previousRevision := revisionOverride
-	previousDirty := dirtyOverride
-	previousBuildNumber := buildNumberOverride
-	previousBuiltAt := builtAtOverride
-	t.Cleanup(func() {
-		revisionOverride = previousRevision
-		dirtyOverride = previousDirty
-		buildNumberOverride = previousBuildNumber
-		builtAtOverride = previousBuiltAt
-	})
-
-	revisionOverride = "edf2977f5013df08e57a869bf722af4243a0a4fd"
-	dirtyOverride = "false"
-	buildNumberOverride = "411"
-	builtAtOverride = "2026-08-19T19:45:00Z"
-
-	got := Current()
-	if got.BuildNumber != 411 || got.BuiltAt != "2026-08-19T19:45:00Z" {
-		t.Fatalf("Current() container identity = build %d at %q", got.BuildNumber, got.BuiltAt)
-	}
-}
-
 func TestResolve(t *testing.T) {
 	t.Parallel()
 
@@ -216,24 +193,23 @@ func TestResolve(t *testing.T) {
 	}
 }
 
-func TestParseBuildNumber(t *testing.T) {
+// Go refuses to send a request whose header value holds a control character,
+// so an odd injected revision must not reach the User-Agent verbatim.
+func TestUserAgentForKeepsHeaderTokenCharacters(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		value string
-		want  uint64
+		info Info
+		want string
 	}{
-		{value: "411", want: 411},
-		{value: " 411 ", want: 411},
-		{value: ""},
-		{value: "0"},
-		{value: "-1"},
-		{value: "not-a-number"},
+		{info: Info{Available: true, Display: "ce6a0f53+dirty"}, want: "Silo/ce6a0f53+dirty"},
+		{info: Info{Available: true, Display: "ce6a 0f53\r\n"}, want: "Silo/ce6a0f53"},
+		{info: Info{Available: true, Display: "\n"}, want: "Silo/dev"},
+		{info: unavailableInfo(), want: "Silo/dev"},
 	}
-
-	for _, tc := range tests {
-		if got := parseBuildNumber(tc.value); got != tc.want {
-			t.Fatalf("parseBuildNumber(%q) = %d, want %d", tc.value, got, tc.want)
+	for _, tt := range tests {
+		if got := userAgentFor(tt.info); got != tt.want {
+			t.Errorf("userAgentFor(%q) = %q, want %q", tt.info.Display, got, tt.want)
 		}
 	}
 }

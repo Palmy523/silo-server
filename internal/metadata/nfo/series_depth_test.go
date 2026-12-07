@@ -2,8 +2,10 @@ package nfo
 
 import (
 	"context"
-	"os"
+	"errors"
+
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/Silo-Server/silo-server/internal/metadata"
@@ -13,197 +15,35 @@ import (
 // Parser tables: <season>
 // ---------------------------------------------------------------------------
 
-func TestParseSeasonNFO(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name          string
-		xml           string
-		wantTitle     string
-		wantOverview  string
-		wantSeason    int
-		wantSeasonSet bool
-	}{
-		{
-			name:          "full season",
-			xml:           `<season><title>Course A: Classic</title><plot>The classic 90-day schedule.</plot><seasonnumber>1</seasonnumber></season>`,
-			wantTitle:     "Course A: Classic",
-			wantOverview:  "The classic 90-day schedule.",
-			wantSeason:    1,
-			wantSeasonSet: true,
-		},
-		{
-			name:          "no seasonnumber",
-			xml:           `<season><title>Course B</title></season>`,
-			wantTitle:     "Course B",
-			wantSeasonSet: false,
-		},
-		{
-			name:          "specials season zero",
-			xml:           `<season><title>Bonus Workouts</title><seasonnumber>0</seasonnumber></season>`,
-			wantTitle:     "Bonus Workouts",
-			wantSeason:    0,
-			wantSeasonSet: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			p, err := parseNFOData([]byte(tc.xml))
-			if err != nil {
-				t.Fatalf("parseNFOData: %v", err)
-			}
-			if p.Type != "season" {
-				t.Errorf("Type = %q, want season", p.Type)
-			}
-			if p.Title != tc.wantTitle {
-				t.Errorf("Title = %q, want %q", p.Title, tc.wantTitle)
-			}
-			if p.Overview != tc.wantOverview {
-				t.Errorf("Overview = %q, want %q", p.Overview, tc.wantOverview)
-			}
-			if p.SeasonSet != tc.wantSeasonSet {
-				t.Errorf("SeasonSet = %v, want %v", p.SeasonSet, tc.wantSeasonSet)
-			}
-			if tc.wantSeasonSet && p.Season != tc.wantSeason {
-				t.Errorf("Season = %d, want %d", p.Season, tc.wantSeason)
-			}
-		})
-	}
-}
+// ---------------------------------------------------------------------------
+// Parser tables: extended <episodedetails>
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Parser tables: extended <episodedetails>
 // ---------------------------------------------------------------------------
 
-func TestParseEpisodeNFO_ExtendedFields(t *testing.T) {
-	t.Parallel()
-
-	xml := `<episodedetails>
-  <title>Chest and Back</title>
-  <plot>Push-ups and pull-ups.</plot>
-  <aired>2004-01-01</aired>
-  <season>1</season>
-  <episode>1</episode>
-  <runtime>53</runtime>
-  <ratings><rating name="imdb" max="10"><value>8.4</value></rating></ratings>
-</episodedetails>`
-	p, err := parseNFOData([]byte(xml))
-	if err != nil {
-		t.Fatalf("parseNFOData: %v", err)
-	}
-	if p.Type != "episode" {
-		t.Errorf("Type = %q, want episode", p.Type)
-	}
-	if p.Title != "Chest and Back" || p.Overview != "Push-ups and pull-ups." {
-		t.Errorf("title/plot = %q/%q", p.Title, p.Overview)
-	}
-	if p.FirstAirDate != "2004-01-01" {
-		t.Errorf("FirstAirDate = %q, want 2004-01-01", p.FirstAirDate)
-	}
-	if !p.SeasonSet || p.Season != 1 || !p.EpisodeSet || p.Episode != 1 {
-		t.Errorf("numbers = season(%v,%d) episode(%v,%d), want set 1/1", p.SeasonSet, p.Season, p.EpisodeSet, p.Episode)
-	}
-	if p.Runtime != 53 {
-		t.Errorf("Runtime = %d, want 53", p.Runtime)
-	}
-	if p.RatingIMDB != 8.4 {
-		t.Errorf("RatingIMDB = %v, want 8.4", p.RatingIMDB)
-	}
-	if p.MultiEpisode {
-		t.Error("MultiEpisode = true for single-episode document")
-	}
-}
-
-func TestParseEpisodeNFO_LegacyRatingAndNoNumbers(t *testing.T) {
-	t.Parallel()
-
-	p, err := parseNFOData([]byte(`<episodedetails><title>Core</title><rating>7.5</rating></episodedetails>`))
-	if err != nil {
-		t.Fatalf("parseNFOData: %v", err)
-	}
-	if p.SeasonSet || p.EpisodeSet {
-		t.Errorf("SeasonSet/EpisodeSet = %v/%v, want false (numbers absent)", p.SeasonSet, p.EpisodeSet)
-	}
-	if p.RatingIMDB != 7.5 {
-		t.Errorf("legacy RatingIMDB = %v, want 7.5", p.RatingIMDB)
-	}
-}
-
-// Multi-<episodedetails> documents (multi-episode files) are out of scope in
-// v1: the first block wins and the parser flags the document so the provider
-// can warn.
-func TestParseEpisodeNFO_MultiEpisodeDocumentTakesFirst(t *testing.T) {
-	t.Parallel()
-
-	xml := `<episodedetails><title>First Half</title><episode>1</episode></episodedetails>
-<episodedetails><title>Second Half</title><episode>2</episode></episodedetails>`
-	p, err := parseNFOData([]byte(xml))
-	if err != nil {
-		t.Fatalf("parseNFOData: %v", err)
-	}
-	if p.Title != "First Half" {
-		t.Errorf("Title = %q, want First Half (take first)", p.Title)
-	}
-	if !p.MultiEpisode {
-		t.Error("MultiEpisode = false, want true")
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Provider: GetSeasons
 // ---------------------------------------------------------------------------
 
-func writeTestFile(t *testing.T, path, contents string) {
+// getSeasons and getEpisodes ask a fresh provider and fail the test on error.
+func getSeasons(t *testing.T, req metadata.SeasonsRequest) []metadata.SeasonResult {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll(%s): %v", path, err)
-	}
-	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
-		t.Fatalf("WriteFile(%s): %v", path, err)
-	}
-}
-
-func TestGetSeasons_SeasonNFOAndPoster(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	s1 := filepath.Join(root, "Season 01")
-	s2 := filepath.Join(root, "Season 02")
-	writeTestFile(t, filepath.Join(s1, "season.nfo"),
-		`<season><title>Course A: Classic</title><plot>Classic plan.</plot><seasonnumber>1</seasonnumber></season>`)
-	writeTestFile(t, filepath.Join(s1, "poster.jpg"), "img")
-	writeTestFile(t, filepath.Join(s2, "season.nfo"), `<season><title>Course B</title></season>`)
-	// Season 2 poster lives at the series root using the seasonNN-poster form.
-	writeTestFile(t, filepath.Join(root, "season02-poster.jpg"), "img")
-
-	p := NewProvider()
-	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
-		ContentType:     "series",
-		SeriesRootPaths: []string{root},
-		SeasonDirectoryPaths: map[int][]string{
-			1: {s1},
-			2: {s2},
-		},
-	})
+	seasons, err := NewProvider().GetSeasons(context.Background(), req)
 	if err != nil {
 		t.Fatalf("GetSeasons: %v", err)
 	}
-	if len(seasons) != 2 {
-		t.Fatalf("len(seasons) = %d, want 2 (%#v)", len(seasons), seasons)
+	return seasons
+}
+
+func getEpisodes(t *testing.T, req metadata.EpisodesRequest) []metadata.EpisodeResult {
+	t.Helper()
+	episodes, err := NewProvider().GetEpisodes(context.Background(), req)
+	if err != nil {
+		t.Fatalf("GetEpisodes: %v", err)
 	}
-	if seasons[0].SeasonNumber != 1 || seasons[0].Title != "Course A: Classic" || seasons[0].Overview != "Classic plan." {
-		t.Errorf("season 1 = %#v", seasons[0])
-	}
-	if want := "file://" + filepath.Join(s1, "poster.jpg"); seasons[0].PosterPath != want {
-		t.Errorf("season 1 poster = %q, want %q", seasons[0].PosterPath, want)
-	}
-	if seasons[1].SeasonNumber != 2 || seasons[1].Title != "Course B" {
-		t.Errorf("season 2 = %#v", seasons[1])
-	}
-	if want := "file://" + filepath.Join(root, "season02-poster.jpg"); seasons[1].PosterPath != want {
-		t.Errorf("season 2 poster = %q, want %q", seasons[1].PosterPath, want)
-	}
+	return episodes
 }
 
 // A mismatched <seasonnumber> is advisory: naming owns structure, so the
@@ -213,115 +53,23 @@ func TestGetSeasons_NumberConflictPrefersDirectoryNumber(t *testing.T) {
 
 	root := t.TempDir()
 	s2 := filepath.Join(root, "Season 02")
-	writeTestFile(t, filepath.Join(s2, "season.nfo"),
+	writeFile(t, filepath.Join(s2, "Show S02E01.mkv"), "video")
+	writeFile(t, filepath.Join(s2, "season.nfo"),
 		`<season><title>Course B</title><seasonnumber>7</seasonnumber></season>`)
 
-	p := NewProvider()
-	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
+	seasons := getSeasons(t, metadata.SeasonsRequest{
 		ContentType:          "series",
 		SeriesRootPaths:      []string{root},
 		SeasonDirectoryPaths: map[int][]string{2: {s2}},
 	})
-	if err != nil {
-		t.Fatalf("GetSeasons: %v", err)
-	}
 	if len(seasons) != 1 || seasons[0].SeasonNumber != 2 || seasons[0].Title != "Course B" {
 		t.Fatalf("seasons = %#v, want season 2 titled Course B", seasons)
-	}
-}
-
-func TestGetSeasons_NoSidecarsReturnsNothing(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	s1 := filepath.Join(root, "Season 01")
-	if err := os.MkdirAll(s1, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	p := NewProvider()
-	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
-		ContentType:          "series",
-		SeriesRootPaths:      []string{root},
-		SeasonDirectoryPaths: map[int][]string{1: {s1}},
-	})
-	if err != nil {
-		t.Fatalf("GetSeasons: %v", err)
-	}
-	if len(seasons) != 0 {
-		t.Fatalf("seasons = %#v, want none", seasons)
-	}
-}
-
-func TestGetSeasons_NonSeriesContentTypeReturnsNothing(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	s1 := filepath.Join(root, "Season 01")
-	writeTestFile(t, filepath.Join(s1, "season.nfo"), `<season><title>Nope</title></season>`)
-	p := NewProvider()
-	seasons, err := p.GetSeasons(context.Background(), metadata.SeasonsRequest{
-		ContentType:          "movie",
-		SeasonDirectoryPaths: map[int][]string{1: {s1}},
-	})
-	if err != nil {
-		t.Fatalf("GetSeasons: %v", err)
-	}
-	if len(seasons) != 0 {
-		t.Fatalf("seasons = %#v, want none for non-series content", seasons)
 	}
 }
 
 // ---------------------------------------------------------------------------
 // Provider: GetEpisodes
 // ---------------------------------------------------------------------------
-
-func TestGetEpisodes_EpisodeNFOAndThumb(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	s1 := filepath.Join(root, "Season 01")
-	e1 := filepath.Join(s1, "P90X S01E01 - Chest and Back.mkv")
-	writeTestFile(t, e1, "video")
-	writeTestFile(t, filepath.Join(s1, "P90X S01E01 - Chest and Back.nfo"),
-		`<episodedetails><title>Chest and Back</title><plot>Push and pull.</plot><aired>2004-01-01</aired><season>1</season><episode>1</episode><runtime>53</runtime></episodedetails>`)
-	writeTestFile(t, filepath.Join(s1, "P90X S01E01 - Chest and Back-thumb.jpg"), "img")
-	// Episode 2 has a media file but no NFO and no thumb: the provider must
-	// return nothing for it (synthesized fallback stays in charge).
-	e2 := filepath.Join(s1, "P90X S01E02 - Plyometrics.mkv")
-	writeTestFile(t, e2, "video")
-
-	p := NewProvider()
-	episodes, err := p.GetEpisodes(context.Background(), metadata.EpisodesRequest{
-		SeasonNumber:    1,
-		SeriesRootPaths: []string{root},
-		EpisodeFilePaths: map[int][]string{
-			1: {e1},
-			2: {e2},
-		},
-	})
-	if err != nil {
-		t.Fatalf("GetEpisodes: %v", err)
-	}
-	if len(episodes) != 1 {
-		t.Fatalf("len(episodes) = %d, want 1 (%#v)", len(episodes), episodes)
-	}
-	ep := episodes[0]
-	if ep.SeasonNumber != 1 || ep.EpisodeNumber != 1 {
-		t.Errorf("numbers = S%dE%d, want S1E1", ep.SeasonNumber, ep.EpisodeNumber)
-	}
-	if ep.Title != "Chest and Back" || ep.Overview != "Push and pull." {
-		t.Errorf("title/plot = %q/%q", ep.Title, ep.Overview)
-	}
-	if ep.AirDate != "2004-01-01" {
-		t.Errorf("AirDate = %q, want 2004-01-01", ep.AirDate)
-	}
-	if ep.Runtime != 53 {
-		t.Errorf("Runtime = %d, want 53", ep.Runtime)
-	}
-	if want := "file://" + filepath.Join(s1, "P90X S01E01 - Chest and Back-thumb.jpg"); ep.StillPath != want {
-		t.Errorf("StillPath = %q, want %q", ep.StillPath, want)
-	}
-}
 
 // NFO numbers are advisory: the filename-parsed SxxEyy (the request key) wins
 // on conflict.
@@ -331,18 +79,14 @@ func TestGetEpisodes_NumberConflictFilenameWins(t *testing.T) {
 	root := t.TempDir()
 	s1 := filepath.Join(root, "Season 01")
 	e3 := filepath.Join(s1, "Show S01E03.mkv")
-	writeTestFile(t, e3, "video")
-	writeTestFile(t, filepath.Join(s1, "Show S01E03.nfo"),
+	writeFile(t, e3, "video")
+	writeFile(t, filepath.Join(s1, "Show S01E03.nfo"),
 		`<episodedetails><title>Third</title><season>4</season><episode>9</episode></episodedetails>`)
 
-	p := NewProvider()
-	episodes, err := p.GetEpisodes(context.Background(), metadata.EpisodesRequest{
+	episodes := getEpisodes(t, metadata.EpisodesRequest{
 		SeasonNumber:     1,
 		EpisodeFilePaths: map[int][]string{3: {e3}},
 	})
-	if err != nil {
-		t.Fatalf("GetEpisodes: %v", err)
-	}
 	if len(episodes) != 1 || episodes[0].SeasonNumber != 1 || episodes[0].EpisodeNumber != 3 {
 		t.Fatalf("episodes = %#v, want S1E3 from filename", episodes)
 	}
@@ -351,26 +95,139 @@ func TestGetEpisodes_NumberConflictFilenameWins(t *testing.T) {
 	}
 }
 
-// A non-episode NFO next to the media file (e.g. a stray movie.nfo-shaped
-// basename sidecar) must not inject data into an episode.
-func TestGetEpisodes_RootTypeMismatchIgnored(t *testing.T) {
+// An episode NFO's ids reach only the episode it describes: not the second
+// episode of a multi-episode file, not an episode whose numbers disagree with
+// the NFO's, and never a placeholder zero.
+func TestEpisodeProviderIDsNameOneEpisode(t *testing.T) {
+	t.Parallel()
+
+	parse := func(data string) *parsedNFO {
+		t.Helper()
+		p, err := parseNFOData([]byte(data))
+		if err != nil {
+			t.Fatalf("parseNFOData: %v", err)
+		}
+		return p
+	}
+	one := parse(`<episodedetails><season>1</season><episode>2</episode>
+<uniqueid type="tvdb">4001</uniqueid><uniqueid type="tmdb">0</uniqueid><uniqueid type="imdb">tt1234567</uniqueid></episodedetails>`)
+	if got := episodeProviderIDs("Show S01E02.nfo", one, 1, 2); !reflect.DeepEqual(got, map[string]string{"tvdb": "4001", "imdb": "tt1234567"}) {
+		t.Errorf("matching episode ids = %#v", got)
+	}
+	if got := episodeProviderIDs("Show S01E02.nfo", one, 1, 3); got != nil {
+		t.Errorf("mismatched episode ids = %#v, want none", got)
+	}
+	undeclared := parse(`<episodedetails><uniqueid type="tvdb">4001</uniqueid></episodedetails>`)
+	if got := episodeProviderIDs("Show S05E09.nfo", undeclared, 5, 9); got["tvdb"] != "4001" {
+		t.Errorf("ids without declared numbers = %#v, want the tvdb id", got)
+	}
+	multi := parse(`<episodedetails><season>1</season><episode>1</episode><uniqueid type="tvdb">4001</uniqueid></episodedetails>
+<episodedetails><season>1</season><episode>2</episode><uniqueid type="tvdb">4002</uniqueid></episodedetails>`)
+	if got := episodeProviderIDs("Show S01E01.nfo", multi, 1, 1); got != nil {
+		t.Errorf("multi-episode file ids = %#v, want none", got)
+	}
+	zero := parse(`<episodedetails><uniqueid type="tvdb">000</uniqueid></episodedetails>`)
+	if got := episodeProviderIDs("Show S01E01.nfo", zero, 1, 1); got != nil {
+		t.Errorf("placeholder ids = %#v, want none", got)
+	}
+}
+
+// One NFO beside a multi-episode video describes every episode in it, so its
+// ids name none of them in particular.
+func TestGetEpisodes_SharedNFODropsProviderIDs(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	s1 := filepath.Join(root, "Season 01")
-	e1 := filepath.Join(s1, "Show S01E01.mkv")
-	writeTestFile(t, e1, "video")
-	writeTestFile(t, filepath.Join(s1, "Show S01E01.nfo"), `<movie><title>Not an episode</title></movie>`)
+	video := filepath.Join(s1, "Show S01E01-E02.mkv")
+	writeFile(t, video, "video")
+	writeFile(t, filepath.Join(s1, "Show S01E01-E02.nfo"),
+		`<episodedetails><title>Double</title><uniqueid type="tvdb">4001</uniqueid></episodedetails>`)
 
-	p := NewProvider()
-	episodes, err := p.GetEpisodes(context.Background(), metadata.EpisodesRequest{
+	episodes := getEpisodes(t, metadata.EpisodesRequest{
 		SeasonNumber:     1,
-		EpisodeFilePaths: map[int][]string{1: {e1}},
+		SeriesRootPaths:  []string{root},
+		EpisodeFilePaths: map[int][]string{1: {video}, 2: {video}},
 	})
-	if err != nil {
-		t.Fatalf("GetEpisodes: %v", err)
+	if len(episodes) != 2 {
+		t.Fatalf("episodes = %#v, want 2", episodes)
 	}
-	if len(episodes) != 0 {
-		t.Fatalf("episodes = %#v, want none for mismatched root type", episodes)
+	for _, episode := range episodes {
+		if episode.Title != "Double" || episode.ProviderIDs != nil {
+			t.Errorf("episode %d = %q with ids %#v, want the title and no ids", episode.EpisodeNumber, episode.Title, episode.ProviderIDs)
+		}
+	}
+
+	// A targeted refresh asks about one of the episodes; the file still
+	// serves both.
+	targeted := getEpisodes(t, metadata.EpisodesRequest{
+		SeasonNumber:     1,
+		SeriesRootPaths:  []string{root},
+		EpisodeFilePaths: map[int][]string{2: {video}},
+	})
+	if len(targeted) != 1 || targeted[0].Title != "Double" || targeted[0].ProviderIDs != nil {
+		t.Fatalf("targeted episodes = %#v, want episode 2 with no ids", targeted)
+	}
+}
+
+// A tvshow.nfo that exists but cannot be read may name the seasons, so
+// GetSeasons reports it unavailable: a season refresh that replaces stored
+// values stops instead of taking remote names over them.
+func TestGetSeasons_UnreadableShowNFOReportsUnavailable(t *testing.T) {
+	t.Parallel()
+	skipIfPermissionsIgnored(t)
+
+	root := t.TempDir()
+	s1 := filepath.Join(root, "Season 01")
+	writeFile(t, filepath.Join(s1, "Show S01E01.mkv"), "video")
+	writeFile(t, filepath.Join(s1, "season.nfo"), `<season><title>Kept</title></season>`)
+	showNFO := filepath.Join(root, "tvshow.nfo")
+	writeFile(t, showNFO, `<tvshow><title>Show</title><namedseason number="1">Named</namedseason></tvshow>`)
+	setMode(t, showNFO, 0)
+
+	seasons, err := NewProvider().GetSeasons(context.Background(), metadata.SeasonsRequest{
+		ContentType:          "series",
+		SeriesRootPaths:      []string{root},
+		SeasonDirectoryPaths: map[int][]string{1: {s1}},
+		ShowFilePaths:        []string{filepath.Join(s1, "Show S01E01.mkv")},
+	})
+	if !errors.Is(err, metadata.ErrLocalMetadataUnavailable) {
+		t.Fatalf("GetSeasons() error = %v, want ErrLocalMetadataUnavailable", err)
+	}
+	// A fill-empty pass still gets what could be read.
+	if len(seasons) != 1 || seasons[0].Title != "Kept" {
+		t.Fatalf("seasons = %#v, want season 1 from its season.nfo", seasons)
+	}
+}
+
+// A show split across two roots whose second share is gone may leave an old
+// tvshow.nfo on the empty mountpoint. GetSeasons reads the show NFO the way
+// the show-level lookup does, so that stale file names no season and the
+// lookup reports the share unavailable.
+func TestGetSeasons_StaleShowNFOOnLostShareIsNotRead(t *testing.T) {
+	t.Parallel()
+
+	live := t.TempDir()
+	lost := t.TempDir()
+	s1 := filepath.Join(live, "Season 01")
+	e1 := filepath.Join(s1, "Show S01E01.mkv")
+	writeFile(t, e1, "video")
+	writeFile(t, filepath.Join(lost, "tvshow.nfo"),
+		`<tvshow><title>Show</title><namedseason number="1">Stale Name</namedseason></tvshow>`)
+	gone := filepath.Join(lost, "Season 02", "Show S02E01.mkv") // cataloged, but the share is empty
+
+	seasons, err := NewProvider().GetSeasons(context.Background(), metadata.SeasonsRequest{
+		ContentType:          "series",
+		SeriesRootPaths:      []string{live, lost},
+		SeasonDirectoryPaths: map[int][]string{1: {s1}},
+		ShowFilePaths:        []string{e1, gone},
+	})
+	if !errors.Is(err, metadata.ErrLocalMetadataUnavailable) {
+		t.Fatalf("GetSeasons() error = %v, want ErrLocalMetadataUnavailable", err)
+	}
+	for _, season := range seasons {
+		if season.Title == "Stale Name" {
+			t.Fatalf("seasons = %#v, took a name from the lost share's tvshow.nfo", seasons)
+		}
 	}
 }

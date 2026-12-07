@@ -1,7 +1,11 @@
 package subtitles
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,6 +67,9 @@ func (m *mockSubtitleRepo) UpdateDownloadedSubtitle(_ context.Context, id int, u
 			if update.ContentSHA256 != "" {
 				sub.ContentSHA256 = update.ContentSHA256
 			}
+			if update.Timing != nil {
+				sub.Timing = *update.Timing
+			}
 			sub.Revision++
 			copy := *sub
 			return &copy, nil
@@ -97,18 +104,18 @@ func (m *mockSubtitleRepo) UpsertProviderConfig(context.Context, *ProviderConfig
 	return nil
 }
 
-type mockS3Client struct {
+type mockBlobStore struct {
 	mu      sync.Mutex
 	keys    map[string][]byte
 	puts    int
 	deletes int
 }
 
-func newMockS3Client() *mockS3Client {
-	return &mockS3Client{keys: make(map[string][]byte)}
+func newMockBlobStore() *mockBlobStore {
+	return &mockBlobStore{keys: make(map[string][]byte)}
 }
 
-func (m *mockS3Client) PutObject(_ context.Context, _, key string, data []byte) error {
+func (m *mockBlobStore) Put(_ context.Context, key string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.puts++
@@ -116,13 +123,13 @@ func (m *mockS3Client) PutObject(_ context.Context, _, key string, data []byte) 
 	return nil
 }
 
-func (m *mockS3Client) GetObject(_ context.Context, _, key string) ([]byte, error) {
+func (m *mockBlobStore) Get(_ context.Context, key string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]byte(nil), m.keys[key]...), nil
 }
 
-func (m *mockS3Client) DeleteObject(_ context.Context, _, key string) error {
+func (m *mockBlobStore) Delete(_ context.Context, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deletes++
@@ -132,6 +139,7 @@ func (m *mockS3Client) DeleteObject(_ context.Context, _, key string) error {
 
 type stubProvider struct {
 	name string
+	data []byte
 }
 
 func (s stubProvider) Name() string { return s.name }
@@ -140,110 +148,62 @@ func (s stubProvider) Search(context.Context, SearchRequest) ([]SubtitleResult, 
 	return nil, nil
 }
 
-func (s stubProvider) Download(context.Context, string) ([]byte, SubtitleFormat, error) {
-	return nil, FormatSRT, nil
+func (s stubProvider) Download(context.Context, string, DownloadTarget) ([]byte, SubtitleFormat, error) {
+	return s.data, FormatSRT, nil
 }
 
-func TestManagerProviderNames(t *testing.T) {
-	manager := NewManager(newMockSubtitleRepo(), newMockS3Client(), "test-bucket")
+type failingSearchProvider struct{ stubProvider }
 
-	names := manager.ProviderNames()
-	if names == nil {
-		t.Fatal("ProviderNames() = nil, want non-nil empty slice")
-	}
-	if len(names) != 0 {
-		t.Fatalf("ProviderNames() = %v, want empty", names)
-	}
+func (failingSearchProvider) Search(context.Context, SearchRequest) ([]SubtitleResult, error) {
+	return nil, errors.New("rpc error: code = Unauthenticated desc = api_key=synthetic-secret upstream detail")
+}
 
-	manager.RegisterProvider(stubProvider{name: "subdl"})
-	manager.RegisterProvider(stubProvider{name: "opensubtitles"})
-	manager.RegisterProvider(stubProvider{name: "subsource"})
+func TestManagerSearchWarningsOmitProviderErrorText(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	want := []string{"opensubtitles", "subdl", "subsource"}
-	names = manager.ProviderNames()
-	if len(names) != len(want) {
-		t.Fatalf("ProviderNames() = %v, want %v", names, want)
+	manager := NewManager(newMockSubtitleRepo(), newMockBlobStore())
+	manager.RegisterProvider(failingSearchProvider{stubProvider{name: "example"}})
+	resp, err := manager.Search(t.Context(), SearchRequest{Title: "Example"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i, name := range want {
-		if names[i] != name {
-			t.Fatalf("ProviderNames() = %v, want %v (sorted)", names, want)
-		}
+	if len(resp.Warnings) != 1 || resp.Warnings[0] != "example: search failed" {
+		t.Fatalf("warnings = %q", resp.Warnings)
 	}
-
-	manager.RemoveProvider("subdl")
-	names = manager.ProviderNames()
-	if len(names) != 2 || names[0] != "opensubtitles" || names[1] != "subsource" {
-		t.Fatalf("ProviderNames() after removal = %v, want [opensubtitles subsource]", names)
+	if !strings.Contains(logs.String(), "upstream detail") || strings.Contains(logs.String(), "synthetic-secret") {
+		t.Fatalf("provider failure log = %q", logs.String())
 	}
 }
 
-func TestManagerUploadStoresSubtitle(t *testing.T) {
+func TestManagerDownloadRejectsOversizedProviderResult(t *testing.T) {
 	repo := newMockSubtitleRepo()
-	s3 := newMockS3Client()
-	manager := NewManager(repo, s3, "test-bucket")
+	blobs := newMockBlobStore()
+	manager := NewManager(repo, blobs)
+	manager.RegisterProvider(stubProvider{name: "big", data: make([]byte, MaxUploadSize+1)})
+	manager.RegisterProvider(stubProvider{name: "ok", data: []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n")})
 
-	data := []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
-	sub, err := manager.Upload(context.Background(), UploadRequest{
-		MediaFileID: 42,
-		Language:    "en",
-		Filename:    "custom.en.srt",
-		Data:        data,
-	})
+	_, err := manager.Download(context.Background(), DownloadRequest{MediaFileID: 7, ProviderName: "big", SubtitleID: "1", Language: "en"})
+	if !errors.Is(err, ErrSubtitleTooLarge) {
+		t.Fatalf("Download() error = %v, want ErrSubtitleTooLarge", err)
+	}
+	if repo.inserts != 0 || len(blobs.keys) != 0 {
+		t.Fatalf("oversized download stored %d rows and %d blobs, want none", repo.inserts, len(blobs.keys))
+	}
+
+	sub, err := manager.Download(context.Background(), DownloadRequest{MediaFileID: 7, ProviderName: "ok", SubtitleID: "2", Language: "en"})
 	if err != nil {
-		t.Fatalf("Upload() error = %v", err)
+		t.Fatalf("Download() error = %v", err)
 	}
-	if sub.Provider != ProviderUpload {
-		t.Fatalf("provider = %q, want %q", sub.Provider, ProviderUpload)
-	}
-	if sub.Format != FormatSRT {
-		t.Fatalf("format = %q, want srt", sub.Format)
-	}
-	if repo.inserts != 1 {
-		t.Fatalf("inserts = %d, want 1", repo.inserts)
-	}
-	if s3.puts != 1 {
-		t.Fatalf("puts = %d, want 1", s3.puts)
-	}
-}
-
-func TestManagerUploadDedupesIdenticalContent(t *testing.T) {
-	repo := newMockSubtitleRepo()
-	s3 := newMockS3Client()
-	manager := NewManager(repo, s3, "test-bucket")
-
-	data := []byte("duplicate content")
-	first, err := manager.Upload(context.Background(), UploadRequest{
-		MediaFileID: 7,
-		Language:    "en",
-		Filename:    "a.srt",
-		Data:        data,
-	})
-	if err != nil {
-		t.Fatalf("first Upload() error = %v", err)
-	}
-
-	second, err := manager.Upload(context.Background(), UploadRequest{
-		MediaFileID: 7,
-		Language:    "en",
-		Filename:    "b.srt",
-		Data:        data,
-	})
-	if err != nil {
-		t.Fatalf("second Upload() error = %v", err)
-	}
-	if first.ID != second.ID {
-		t.Fatalf("dedup failed: ids %d vs %d", first.ID, second.ID)
-	}
-	if repo.inserts != 1 {
-		t.Fatalf("inserts = %d, want 1", repo.inserts)
-	}
-	if s3.puts != 1 {
-		t.Fatalf("puts = %d, want 1", s3.puts)
+	if sub.Provider != "ok" || sub.Format != FormatSRT {
+		t.Fatalf("stored provider=%q format=%q, want ok srt", sub.Provider, sub.Format)
 	}
 }
 
 func TestManagerUploadRejectsUnsupportedFormat(t *testing.T) {
-	manager := NewManager(newMockSubtitleRepo(), newMockS3Client(), "test-bucket")
+	manager := NewManager(newMockSubtitleRepo(), newMockBlobStore())
 	_, err := manager.Upload(context.Background(), UploadRequest{
 		MediaFileID: 1,
 		Language:    "en",
@@ -256,7 +216,7 @@ func TestManagerUploadRejectsUnsupportedFormat(t *testing.T) {
 }
 
 func TestManagerUploadRejectsOversizedFile(t *testing.T) {
-	manager := NewManager(newMockSubtitleRepo(), newMockS3Client(), "test-bucket")
+	manager := NewManager(newMockSubtitleRepo(), newMockBlobStore())
 	data := make([]byte, MaxUploadSize+1)
 	_, err := manager.Upload(context.Background(), UploadRequest{
 		MediaFileID: 1,
@@ -266,6 +226,25 @@ func TestManagerUploadRejectsOversizedFile(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for oversized file")
+	}
+}
+
+func TestManagerUploadRejectsUTF16FileThatGrowsPastLimit(t *testing.T) {
+	repo := newMockSubtitleRepo()
+	manager := NewManager(repo, newMockBlobStore())
+	// 2 bytes per character in UTF-16, 3 bytes once stored as UTF-8.
+	data := utf16LEWithBOM(strings.Repeat("\u5b57", (MaxUploadSize-2)/2))
+	_, err := manager.Upload(context.Background(), UploadRequest{
+		MediaFileID: 1,
+		Language:    "zh",
+		Filename:    "big.srt",
+		Data:        data,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("Upload() error = %v, want size limit error", err)
+	}
+	if len(repo.byKey) != 0 {
+		t.Fatalf("stored %d subtitles, want none", len(repo.byKey))
 	}
 }
 

@@ -3,6 +3,10 @@
     {
       "type": "cluster",
       "title": "Because you enjoy Crime",
+      "title_key": "home.section.becauseYouEnjoy",
+      "title_args": {
+        "genres": "Crime"
+      },
       "kind": "cluster",
       "key": "0",
       "items": [
@@ -31,7 +35,8 @@
           "user_state": {
             "played": false,
             "is_favorite": false,
-            "in_watchlist": true
+            "in_watchlist": true,
+            "not_interested": false
           }
         }
       ]

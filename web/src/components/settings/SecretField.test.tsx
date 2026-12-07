@@ -61,18 +61,6 @@ const CLEAR = { name: "Clear saved value" };
 const KEEP = { name: "Keep saved value" };
 
 describe("SecretField", () => {
-  it("shows a password input when nothing is saved", async () => {
-    const user = userEvent.setup();
-    const onChange = vi.fn();
-    render(<Harness configured={false} onChange={onChange} />);
-
-    const input = screen.getByLabelText("Secret key");
-    expect(input).toHaveAttribute("type", "password");
-    expect(input).toHaveAttribute("placeholder", "Not configured");
-    await user.type(input, "abc");
-    expect(onChange).toHaveBeenLastCalledWith("abc");
-  });
-
   it("shows a saved secret as a masked, editable input", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
@@ -86,6 +74,7 @@ describe("SecretField", () => {
       screen.getByText("Type to replace the saved value; leave blank to keep it."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Replace/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", CLEAR)).not.toBeInTheDocument();
 
     await user.type(input, "new-secret");
     expect(onChange).toHaveBeenLastCalledWith("new-secret");
@@ -121,7 +110,7 @@ describe("SecretField", () => {
     expect(onChange).toHaveBeenCalledWith("");
   });
 
-  it("does not treat an empty input as a keep while nothing is saved", async () => {
+  it("goes back to nothing staged when an input with nothing saved is emptied", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
     const onKeep = vi.fn();
@@ -130,20 +119,8 @@ describe("SecretField", () => {
     const input = screen.getByLabelText("Secret key");
     await user.type(input, "x");
     await user.clear(input);
-    expect(onKeep).not.toHaveBeenCalled();
-    expect(onChange).toHaveBeenCalledWith("");
-  });
-
-  it("offers no clear action on a page that owns its own clear", () => {
-    render(<Harness configured />);
-
-    expect(screen.queryByRole("button", CLEAR)).not.toBeInTheDocument();
-  });
-
-  it("offers no clear action while nothing is saved", () => {
-    render(<Harness configured={false} onClear={vi.fn()} />);
-
-    expect(screen.queryByRole("button", CLEAR)).not.toBeInTheDocument();
+    expect(onKeep).toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalledWith("");
   });
 
   it("offers no clear action while the field is read-only", () => {
@@ -152,24 +129,13 @@ describe("SecretField", () => {
     expect(screen.queryByRole("button", CLEAR)).not.toBeInTheDocument();
   });
 
-  it("stages a clear from an action that carries a border at rest", async () => {
-    const user = userEvent.setup();
-    const onClear = vi.fn();
-    render(<Harness configured onClear={onClear} />);
-
-    const action = screen.getByRole("button", CLEAR);
-    // Never `ghost`: an action that only appears on hover is invisible to the
-    // admins who need it.
-    expect(action).toHaveAttribute("data-variant", "outline");
-    await user.click(action);
-    expect(onClear).toHaveBeenCalled();
-  });
-
   it("says a staged clear will be saved, and offers to keep the value instead", async () => {
     const user = userEvent.setup();
     render(<FormHarness />);
 
-    await user.click(screen.getByRole("button", CLEAR));
+    const action = screen.getByRole("button", CLEAR);
+    expect(action).toHaveAttribute("data-variant", "outline");
+    await user.click(action);
 
     const input = screen.getByLabelText("Secret key");
     expect(input).toHaveAttribute("placeholder", "Will be cleared on save");

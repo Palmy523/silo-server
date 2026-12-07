@@ -19,14 +19,18 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/Silo-Server/silo-server/internal/telemetry"
 )
@@ -45,8 +49,11 @@ const (
 // S3-compatible backends require parts of at least 5 MiB (except the last).
 const streamUploadPartSize = 8 * 1024 * 1024
 
-// publicDeliveryProbeTimeout bounds background artwork delivery verification.
+// publicDeliveryProbeTimeout bounds one ObjectAvailable probe of the
+// client-facing read URL.
 const publicDeliveryProbeTimeout = 5 * time.Second
+
+const mutationFenceWeight int64 = 1 << 30
 
 // BucketConfig holds the configuration for connecting to a single S3 bucket.
 // Each bucket may have different credentials and endpoints, allowing per-bucket
@@ -82,6 +89,7 @@ type Client struct {
 	tokenSecret    string
 	tokenParam     string
 	tokenTTL       int
+	mutations      *semaphore.Weighted
 }
 
 // ObjectInfo describes an object stored in S3.
@@ -102,7 +110,7 @@ func NewClient(cfg BucketConfig) *Client {
 
 	role := telemetry.Role(cfg.Role)
 	s3Client := s3.New(s3.Options{
-		APIOptions:   []func(*middleware.Stack) error{observeS3(role)},
+		APIOptions:   []func(*middleware.Stack) error{observeS3(role), markThrottled, boundListResponses},
 		HTTPClient:   observedHTTPClient{inner: sharedHTTPClient(), role: role},
 		Region:       region,
 		BaseEndpoint: aws.String(cfg.Endpoint),
@@ -112,6 +120,7 @@ func NewClient(cfg BucketConfig) *Client {
 			"",
 		),
 		UsePathStyle: cfg.PathStyle,
+		Retryer:      newRetryer(),
 	})
 
 	// URL signing is local work, so it must not appear as a storage call.
@@ -145,6 +154,7 @@ func NewClient(cfg BucketConfig) *Client {
 		tokenSecret:    cfg.TokenSecret,
 		tokenParam:     tokenParam,
 		tokenTTL:       tokenTTL,
+		mutations:      semaphore.NewWeighted(mutationFenceWeight),
 	}
 }
 
@@ -158,6 +168,16 @@ func (c *Client) Endpoint() string { return c.endpoint }
 
 // KeyPrefix returns the normalized key prefix applied to every object key.
 func (c *Client) KeyPrefix() string { return c.keyPrefix }
+
+// BeginMutationFence waits for active object mutations and blocks new ones
+// until the returned function is called. Reads and presigning remain available.
+func (c *Client) BeginMutationFence(ctx context.Context) (func(), error) {
+	if err := c.mutations.Acquire(ctx, mutationFenceWeight); err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	return func() { once.Do(func() { c.mutations.Release(mutationFenceWeight) }) }, nil
+}
 
 // GetObject fetches the object at the given key and returns its contents.
 // Returns ErrNotFound if the object does not exist.
@@ -210,6 +230,10 @@ func (c *Client) GetObjectStreamInfo(ctx context.Context, bucket, key string) (i
 // PutObject uploads data to the given key, inferring Content-Type from the
 // file extension so that CDNs and browsers serve files with the correct MIME type.
 func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte) error {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.mutations.Release(1)
 	body := newBytesReadSeeker(data)
 	objectKey := c.prefixedKey(key)
 
@@ -233,6 +257,60 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte)
 	return nil
 }
 
+// ErrObjectExists reports a conditional create that found an object at its
+// key. Nothing was written.
+var ErrObjectExists = errors.New("s3: object already exists")
+
+// ErrConditionalWriteUnsupported reports a backend that refused the
+// If-None-Match header of a conditional create.
+var ErrConditionalWriteUnsupported = errors.New("s3: conditional writes are not supported by this backend")
+
+// PutObjectIfAbsent uploads data only when no object exists at key, with
+// If-None-Match: *, so a concurrent writer is never overwritten. It returns
+// ErrObjectExists when one does (412, or 409 for a conflicting concurrent
+// conditional write), and ErrConditionalWriteUnsupported when the backend
+// rejects the header (501, or a 400 naming it).
+func (c *Client) PutObjectIfAbsent(ctx context.Context, bucket, key string, data []byte) error {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.mutations.Release(1)
+	input := &s3.PutObjectInput{
+		Bucket:      aws.String(bucket),
+		Key:         aws.String(c.prefixedKey(key)),
+		Body:        newBytesReadSeeker(data),
+		IfNoneMatch: aws.String("*"),
+		Metadata:    map[string]string{"silo-sha256": objectSHA256(data)},
+	}
+	if ct := contentTypeFromKey(key); ct != "" {
+		input.ContentType = aws.String(ct)
+	}
+	_, err := c.s3Client.PutObject(ctx, input)
+	switch {
+	case err == nil:
+		return nil
+	case httpStatusCode(err) == http.StatusPreconditionFailed, httpStatusCode(err) == http.StatusConflict:
+		return ErrObjectExists
+	case httpStatusCode(err) == http.StatusNotImplemented, conditionalHeaderRejected(err):
+		return ErrConditionalWriteUnsupported
+	}
+	return fmt.Errorf("s3 PutObject if absent %s/%s: %w", bucket, key, err)
+}
+
+// conditionalHeaderRejected recognizes a 400 that names the If-None-Match
+// header or reports it as not implemented, as some S3-compatible backends
+// answer instead of 501.
+func conditionalHeaderRejected(err error) bool {
+	if httpStatusCode(err) != http.StatusBadRequest {
+		return false
+	}
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok &&
+		(apiErr.ErrorCode() == "NotImplemented" || strings.Contains(apiErr.ErrorMessage(), "If-None-Match")) {
+		return true
+	}
+	return strings.Contains(err.Error(), "If-None-Match")
+}
+
 // PutObjectStream uploads a streaming body to the given key. When contentType is
 // empty, it falls back to the same extension-based inference used by PutObject.
 // The body length is untrusted until streamed, so the upload goes through the
@@ -240,6 +318,22 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data []byte)
 // known Content-Length, which backends like Cloudflare R2 require (a plain
 // PutObject with an unsized stream is rejected with 411 MissingContentLength).
 func (c *Client) PutObjectStream(ctx context.Context, bucket, key string, r io.Reader, contentType string) error {
+	return c.PutObjectStreamParts(ctx, bucket, key, r, contentType, streamUploadPartSize)
+}
+
+// MaxUploadParts is the most parts one multipart upload may have.
+const MaxUploadParts = 10_000
+
+// PutObjectStreamParts is PutObjectStream with partSize-byte parts, for
+// objects that may be larger than 10,000 default parts: the multipart upload
+// holds one part in memory at a time, and an object can be at most
+// MaxUploadParts parts. A partSize below the default uses the default.
+func (c *Client) PutObjectStreamParts(ctx context.Context, bucket, key string, r io.Reader, contentType string, partSize int64) error {
+	partSize = max(partSize, streamUploadPartSize)
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.mutations.Release(1)
 	objectKey := c.prefixedKey(key)
 
 	input := &s3.PutObjectInput{
@@ -254,7 +348,7 @@ func (c *Client) PutObjectStream(ctx context.Context, bucket, key string, r io.R
 	}
 
 	uploader := manager.NewUploader(c.s3Client, func(u *manager.Uploader) {
-		u.PartSize = streamUploadPartSize
+		u.PartSize = partSize
 		u.Concurrency = 1
 	})
 	if _, err := uploader.Upload(ctx, input); err != nil {
@@ -266,6 +360,10 @@ func (c *Client) PutObjectStream(ctx context.Context, bucket, key string, r io.R
 
 // MakeObjectPublic updates the object ACL to allow anonymous reads.
 func (c *Client) MakeObjectPublic(ctx context.Context, bucket, key string) error {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.mutations.Release(1)
 	objectKey := c.prefixedKey(key)
 	_, err := c.s3Client.PutObjectAcl(ctx, &s3.PutObjectAclInput{
 		Bucket: aws.String(bucket),
@@ -280,6 +378,10 @@ func (c *Client) MakeObjectPublic(ctx context.Context, bucket, key string) error
 
 // UploadFile uploads the file at path to the given key and returns the size in bytes.
 func (c *Client) UploadFile(ctx context.Context, bucket, key, path, contentType string) (int64, error) {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return 0, err
+	}
+	defer c.mutations.Release(1)
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, fmt.Errorf("opening upload file %s: %w", path, err)
@@ -308,31 +410,77 @@ func (c *Client) UploadFile(ctx context.Context, bucket, key, path, contentType 
 	return info.Size(), nil
 }
 
+// maxPresignLifetime is the longest X-Amz-Expires that SigV4 accepts.
+const maxPresignLifetime = 7 * 24 * time.Hour
+
 // PresignGetURL generates a read URL for the given object. The strategy depends
 // on the configured URLAuth:
 //   - "cloudflare_token": HMAC-signed URL via the public endpoint
 //   - "public": unsigned URL via the public endpoint
 //   - "presigned" (default): standard S3 presigned URL
 func (c *Client) PresignGetURL(ctx context.Context, bucket, key string, expiry time.Duration) (string, error) {
+	u, _, err := c.PresignGetURLAt(ctx, bucket, key, time.Now(), expiry, 0)
+	return u, err
+}
+
+// PresignGetURLAt is PresignGetURL issued for the window containing now, and
+// it also reports when the URL stops working. Every call in the same window,
+// on any replica, returns the same URL, so clients and CDNs that cache by URL
+// keep hitting. A zero window issues a fresh URL, as PresignGetURL does.
+//
+// A presigned URL is signed at the window start and stays valid for window
+// plus expiry, so it outlives now by at least expiry; SigV4's seven-day limit
+// shortens the window, never the expiry. The WAF rule fixes a Cloudflare
+// token's lifetime from its timestamp, so the window is capped to a quarter of
+// the token TTL and the URL stays valid for at least three quarters of it.
+func (c *Client) PresignGetURLAt(ctx context.Context, bucket, key string, now time.Time, expiry, window time.Duration) (string, time.Time, error) {
 	objectKey := c.prefixedKey(key)
 	if c.publicEndpoint != "" {
 		switch c.urlAuth {
 		case URLAuthCloudflareToken:
-			return c.cloudflareTokenURL(objectKey), nil
+			tokenTTL := time.Duration(c.tokenTTL) * time.Second
+			issued := now.Truncate(min(window, tokenTTL/4))
+			return c.cloudflareTokenURL(objectKey, issued), issued.Add(tokenTTL), nil
 		case URLAuthPublic:
-			return c.PublicURL(bucket, key)
+			u, err := c.PublicURL(bucket, key)
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			return u, now.Add(expiry), nil
 		}
 	}
 
+	window = max(0, min(window, maxPresignLifetime-expiry))
+	issued := now.Truncate(window)
+	lifetime := window + expiry
 	req, err := c.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
-	}, s3.WithPresignExpires(expiry))
+	}, s3.WithPresignExpires(lifetime), signAt(issued))
 	if err != nil {
-		return "", fmt.Errorf("s3 PresignGetObject %s/%s: %w", bucket, key, err)
+		return "", time.Time{}, fmt.Errorf("s3 PresignGetObject %s/%s: %w", bucket, key, err)
 	}
 
-	return req.URL, nil
+	return req.URL, issued.Add(lifetime), nil
+}
+
+// signAt makes a presign use a fixed signing time instead of the SDK clock.
+func signAt(at time.Time) func(*s3.PresignOptions) {
+	return func(o *s3.PresignOptions) {
+		o.Presigner = fixedTimePresigner{inner: o.Presigner, at: at}
+	}
+}
+
+type fixedTimePresigner struct {
+	inner s3.HTTPPresignerV4
+	at    time.Time
+}
+
+func (p fixedTimePresigner) PresignHTTP(
+	ctx context.Context, credentials aws.Credentials, r *http.Request,
+	payloadHash, service, region string, _ time.Time, optFns ...func(*v4.SignerOptions),
+) (string, http.Header, error) {
+	return p.inner.PresignHTTP(ctx, credentials, r, payloadHash, service, region, p.at, optFns...)
 }
 
 // EffectivePresignTTL returns the longest validity window that the client can
@@ -350,12 +498,13 @@ func (c *Client) EffectivePresignTTL(requested time.Duration) time.Duration {
 	return requested
 }
 
-// cloudflareTokenURL generates a Cloudflare WAF token-authenticated URL.
+// cloudflareTokenURL generates a Cloudflare WAF token-authenticated URL issued
+// at the given time.
 // Format: {publicEndpoint}/{key}?{param}={timestamp}-{base64_hmac}
 // The HMAC is SHA256(secret, "/{key}" + timestamp).
-func (c *Client) cloudflareTokenURL(key string) string {
+func (c *Client) cloudflareTokenURL(key string, issued time.Time) string {
 	path := "/" + key
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	ts := strconv.FormatInt(issued.Unix(), 10)
 
 	mac := hmac.New(sha256.New, []byte(c.tokenSecret))
 	mac.Write([]byte(path))
@@ -479,9 +628,10 @@ func (c *Client) HeadObject(ctx context.Context, bucket, key string) (ObjectInfo
 	return ObjectInfo{Key: key, SizeBytes: aws.ToInt64(result.ContentLength), LastModified: result.LastModified, ETag: aws.ToString(result.ETag)}, nil
 }
 
-// ArtworkDeliveryScope invalidates verification when storage or delivery
-// endpoint or URL policy changes. Credentials are excluded from this persisted
-// digest. Rotated credentials sign fresh URLs and use normal background checks.
+// ArtworkDeliveryScope names the storage, delivery endpoint, and URL policy, so
+// a confirmation recorded under one (see internal/trickplay) lapses when any
+// of them changes. Credentials are excluded from this persisted digest:
+// rotated credentials sign fresh URLs for the same objects.
 func (c *Client) ArtworkDeliveryScope() string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{
 		c.endpoint, c.bucket, c.keyPrefix, c.publicEndpoint, c.urlAuth,
@@ -538,6 +688,12 @@ func (c *Client) ObjectAvailable(ctx context.Context, bucket, key string) (bool,
 // ObjectMatches checks that an immutable object exists with the expected
 // length and application-recorded SHA-256. Objects written before checksums
 // were recorded return false and are safely rewritten by the caller.
+//
+// A 403 also returns false. A HEAD response has no body, so it cannot say
+// whether the key is missing (AWS S3 answers 403 for a missing key when the
+// credential lacks s3:ListBucket) or access is denied. The caller's rewrite
+// settles it: a credential that may write succeeds, and a real denial fails
+// the PUT with the backend's error code.
 func (c *Client) ObjectMatches(ctx context.Context, bucket, key string, data []byte) (bool, error) {
 	objectKey := c.prefixedKey(key)
 	out, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
@@ -545,7 +701,7 @@ func (c *Client) ObjectMatches(ctx context.Context, bucket, key string, data []b
 		Key:    aws.String(objectKey),
 	})
 	if err != nil {
-		if isNotFoundErr(err) {
+		if isNotFoundErr(err) || httpStatusCode(err) == http.StatusForbidden {
 			return false, nil
 		}
 		return false, fmt.Errorf("s3 HeadObject %s/%s: %w", bucket, key, err)
@@ -563,12 +719,23 @@ func objectSHA256(data []byte) string {
 
 // DeleteObject deletes the object at the given key.
 func (c *Client) DeleteObject(ctx context.Context, bucket, key string) error {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.mutations.Release(1)
+	return c.deleteObject(ctx, bucket, key)
+}
+
+func (c *Client) deleteObject(ctx context.Context, bucket, key string) error {
 	objectKey := c.prefixedKey(key)
 	_, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(objectKey),
 	})
 	if err != nil {
+		if apiErr, ok := errors.AsType[smithy.APIError](err); ok && isMissingObjectCode(apiErr.ErrorCode()) {
+			return nil
+		}
 		return fmt.Errorf("s3 DeleteObject %s/%s: %w", bucket, key, err)
 	}
 
@@ -579,6 +746,10 @@ func (c *Client) DeleteObject(ctx context.Context, bucket, key string) error {
 // DeleteObjects (up to 1000 keys per request). Returns the number of objects
 // deleted. Falls back to individual deletes if batch is not supported.
 func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) (int, error) {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return 0, err
+	}
+	defer c.mutations.Release(1)
 	keys, err := c.ListObjects(ctx, bucket, prefix)
 	if err != nil {
 		return 0, err
@@ -586,16 +757,37 @@ func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) (int, 
 	if len(keys) == 0 {
 		return 0, nil
 	}
-	return c.DeleteObjects(ctx, bucket, keys)
+	return c.deleteObjects(ctx, bucket, keys)
 }
 
 // DeleteObjects deletes the given keys in batches of up to 1000 (the S3 API
-// limit). Returns the total number of successfully deleted objects.
+// limit). Returns the total number of successfully deleted objects. Missing
+// keys count as deleted; any other failure is returned as an error alongside
+// the count, and a canceled context stops the deletion with its error.
 func (c *Client) DeleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
+	if err := c.mutations.Acquire(ctx, 1); err != nil {
+		return 0, err
+	}
+	defer c.mutations.Release(1)
+	return c.deleteObjects(ctx, bucket, keys)
+}
+
+func (c *Client) deleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
 	const batchSize = 1000
 	deleted := 0
+	failed := 0
+	var firstErr error
+	recordFailure := func(err error) {
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 
 	for i := 0; i < len(keys); i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
 		end := i + batchSize
 		if end > len(keys) {
 			end = len(keys)
@@ -615,10 +807,28 @@ func (c *Client) DeleteObjects(ctx context.Context, bucket string, keys []string
 			},
 		})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return deleted, ctxErr
+			}
+			if !isBatchDeleteUnsupported(err) {
+				// Several callers discard the error, so log it here as the
+				// per-key failures below are.
+				code := s3ErrorCode(err)
+				slog.WarnContext(ctx, "s3 DeleteObjects: batch request failed", "component", "s3client",
+					"keys", len(batch), "code", code)
+				return deleted, fmt.Errorf("s3 DeleteObjects %s: %s", bucket, code)
+			}
 			// Fall back to individual deletes if batch is not supported.
 			for _, key := range batch {
-				if delErr := c.DeleteObject(ctx, bucket, key); delErr != nil {
-					slog.WarnContext(ctx, "s3 DeleteObjects fallback: failed to delete", "component", "s3client", "key", key, "error", delErr)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return deleted, ctxErr
+				}
+				if delErr := c.deleteObject(ctx, bucket, key); delErr != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return deleted, ctxErr
+					}
+					slog.WarnContext(ctx, "s3 DeleteObjects fallback: failed to delete", "component", "s3client", "key", key, "code", s3ErrorCode(delErr))
+					recordFailure(fmt.Errorf("s3 DeleteObjects %s/%s: %s", bucket, key, s3ErrorCode(delErr)))
 					continue
 				}
 				deleted++
@@ -627,16 +837,115 @@ func (c *Client) DeleteObjects(ctx context.Context, bucket string, keys []string
 		}
 
 		deleted += len(batch)
-		if out != nil {
-			deleted -= len(out.Errors)
+		if out != nil && len(out.Errors) > 0 {
+			// Name each failure by the key the caller asked for. The key in the
+			// response comes from the backend, like its message, so one that
+			// matches no requested key is never logged or returned.
+			requested := make(map[string]string, len(batch))
+			for _, key := range batch {
+				requested[c.prefixedKey(key)] = key
+			}
 			for _, e := range out.Errors {
+				if isMissingObjectCode(aws.ToString(e.Code)) {
+					continue
+				}
+				deleted--
+				key, ok := requested[aws.ToString(e.Key)]
+				if !ok {
+					key = "unrecognized key"
+				}
+				code := safeErrorCode(aws.ToString(e.Code))
 				slog.WarnContext(ctx, "s3 DeleteObjects: partial failure", "component", "s3client",
-					"key", aws.ToString(e.Key), "code", aws.ToString(e.Code), "message", aws.ToString(e.Message))
+					"key", key, "code", code)
+				// The backend's free-form message is omitted from both the log
+				// and the returned error: it may echo credentials or signed URLs.
+				recordFailure(fmt.Errorf("s3 DeleteObjects %s/%s: %s", bucket, key, code))
 			}
 		}
 	}
 
+	if failed > 0 {
+		return deleted, fmt.Errorf("s3 DeleteObjects %s: %d of %d objects not deleted: %w", bucket, failed, len(keys), firstErr)
+	}
 	return deleted, nil
+}
+
+// ErrorCode returns the backend's error code for err, such as "AccessDenied"
+// or "NoSuchBucket", or "" when err carries none (a network failure). The
+// backend's free-form message is never returned.
+func ErrorCode(err error) string {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		return safeErrorCode(apiErr.ErrorCode())
+	}
+	return ""
+}
+
+// HTTPStatus returns the HTTP status of the response behind err, or 0 when
+// no response arrived.
+func HTTPStatus(err error) int { return httpStatusCode(err) }
+
+// s3ErrorCode returns the backend error code for err without its free-form
+// message, which may echo credentials or signed URLs.
+func s3ErrorCode(err error) string {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		return safeErrorCode(apiErr.ErrorCode())
+	}
+	return "request failed"
+}
+
+const unrecognizedErrorCode = "unrecognized error code"
+
+// safeErrorCode returns code when it looks like an S3 error code (a short
+// identifier such as "AccessDenied") and a fixed placeholder otherwise. The code
+// comes from the backend, so an unexpected value is never logged or returned.
+func safeErrorCode(code string) string {
+	if code == "" || len(code) > 64 {
+		return unrecognizedErrorCode
+	}
+	for _, r := range code {
+		if !isErrorCodeRune(r) {
+			return unrecognizedErrorCode
+		}
+	}
+	return code
+}
+
+// isErrorCodeRune reports whether r may appear in an S3 error code.
+func isErrorCodeRune(r rune) bool {
+	switch {
+	case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		return true
+	case r == '.', r == '_', r == '-':
+		return true
+	}
+	return false
+}
+
+// isBatchDeleteUnsupported reports whether a DeleteObjects error means the
+// endpoint does not accept batch deletes as the SDK sends them, so per-object
+// deletes should be used instead. Besides an unimplemented operation, that
+// covers the checksum: the SDK sends a CRC32 checksum on batch deletes, and
+// S3-compatible backends that still require Content-MD5 (older MinIO releases
+// among them) reject the batch with one of the codes below, while single
+// deletes need no checksum. Any other error, such as a wrong region, a bad
+// bucket name, or an auth failure, would fail every per-object delete the same
+// way, so it is returned instead.
+func isBatchDeleteUnsupported(err error) bool {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		switch apiErr.ErrorCode() {
+		case "NotImplemented", "MissingContentMD5", "InvalidRequest", "InvalidDigest", "BadDigest":
+			return true
+		}
+	}
+	switch httpStatusCode(err) {
+	case http.StatusNotImplemented, http.StatusMethodNotAllowed:
+		return true
+	}
+	return false
+}
+
+func isMissingObjectCode(code string) bool {
+	return code == "NoSuchKey" || code == "NotFound"
 }
 
 // ListObjects lists all object keys with the given prefix.
@@ -654,7 +963,24 @@ func (c *Client) ListObjects(ctx context.Context, bucket, prefix string) ([]stri
 	return keys, nil
 }
 
-// ListObjectInfos lists objects with the given prefix and returns summary metadata.
+// ErrListingTooLarge reports a full listing that passed maxListEntries or
+// maxListPages. Callers that need every key of a larger prefix page through it
+// with ListObjectInfosAfter or ListObjectInfosPage.
+var ErrListingTooLarge = errors.New("s3 listing exceeds the full-listing limit")
+
+// Full-listing ceilings. Real callers list one item's images, one backup
+// upload's parts (a terabyte at the 1 MiB minimum part size), catalog seeds, or
+// diagnostic reports, all well under a million keys. The ceilings stop an endpoint that keeps returning truncated pages with
+// fresh continuation tokens from growing the result, or the request count,
+// without bound. Variables so tests can lower them.
+var (
+	maxListEntries = 1_000_000
+	maxListPages   = 10_000
+)
+
+// ListObjectInfos lists objects with the given prefix and returns summary
+// metadata. It returns ErrListingTooLarge past maxListEntries entries or
+// maxListPages pages.
 func (c *Client) ListObjectInfos(ctx context.Context, bucket, prefix string) ([]ObjectInfo, error) {
 	var objects []ObjectInfo
 	prefixedPrefix := c.prefixedKey(prefix)
@@ -664,7 +990,10 @@ func (c *Client) ListObjectInfos(ctx context.Context, bucket, prefix string) ([]
 		Prefix: aws.String(prefixedPrefix),
 	})
 
-	for paginator.HasMorePages() {
+	for pages := 0; paginator.HasMorePages(); pages++ {
+		if pages == maxListPages || len(objects) >= maxListEntries {
+			return nil, fmt.Errorf("s3 ListObjectsV2 %s prefix=%s: %w (%d pages, %d entries)", bucket, prefix, ErrListingTooLarge, pages, len(objects))
+		}
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("s3 ListObjectsV2 %s prefix=%s: %w", bucket, prefix, err)
@@ -705,19 +1034,21 @@ func isNotFoundErr(err error) bool {
 	}
 
 	// Some S3-compatible backends return a generic error with "NotFound" or
-	// "NoSuchKey" in the message, or an HTTP 404 status. Check the smithy
-	// response error interface.
+	// "NoSuchKey" in the message, or an HTTP 404 status.
+	return httpStatusCode(err) == http.StatusNotFound
+}
+
+// httpStatusCode returns the HTTP status of the S3 response behind err, or 0
+// when err did not come from a response.
+func httpStatusCode(err error) int {
 	type httpResponseError interface {
 		HTTPStatusCode() int
 	}
 	var httpErr httpResponseError
 	if errors.As(err, &httpErr) {
-		if httpErr.HTTPStatusCode() == 404 {
-			return true
-		}
+		return httpErr.HTTPStatusCode()
 	}
-
-	return false
+	return 0
 }
 
 // bytesReadSeeker wraps a byte slice to implement io.ReadSeeker for PutObject.

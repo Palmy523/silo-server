@@ -1,15 +1,15 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PlayerConfigProvider, type PlayerConfig } from "../context/PlayerConfigContext";
-import { fixturePlanV3 } from "../protocol-v3.fixtures";
+import type { WatchTogetherRoomConnectionResult } from "../hooks/useWatchTogetherRoomConnection";
+import { fixturePlanV3, fixtureSubtitleInventoryItemV3 } from "../protocol-v3.fixtures";
 import type {
   PlaybackRealtimeCommandEnvelope,
   PlaybackRealtimeEventEnvelope,
 } from "../realtime-protocol";
-import type { PlayerSubtitleInfo } from "../types";
-import { HLS_STARTUP_TIMEOUT_MS } from "../utils/hlsStartupGuard";
+import type { PlayerSubtitleInfo, VideoFitMode } from "../types";
 import { VideoPlayer } from "./VideoPlayer";
 
 const realtimeOptions = vi.hoisted(() => ({
@@ -20,13 +20,24 @@ const realtimeOptions = vi.hoisted(() => ({
 }));
 const controls = vi.hoisted(() => ({
   current: null as null | {
+    currentTime: number;
+    duration: number;
+    onSeek: (seconds: number) => void;
     activeSubtitleIndex: number | null;
     subtitleTracks: PlayerSubtitleInfo[];
     visible: boolean;
+    onSkip?: { back: () => void; forward: () => void };
+    skipSeconds?: { back: number; forward: number };
     onSurfaceTap?: (event: React.MouseEvent<HTMLElement>) => void;
     isFullscreen?: boolean;
     onFullscreenToggle?: () => void;
-    onSubtitleJobAccepted?: (jobId: string) => void;
+    videoFit?: VideoFitMode;
+    onVideoFitToggle?: () => void;
+    onSubtitleJobAccepted?: (jobId: string, resultSubtitleId?: string) => void;
+    onMutedChange?: (muted: boolean) => void;
+    onVolumeChange?: (volume: number) => void;
+    playbackSpeed?: number;
+    onPlaybackSpeedChange?: (rate: number) => void;
   },
 }));
 const playerV2Mock = vi.hoisted(() => vi.fn());
@@ -38,11 +49,26 @@ const subtitleTimeline = vi.hoisted(() => ({
   liveCues: [] as Array<{ text: string }>,
   liveKey: null as string | null,
   streamGeneration: 0,
+  cueRevision: 0,
+  assCueRevision: 0,
+  setLoadState: null as null | ((state: string) => void),
 }));
 const toastError = vi.hoisted(() => vi.fn());
-const hlsJS = vi.hoisted(() => ({ supported: false, constructed: vi.fn() }));
+const toastInfo = vi.hoisted(() => vi.fn());
+const hlsJS = vi.hoisted(() => ({
+  supported: false,
+  constructed: vi.fn(),
+  startLoad: vi.fn(),
+  stopLoad: vi.fn(),
+  loadSource: vi.fn(),
+  latest: null as null | { emit: (event: string, data: unknown) => void },
+  // Seconds buffered past the playhead, as hls.js measures them.
+  forwardBufferSeconds: 0,
+}));
 
-vi.mock("sonner", () => ({ toast: { error: toastError, success: vi.fn(), message: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: { error: toastError, info: toastInfo, success: vi.fn(), message: vi.fn() },
+}));
 
 vi.mock("../hooks/usePlaybackRealtime", () => ({
   usePlaybackRealtime: vi.fn((options) => {
@@ -50,9 +76,52 @@ vi.mock("../hooks/usePlaybackRealtime", () => ({
     return { connectionState: "connected" };
   }),
 }));
+// One flush function for every render, as the hook's is.
+const flushWatchProgress = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("../hooks/useWatchProgress", () => ({
-  useWatchProgress: () => vi.fn().mockResolvedValue(undefined),
+  useWatchProgress: () => flushWatchProgress,
 }));
+// Opted into per test: plans whose original the browser engine plays.
+const engineRoute = vi.hoisted(() => ({ chosen: false, refused: false }));
+vi.mock("../engine/routing", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../engine/routing")>();
+  return {
+    ...actual,
+    resolveOriginalPlaybackRoute: (
+      ...args: Parameters<typeof actual.resolveOriginalPlaybackRoute>
+    ) =>
+      engineRoute.refused
+        ? {
+            kind: "unsupported",
+            failure: { classification: actual.ENGINE_UNSUPPORTED_SOURCE, message: "refused" },
+          }
+        : engineRoute.chosen
+          ? { kind: "engine", source: {} }
+          : actual.resolveOriginalPlaybackRoute(...args),
+  };
+});
+const attachBrowserEngine = vi.hoisted(() =>
+  vi.fn((_options: Parameters<typeof import("../engine").attachBrowserEngine>[0]) => ({
+    destroy: vi.fn(),
+  })),
+);
+vi.mock("../engine", () => ({ attachBrowserEngine }));
+const releasedMedia = vi.hoisted(() => vi.fn());
+const sourceLoads = vi.hoisted(() => vi.fn());
+vi.mock("../bandwidth-probe", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../bandwidth-probe")>();
+  return {
+    ...actual,
+    sourceLoadStarted: () => {
+      sourceLoads();
+      return actual.sourceLoadStarted();
+    },
+    mediaElementReleased: (element: HTMLMediaElement) => {
+      releasedMedia(element, element.isConnected);
+      actual.mediaElementReleased(element);
+    },
+  };
+});
 vi.mock("../hooks/useKeyboardShortcuts", () => ({ useKeyboardShortcuts: vi.fn() }));
 vi.mock("../hooks/useRemuxSeeking", () => ({
   useRemuxSeeking: () => ({ handleSeek: playerSeek }),
@@ -63,15 +132,23 @@ vi.mock("../hooks/useSubtitleTracks", () => ({
     subtitleTimeline.liveCues = args[7] as Array<{ text: string }>;
     subtitleTimeline.liveKey = args[8] as string | null;
     subtitleTimeline.streamGeneration = args[9] as number;
+    subtitleTimeline.setLoadState = args[10] as (state: string) => void;
+    subtitleTimeline.cueRevision = args[11] as number;
     return [];
   },
 }));
 vi.mock("../hooks/useASSSubtitles", () => ({
   useASSSubtitles: (...args: unknown[]) => {
     subtitleTimeline.assOffsetSeconds = args[4] as number;
+    subtitleTimeline.assCueRevision = args[9] as number;
     return { isActive: false };
   },
 }));
+// The delay is the profile's saved offset; plain state stands in for the query.
+vi.mock("../hooks/useSubtitleDelay", async () => {
+  const { useState } = await import("react");
+  return { useSubtitleDelay: () => useState(0) };
+});
 vi.mock("../hooks/useSubtitleAppearance", () => ({
   useSubtitleAppearance: () => ({
     settings: { position: "bottom", fontSize: "large" },
@@ -88,16 +165,44 @@ vi.mock("hls.js", () => ({
       ERROR: "error",
       MANIFEST_PARSED: "manifestParsed",
       BUFFER_APPENDED: "bufferAppended",
+      FRAG_LOADING: "fragLoading",
+      FRAG_LOADED: "fragLoaded",
+      FRAG_BUFFERED: "fragBuffered",
+      BUFFER_EOS: "bufferEos",
     };
     static ErrorTypes = { NETWORK_ERROR: "networkError", MEDIA_ERROR: "mediaError" };
+    static ErrorDetails = {
+      MANIFEST_LOAD_ERROR: "manifestLoadError",
+      MANIFEST_LOAD_TIMEOUT: "manifestLoadTimeOut",
+      MANIFEST_PARSING_ERROR: "manifestParsingError",
+      FRAG_LOAD_ERROR: "fragLoadError",
+    };
     static isSupported = () => hlsJS.supported;
 
-    constructor(config?: unknown) {
+    handlers = new Map<string, (event: string, data: unknown) => void>();
+    startLoad = hlsJS.startLoad;
+    stopLoad = hlsJS.stopLoad;
+    loadSource = hlsJS.loadSource;
+
+    bufferedToEnd = false;
+    maxBufferLength: number;
+
+    constructor(config?: { maxBufferLength?: number }) {
       hlsJS.constructed(config);
+      hlsJS.latest = this;
+      this.maxBufferLength = config?.maxBufferLength ?? 30;
     }
 
-    on() {}
-    loadSource() {}
+    get mainForwardBufferInfo() {
+      return { len: hlsJS.forwardBufferSeconds };
+    }
+
+    on(event: string, handler: (event: string, data: unknown) => void) {
+      this.handlers.set(event, handler);
+    }
+    emit(event: string, data: unknown) {
+      this.handlers.get(event)?.(event, data);
+    }
     attachMedia() {}
     destroy() {}
   },
@@ -107,12 +212,17 @@ vi.mock("./PlayerControls", () => ({
   SKIP_FORWARD_SECONDS: 30,
   PlayerControls: vi.fn(
     (props: {
+      currentTime: number;
+      duration: number;
+      onSeek: (seconds: number) => void;
       activeSubtitleIndex: number | null;
       subtitleTracks: PlayerSubtitleInfo[];
       visible: boolean;
       onSurfaceTap?: (event: React.MouseEvent<HTMLElement>) => void;
       isFullscreen?: boolean;
       onFullscreenToggle?: () => void;
+      videoFit?: VideoFitMode;
+      onVideoFitToggle?: () => void;
     }) => {
       controls.current = props;
       return null;
@@ -124,7 +234,7 @@ const playerConfig: PlayerConfig = {
   apiBaseUrl: "/api/v1",
   getAccessToken: () => "token",
   getProfileId: () => "profile-1",
-  getDeviceId: () => "test-device",
+  getDeviceHeaders: () => ({ "X-Silo-Device-Id": "test-device" }),
   getProfileToken: () => null,
 };
 
@@ -156,6 +266,7 @@ function playerProps(overrides: Partial<Parameters<typeof VideoPlayer>[0]> = {})
     credits: null,
     qualityPreference: "original",
     onExit: vi.fn(),
+    seekIntervals: { back: 10, forward: 30 },
     ...overrides,
   };
 }
@@ -171,20 +282,20 @@ function renderPlayer(overrides: Partial<Parameters<typeof VideoPlayer>[0]> = {}
   };
 }
 
-function planInvalidatedCommand(
-  payload: Record<string, unknown> = {
-    reason: "video_copy_unsafe",
-    plan_id: directPlan.plan_id,
-  },
-): PlaybackRealtimeCommandEnvelope {
-  return {
-    type: "command",
-    command_id: "cmd-invalidate-1",
-    session_id: "session-1",
-    name: "plan_invalidated",
-    deadline_ms: 8_000,
-    payload,
-  };
+/**
+ * Fires the `timeupdate` of a source that has data for its position. jsdom
+ * keeps readyState at HAVE_NOTHING, where the player ignores the event as the
+ * one a transport teardown queues.
+ */
+function fireFrameTimeUpdate(video: HTMLVideoElement) {
+  const own = Object.getOwnPropertyDescriptor(video, "readyState");
+  Object.defineProperty(video, "readyState", {
+    configurable: true,
+    value: Math.max(video.readyState, HTMLMediaElement.HAVE_CURRENT_DATA),
+  });
+  fireEvent.timeUpdate(video);
+  if (own) Object.defineProperty(video, "readyState", own);
+  else Reflect.deleteProperty(video, "readyState");
 }
 
 function setMediaError(video: HTMLVideoElement, message: string) {
@@ -193,6 +304,217 @@ function setMediaError(video: HTMLVideoElement, message: string) {
     value: { code: 3, message },
   });
 }
+
+function roomConnection(
+  overrides: Partial<WatchTogetherRoomConnectionResult> = {},
+): WatchTogetherRoomConnectionResult {
+  return {
+    connectionState: "connected",
+    room: {
+      room_id: "room-1",
+      phase: "playing",
+      playback_state: "playing",
+      selection_mode: "host_pick",
+      selection_revision: 1,
+      code: "ABC123",
+      guest_control_policy: "host_only",
+      is_paused: false,
+      anchor_position_seconds: 100,
+      anchor_updated_at: new Date().toISOString(),
+      generation: 1,
+      member_count: 2,
+      host_connected: true,
+      self_role: "guest",
+      self_can_control_transport: false,
+      self_can_manage_room: false,
+      self_ignore_wait: false,
+      attached_session_id: "session-1",
+    },
+    suggestions: [],
+    closedReason: null,
+    replacementReason: null,
+    rejoinRoom: vi.fn(),
+    transportCommand: null,
+    serverTimeOffsetMs: 0,
+    sendRoomMessage: vi.fn(() => ({ ok: true })),
+    updatePolicy: vi.fn(async () => null),
+    selectItem: vi.fn(async () => null),
+    fallbackSource: vi.fn(async () => null),
+    closeRoom: vi.fn(async () => {}),
+    createSuggestion: vi.fn(async () => {}),
+    deleteSuggestion: vi.fn(async () => {}),
+    vote: vi.fn(async () => {}),
+    unvote: vi.fn(async () => {}),
+    promoteSuggestion: vi.fn(async () => null),
+    stageItem: vi.fn(async () => null),
+    startPlayback: vi.fn(async () => null),
+    stopPlayback: vi.fn(async () => null),
+    updateSelectionMode: vi.fn(async () => null),
+    setLobbyReady: vi.fn(() => ({ ok: true })),
+    ...overrides,
+  };
+}
+
+function roomPlayCommand(overrides: Record<string, unknown> = {}) {
+  return {
+    command_id: "room-command-1",
+    session_id: "session-1",
+    selection_revision: 1,
+    action: "play" as const,
+    position_seconds: 100,
+    execute_at: new Date().toISOString(),
+    issued_at: new Date().toISOString(),
+    playback_state: "playing" as const,
+    ...overrides,
+  };
+}
+
+/**
+ * Makes jsdom's paused element report data ahead of the playhead, as a player
+ * whose media has loaded does. A room play waits for this before it starts.
+ */
+function markReady(video: HTMLVideoElement) {
+  Object.defineProperty(video, "readyState", {
+    configurable: true,
+    value: HTMLMediaElement.HAVE_FUTURE_DATA,
+  });
+}
+
+describe("VideoPlayer room catch-up", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    playerSeek.mockClear();
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function setup(localPosition: number, timelineOffset = 0, canSeekAnywhere = false) {
+    const connection = roomConnection();
+    const onReanchorSeek = vi.fn(() => true);
+    const rendered = renderPlayer({
+      plan: fixturePlanV3({
+        ...directPlan,
+        delivery: "server_remux_progressive",
+        timeline: {
+          ...directPlan.timeline,
+          timeline_offset_seconds: timelineOffset,
+          can_seek_anywhere: canSeekAnywhere,
+        },
+      }),
+      shouldAutoPlay: false,
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: connection,
+      onReanchorSeek,
+    });
+    const video = rendered.container.querySelector("video")!;
+    video.currentTime = localPosition - timelineOffset;
+    fireFrameTimeUpdate(video);
+    markReady(video);
+    const command = roomPlayCommand();
+    // A room correction to `position` that executes now.
+    const correct = async (commandId: string, position = 100) => {
+      rendered.rerenderPlayer({
+        watchTogetherConnection: {
+          ...connection,
+          transportCommand: {
+            ...command,
+            command_id: commandId,
+            position_seconds: position,
+            execute_at: new Date().toISOString(),
+          },
+        },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+    };
+    return { ...rendered, connection, video, command, onReanchorSeek, correct };
+  }
+
+  it("starts a member whose media loads after the room's play from where the room is then", async () => {
+    const { connection, video, command, rerenderPlayer } = setup(98.5, 80);
+    const play = vi.mocked(HTMLMediaElement.prototype.play);
+    // Still loading when the play runs: nothing to position or start yet.
+    Object.defineProperty(video, "readyState", {
+      configurable: true,
+      value: HTMLMediaElement.HAVE_NOTHING,
+    });
+    rerenderPlayer({
+      watchTogetherConnection: {
+        ...connection,
+        transportCommand: { ...command, execute_at: new Date(Date.now() - 1_000).toISOString() },
+      },
+    });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(play).not.toHaveBeenCalled();
+    expect(playerSeek).not.toHaveBeenCalled();
+
+    // A clock update re-runs the room effect for the same command meanwhile;
+    // it must neither run the play again nor lose it.
+    rerenderPlayer({
+      watchTogetherConnection: {
+        ...connection,
+        serverTimeOffsetMs: 0.5,
+        transportCommand: { ...command, execute_at: new Date(Date.now() - 1_000).toISOString() },
+      },
+    });
+
+    // The media arrives 2 s later. The room is at 103 by then, 4.5 s ahead.
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(play).not.toHaveBeenCalled();
+    Object.defineProperty(video, "seekable", {
+      configurable: true,
+      value: { length: 1, start: () => 0, end: () => 30 },
+    });
+    markReady(video);
+    await act(async () => fireEvent.canPlay(video));
+
+    expect(playerSeek).toHaveBeenCalledOnce();
+    expect(playerSeek.mock.calls[0]?.[0]).toBeCloseTo(23, 2);
+    expect(play).toHaveBeenCalledOnce();
+    expect(video.playbackRate).toBe(1);
+  });
+
+  it("rebuilds a member's stream that fails before playing at the room's position", async () => {
+    const { connection, video, command, rerenderPlayer } = setup(0);
+    const onPlanFailure = vi.fn();
+    Object.defineProperty(video, "readyState", {
+      configurable: true,
+      value: HTMLMediaElement.HAVE_NOTHING,
+    });
+    rerenderPlayer({
+      onPlanFailure,
+      watchTogetherConnection: { ...connection, transportCommand: command },
+    });
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    setMediaError(video, "decode failed");
+    fireEvent.error(video);
+
+    expect(onPlanFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ classification: "decoder_error" }),
+      103,
+    );
+  });
+
+  it("sends no position reports while a room play waits for the member's media", async () => {
+    const { connection, video, command, rerenderPlayer } = setup(100);
+    const messages = vi.mocked(connection.sendRoomMessage);
+    Object.defineProperty(video, "readyState", {
+      configurable: true,
+      value: HTMLMediaElement.HAVE_NOTHING,
+    });
+    rerenderPlayer({ watchTogetherConnection: { ...connection, transportCommand: command } });
+    messages.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(4_000));
+    expect(messages).not.toHaveBeenCalledWith(expect.objectContaining({ type: "state_report" }));
+  });
+});
 
 describe("VideoPlayer plan failure recovery", () => {
   beforeEach(() => {
@@ -214,455 +536,148 @@ describe("VideoPlayer plan failure recovery", () => {
     vi.restoreAllMocks();
   });
 
-  it("toggles play on a mouse single click and fullscreen on a double click", async () => {
-    vi.useFakeTimers();
-    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-    const play = vi.mocked(HTMLMediaElement.prototype.play);
-    try {
-      const { container } = renderPlayer({ shouldAutoPlay: false });
-      const video = container.querySelector("video");
-      if (!video) throw new Error("expected video element");
-      Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-      Object.defineProperty(video, "paused", { configurable: true, value: false });
-      fireEvent.canPlay(video);
-      await vi.waitFor(() => expect(controls.current?.onSurfaceTap).toBeTypeOf("function"));
-
-      const playerContainer = video.parentElement;
-      if (!playerContainer) throw new Error("expected player container");
-      const requestFullscreen = vi.fn().mockResolvedValue(undefined);
-      Object.defineProperty(playerContainer, "requestFullscreen", {
-        configurable: true,
-        value: requestFullscreen,
-      });
-
-      fireEvent.click(video);
-      expect(pause).not.toHaveBeenCalled();
-      act(() => vi.advanceTimersByTime(250));
-      expect(pause).toHaveBeenCalledOnce();
-      expect(requestFullscreen).not.toHaveBeenCalled();
-
-      fireEvent.click(video, { detail: 1 });
-      fireEvent.click(video, { detail: 2 });
-      expect(requestFullscreen).toHaveBeenCalledOnce();
-      act(() => vi.advanceTimersByTime(250));
-      expect(pause).toHaveBeenCalledOnce();
-
-      // Two rapid clicks the browser does not count as a double (detail 1
-      // both times, e.g. far apart) toggle play/pause once and never enter
-      // fullscreen.
-      fireEvent.click(video, { detail: 1 });
-      fireEvent.click(video, { detail: 1 });
-      act(() => vi.advanceTimersByTime(250));
-      expect(requestFullscreen).toHaveBeenCalledOnce();
-      expect(pause).toHaveBeenCalledTimes(2);
-
-      // A double click slower than our window but recognized by the browser
-      // (event.detail === 2) reverts the play/pause that already fired,
-      // regardless of how long the OS double-click interval is, and toggles
-      // fullscreen.
-      fireEvent.click(video, { detail: 1 });
-      act(() => vi.advanceTimersByTime(250));
-      expect(pause).toHaveBeenCalledTimes(3);
-      expect(play).not.toHaveBeenCalled();
-      act(() => vi.advanceTimersByTime(5_000));
-      fireEvent.click(video, { detail: 2 });
-      expect(requestFullscreen).toHaveBeenCalledTimes(2);
-      expect(pause).toHaveBeenCalledTimes(3);
-      expect(play).toHaveBeenCalledOnce();
-
-      // The third click of a triple click is ignored.
-      fireEvent.click(video, { detail: 3 });
-      act(() => vi.advanceTimersByTime(250));
-      expect(requestFullscreen).toHaveBeenCalledTimes(2);
-      expect(pause).toHaveBeenCalledTimes(3);
-      expect(play).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("toggles controls on a coarse-pointer single tap and seeks on a left double tap", async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn(() => ({
-        matches: true,
-        media: "(pointer: coarse)",
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    );
-    try {
-      const { container } = renderPlayer({ shouldAutoPlay: false });
-      const video = container.querySelector("video");
-      if (!video) throw new Error("expected video element");
-      Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-      Object.defineProperty(video, "currentTime", { configurable: true, value: 50 });
-      fireEvent.canPlay(video);
-      await vi.waitFor(() => expect(controls.current?.onSurfaceTap).toBeTypeOf("function"));
-
-      act(() =>
-        controls.current?.onSurfaceTap?.({
-          clientX: 200,
-          currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 390 }) },
-        } as unknown as React.MouseEvent<HTMLElement>),
-      );
-      act(() => vi.advanceTimersByTime(250));
-      expect(controls.current?.visible).toBe(false);
-
-      const leftTap = {
-        clientX: 20,
-        currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 390 }) },
-      } as unknown as React.MouseEvent<HTMLElement>;
-      act(() => {
-        controls.current?.onSurfaceTap?.(leftTap);
-        controls.current?.onSurfaceTap?.(leftTap);
-      });
-      expect(playerSeek).toHaveBeenCalledWith(40);
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("loads a replacement transport without resuming paused playback", async () => {
-    const play = vi.mocked(HTMLMediaElement.prototype.play);
-    const { container } = renderPlayer({ shouldAutoPlay: false });
-    const video = container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    await waitFor(() => expect(video.src).toContain("/api/v1/stream/session-1"));
-    Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-    fireEvent.canPlay(video);
-    expect(play).not.toHaveBeenCalled();
-  });
-
-  it("does not report a startup timeout while HLS is intentionally paused", () => {
-    vi.useFakeTimers();
-    try {
-      const onPlanFailure = vi.fn();
-      const hlsPlan = fixturePlanV3({
-        delivery: "server_remux_hls",
-        stream: {
-          url: "/stream/session-1/master.m3u8",
-          protocol: "hls",
-          headers: {},
-          header_refresh: "none",
-        },
-      });
-      const { container } = renderPlayer({
-        plan: hlsPlan,
-        shouldAutoPlay: false,
-        onPlanFailure,
-      });
-      const video = container.querySelector("video");
-      if (!video) throw new Error("expected video element");
-
-      Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-      fireEvent.canPlay(video);
-      act(() => vi.advanceTimersByTime(HLS_STARTUP_TIMEOUT_MS));
-
-      expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
-      expect(onPlanFailure).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("surfaces a refused replan only for the transport-dead plan revision", async () => {
-    const onPlanFailure = vi.fn();
-    const { container, rerenderPlayer } = renderPlayer({ onPlanFailure });
-    const video = container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    setMediaError(video, "decoder failed");
-    fireEvent.error(video);
-    expect(onPlanFailure).toHaveBeenCalledOnce();
-
-    rerenderPlayer({ replanError: "Recovery was refused." });
-    expect(await screen.findByText("Recovery was refused.")).toBeInTheDocument();
-
-    const nextPlan = fixturePlanV3({
-      ...directPlan,
-      plan_id: "plan:2222222222222222",
-      plan_attempt_key: "v3:2222222222222222",
-    });
-    rerenderPlayer({ plan: nextPlan, planRevision: 2, replanError: null });
-    await waitFor(() =>
-      expect(screen.queryByText("Recovery was refused.")).not.toBeInTheDocument(),
-    );
-
-    rerenderPlayer({ plan: nextPlan, planRevision: 2, replanError: "Unrelated replan error." });
-    await act(async () => Promise.resolve());
-    expect(screen.queryByText("Unrelated replan error.")).not.toBeInTheDocument();
-  });
-
-  it("re-arms the plan failure guard after a transient recovery request failure", async () => {
-    const onPlanFailure = vi.fn();
-    const { container, rerenderPlayer } = renderPlayer({ onPlanFailure });
-    const video = container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    setMediaError(video, "decoder failed");
-    fireEvent.error(video);
-    expect(onPlanFailure).toHaveBeenCalledOnce();
-
-    rerenderPlayer({ replanError: "Temporary recovery failure." });
-    await screen.findByText("Temporary recovery failure.");
-
-    fireEvent.error(video);
-    expect(onPlanFailure).toHaveBeenCalledTimes(2);
-  });
-
-  it("replans off a plan the server invalidated", async () => {
-    const onPlanInvalidated = vi.fn().mockResolvedValue(true);
-    renderPlayer({ onPlanInvalidated });
-    const onCommand = realtimeOptions.current?.onCommand;
-    if (!onCommand) throw new Error("expected the realtime command handler");
-
-    await act(async () => {
-      await onCommand(planInvalidatedCommand());
-    });
-
-    expect(onPlanInvalidated).toHaveBeenCalledWith(directPlan.plan_id, "video_copy_unsafe", 0);
-  });
-
-  // A rejected result is the server's cue to stop the session, which is what
-  // lets the client's own recovery mint a fresh attempt against the persisted
-  // verdict. Swallowing the failure here would leave the copy route playing.
-  it("rejects the invalidation command when no replacement plan is adopted", async () => {
-    const onPlanInvalidated = vi.fn().mockResolvedValue(false);
-    renderPlayer({ onPlanInvalidated });
-    const onCommand = realtimeOptions.current?.onCommand;
-    if (!onCommand) throw new Error("expected the realtime command handler");
-
-    await expect(onCommand(planInvalidatedCommand())).rejects.toThrow(
-      "plan_invalidation_replan_failed",
-    );
-  });
-
-  it("rejects an invalidation command that names no plan", async () => {
-    const onPlanInvalidated = vi.fn().mockResolvedValue(true);
-    renderPlayer({ onPlanInvalidated });
-    const onCommand = realtimeOptions.current?.onCommand;
-    if (!onCommand) throw new Error("expected the realtime command handler");
-
-    await expect(
-      onCommand(planInvalidatedCommand({ reason: "video_copy_unsafe" })),
-    ).rejects.toThrow("invalid_plan_invalidated_payload");
-    expect(onPlanInvalidated).not.toHaveBeenCalled();
-  });
-
-  it("does not retry an auto-selected subtitle after its replan is refused", async () => {
-    const onSubtitleTrackChange = vi.fn();
-    const sidecarTrack: PlayerSubtitleInfo = {
-      index: 2,
-      media_file_id: 7,
-      track_id: "file:7:subtitle:2",
-      language: "en",
-      codec: "srt",
-      label: "English",
-      source: "external",
-      url: "/stream/session-1/subtitles/2.vtt",
-    };
-    const { rerenderPlayer } = renderPlayer({
-      subtitleUrls: [sidecarTrack],
-      subtitleMode: "always",
-      preferredSubtitleLanguage: "en",
-      onSubtitleTrackChange,
-    });
-
-    await waitFor(() => expect(onSubtitleTrackChange).toHaveBeenCalledOnce());
-    expect(onSubtitleTrackChange).toHaveBeenCalledWith(2, 0);
-
-    rerenderPlayer({ replanError: "Silo could not apply the subtitle selection." });
-
-    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBeNull());
-    expect(onSubtitleTrackChange).toHaveBeenCalledOnce();
-
-    const nextPlan = fixturePlanV3({
-      ...directPlan,
-      plan_id: "plan:next-session",
-      plan_attempt_key: "v3:next-session",
-      session_id: "session-2",
-    });
-    rerenderPlayer({ sessionId: "session-2", plan: nextPlan, replanError: null });
-
-    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBe(2));
-    expect(onSubtitleTrackChange).toHaveBeenCalledTimes(2);
-    expect(onSubtitleTrackChange).toHaveBeenLastCalledWith(2, 0);
-  });
-
-  // The rollback is otherwise silent: the refusal only renders inside the
-  // quality menu, which a user who just picked a subtitle never opens.
-  it("toasts the server's refusal when a subtitle change is rolled back", async () => {
-    const onSubtitleTrackChange = vi.fn();
-    const sidecarTrack: PlayerSubtitleInfo = {
-      index: 2,
-      media_file_id: 7,
-      track_id: "file:7:subtitle:2",
-      language: "en",
-      codec: "srt",
-      label: "English",
-      source: "external",
-      url: "/stream/session-1/subtitles/2.vtt",
-    };
-    const { rerenderPlayer } = renderPlayer({
-      subtitleUrls: [sidecarTrack],
-      subtitleMode: "always",
-      preferredSubtitleLanguage: "en",
-      onSubtitleTrackChange,
-    });
-
-    await waitFor(() => expect(onSubtitleTrackChange).toHaveBeenCalledOnce());
-    expect(toastError).not.toHaveBeenCalled();
+  // A subtitle change on the original file is answered with a plan that
+  // streams what is already playing; the session hands it over under the same
+  // revision and address. The new plan has its own attempt key, and the
+  // element must keep its source rather than open the file again.
+  it("keeps the media source for a new plan under the same revision", async () => {
+    const load = vi.mocked(HTMLMediaElement.prototype.load);
+    const { container, rerenderPlayer } = renderPlayer();
+    const video = container.querySelector("video")!;
+    await waitFor(() => expect(video.getAttribute("src")).toBeTruthy());
+    const source = video.getAttribute("src");
+    const loads = load.mock.calls.length;
 
     rerenderPlayer({
-      replanError: "The selected subtitle must be burned into the video, but 4K is disabled.",
-      replanErrorTitle: "That subtitle track can't be used",
+      plan: fixturePlanV3({
+        ...directPlan,
+        plan_id: "plan:subtitle",
+        plan_attempt_key: "v3:subtitle",
+        selected_tracks: {
+          ...directPlan.selected_tracks,
+          subtitle: { id: "file:7:subtitle:0", index: 0 },
+        },
+      }),
     });
+    await act(async () => Promise.resolve());
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledOnce());
-    expect(toastError).toHaveBeenCalledWith("That subtitle track can't be used", {
-      description: "The selected subtitle must be burned into the video, but 4K is disabled.",
-    });
+    expect(load.mock.calls.length).toBe(loads);
+    expect(video.getAttribute("src")).toBe(source);
   });
 
-  it("falls back to a generic subtitle refusal title and toasts once", async () => {
+  // Deleting a stored subtitle moves the later ones down an ordinal. A pick
+  // still waiting for its replan names the old ordinal, which the next plan
+  // gives another track.
+  it("moves a pending stored-subtitle pick to its ordinal in the next plan", async () => {
     const onSubtitleTrackChange = vi.fn();
-    const sidecarTrack: PlayerSubtitleInfo = {
-      index: 2,
+    const stored = (index: number, id: number, language: string): PlayerSubtitleInfo => ({
+      index,
       media_file_id: 7,
-      track_id: "file:7:subtitle:2",
-      language: "en",
+      track_id: `file:7:subtitle:${index}`,
+      language,
       codec: "srt",
-      label: "English",
-      source: "external",
-      url: "/stream/session-1/subtitles/2.vtt",
-    };
+      label: language,
+      source: "downloaded",
+      stored_subtitle_id: id,
+      sync_key: `stored-${id}`,
+      url: `/stream/session-1/subtitles/${index}.vtt`,
+    });
     const { rerenderPlayer } = renderPlayer({
-      subtitleUrls: [sidecarTrack],
-      subtitleMode: "always",
-      preferredSubtitleLanguage: "en",
+      subtitleUrls: [stored(0, 71, "en"), stored(1, 72, "es")],
       onSubtitleTrackChange,
     });
-
-    await waitFor(() => expect(onSubtitleTrackChange).toHaveBeenCalledOnce());
-    rerenderPlayer({ replanError: "Silo could not apply the subtitle selection." });
-    await waitFor(() => expect(toastError).toHaveBeenCalledOnce());
-    expect(toastError).toHaveBeenCalledWith("That subtitle track can't be used", {
-      description: "Silo could not apply the subtitle selection.",
-    });
-
-    // The ref cleared on rollback, so a re-render with the same refusal must
-    // not stack a second toast.
-    rerenderPlayer({ replanError: "Silo could not apply the subtitle selection." });
-    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBeNull());
-    expect(toastError).toHaveBeenCalledOnce();
-  });
-});
-
-describe("VideoPlayer intro skip prompt", () => {
-  beforeEach(() => {
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
-
-  async function enterIntro(mode: "never" | "ask" | "always") {
-    const rendered = renderPlayer({
-      intro: { start: 10, end: 20 },
-      introSkipMode: mode,
-    });
-    const video = rendered.container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    video.currentTime = 12;
-    fireEvent.timeUpdate(video);
-    await act(async () => Promise.resolve());
-    return rendered;
-  }
-
-  it("renders the ask pill and consumes Escape", async () => {
-    await enterIntro("ask");
-    expect(await screen.findByRole("button", { name: "Skip Intro" })).toBeInTheDocument();
-
-    fireEvent.keyDown(document, { key: "Escape" });
-
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Skip Intro" })).not.toBeInTheDocument(),
+    act(() =>
+      (controls.current as unknown as { onSubtitleSelect: (i: number) => void }).onSubtitleSelect(
+        1,
+      ),
     );
-  });
+    await waitFor(() =>
+      expect(onSubtitleTrackChange).toHaveBeenCalledWith(1, expect.any(Number), 72),
+    );
+    const callsBefore = onSubtitleTrackChange.mock.calls.length;
 
-  it("renders the undo action after an automatic skip", async () => {
-    await enterIntro("always");
-    const undo = await screen.findByRole("button", {
-      name: "Watch Intro",
+    // English was deleted and French added before the pick's replan ran.
+    rerenderPlayer({
+      plan: fixturePlanV3({ ...directPlan, plan_id: "plan:after-delete" }),
+      planRevision: 2,
+      subtitleUrls: [stored(0, 72, "es"), stored(1, 73, "fr")],
     });
 
-    fireEvent.click(undo);
-
-    await waitFor(() => expect(undo).not.toBeInTheDocument());
-  });
-
-  it("renders no intro action in never mode", async () => {
-    await enterIntro("never");
-
-    expect(screen.queryByRole("button", { name: /Intro/ })).not.toBeInTheDocument();
-  });
-
-  it("prompts for nothing while the intro mode is still unknown", async () => {
-    const rendered = renderPlayer({ intro: { start: 10, end: 20 }, introSkipMode: null });
-    const video = rendered.container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    video.currentTime = 12;
-    fireEvent.timeUpdate(video);
+    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBe(0));
     await act(async () => Promise.resolve());
-
-    expect(screen.queryByRole("button", { name: /Intro/ })).not.toBeInTheDocument();
-    // Nothing was skipped either: an unknown mode must not act like "always".
-    expect(video.currentTime).toBe(12);
+    const sentAfter = onSubtitleTrackChange.mock.calls
+      .slice(callsBefore)
+      .map(([index, , storedId]) => [index, storedId]);
+    expect(sentAfter).toEqual([[0, 72]]);
   });
 
-  // Space belongs to whatever control has focus. Consuming it at the document
-  // both skipped the intro and swallowed the press meant for Play/Pause.
-  it("leaves Select to the focused transport control", async () => {
-    const rendered = await enterIntro("ask");
-    const prompt = await screen.findByRole("button", { name: "Skip Intro" });
+  // A finished translation is selected at the ordinal the server gave it,
+  // while the track list may still show another stored subtitle there until
+  // the refetch lands. The pick keeps the translation's identity.
+  it("keeps a translation handed off at a server ordinal the track list still gives another track", async () => {
+    const onSubtitleTrackChange = vi.fn();
+    const stored = (index: number, id: number, language: string): PlayerSubtitleInfo => ({
+      index,
+      media_file_id: 7,
+      track_id: `file:7:subtitle:${index}`,
+      language,
+      codec: "srt",
+      label: language,
+      source: "downloaded",
+      stored_subtitle_id: id,
+      sync_key: `stored-${id}`,
+      url: `/stream/session-1/subtitles/${index}.vtt`,
+    });
+    const { rerenderPlayer } = renderPlayer({
+      subtitleUrls: [stored(0, 71, "en"), stored(1, 72, "es")],
+      onSubtitleTrackChange,
+      onApplySubtitleTrack: vi.fn(),
+    });
+    const base = { session_id: "session-1", file_id: 7, job_id: 1, track_key: "ai-1" };
+    act(() => {
+      realtimeOptions.current?.onEvent?.({
+        type: "event",
+        session_id: "session-1",
+        name: "subtitle_translation_started",
+        payload: { ...base, language: "hr", total_cues: 2 },
+      });
+    });
+    // English was deleted, so Spanish is at 0 on the server and the
+    // translation (stored 73) takes 1.
+    act(() => {
+      realtimeOptions.current?.onEvent?.({
+        type: "event",
+        session_id: "session-1",
+        name: "subtitle_translation_completed",
+        payload: {
+          ...base,
+          subtitle_id: 73,
+          language: "hr",
+          track: fixtureSubtitleInventoryItemV3({
+            combined_index: 1,
+            source: "downloaded",
+            language: "hr",
+            stored_subtitle_id: 73,
+          }),
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(onSubtitleTrackChange).toHaveBeenLastCalledWith(1, expect.any(Number), 73),
+    );
 
-    const transport = document.createElement("button");
-    transport.textContent = "Play";
-    rendered.container.firstElementChild?.appendChild(transport);
-    transport.focus();
-
-    const notPrevented = fireEvent.keyDown(transport, { key: " " });
-
-    expect(notPrevented).toBe(true);
-    expect(prompt).toBeInTheDocument();
-  });
-
-  it("acts on Select while the pill itself is focused", async () => {
-    await enterIntro("ask");
-    const prompt = await screen.findByRole("button", { name: "Skip Intro" });
-    prompt.focus();
-
-    fireEvent.keyDown(prompt, { key: " " });
-
-    await waitFor(() => expect(prompt).not.toBeInTheDocument());
+    rerenderPlayer({
+      plan: fixturePlanV3({ ...directPlan, plan_id: "plan:refetched" }),
+      planRevision: 2,
+      subtitleUrls: [stored(0, 72, "es"), stored(1, 73, "hr")],
+    });
+    await act(async () => Promise.resolve());
+    expect(controls.current?.activeSubtitleIndex).toBe(1);
+    expect(onSubtitleTrackChange).toHaveBeenLastCalledWith(1, expect.any(Number), 73);
   });
 });
 
-describe("VideoPlayer native HLS timeline", () => {
+describe("VideoPlayer source timeline", () => {
   beforeEach(() => {
     realtimeOptions.current = null;
     controls.current = null;
@@ -684,9 +699,10 @@ describe("VideoPlayer native HLS timeline", () => {
     vi.restoreAllMocks();
   });
 
-  it("applies player_start_seconds before native HLS playback", async () => {
+  describe("a seek made while a quality change is fetched", () => {
+    // The plan starts the new stream where the quality change was asked for.
     const plan = fixturePlanV3({
-      delivery: "server_remux_hls",
+      delivery: "server_transcode_hls",
       stream: {
         url: "/playback/transcode/session-1/master.m3u8",
         protocol: "hls",
@@ -694,214 +710,343 @@ describe("VideoPlayer native HLS timeline", () => {
         header_refresh: "none",
       },
       timeline: {
-        source_start_seconds: 42,
-        player_start_seconds: 7,
-        stream_origin_seconds: 35,
+        source_start_seconds: 120,
+        player_start_seconds: 120,
+        stream_origin_seconds: 0,
         timeline_offset_seconds: 0,
         can_seek_anywhere: true,
         seek_restoration: "player_position",
       },
     });
-    const { container } = renderPlayer({ plan, initialPosition: 42 });
-    const video = container.querySelector("video");
-    if (!video) throw new Error("expected video element");
 
-    await waitFor(() => expect(video.src).toContain("/api/v1/stream/session-1"));
-    fireEvent.loadedMetadata(video);
+    // Plays the first transport, asks for a quality change, and seeks back
+    // to 30 s while the replan is in flight. The old stream completes the seek.
+    async function seekDuringReplan(overrides: Partial<Parameters<typeof VideoPlayer>[0]> = {}) {
+      const rendered = renderPlayer({ plan, ...overrides });
+      const video = rendered.container.querySelector("video")!;
+      await waitFor(() =>
+        expect(video.src !== "" || hlsJS.constructed.mock.calls.length > 0).toBe(true),
+      );
+      fireEvent.loadedMetadata(video);
+      fireFrameTimeUpdate(video);
+      fireEvent.playing(video);
+      rendered.rerenderPlayer({ plan, replanning: true });
+      act(() => {
+        controls.current!.onSeek(30);
+      });
+      expect(video.currentTime).toBe(30);
+      fireEvent.seeked(video);
+      fireFrameTimeUpdate(video);
+      return { ...rendered, video };
+    }
 
-    expect(video.currentTime).toBe(7);
-    expect(subtitleTimeline.textOffsetSeconds).toBe(0);
-    expect(subtitleTimeline.assOffsetSeconds).toBe(0);
-  });
+    function newStream(rerenderPlayer: (next: Partial<Parameters<typeof VideoPlayer>[0]>) => void) {
+      rerenderPlayer({
+        plan,
+        replanning: false,
+        planRevision: 2,
+        streamUrl: "/api/v1/stream/session-1?revision=2",
+      });
+    }
 
-  it("uses native HLS for Dolby Vision when hls.js is also available", async () => {
-    hlsJS.supported = true;
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      userAgent:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15",
+    it("starts the native HLS stream at the seek", async () => {
+      const { video, rerenderPlayer } = await seekDuringReplan();
+
+      newStream(rerenderPlayer);
+      await waitFor(() => expect(video.src).toContain("revision=2"));
+      fireEvent.loadedMetadata(video);
+
+      expect(video.currentTime).toBe(30);
     });
-    const plan = fixturePlanV3({
-      delivery: "server_remux_hls",
+
+    // An original file whose metadata has not loaded: the seek waits for the
+    // metadata handler instead of reaching the element.
+    const originalPlan = fixturePlanV3({
+      delivery: "original_http",
       stream: {
-        url: "/playback/transcode/session-1/master.m3u8",
-        protocol: "hls",
+        url: "/stream/session-1",
+        protocol: "http_progressive",
         headers: {},
         header_refresh: "none",
       },
-      effective_recipe: {
-        video_codec: "hevc",
-        audio_codec: "eac3",
-        dynamic_range: "dolby_vision",
+      timeline: { ...plan.timeline },
+    });
+    async function seekBeforeMetadata(overrides: Partial<Parameters<typeof VideoPlayer>[0]> = {}) {
+      const rendered = renderPlayer({ plan: originalPlan, ...overrides });
+      const video = rendered.container.querySelector("video")!;
+      await waitFor(() => expect(video.src).toContain("/stream/session-1"));
+      rendered.rerenderPlayer({ plan: originalPlan, replanning: true });
+      act(() => {
+        controls.current!.onSeek(30);
+      });
+      return rendered;
+    }
+
+    it.each([
+      ["a playing stream", seekDuringReplan],
+      ["an original file whose metadata has not loaded", seekBeforeMetadata],
+    ])(
+      "after a seek on %s, starts the new stream and a queued or later quality change at it",
+      async (_, seek) => {
+        hlsJS.supported = true;
+        const onSeek = vi.fn();
+        const onQualitySelect = vi.fn();
+        const { rerenderPlayer } = await seek({ onSeek });
+        // The session moves a change queued behind the replan to the seek.
+        expect(onSeek).toHaveBeenCalledWith(30);
+        hlsJS.constructed.mockClear();
+
+        rerenderPlayer({
+          plan,
+          replanning: false,
+          planRevision: 2,
+          streamUrl: "/api/v1/stream/session-1?revision=2",
+          onQualitySelect,
+        });
+        await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalledOnce());
+        expect(hlsJS.constructed).toHaveBeenCalledWith(
+          expect.objectContaining({ startPosition: 30 }),
+        );
+
+        const selectQuality = (
+          controls.current as unknown as { onQualitySelect: (id: string) => void }
+        ).onQualitySelect;
+        act(() => selectQuality("480p"));
+
+        expect(onQualitySelect).toHaveBeenCalledWith("480p", 30, undefined, expect.any(Function));
       },
+    );
+
+    it("keeps a seek on an original that loads after a refused quality change", async () => {
+      const { container, rerenderPlayer } = await seekBeforeMetadata();
+      rerenderPlayer({ plan: originalPlan, replanning: false, replanError: "Replan refused." });
+      const video = container.querySelector("video")!;
+
+      fireEvent.loadedMetadata(video);
+
+      expect(video.currentTime).toBe(30);
+    });
+
+    // A copy remux starts at the keyframe before where the change was asked for
+    // and reaches nothing outside what it has produced.
+    const remuxPlan = fixturePlanV3({
+      ...plan,
+      delivery: "server_remux_hls",
       timeline: {
-        source_start_seconds: 42,
-        stream_origin_seconds: 35,
-        player_start_seconds: 7,
-        timeline_offset_seconds: 0,
+        source_start_seconds: 120,
+        player_start_seconds: 0.5,
+        stream_origin_seconds: 119.5,
+        timeline_offset_seconds: 119.5,
         can_seek_anywhere: false,
         seek_restoration: "source_position",
       },
     });
-    const { container } = renderPlayer({ plan, initialPosition: 42 });
-    const video = container.querySelector("video");
-    if (!video) throw new Error("expected video element");
+    const remuxStream = {
+      plan: remuxPlan,
+      planRevision: 2,
+      streamUrl: "/api/v1/stream/session-1?revision=2",
+    };
 
-    await waitFor(() => expect(video.src).toContain("/api/v1/stream/session-1"));
-    fireEvent.loadedMetadata(video);
+    it("asks for a stream at the seek when the new stream cannot seek there", async () => {
+      const onReanchorSeek = vi.fn(() => true);
+      const { rerenderPlayer } = await seekDuringReplan({ onReanchorSeek });
 
-    expect(video.currentTime).toBe(7);
-    expect(hlsJS.constructed).not.toHaveBeenCalled();
-  });
+      rerenderPlayer({ ...remuxStream, replanning: false });
 
-  it("uses hls.js for Dolby Vision in Chromium even when native HLS is advertised", async () => {
-    hlsJS.supported = true;
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      userAgent:
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151.0.0.0 Safari/537.36",
-    });
-    const plan = fixturePlanV3({
-      delivery: "server_remux_hls",
-      stream: {
-        url: "/playback/transcode/session-1/master.m3u8",
-        protocol: "hls",
-        headers: {},
-        header_refresh: "none",
-      },
-      effective_recipe: {
-        video_codec: "hevc",
-        audio_codec: "aac",
-        dynamic_range: "dolby_vision",
-      },
+      await waitFor(() => expect(onReanchorSeek).toHaveBeenCalledWith(30));
     });
 
-    renderPlayer({ plan });
+    it("asks for that stream once a change queued behind it settles without a stream", async () => {
+      const onReanchorSeek = vi.fn(() => true);
+      const { rerenderPlayer } = await seekDuringReplan({ onReanchorSeek });
+      // The queued change is in flight when the remux lands, and is refused.
+      rerenderPlayer({ ...remuxStream, replanning: true });
+      await act(async () => Promise.resolve());
+      expect(onReanchorSeek).not.toHaveBeenCalled();
 
-    await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalledOnce());
-  });
-});
+      rerenderPlayer({ ...remuxStream, replanning: false, replanError: "Replan refused." });
 
-// A server-invalidated plan swaps the transport without any user gesture, and
-// it is the one swap that can cross transport kinds — an optimistic progressive
-// remux replaced by a tone-mapping HLS transcode. The replacement has to resume
-// on its own: nothing is going to press play, and once the engine has filled its
-// buffer it stops fetching, so a player left paused here is a player that stays
-// paused until the viewer seeks.
-describe("VideoPlayer server-invalidated transport swap", () => {
-  const invalidatedHlsPlan = fixturePlanV3({
-    delivery: "server_transcode_hls",
-    plan_id: "plan:3333333333333333",
-    plan_attempt_key: "v3:3333333333333333",
-    stream: {
-      url: "/playback/transcode/session-1/master.m3u8",
-      protocol: "hls",
-      headers: {},
-      header_refresh: "none",
-    },
-    timeline: {
-      source_start_seconds: 24,
-      player_start_seconds: 24,
-      stream_origin_seconds: 0,
-      timeline_offset_seconds: 0,
-      can_seek_anywhere: true,
-      seek_restoration: "player_position",
-    },
-  });
+      await waitFor(() => expect(onReanchorSeek).toHaveBeenCalledWith(30));
+    });
 
-  beforeEach(() => {
-    realtimeOptions.current = null;
-    hlsJS.supported = false;
-    hlsJS.constructed.mockClear();
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
-    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockImplementation((mime) =>
-      mime === "application/vnd.apple.mpegurl" ? "probably" : "",
-    );
-  });
+    it("asks for that stream when the queued change is refused before the stream loads", async () => {
+      const onReanchorSeek = vi.fn(() => true);
+      const { video, rerenderPlayer } = await seekDuringReplan({ onReanchorSeek });
+      // The remux's keyframe origin is the seek, and it starts 10 s later.
+      const originStream = {
+        ...remuxStream,
+        plan: fixturePlanV3({
+          ...remuxPlan,
+          timeline: {
+            ...remuxPlan.timeline,
+            source_start_seconds: 40,
+            player_start_seconds: 10,
+            stream_origin_seconds: 30,
+            timeline_offset_seconds: 30,
+          },
+        }),
+      };
+      rerenderPlayer({ ...originStream, replanning: true });
+      await act(async () => Promise.resolve());
+      // Not loaded yet: its clock reads the origin.
+      video.currentTime = 0;
 
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
+      rerenderPlayer({ ...originStream, replanning: false, replanError: "Replan refused." });
 
-  it("resumes playback and restores the position on the replacement transport", async () => {
-    const play = vi.mocked(HTMLMediaElement.prototype.play);
-    let rerender: ((next: Partial<Parameters<typeof VideoPlayer>[0]>) => void) | null = null;
-    const onPlanInvalidated = vi.fn(async () => {
-      rerender?.({
-        plan: invalidatedHlsPlan,
-        planRevision: 2,
-        streamUrl: "/api/v1/playback/transcode/session-1/master.m3u8?token=token",
+      await waitFor(() => expect(onReanchorSeek).toHaveBeenCalledWith(30));
+    });
+
+    it("waits for a version switch to settle before asking for that stream", async () => {
+      const onReanchorSeek = vi.fn(() => true);
+      const { rerenderPlayer } = await seekDuringReplan({ onReanchorSeek });
+      rerenderPlayer({ ...remuxStream, replanning: true });
+      await act(async () => Promise.resolve());
+
+      rerenderPlayer({ ...remuxStream, replanning: false, replacing: true });
+      await act(async () => Promise.resolve());
+      expect(onReanchorSeek).not.toHaveBeenCalled();
+
+      rerenderPlayer({ ...remuxStream, replanning: false, replacing: false });
+
+      await waitFor(() => expect(onReanchorSeek).toHaveBeenCalledWith(30));
+    });
+
+    it("starts the browser decoder that takes over the original at the seek", async () => {
+      engineRoute.chosen = true;
+      attachBrowserEngine.mockClear();
+      const browserEngine = {
+        containers: ["mkv"],
+        videoCodecs: ["h264"],
+        audioCodecs: ["aac"],
+        hdr: false,
+      };
+      try {
+        const { rerenderPlayer } = await seekDuringReplan({ browserEngine });
+        rerenderPlayer({
+          plan: originalPlan,
+          replanning: false,
+          planRevision: 2,
+          streamUrl: "/api/v1/stream/session-1?revision=2",
+        });
+
+        await waitFor(() => expect(attachBrowserEngine).toHaveBeenCalledOnce());
+        expect(attachBrowserEngine.mock.calls[0]![0].source.startSeconds).toBe(30);
+      } finally {
+        engineRoute.chosen = false;
+      }
+    });
+
+    it("starts the stream at a later seek outside the window that a queued change took", async () => {
+      hlsJS.supported = true;
+      // The session folds the seek into the change queued behind the replan.
+      const onReanchorSeek = vi.fn(() => false);
+      const windowPlan = fixturePlanV3({
+        ...plan,
+        timeline: { ...plan.timeline, can_seek_anywhere: false },
       });
-      return true;
+      const { container, rerenderPlayer } = renderPlayer({ plan: windowPlan, onReanchorSeek });
+      const video = container.querySelector("video")!;
+      await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalled());
+      Object.defineProperty(video, "seekable", {
+        configurable: true,
+        value: { length: 1, start: () => 100, end: () => 140 },
+      });
+      fireEvent.loadedMetadata(video);
+      fireFrameTimeUpdate(video);
+      fireEvent.playing(video);
+      rerenderPlayer({ plan: windowPlan, replanning: true });
+
+      act(() => {
+        controls.current!.onSeek(130);
+      });
+      expect(video.currentTime).toBe(130);
+      fireEvent.seeked(video);
+      act(() => {
+        controls.current!.onSeek(30);
+      });
+      expect(onReanchorSeek).toHaveBeenCalledWith(30);
+      hlsJS.constructed.mockClear();
+
+      newStream(rerenderPlayer);
+
+      await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalledOnce());
+      expect(hlsJS.constructed).toHaveBeenCalledWith(
+        expect.objectContaining({ startPosition: 30 }),
+      );
     });
 
-    const rendered = renderPlayer({ onPlanInvalidated });
-    rerender = rendered.rerenderPlayer;
-    const video = rendered.container.querySelector("video");
-    if (!video) throw new Error("expected video element");
-
-    await waitFor(() => expect(video.src).toContain("/api/v1/stream/session-1"));
-    play.mockClear();
-
-    const onCommand = realtimeOptions.current?.onCommand;
-    if (!onCommand) throw new Error("expected the realtime command handler");
-    await act(async () => {
-      await onCommand(planInvalidatedCommand());
-    });
-
-    await waitFor(() => expect(video.src).toContain("master.m3u8"));
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(24);
-
-    Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-    fireEvent.canPlay(video);
-
-    expect(play).toHaveBeenCalledOnce();
-  });
-
-  // The previous transport is torn down with `load()` in the same commit that
-  // builds the replacement, and the load algorithm is required to reject a play
-  // that is still pending. Latching the autoplay attempt on that first rejection
-  // left the element paused on a healthy buffer with nothing to restart it.
-  it("retries a rejected play instead of leaving the replacement paused", async () => {
-    vi.useFakeTimers();
-    try {
-      const play = vi.mocked(HTMLMediaElement.prototype.play);
-      play
-        .mockRejectedValueOnce(
-          Object.assign(new Error("The play() request was interrupted"), { name: "AbortError" }),
-        )
-        .mockResolvedValue(undefined);
-
-      const { container, rerenderPlayer } = renderPlayer();
-      const video = container.querySelector("video");
-      if (!video) throw new Error("expected video element");
+    it("starts the stream at the room's last seek while a newer request is still held", async () => {
+      hlsJS.supported = true;
+      const base = roomConnection();
+      const connection = roomConnection({
+        room: { ...base.room!, self_role: "host", self_can_manage_room: true },
+      });
+      const { container, rerenderPlayer } = renderPlayer({
+        plan,
+        watchTogetherRoomId: "room-1",
+        watchTogetherConnection: connection,
+      });
+      const video = container.querySelector("video")!;
+      await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalled());
+      fireEvent.loadedMetadata(video);
+      fireFrameTimeUpdate(video);
+      fireEvent.playing(video);
+      rerenderPlayer({ plan, replanning: true });
+      // The room runs a seek to 30 while the replan is in flight.
+      rerenderPlayer({
+        plan,
+        replanning: true,
+        watchTogetherConnection: {
+          ...connection,
+          transportCommand: roomPlayCommand({ action: "seek", position_seconds: 30 }),
+        },
+      });
+      await waitFor(() => expect(video.currentTime).toBeCloseTo(30, 1));
+      fireEvent.seeked(video);
+      // The host asks for 60, which the room has not run when the new stream
+      // lands.
+      act(() => {
+        controls.current!.onSeek(60);
+      });
+      expect(connection.sendRoomMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "transport_request",
+          action: "seek",
+          position_seconds: 60,
+        }),
+      );
+      hlsJS.constructed.mockClear();
 
       rerenderPlayer({
-        plan: invalidatedHlsPlan,
+        plan,
+        replanning: false,
         planRevision: 2,
-        streamUrl: "/api/v1/playback/transcode/session-1/master.m3u8?token=token",
-      });
-      play.mockClear();
-
-      Object.defineProperty(video, "readyState", { configurable: true, value: 3 });
-      fireEvent.canPlay(video);
-      expect(play).toHaveBeenCalledOnce();
-
-      await act(async () => {
-        await Promise.resolve();
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(1_000);
+        streamUrl: "/api/v1/stream/session-1?revision=2",
+        watchTogetherConnection: {
+          ...connection,
+          transportCommand: roomPlayCommand({ action: "seek", position_seconds: 30 }),
+        },
       });
 
-      expect(play).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
+      await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalledOnce());
+      expect(hlsJS.constructed.mock.calls[0]![0].startPosition).toBeCloseTo(30, 1);
+    });
+
+    it("forgets the seek when the replan settles without a new stream", async () => {
+      hlsJS.supported = true;
+      const { rerenderPlayer } = await seekDuringReplan();
+      rerenderPlayer({ plan, replanning: false, replanError: "Replan refused." });
+      hlsJS.constructed.mockClear();
+
+      // A later quality change starts where it was asked for.
+      rerenderPlayer({ plan, replanning: true });
+      newStream(rerenderPlayer);
+
+      await waitFor(() => expect(hlsJS.constructed).toHaveBeenCalledOnce());
+      expect(hlsJS.constructed).toHaveBeenCalledWith(
+        expect.objectContaining({ startPosition: 120 }),
+      );
+    });
   });
 });
 
@@ -921,339 +1066,675 @@ describe("VideoPlayer translation handoff", () => {
     vi.restoreAllMocks();
   });
 
-  it("rebuilds subtitle tracks after initial metadata and each replacement stream loads", () => {
-    const { container, rerenderPlayer } = renderPlayer();
-    const video = container.querySelector("video")!;
-    expect(subtitleTimeline.streamGeneration).toBe(0);
-    fireEvent.loadedMetadata(video);
-    expect(subtitleTimeline.streamGeneration).toBe(1);
-    rerenderPlayer({ planRevision: 2 });
-    // A plan revision alone precedes HLS clearing the old tracks.
-    expect(subtitleTimeline.streamGeneration).toBe(1);
-    fireEvent.loadedMetadata(video);
-    expect(subtitleTimeline.streamGeneration).toBe(2);
-  });
-
-  it("reports an accepted job failure before Started without changing subtitles", async () => {
-    renderPlayer();
-    act(() => controls.current?.onSubtitleJobAccepted?.("8"));
-    await act(async () => {});
-    act(() =>
-      realtimeOptions.current?.onEvent?.({
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_failed",
-        payload: {
-          session_id: "session-1",
-          file_id: 7,
-          job_id: 8,
-          track_key: "ai-8",
-          message: "Source subtitle unavailable",
-        },
-      }),
-    );
-    expect(toastError).toHaveBeenCalledExactlyOnceWith(
-      "Subtitle processing failed: Source subtitle unavailable",
-    );
-    expect(controls.current?.activeSubtitleIndex).toBeNull();
-    expect(subtitleTimeline.liveKey).toBeNull();
-  });
-
-  it("reconciles a failure before the acceptance response and ignores stale job and session failures", async () => {
-    playerV2Mock.mockResolvedValue({
-      job: { status: "failed", error_message: "Source subtitle unavailable" },
-    });
-    const { rerenderPlayer } = renderPlayer();
-    const failed = (job: number): PlaybackRealtimeEventEnvelope => ({
-      type: "event",
-      session_id: "session-1",
-      name: "subtitle_translation_failed",
-      payload: {
-        session_id: "session-1",
-        file_id: 7,
-        job_id: job,
-        track_key: `ai-${job}`,
-        message: "Source subtitle unavailable",
-      },
-    });
-    act(() => realtimeOptions.current?.onEvent?.(failed(8)));
-    expect(toastError).not.toHaveBeenCalled();
-    await act(async () => {
-      controls.current?.onSubtitleJobAccepted?.("8");
-    });
-    expect(toastError).toHaveBeenCalledOnce();
-    act(() => realtimeOptions.current?.onEvent?.(failed(8)));
-    expect(toastError).toHaveBeenCalledOnce();
+  it("drops a reused track still waiting for the inventory when a newer job is accepted", async () => {
+    const onRefreshSubtitles = vi.fn();
     playerV2Mock.mockResolvedValue({ job: { status: "running" } });
+    const { rerenderPlayer } = renderPlayer({ subtitleUrls: [], onRefreshSubtitles });
+
     await act(async () => {
-      controls.current?.onSubtitleJobAccepted?.("9");
+      controls.current?.onSubtitleJobAccepted?.("13", "44");
     });
-    act(() => realtimeOptions.current?.onEvent?.(failed(8)));
-    expect(toastError).toHaveBeenCalledOnce();
-    act(() => realtimeOptions.current?.onEvent?.(failed(9)));
-    expect(toastError).toHaveBeenCalledTimes(2);
-    rerenderPlayer({ sessionId: "session-2" });
-    act(() => realtimeOptions.current?.onEvent?.(failed(9)));
-    expect(toastError).toHaveBeenCalledTimes(2);
-  });
+    await waitFor(() => expect(onRefreshSubtitles).toHaveBeenCalledOnce());
+    await act(async () => {
+      controls.current?.onSubtitleJobAccepted?.("14");
+    });
 
-  it("isolates cue batches, completion and failures when a newer AI job starts", () => {
-    const onRefreshSubtitles = vi.fn();
-    const onApplySubtitleTrack = vi.fn();
-    const { container } = renderPlayer({ onRefreshSubtitles, onApplySubtitleTrack });
-    const video = container.querySelector("video")!;
-    Object.defineProperty(video, "paused", { configurable: true, value: false });
-    const base = { session_id: "session-1", file_id: 7 };
-    const started = (job: number) => ({
-      type: "event" as const,
-      session_id: "session-1",
-      name: "subtitle_translation_started" as const,
-      payload: {
-        ...base,
-        job_id: job,
-        track_key: `ai-${job}`,
-        language: job === 1 ? "hr" : "en",
-        total_cues: 2,
-      },
-    });
-    act(() => {
-      const wrongFile = started(9);
-      wrongFile.payload.file_id = 8;
-      realtimeOptions.current?.onEvent?.(wrongFile);
-      const wrongSession = started(9);
-      wrongSession.payload.session_id = "other-session";
-      realtimeOptions.current?.onEvent?.(wrongSession);
-    });
-    expect(subtitleTimeline.liveKey).toBeNull();
-    act(() => {
-      realtimeOptions.current?.onEvent?.(started(1));
-    });
-    Object.defineProperty(video, "paused", { configurable: true, value: true });
-    vi.mocked(video.play).mockClear();
-    act(() => {
-      realtimeOptions.current?.onEvent?.(started(2));
-    });
-    const lateEvents: PlaybackRealtimeEventEnvelope[] = [
-      {
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_cues",
-        payload: {
-          ...base,
-          job_id: 1,
-          track_key: "ai-1",
-          done: 1,
-          total: 2,
-          cues: [{ start: 0, end: 3, text: "older job" }],
-        },
-      },
-      {
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_completed",
-        payload: {
-          ...base,
-          job_id: 1,
-          track_key: "ai-1",
-          subtitle_id: 44,
-          language: "hr",
-        },
-      },
-      {
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_failed",
-        payload: {
-          ...base,
-          job_id: 1,
-          track_key: "ai-1",
-          message: "older failure",
-        },
-      },
-    ];
-    act(() => {
-      lateEvents.forEach((event) => realtimeOptions.current?.onEvent?.(event));
-    });
-    expect(subtitleTimeline.liveKey).toBe("ai-2");
-    expect(subtitleTimeline.liveCues).toEqual([]);
-    expect(controls.current?.activeSubtitleIndex).toBe(1_000_000);
-    expect(onRefreshSubtitles).not.toHaveBeenCalled();
-    expect(onApplySubtitleTrack).not.toHaveBeenCalled();
-    expect(toastError).not.toHaveBeenCalled();
-    act(() => {
-      realtimeOptions.current?.onEvent?.({
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_cues",
-        payload: {
-          ...base,
-          job_id: 2,
-          track_key: "ai-2",
-          done: 1,
-          total: 2,
-          cues: [{ start: 0, end: 3, text: "current job" }],
-        },
-      });
-    });
-    expect(subtitleTimeline.liveCues.map((cue) => cue.text)).toEqual(["current job"]);
-    expect(video.play).toHaveBeenCalledOnce();
-    act(() => {
-      realtimeOptions.current?.onEvent?.(started(2));
-    });
-    expect(subtitleTimeline.liveCues.map((cue) => cue.text)).toEqual(["current job"]);
-    act(() => {
-      realtimeOptions.current?.onEvent?.({
-        type: "event",
-        session_id: "session-1",
-        name: "subtitle_translation_failed",
-        payload: { ...base, job_id: 2, track_key: "ai-2", message: "Transcription unavailable" },
-      });
-    });
-    expect(subtitleTimeline.liveKey).toBeNull();
-    expect(subtitleTimeline.liveCues).toEqual([]);
-    expect(controls.current?.activeSubtitleIndex).toBeNull();
-    expect(toastError).toHaveBeenCalledWith(
-      "Subtitle processing failed: Transcription unavailable",
-    );
-  });
-
-  it("selects the refreshed downloaded track and clears the live overlay", async () => {
-    const onRefreshSubtitles = vi.fn();
-    const onSubtitleChanged = vi.fn();
-    const onSubtitleTrackChange = vi.fn();
-    const { rerenderPlayer } = renderPlayer({
+    rerenderPlayer({
       onRefreshSubtitles,
-      onSubtitleChanged,
-      onSubtitleTrackChange,
+      subtitleUrls: [
+        {
+          index: 4,
+          language: "es",
+          label: "English → Spanish (AI)",
+          source: "downloaded",
+          codec: "srt",
+          sync_key: "stored-44",
+          url: "/es.vtt",
+        },
+      ],
     });
+    await act(async () => {});
+    expect(controls.current?.activeSubtitleIndex).not.toBe(4);
+  });
 
+  it("keeps a reused track when an earlier live translation finishes later", async () => {
+    const german: PlayerSubtitleInfo = {
+      index: 2,
+      language: "de",
+      label: "English → German (AI)",
+      source: "downloaded",
+      codec: "srt",
+      sync_key: "stored-31",
+      url: "/de.vtt",
+    };
+    const onRefreshSubtitles = vi.fn();
+    renderPlayer({ subtitleUrls: [german], onRefreshSubtitles });
+    const base = { session_id: "session-1", file_id: 7, job_id: 1, track_key: "ai-1" };
     act(() => {
       realtimeOptions.current?.onEvent?.({
         type: "event",
         session_id: "session-1",
         name: "subtitle_translation_started",
-        payload: {
-          session_id: "session-1",
-          file_id: 7,
-          job_id: 1,
-          track_key: "translation-1",
-          language: "es",
-          label: "Spanish (AI)",
-          total_cues: 2,
-        },
+        payload: { ...base, language: "hr", total_cues: 2 },
       });
     });
-    expect(onSubtitleTrackChange).not.toHaveBeenCalledWith(1_000_000, expect.any(Number));
-    expect(controls.current?.activeSubtitleIndex).toBe(1_000_000);
-    expect(controls.current?.subtitleTracks.some((track) => track.live)).toBe(true);
+
+    await act(async () => {
+      controls.current?.onSubtitleJobAccepted?.("12", "31");
+    });
+    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBe(2));
+    expect(subtitleTimeline.liveKey).toBeNull();
 
     act(() => {
       realtimeOptions.current?.onEvent?.({
         type: "event",
         session_id: "session-1",
         name: "subtitle_translation_completed",
-        payload: {
-          session_id: "session-1",
-          file_id: 7,
-          job_id: 1,
-          track_key: "translation-1",
-          subtitle_id: 44,
-          language: "es",
-          label: "Spanish (AI)",
-        },
+        payload: { ...base, subtitle_id: 44, language: "hr" },
+      });
+    });
+    expect(controls.current?.activeSubtitleIndex).toBe(2);
+    expect(onRefreshSubtitles).not.toHaveBeenCalled();
+  });
+
+  // On the original file the refresh of the subtitle list is answered with the
+  // stream already playing, which keeps the plan revision; the handoff still
+  // has to pick the translated track once the list is there.
+  it("selects the translated track when the refresh is answered under the same revision", async () => {
+    const english: PlayerSubtitleInfo = {
+      index: 0,
+      language: "en",
+      label: "English",
+      source: "downloaded",
+      codec: "srt",
+      sync_key: "stored-30",
+      url: "/en.vtt",
+    };
+    const croatian: PlayerSubtitleInfo = {
+      index: 1,
+      language: "hr",
+      label: "English → Croatian (AI)",
+      source: "downloaded",
+      codec: "srt",
+      sync_key: "stored-44",
+      url: "/hr.vtt",
+    };
+    const onRefreshSubtitles = vi.fn();
+    const { rerenderPlayer } = renderPlayer({ subtitleUrls: [english], onRefreshSubtitles });
+    const base = { session_id: "session-1", file_id: 7, job_id: 1, track_key: "ai-1" };
+    act(() => {
+      realtimeOptions.current?.onEvent?.({
+        type: "event",
+        session_id: "session-1",
+        name: "subtitle_translation_started",
+        payload: { ...base, language: "hr", total_cues: 2 },
+      });
+    });
+    act(() => {
+      realtimeOptions.current?.onEvent?.({
+        type: "event",
+        session_id: "session-1",
+        name: "subtitle_translation_completed",
+        payload: { ...base, subtitle_id: 44, language: "hr" },
       });
     });
     expect(onRefreshSubtitles).toHaveBeenCalledOnce();
-    expect(onSubtitleTrackChange).not.toHaveBeenCalledWith(1_000_000, expect.any(Number));
-    expect(controls.current?.activeSubtitleIndex).toBe(1_000_000);
 
-    const downloadedTrack: PlayerSubtitleInfo = {
-      index: 4,
-      media_file_id: 7,
-      track_id: "downloaded:44",
-      language: "es",
-      codec: "srt",
-      label: "Spanish (AI)",
-      source: "downloaded",
-      url: "/subtitles/44",
-    };
+    rerenderPlayer({ subtitleUrls: [english], onRefreshSubtitles, replanning: true });
+    await act(async () => {});
+    expect(controls.current?.activeSubtitleIndex).not.toBe(1);
+
     rerenderPlayer({
-      plan: fixturePlanV3({
-        ...directPlan,
-        plan_id: "plan:2222222222222222",
-        plan_attempt_key: "v3:2222222222222222",
-      }),
-      planRevision: 2,
-      subtitleUrls: [downloadedTrack],
+      plan: fixturePlanV3({ ...directPlan, plan_id: "plan:refreshed" }),
+      subtitleUrls: [english, croatian],
+      onRefreshSubtitles,
+      replanning: false,
     });
+    await waitFor(() => expect(controls.current?.activeSubtitleIndex).toBe(1));
+  });
+});
 
-    await waitFor(() => expect(onSubtitleChanged).toHaveBeenCalledWith(4, undefined));
-    expect(onSubtitleTrackChange).toHaveBeenCalledWith(4, expect.any(Number));
-    expect(controls.current?.activeSubtitleIndex).toBe(4);
-    expect(controls.current?.subtitleTracks).toEqual([downloadedTrack]);
+describe("VideoPlayer lost connection", () => {
+  beforeEach(() => {
+    realtimeOptions.current = null;
+    controls.current = null;
+    hlsJS.supported = false;
+    hlsJS.constructed.mockClear();
+    hlsJS.startLoad.mockClear();
+    hlsJS.stopLoad.mockClear();
+    hlsJS.loadSource.mockClear();
+    hlsJS.latest = null;
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   });
 
-  it.each(["missing", "rejecting"])(
-    "falls back to webkitEnterFullscreen when requestFullscreen is %s",
-    async (mode) => {
-      const webkitEnterFullscreen = vi.fn();
-      const webkitExitFullscreen = vi.fn();
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
-      const { container } = renderPlayer();
+  function setNetworkError(video: HTMLVideoElement) {
+    Object.defineProperty(video, "error", {
+      configurable: true,
+      value: { code: 2, message: "PIPELINE_ERROR_NETWORK" },
+    });
+  }
 
-      const video = container.querySelector("video") as HTMLVideoElement & {
-        webkitSupportsFullscreen?: boolean;
-        webkitDisplayingFullscreen?: boolean;
-        webkitEnterFullscreen?: () => void;
-        webkitExitFullscreen?: () => void;
-      };
-      video.webkitSupportsFullscreen = true;
-      video.webkitEnterFullscreen = webkitEnterFullscreen;
-      video.webkitExitFullscreen = webkitExitFullscreen;
+  it("hands a network error on a transport settled paused on its first frame to the reconnect", () => {
+    const onConnectionLost = vi.fn();
+    const onPlanFailure = vi.fn();
+    const { container } = renderPlayer({ onConnectionLost, onPlanFailure, shouldAutoPlay: false });
+    const video = container.querySelector("video");
+    if (!video) throw new Error("expected video element");
+    markReady(video);
+    fireEvent.canPlay(video);
 
-      // Simulate container requestFullscreen rejecting (as WebKit on iPhone does)
-      const playerContainer = container.querySelector(".player-container") as HTMLElement;
-      expect(playerContainer).not.toBeNull();
-      const requestFullscreen = vi.fn().mockRejectedValue(new Error("Not supported"));
-      Object.defineProperty(playerContainer, "requestFullscreen", {
-        value: mode === "rejecting" ? requestFullscreen : undefined,
-        configurable: true,
+    // Chromium refetches the paused progressive stream and the server refuses
+    // the range: the route works, so the stream reopens, still paused.
+    setNetworkError(video);
+    fireEvent.error(video);
+
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false);
+    expect(onPlanFailure).not.toHaveBeenCalled();
+  });
+
+  it("loads the manifest again after a fatal manifest error, then reports the route failed", async () => {
+    hlsJS.supported = true;
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    const onPlanFailure = vi.fn();
+    const url = "/playback/transcode/session-1/master.m3u8";
+    const plan = fixturePlanV3({
+      stream: { url, protocol: "hls", headers: {}, header_refresh: "none" },
+    });
+    renderPlayer({ plan, onPlanFailure });
+    await waitFor(() => expect(hlsJS.latest).not.toBeNull());
+    expect(hlsJS.loadSource).toHaveBeenCalledOnce();
+
+    // hls.js does not request a failed manifest again on startLoad(), so the
+    // recovery has to load the source again for the second failure to come.
+    const fatalManifestError = { fatal: true, type: "networkError", details: "manifestLoadError" };
+    vi.spyOn(Date, "now").mockReturnValue(10_000);
+    act(() => hlsJS.latest?.emit("error", fatalManifestError));
+    expect(hlsJS.loadSource).toHaveBeenCalledTimes(2);
+    expect(hlsJS.loadSource.mock.calls[1]).toEqual(hlsJS.loadSource.mock.calls[0]);
+    expect(hlsJS.startLoad).not.toHaveBeenCalled();
+    expect(onPlanFailure).not.toHaveBeenCalled();
+
+    vi.spyOn(Date, "now").mockReturnValue(20_000);
+    act(() => hlsJS.latest?.emit("error", fatalManifestError));
+    expect(onPlanFailure).toHaveBeenCalledOnce();
+    expect(onPlanFailure.mock.calls[0]?.[0]).toMatchObject({ classification: "startup_timeout" });
+  });
+
+  it("reports the route failed when the reloaded manifest fails within the recovery cooldown", async () => {
+    hlsJS.supported = true;
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    const onPlanFailure = vi.fn();
+    const url = "/playback/transcode/session-1/master.m3u8";
+    const plan = fixturePlanV3({
+      stream: { url, protocol: "hls", headers: {}, header_refresh: "none" },
+    });
+    renderPlayer({ plan, onPlanFailure });
+    await waitFor(() => expect(hlsJS.latest).not.toBeNull());
+
+    const fatalManifestError = {
+      fatal: true,
+      type: "networkError",
+      details: "manifestParsingError",
+    };
+    vi.spyOn(Date, "now").mockReturnValue(10_000);
+    act(() => hlsJS.latest?.emit("error", fatalManifestError));
+    expect(hlsJS.loadSource).toHaveBeenCalledTimes(2);
+
+    vi.spyOn(Date, "now").mockReturnValue(10_500);
+    act(() => hlsJS.latest?.emit("error", fatalManifestError));
+    expect(hlsJS.loadSource).toHaveBeenCalledTimes(2);
+    expect(onPlanFailure).toHaveBeenCalledOnce();
+    expect(onPlanFailure.mock.calls[0]?.[0]).toMatchObject({ classification: "startup_timeout" });
+  });
+  /** The element's playhead, readiness, and one buffered range from 0. */
+  function setElementBuffer(
+    video: HTMLVideoElement,
+    {
+      currentTime,
+      bufferedEnd,
+      readyState,
+    }: { currentTime: number; bufferedEnd: number; readyState: number },
+  ) {
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      writable: true,
+      value: currentTime,
+    });
+    Object.defineProperty(video, "readyState", { configurable: true, value: readyState });
+    Object.defineProperty(video, "buffered", {
+      configurable: true,
+      value: { length: 1, start: () => 0, end: () => bufferedEnd } as unknown as TimeRanges,
+    });
+  }
+
+  /** An HLS stream that played and then lost the server with a minute buffered. */
+  async function drainingHlsStream(
+    props: Partial<Parameters<typeof VideoPlayer>[0]>,
+    canSeekAnywhere = true,
+    readyStateAtError: number = HTMLMediaElement.HAVE_ENOUGH_DATA,
+  ) {
+    hlsJS.supported = true;
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    const plan = fixturePlanV3({
+      stream: {
+        url: "/playback/transcode/session-1/master.m3u8",
+        protocol: "hls",
+        headers: {},
+        header_refresh: "none",
+      },
+      timeline: { ...fixturePlanV3().timeline, can_seek_anywhere: canSeekAnywhere },
+    });
+    const { container, rerenderPlayer } = renderPlayer({ plan, ...props });
+    const video = container.querySelector("video");
+    if (!video) throw new Error("expected video element");
+    await waitFor(() => expect(hlsJS.latest).not.toBeNull());
+    fireFrameTimeUpdate(video);
+    Object.defineProperty(video, "paused", { configurable: true, value: false });
+    fireEvent.play(video);
+
+    setElementBuffer(video, { currentTime: 10, bufferedEnd: 70, readyState: readyStateAtError });
+    act(() =>
+      hlsJS.latest?.emit("error", { fatal: true, type: "networkError", details: "fragLoadError" }),
+    );
+    return { video, rerenderPlayer };
+  }
+
+  it("plays out what hls.js buffered before handing the loss to the reconnect", async () => {
+    const onConnectionLost = vi.fn();
+    const { video } = await drainingHlsStream({ onConnectionLost });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    // A stall with media still ahead, such as a seek inside the buffer, that
+    // plays on again.
+    setElementBuffer(video, {
+      currentTime: 40,
+      bufferedEnd: 70,
+      readyState: HTMLMediaElement.HAVE_METADATA,
+    });
+    fireEvent.waiting(video);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    setElementBuffer(video, {
+      currentTime: 41,
+      bufferedEnd: 70,
+      readyState: HTMLMediaElement.HAVE_ENOUGH_DATA,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    // The buffer runs out.
+    setElementBuffer(video, {
+      currentTime: 70,
+      bufferedEnd: 70,
+      readyState: HTMLMediaElement.HAVE_CURRENT_DATA,
+    });
+    fireEvent.waiting(video);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(70, true);
+  });
+
+  it("reconnects a draining HLS stream whose playhead stays stuck with media ahead", async () => {
+    const onConnectionLost = vi.fn();
+    const { video } = await drainingHlsStream({ onConnectionLost });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    setElementBuffer(video, {
+      currentTime: 40,
+      bufferedEnd: 70,
+      readyState: HTMLMediaElement.HAVE_METADATA,
+    });
+    fireEvent.waiting(video);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(40, true);
+  });
+
+  it("leaves a draining HLS stream alone while the viewer pauses", async () => {
+    const onConnectionLost = vi.fn();
+    const { video } = await drainingHlsStream({ onConnectionLost });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    setElementBuffer(video, {
+      currentTime: 40,
+      bufferedEnd: 70,
+      readyState: HTMLMediaElement.HAVE_METADATA,
+    });
+    fireEvent.waiting(video);
+    Object.defineProperty(video, "paused", { configurable: true, value: true });
+    fireEvent.pause(video);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+
+    expect(onConnectionLost).not.toHaveBeenCalled();
+  });
+
+  it("reconnects at an unbuffered seek target inside the window of a draining HLS stream", async () => {
+    const onConnectionLost = vi.fn();
+    const onReanchorSeek = vi.fn();
+    const onSeek = vi.fn();
+    const { video } = await drainingHlsStream({ onConnectionLost, onReanchorSeek, onSeek });
+    Object.defineProperty(video, "paused", { configurable: true, value: true });
+    fireEvent.pause(video);
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    act(() => controls.current?.onSeek(1_200));
+
+    expect(onReanchorSeek).not.toHaveBeenCalled();
+    // A change queued behind the replan in flight resumes at the target too.
+    expect(onSeek).toHaveBeenCalledExactlyOnceWith(1_200);
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(1_200, false);
+  });
+
+  it.each([
+    { reanchored: false, reconnectsAt: [1_200, true] },
+    { reanchored: true, reconnectsAt: null },
+  ])(
+    "reanchors a draining HLS stream's seek outside the window first (reanchored: $reanchored)",
+    async ({ reanchored, reconnectsAt }) => {
+      const onConnectionLost = vi.fn();
+      const onReanchorSeek = vi.fn(() => Promise.resolve(reanchored));
+      await drainingHlsStream({ onConnectionLost, onReanchorSeek }, false);
+
+      await act(async () => {
+        await controls.current?.onSeek(1_200);
       });
 
-      act(() => {
-        controls.current?.onFullscreenToggle?.();
-      });
-
-      await waitFor(() => expect(webkitEnterFullscreen).toHaveBeenCalledOnce());
-      expect(requestFullscreen).toHaveBeenCalledTimes(mode === "rejecting" ? 1 : 0);
-
-      video.webkitDisplayingFullscreen = true;
-      act(() => {
-        controls.current?.onFullscreenToggle?.();
-      });
-      expect(webkitExitFullscreen).toHaveBeenCalledOnce();
+      expect(onReanchorSeek).toHaveBeenCalledExactlyOnceWith(1_200);
+      if (reconnectsAt) expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(...reconnectsAt);
+      else expect(onConnectionLost).not.toHaveBeenCalled();
     },
   );
 
-  it("tracks WebKit fullscreen events on the video element", async () => {
-    const { container } = renderPlayer();
+  it("keeps a seek back into the buffer when a draining stream's earlier reanchor fails", async () => {
+    const onConnectionLost = vi.fn();
+    let settleReanchor: (ok: boolean) => void = () => {};
+    const onReanchorSeek = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settleReanchor = resolve;
+        }),
+    );
+    const { video } = await drainingHlsStream({ onConnectionLost, onReanchorSeek }, false);
+    Object.defineProperty(video, "seekable", {
+      configurable: true,
+      value: { length: 1, start: () => 0, end: () => 70 } as unknown as TimeRanges,
+    });
 
-    const video = container.querySelector("video") as HTMLVideoElement & {
-      webkitDisplayingFullscreen?: boolean;
+    let outsideSeek: unknown;
+    act(() => {
+      outsideSeek = controls.current?.onSeek(1_200);
+    });
+    // The viewer seeks back into what is buffered before the reanchor fails.
+    act(() => controls.current?.onSeek(30));
+    await act(async () => {
+      settleReanchor(false);
+      await outsideSeek;
+    });
+
+    expect(onReanchorSeek).toHaveBeenCalledExactlyOnceWith(1_200);
+    expect(onConnectionLost).not.toHaveBeenCalled();
+    expect(video.currentTime).toBe(30);
+  });
+
+  it("skips from a draining stream's reconnect target after its reanchor fails", async () => {
+    const onConnectionLost = vi.fn();
+    const ready = vi.fn();
+    const onReanchorSeek = vi.fn((_seconds: number) => Promise.resolve(false));
+    const { rerenderPlayer } = await drainingHlsStream(
+      { onConnectionLost, onReanchorSeek, onPlaybackTransportReady: ready },
+      false,
+    );
+
+    await act(async () => {
+      await controls.current?.onSeek(1_200);
+    });
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(1_200, true);
+    // The session reports the failed reanchor as the reconnect starts.
+    rerenderPlayer({ replanError: "Update failed.", connectionStatus: "reconnecting" });
+    const transport = ready.mock.lastCall![0];
+    act(() => transport.skipForward());
+
+    expect(onReanchorSeek).toHaveBeenLastCalledWith(1_230);
+  });
+
+  it("hands a fatal hls.js network error on a stream that settled paused to the reconnect", async () => {
+    hlsJS.supported = true;
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    const onConnectionLost = vi.fn();
+    const onPlanFailure = vi.fn();
+    const plan = fixturePlanV3({
+      stream: {
+        url: "/playback/transcode/session-1/master.m3u8",
+        protocol: "hls",
+        headers: {},
+        header_refresh: "none",
+      },
+    });
+    const { container } = renderPlayer({
+      plan,
+      shouldAutoPlay: false,
+      onConnectionLost,
+      onPlanFailure,
+    });
+    const video = container.querySelector("video");
+    if (!video) throw new Error("expected video element");
+    await waitFor(() => expect(hlsJS.latest).not.toBeNull());
+
+    // With autoplay off, the first frame settles paused and never plays.
+    setElementBuffer(video, {
+      currentTime: 10,
+      bufferedEnd: 10,
+      readyState: HTMLMediaElement.HAVE_ENOUGH_DATA,
+    });
+    fireEvent.canPlay(video);
+    act(() =>
+      hlsJS.latest?.emit("error", { fatal: true, type: "networkError", details: "levelLoadError" }),
+    );
+
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(10, false);
+    expect(hlsJS.startLoad).not.toHaveBeenCalled();
+    expect(onPlanFailure).not.toHaveBeenCalled();
+  });
+
+  it("checks a draining HLS stream that was already stalled when hls.js gave up", async () => {
+    const onConnectionLost = vi.fn();
+    await drainingHlsStream({ onConnectionLost }, true, HTMLMediaElement.HAVE_METADATA);
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    // Two checks a second apart find the playhead where it was.
+    await waitFor(() => expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(10, true), {
+      timeout: 4_000,
+    });
+  });
+
+  it("reconnects a Watch Together seek a draining HLS stream cannot reach as paused", async () => {
+    const onConnectionLost = vi.fn();
+    const connection = roomConnection();
+    const { rerenderPlayer } = await drainingHlsStream({
+      onConnectionLost,
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: connection,
+    });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    rerenderPlayer({
+      watchTogetherConnection: {
+        ...connection,
+        transportCommand: {
+          command_id: "room-seek-1",
+          session_id: "session-1",
+          selection_revision: 1,
+          action: "seek",
+          position_seconds: 1_200,
+          execute_at: new Date().toISOString(),
+          issued_at: new Date().toISOString(),
+          playback_state: "paused",
+        },
+      },
+    });
+
+    await waitFor(() => expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(1_200, false));
+  });
+
+  it("reconnects when hls.js fails again while the stream drains", async () => {
+    const onConnectionLost = vi.fn();
+    await drainingHlsStream({ onConnectionLost });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+
+    // hls.js gives up on a playhead that stopped moving with media buffered.
+    act(() =>
+      hlsJS.latest?.emit("error", {
+        fatal: true,
+        type: "mediaError",
+        details: "bufferStalledError",
+      }),
+    );
+
+    expect(onConnectionLost).toHaveBeenCalledExactlyOnceWith(10, true);
+  });
+});
+
+describe("VideoPlayer session end", () => {
+  beforeEach(() => {
+    realtimeOptions.current = null;
+    controls.current = null;
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  // The server ends the session while a minimize is still finishing: the
+  // minimized player must still leave once the minimize is done.
+  it("leaves when the session ends while the player is minimizing", async () => {
+    let finishMinimize: () => void = () => {};
+    const onMinimize = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishMinimize = resolve;
+        }),
+    );
+    const onExit = vi.fn();
+    const { getByRole, rerenderPlayer } = renderPlayer({ onMinimize, onExit });
+
+    fireEvent.click(getByRole("button", { name: "Minimize player" }));
+    await waitFor(() => expect(onMinimize).toHaveBeenCalledOnce());
+
+    rerenderPlayer({ onMinimize, onExit, connectionStatus: "ended" });
+    await act(async () => {
+      finishMinimize();
+    });
+
+    await waitFor(() => expect(onExit).toHaveBeenCalledOnce());
+  });
+
+  // Three other leaves can arrive while a minimize holds the leave guard. Each
+  // must still leave the minimized player once the minimize is done (#5253).
+  async function minimizing(overrides: Partial<Parameters<typeof VideoPlayer>[0]> = {}) {
+    let finishMinimize: () => void = () => {};
+    const onMinimize = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishMinimize = resolve;
+        }),
+    );
+    const onExit = vi.fn();
+    const rendered = renderPlayer({ onMinimize, onExit, ...overrides });
+    fireEvent.click(rendered.getByRole("button", { name: "Minimize player" }));
+    await waitFor(() => expect(onMinimize).toHaveBeenCalledOnce());
+    return {
+      ...rendered,
+      onMinimize,
+      onExit,
+      finish: () =>
+        act(async () => {
+          finishMinimize();
+        }),
     };
+  }
 
-    video.webkitDisplayingFullscreen = true;
-    act(() => {
-      video.dispatchEvent(new Event("webkitbeginfullscreen"));
+  it("leaves when a realtime stop arrives while the player is minimizing", async () => {
+    const { onExit, finish } = await minimizing();
+
+    await act(async () => {
+      await realtimeOptions.current?.onCommand({
+        type: "command",
+        command_id: "stop-1",
+        session_id: "session-1",
+        name: "stop",
+      });
+    });
+    expect(onExit).not.toHaveBeenCalled();
+
+    await finish();
+    await waitFor(() => expect(onExit).toHaveBeenCalledOnce());
+  });
+
+  it("leaves for the rooms hub when the room closes while the player is minimizing", async () => {
+    const connection = roomConnection();
+    const { onMinimize, onExit, finish, rerenderPlayer } = await minimizing({
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: connection,
     });
 
-    expect(controls.current?.isFullscreen).toBe(true);
+    rerenderPlayer({
+      onMinimize,
+      onExit,
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: { ...connection, closedReason: "closed" },
+    });
+    expect(onExit).not.toHaveBeenCalled();
 
-    video.webkitDisplayingFullscreen = false;
-    act(() => {
-      video.dispatchEvent(new Event("webkitendfullscreen"));
+    await finish();
+    await waitFor(() =>
+      expect(onExit).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ destinationHref: "/rooms" }),
+      ),
+    );
+  });
+
+  it("leaves when the host stops room playback while the player is minimizing", async () => {
+    const connection = roomConnection();
+    const { onMinimize, onExit, finish, rerenderPlayer } = await minimizing({
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: connection,
     });
 
-    expect(controls.current?.isFullscreen).toBe(false);
+    rerenderPlayer({
+      onMinimize,
+      onExit,
+      watchTogetherRoomId: "room-1",
+      watchTogetherConnection: { ...connection, room: { ...connection.room!, phase: "lobby" } },
+    });
+    expect(onExit).not.toHaveBeenCalled();
+
+    await finish();
+    await waitFor(() => expect(onExit).toHaveBeenCalledOnce());
   });
 });

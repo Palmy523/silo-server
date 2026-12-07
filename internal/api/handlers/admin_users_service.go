@@ -3,18 +3,21 @@ package handlers
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Silo-Server/silo-server/internal/access"
 	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
+	"github.com/Silo-Server/silo-server/internal/auditmutation"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	"github.com/Silo-Server/silo-server/internal/cache"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 type adminAccountRepository interface {
@@ -26,7 +29,16 @@ type AdminAccountView struct {
 	Revision      int64
 	GroupRevision int64
 }
-type AdminProfileView struct{ ID, Name string }
+
+// AdminProfileView is one household profile on an account. LastSeenAt is the
+// latest time any device registration reported the profile; nil when none has.
+// The avatar fields match ProfileView's.
+type AdminProfileView struct {
+	ID, Name                        string
+	Avatar, AvatarURL, AvatarSource string
+	HasPIN, IsPrimary, IsChild      bool
+	LastSeenAt                      *time.Time
+}
 
 func (h *AdminHandler) AdminAccountCapabilities() (bool, bool) {
 	_, ok := h.userRepo.(adminAccountRepository)
@@ -45,7 +57,15 @@ func (h *AdminHandler) GetAdminAccount(ctx context.Context, id int) (AdminAccoun
 	if err != nil {
 		return AdminAccountView{}, err
 	}
-	return AdminAccountView{User: toAdminUserResponse(snapshot.User, group), Revision: snapshot.Revision, GroupRevision: groupRevision}, nil
+	view := toAdminUserResponse(snapshot.User, group)
+	// Last activity is a hint on the account, as on v1 GET /admin/users/{id};
+	// a failed lookup leaves it unknown rather than failing the read.
+	lastActive, err := h.loadUserLastActiveAt(ctx, []int{snapshot.User.ID})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to load admin user last activity", "component", "api", "user_id", snapshot.User.ID, "error", err)
+	}
+	applyLastActiveAt(&view, lastActive)
+	return AdminAccountView{User: view, Revision: snapshot.Revision, GroupRevision: groupRevision}, nil
 }
 func (h *AdminHandler) adminAccountGroup(ctx context.Context, user *models.User) (*access.GroupPolicy, int64, error) {
 	if user.Role == roleAdmin || user.AccessGroupID == nil {
@@ -70,11 +90,19 @@ func adminAccountTransactionGroup(ctx context.Context, tx pgx.Tx, user *models.U
 	}
 	return new(group.Policy()), group.Revision, nil
 }
-func validateAdminPassword(password string) error {
-	if utf8.RuneCountInString(password) < 8 || len(password) > 72 {
-		return fieldError("password", "Use at least 8 characters and at most 72 UTF-8 bytes")
+
+// validateAdminPassword applies the server's password policy to a password
+// an administrator sets.
+func (h *AdminHandler) validateAdminPassword(ctx context.Context, password string) error {
+	var settings auth.SettingsGetter
+	if h.SettingsRepo != nil {
+		settings = h.SettingsRepo
 	}
-	return nil
+	err := auth.CheckNewPassword(ctx, settings, password)
+	if message, ok := auth.PasswordRuleMessage(err); ok {
+		return fieldError("password", message).WithCause(err)
+	}
+	return err
 }
 
 func validateAdminIdentity(username, email, role string) error {
@@ -111,17 +139,32 @@ func (h *AdminHandler) CreateAdminAccount(ctx context.Context, input auth.Create
 	if err := validateAdminIdentity(input.User.Username, input.User.Email, input.User.Role); err != nil {
 		return 0, err
 	}
-	if err := validateAdminPassword(input.User.Password); err != nil {
+	if err := h.validateAdminPassword(ctx, input.User.Password); err != nil {
 		return 0, err
 	}
-	if actorIsScopedAPIKey(ctx) && input.User.Role == roleAdmin {
+	if apimw.IsScopedAPIKey(ctx) && input.User.Role == roleAdmin {
 		return 0, apiError(403, "insufficient_scope", "A scoped API key may not create an admin account")
+	}
+	if input.User.Role == roleAdmin {
+		actor, err := requestOwnerActor(ctx, h.userRepo)
+		if err != nil {
+			return 0, err
+		}
+		if err := auth.CheckGrantAdmin(actor, input.User.Role); err != nil {
+			return 0, ownerError(err)
+		}
 	}
 	if input.User.MaxProfiles != nil && *input.User.MaxProfiles < 1 {
 		return 0, fieldError("max_profiles", "Must be at least 1")
 	}
 	if err := validateStreamLimits(input.User.MaxStreams, input.User.MaxTranscodes); err != nil {
 		return 0, fieldError("max_streams", err.Error())
+	}
+	if input.User.MaxRemoteStreamBitrateKbps != nil && *input.User.MaxRemoteStreamBitrateKbps < 0 {
+		return 0, fieldError("max_remote_stream_bitrate_kbps", "Must be 0 (unlimited) or positive")
+	}
+	if input.User.MaxLocalStreamBitrateKbps != nil && *input.User.MaxLocalStreamBitrateKbps < 0 {
+		return 0, fieldError("max_local_stream_bitrate_kbps", "Must be 0 (unlimited) or positive")
 	}
 	if input.User.MaxPlaybackQuality != nil {
 		value, ok := access.ParsePlaybackQualityPreset(*input.User.MaxPlaybackQuality)
@@ -145,9 +188,14 @@ func (h *AdminHandler) CreateAdminAccount(ctx context.Context, input auth.Create
 	if err != nil {
 		return 0, err
 	}
+	audit, err := auditmutation.RecordUserMutation(ctx, tx, nil, user, true)
+	if err != nil {
+		return 0, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	auditmutation.CommitMutation(ctx, audit)
 	h.invalidateStats(ctx, cache.ChannelAdmin, cache.EventAdminStatsInvalidated, strconv.Itoa(user.ID))
 	return user.ID, nil
 }
@@ -157,7 +205,7 @@ func (h *AdminHandler) UpdateAdminAccount(ctx context.Context, id int, revision,
 		return 0, apiError(501, "capability_unsupported", "Guarded account management is unavailable")
 	}
 	if input.Password != nil {
-		if err := validateAdminPassword(*input.Password); err != nil {
+		if err := h.validateAdminPassword(ctx, *input.Password); err != nil {
 			return 0, err
 		}
 	}
@@ -178,11 +226,17 @@ func (h *AdminHandler) UpdateAdminAccount(ctx context.Context, id int, revision,
 	if input.Role != nil && *input.Role != roleAdmin && *input.Role != models.RoleUser {
 		return 0, fieldError("role", "Role must be admin or user")
 	}
-	if input.MaxProfiles != nil && *input.MaxProfiles < 1 {
+	if input.MaxProfiles.Value != nil && *input.MaxProfiles.Value < 1 {
 		return 0, fieldError("max_profiles", "Must be at least 1")
 	}
 	if err := validateStreamLimits(input.MaxStreams.Value, input.MaxTranscodes.Value); err != nil {
 		return 0, fieldError("max_streams", err.Error())
+	}
+	if input.MaxRemoteStreamBitrateKbps.Value != nil && *input.MaxRemoteStreamBitrateKbps.Value < 0 {
+		return 0, fieldError("max_remote_stream_bitrate_kbps", "Must be 0 (unlimited) or positive")
+	}
+	if input.MaxLocalStreamBitrateKbps.Value != nil && *input.MaxLocalStreamBitrateKbps.Value < 0 {
+		return 0, fieldError("max_local_stream_bitrate_kbps", "Must be 0 (unlimited) or positive")
 	}
 	if input.MaxPlaybackQuality.Value != nil {
 		value, ok := access.ParsePlaybackQualityPreset(*input.MaxPlaybackQuality.Value)
@@ -191,6 +245,11 @@ func (h *AdminHandler) UpdateAdminAccount(ctx context.Context, id int, revision,
 		}
 		input.MaxPlaybackQuality.Value = new(value)
 	}
+	actor, err := requestOwnerActor(ctx, h.userRepo)
+	if err != nil {
+		return 0, err
+	}
+	enableLocalLoginWithPassword(&input)
 	revoked := false
 	snapshot, err := repo.MutateAdminAccount(ctx, id, revision, &input, func(current *models.User, tx pgx.Tx) (bool, error) {
 		if revision != -1 {
@@ -202,17 +261,27 @@ func (h *AdminHandler) UpdateAdminAccount(ctx context.Context, id int, revision,
 				return false, auth.ErrAdminUserRevision
 			}
 		}
+		if err := auth.CheckOwnerUpdate(actor, current, input); err != nil {
+			return false, ownerError(err)
+		}
 		role := current.Role
 		if input.Role != nil {
 			role = *input.Role
 		}
-		if actorIsScopedAPIKey(ctx) && ((input.Role != nil && role == roleAdmin) || (current.Role == roleAdmin && (input.Password != nil || input.Role != nil))) {
-			return false, apiError(403, "insufficient_scope", "A scoped API key may not change admin credentials or grant admin")
+		if err := checkScopedAPIKeyUpdate(ctx, current, input); err != nil {
+			return false, err
+		}
+		if input.BreakGlass != nil && *input.BreakGlass && role != roleAdmin {
+			return false, fieldError("break_glass", "Only admin accounts can be break-glass accounts")
+		}
+		if err := auth.EnsureBreakGlassAfterAdminChange(ctx, tx, current, &input); err != nil {
+			return false, breakGlassError(err)
 		}
 		if input.AccessGroupID.Set {
 			if err := h.validateAdminGroup(ctx, tx, input.AccessGroupID.Value, role); err != nil {
 				return false, err
 			}
+			pinOnGroupChange(current, &input)
 		}
 		revoked = updateRequiresSessionRevocation(current, input)
 		return revoked, nil
@@ -223,6 +292,9 @@ func (h *AdminHandler) UpdateAdminAccount(ctx context.Context, id int, revision,
 	if revoked && h.OnUserSessionsRevoked != nil {
 		h.OnUserSessionsRevoked(ctx, id)
 	}
+	if accountScopeChanged(input) {
+		notifyAccountsScopeChanged(ctx, h.RecWorker, id)
+	}
 	return snapshot.Revision, nil
 }
 func (h *AdminHandler) DeleteAdminAccount(ctx context.Context, id int, revision, groupRevision int64) error {
@@ -230,7 +302,12 @@ func (h *AdminHandler) DeleteAdminAccount(ctx context.Context, id int, revision,
 	if !ok {
 		return apiError(501, "capability_unsupported", "Guarded account management is unavailable")
 	}
-	_, err := repo.MutateAdminAccount(ctx, id, revision, nil, func(current *models.User, tx pgx.Tx) (bool, error) {
+	actor, err := requestOwnerActor(ctx, h.userRepo)
+	if err != nil {
+		return err
+	}
+	var collections []string
+	_, err = repo.MutateAdminAccount(ctx, id, revision, nil, func(current *models.User, tx pgx.Tx) (bool, error) {
 		if revision != -1 {
 			_, actual, err := adminAccountTransactionGroup(ctx, tx, current)
 			if err != nil {
@@ -240,7 +317,15 @@ func (h *AdminHandler) DeleteAdminAccount(ctx context.Context, id int, revision,
 				return false, auth.ErrAdminUserRevision
 			}
 		}
-		return true, nil
+		if err := auth.CheckOwnerDelete(actor, current); err != nil {
+			return false, ownerError(err)
+		}
+		if err := auth.EnsureBreakGlassAfterAdminChange(ctx, tx, current, nil); err != nil {
+			return false, breakGlassError(err)
+		}
+		ids, err := h.deletedAccountCollections(ctx, tx, id)
+		collections = ids
+		return true, err
 	})
 	if err != nil {
 		return err
@@ -248,9 +333,30 @@ func (h *AdminHandler) DeleteAdminAccount(ctx context.Context, id int, revision,
 	if h.OnUserSessionsRevoked != nil {
 		h.OnUserSessionsRevoked(ctx, id)
 	}
+	removeDeletedCollectionArtwork(ctx, h.ArtworkStore, userCollectionImagePrefix, collections...)
+	h.sweepWatchlistTitles(ctx, id)
 	h.invalidateStats(ctx, cache.ChannelAdmin, cache.EventAdminStatsInvalidated, strconv.Itoa(id))
 	return nil
 }
+
+// enableLocalLoginWithPassword makes an administrator's password write turn
+// the account's local password sign-in back on: the password is only useful
+// with it, and it is how an administrator recovers an account whose external
+// sign-in provider is gone (docs/architecture/external-sign-in.md).
+func enableLocalLoginWithPassword(input *models.UpdateUserInput) {
+	if input.Password != nil && input.LocalPasswordLoginEnabled == nil {
+		input.LocalPasswordLoginEnabled = new(true)
+	}
+}
+
+// breakGlassError renders the break-glass requirement as the conflict it is.
+func breakGlassError(err error) error {
+	if errors.Is(err, auth.ErrBreakGlassRequired) {
+		return apiError(http.StatusConflict, "break_glass_required", "Local password sign-in is off, and this is the last break-glass admin that can still sign in with a password")
+	}
+	return err
+}
+
 func (h *AdminHandler) ImpersonateAdminAccount(ctx context.Context, id int, deviceName, ip string) (TokenPairView, error) {
 	claims := apimw.GetClaims(ctx)
 	if claims == nil || claims.TokenType == auth.TokenTypeAPIKey || claims.SessionID == "" {
@@ -263,7 +369,28 @@ func (h *AdminHandler) ImpersonateAdminAccount(ctx context.Context, id int, devi
 	if err != nil {
 		return TokenPairView{}, err
 	}
-	return TokenPairView(buildLoginResponse(pair, user, effectiveDownloadAllowed(ctx, user, h.groupPolicyProvider()), actor)), nil
+	return TokenPairView(buildLoginResponse(pair, user, effectiveAccountPolicy(ctx, user, h.groupPolicyProvider()), actor)), nil
+}
+
+// ownershipTransferrer moves the server Owner role. *auth.UserRepository
+// implements it.
+type ownershipTransferrer interface {
+	TransferOwnership(ctx context.Context, fromID, toID int) error
+}
+
+// TransferAdminOwnership makes account id the server Owner in place of the
+// caller, who must be the Owner acting from a signed-in session: an API key
+// or an impersonation session may not hand the server over.
+func (h *AdminHandler) TransferAdminOwnership(ctx context.Context, id int) error {
+	claims := apimw.GetClaims(ctx)
+	if !claims.IsOwnLoginSession() {
+		return ownerError(auth.ErrNotOwner)
+	}
+	repo, ok := h.userRepo.(ownershipTransferrer)
+	if !ok {
+		return apiError(501, "capability_unsupported", "Ownership transfer is unavailable")
+	}
+	return ownerError(repo.TransferOwnership(ctx, claims.UserID, id))
 }
 func (h *AdminHandler) ListAdminAccountProfiles(ctx context.Context, id int) ([]AdminProfileView, error) {
 	if _, err := h.userRepo.GetByID(ctx, id); err != nil {
@@ -283,9 +410,62 @@ func (h *AdminHandler) ListAdminAccountProfiles(ctx context.Context, id int) ([]
 	if err != nil {
 		return nil, err
 	}
+	// Last use is a hint on the profile list; a device registry failure
+	// leaves it unknown rather than failing the list.
+	devices, err := listRegisteredDevices(ctx, store)
+	if err != nil {
+		slog.WarnContext(ctx, "admin profile last-seen lookup failed", "component", "api", "user_id", id, "error", err)
+		devices = nil
+	}
+	lastSeen := profileLastSeen(devices)
 	result := make([]AdminProfileView, 0, len(rows))
 	for _, row := range rows {
-		result = append(result, AdminProfileView{ID: row.ID, Name: strings.TrimSpace(row.Name)})
+		view := AdminProfileView{ID: row.ID, Name: strings.TrimSpace(row.Name), Avatar: row.Avatar, HasPIN: row.PINHash != "", IsPrimary: row.IsPrimary, IsChild: row.IsChild}
+		view.AvatarSource, view.AvatarURL = h.resolveProfileAvatar(ctx, row.Avatar)
+		if at, ok := lastSeen[row.ID]; ok {
+			view.LastSeenAt = &at
+		}
+		result = append(result, view)
 	}
 	return result, nil
+}
+
+func (h *AdminHandler) resolveProfileAvatar(ctx context.Context, ref string) (source, url string) {
+	if h.ProfileAvatars == nil {
+		return resolveProfileAvatar(ctx, nil, 0, ref)
+	}
+	return h.ProfileAvatars.ResolveAvatar(ctx, ref)
+}
+
+// profileLastSeen is the latest device registration time per profile. A
+// registration whose timestamp does not parse as RFC 3339 is skipped rather
+// than guessed at.
+func profileLastSeen(devices []userstore.DeviceEntry) map[string]time.Time {
+	out := make(map[string]time.Time)
+	for _, device := range devices {
+		profileID := strings.TrimSpace(device.ProfileID)
+		at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(device.LastSeenAt))
+		if profileID == "" || err != nil {
+			continue
+		}
+		if current, ok := out[profileID]; !ok || at.After(current) {
+			out[profileID] = at
+		}
+	}
+	return out
+}
+
+// pinOnGroupChange pins an account an administrator moves to another access
+// group, so a sign-in provider's group rules leave it there. Resending the
+// same group, as a read-modify-write client does with every field, pins
+// nothing, and an explicit access_group_pinned in the request wins.
+func pinOnGroupChange(current *models.User, input *models.UpdateUserInput) {
+	if !input.AccessGroupID.Set || input.AccessGroupPinned != nil {
+		return
+	}
+	from, to := current.AccessGroupID, input.AccessGroupID.Value
+	if (from == nil && to == nil) || (from != nil && to != nil && *from == *to) {
+		return
+	}
+	input.AccessGroupPinned = new(true)
 }

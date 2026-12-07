@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -26,6 +27,14 @@ func NewSQLiteUserStore(db *sql.DB) *SQLiteUserStore {
 var _ userstore.UserStore = (*SQLiteUserStore)(nil)
 var _ userstore.DeviceRegistry = (*SQLiteUserStore)(nil)
 var _ userstore.WatchedBatchWriter = (*SQLiteUserStore)(nil)
+var _ userstore.PlaybackStopWriter = (*SQLiteUserStore)(nil)
+var _ userstore.SectionOverrideEnumerator = (*SQLiteUserStore)(nil)
+
+// ListAllSectionOverrides exposes the account-wide read capability used by
+// scheduled section maintenance.
+func (s *SQLiteUserStore) ListAllSectionOverrides(ctx context.Context) ([]userstore.SectionOverride, error) {
+	return ListAllSectionOverrides(ctx, s.db)
+}
 
 // --- Profiles ---
 
@@ -45,12 +54,8 @@ func (s *SQLiteUserStore) UpdateProfile(_ context.Context, id string, u userstor
 	return UpdateProfile(s.db, id, u)
 }
 
-func (s *SQLiteUserStore) DeleteProfile(_ context.Context, id string) error {
-	return DeleteProfile(s.db, id)
-}
-
-func (s *SQLiteUserStore) VerifyPIN(_ context.Context, profileID, pin string) (bool, error) {
-	return VerifyPIN(s.db, profileID, pin)
+func (s *SQLiteUserStore) DeleteProfile(ctx context.Context, id string) ([]string, error) {
+	return DeleteProfile(ctx, s.db, id)
 }
 
 // --- Progress ---
@@ -61,6 +66,52 @@ func (s *SQLiteUserStore) UpdateProgress(_ context.Context, profileID, mediaItem
 
 func (s *SQLiteUserStore) SetProgress(_ context.Context, profileID, mediaItemID string, position, duration float64, thresholds userstore.ProgressThresholds) error {
 	return SetProgress(s.db, profileID, mediaItemID, position, duration, thresholds)
+}
+
+func (s *SQLiteUserStore) CommitPlaybackStop(ctx context.Context, stop userstore.PlaybackStopWrite) ([]userstore.WatchHistoryEntry, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	entry := stop.Entry
+	// Reserve the stop identity independently of its removable history.
+	marker, err := tx.ExecContext(ctx, `
+		INSERT INTO playback_stop_commits (id, profile_id, expires_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		entry.ID, entry.ProfileID, stop.ReplayUntil.Unix())
+	if err != nil {
+		return nil, false, err
+	}
+	if written, err := marker.RowsAffected(); err != nil {
+		return nil, false, err
+	} else if written == 0 {
+		return nil, true, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM playback_stop_commits WHERE expires_at <= ?`, time.Now().Unix()); err != nil {
+		return nil, false, err
+	}
+	if _, err := addVisibleHistory(ctx, tx, entry); errors.Is(err, userstore.ErrHistoryEntryExists) {
+		return nil, true, tx.Commit()
+	} else if err != nil {
+		return nil, false, err
+	}
+	if err := setPlaybackProgress(tx, entry.ProfileID, entry.MediaItemID, stop.PositionSeconds, entry.DurationSeconds, stop.Thresholds); err != nil {
+		return nil, false, err
+	}
+	if _, err := updatePlaybackProgressHints(tx, entry.ProfileID, entry.MediaItemID, stop.Hints); err != nil {
+		return nil, false, err
+	}
+	spanned, err := markWatchedBatchTx(ctx, tx, entry.ProfileID, stop.SpannedTargets, stop.SpannedHistory)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return spanned, false, nil
 }
 
 func (s *SQLiteUserStore) SetProgressAt(_ context.Context, profileID, mediaItemID string, position, duration float64, completed bool, updatedAt time.Time) error {
@@ -83,6 +134,10 @@ func (s *SQLiteUserStore) ClearProgress(_ context.Context, profileID, mediaItemI
 	return ClearProgress(s.db, profileID, mediaItemID)
 }
 
+func (s *SQLiteUserStore) ClearResumePosition(_ context.Context, profileID, mediaItemID string, at time.Time) (bool, error) {
+	return ClearResumePosition(s.db, profileID, mediaItemID, at)
+}
+
 // MarkWatchedBatch is one of the few paths here that forwards ctx: the write
 // is transactional precisely so a canceled request marks nothing.
 func (s *SQLiteUserStore) MarkWatchedBatch(ctx context.Context, profileID string, targets []userstore.MarkWatchedTarget, entries []userstore.WatchHistoryEntry) ([]userstore.WatchHistoryEntry, error) {
@@ -103,6 +158,14 @@ func (s *SQLiteUserStore) GetProgress(_ context.Context, profileID, mediaItemID 
 
 func (s *SQLiteUserStore) ListProgress(_ context.Context, profileID, status string, limit, offset int) ([]userstore.WatchProgress, error) {
 	return ListProgress(s.db, profileID, status, limit, offset)
+}
+
+func (s *SQLiteUserStore) ListCompletedProgressSince(_ context.Context, profileID string, since, until time.Time, limit int) ([]userstore.WatchProgress, error) {
+	return ListCompletedProgressSince(s.db, profileID, since, until, limit)
+}
+
+func (s *SQLiteUserStore) ListProgressItemIDs(ctx context.Context, profileID string) ([]string, error) {
+	return ListProgressItemIDs(ctx, s.db, profileID)
 }
 
 func (s *SQLiteUserStore) ListProgressPage(_ context.Context, profileID, status string, after *userstore.ProgressKey, limit int) ([]userstore.WatchProgress, error) {
@@ -167,6 +230,10 @@ func (s *SQLiteUserStore) RemoveHistoryItems(_ context.Context, profileID string
 	return RemoveHistoryItems(s.db, profileID, mediaItemIDs, removedAt)
 }
 
+func (s *SQLiteUserStore) ClearWatchedState(_ context.Context, profileID string, mediaItemIDs []string, clearedAt time.Time) error {
+	return ClearWatchedState(s.db, profileID, mediaItemIDs, clearedAt)
+}
+
 func (s *SQLiteUserStore) DeleteHistoryBySource(_ context.Context, profileID string, mediaItemIDs []string, source userstore.WatchHistorySource) error {
 	return DeleteHistoryBySource(s.db, profileID, mediaItemIDs, source)
 }
@@ -183,9 +250,31 @@ func (s *SQLiteUserStore) DeleteHomeDismissal(_ context.Context, profileID, surf
 	return DeleteHomeDismissal(s.db, profileID, surface, mediaItemID)
 }
 
+// --- Not interested ---
+
+func (s *SQLiteUserStore) MarkNotInterested(_ context.Context, profileID, mediaItemID string) (bool, error) {
+	return MarkNotInterested(s.db, profileID, mediaItemID)
+}
+
+func (s *SQLiteUserStore) UnmarkNotInterested(_ context.Context, profileID, mediaItemID string) (bool, error) {
+	return UnmarkNotInterested(s.db, profileID, mediaItemID)
+}
+
+func (s *SQLiteUserStore) GetNotInterested(_ context.Context, profileID, mediaItemID string) (*userstore.NotInterestedEntry, error) {
+	return GetNotInterested(s.db, profileID, mediaItemID)
+}
+
+func (s *SQLiteUserStore) ListNotInterestedPage(_ context.Context, profileID string, after *userstore.ListKey, limit int) ([]userstore.NotInterestedEntry, error) {
+	return ListNotInterestedPage(s.db, profileID, after, limit)
+}
+
+func (s *SQLiteUserStore) ListNotInterestedByMediaItems(_ context.Context, profileID string, mediaItemIDs []string) (map[string]bool, error) {
+	return ListNotInterestedByMediaItems(s.db, profileID, mediaItemIDs)
+}
+
 // --- Favorites & Watchlist ---
 
-func (s *SQLiteUserStore) AddFavorite(_ context.Context, profileID, mediaItemID string) error {
+func (s *SQLiteUserStore) AddFavorite(_ context.Context, profileID, mediaItemID string) (bool, error) {
 	return AddFavorite(s.db, profileID, mediaItemID)
 }
 
@@ -193,7 +282,7 @@ func (s *SQLiteUserStore) AddFavoriteAt(_ context.Context, profileID, mediaItemI
 	return AddFavoriteAt(s.db, profileID, mediaItemID, addedAt)
 }
 
-func (s *SQLiteUserStore) RemoveFavorite(_ context.Context, profileID, mediaItemID string) error {
+func (s *SQLiteUserStore) RemoveFavorite(_ context.Context, profileID, mediaItemID string) (bool, error) {
 	return RemoveFavorite(s.db, profileID, mediaItemID)
 }
 
@@ -221,7 +310,7 @@ func (s *SQLiteUserStore) GetWatchlistEntry(_ context.Context, profileID, mediaI
 	return GetWatchlistEntry(s.db, profileID, mediaItemID)
 }
 
-func (s *SQLiteUserStore) AddToWatchlist(_ context.Context, profileID, mediaItemID string) error {
+func (s *SQLiteUserStore) AddToWatchlist(_ context.Context, profileID, mediaItemID string) (bool, error) {
 	return AddToWatchlist(s.db, profileID, mediaItemID)
 }
 
@@ -229,7 +318,7 @@ func (s *SQLiteUserStore) AddToWatchlistAt(_ context.Context, profileID, mediaIt
 	return AddToWatchlistAt(s.db, profileID, mediaItemID, addedAt)
 }
 
-func (s *SQLiteUserStore) RemoveFromWatchlist(_ context.Context, profileID, mediaItemID string) error {
+func (s *SQLiteUserStore) RemoveFromWatchlist(_ context.Context, profileID, mediaItemID string) (bool, error) {
 	return RemoveFromWatchlist(s.db, profileID, mediaItemID)
 }
 
@@ -285,6 +374,18 @@ func (s *SQLiteUserStore) AddCollectionItem(_ context.Context, collectionID, med
 	return AddCollectionItem(s.db, collectionID, mediaItemID, position)
 }
 
+var _ userstore.CollectionItemsAppender = (*SQLiteUserStore)(nil)
+
+func (s *SQLiteUserStore) AppendCollectionItems(ctx context.Context, collectionID string, mediaItemIDs []string) ([]string, error) {
+	var added []string
+	err := s.withImmediateSettingsTransaction(ctx, func(exec preferenceSettingsExecutor) error {
+		var err error
+		added, err = AppendCollectionItems(ctx, exec, collectionID, mediaItemIDs)
+		return err
+	})
+	return added, err
+}
+
 func (s *SQLiteUserStore) RemoveCollectionItem(_ context.Context, collectionID, mediaItemID string) error {
 	return RemoveCollectionItem(s.db, collectionID, mediaItemID)
 }
@@ -302,7 +403,7 @@ func (s *SQLiteUserStore) ReorderCollectionItems(_ context.Context, _ string, _ 
 	return fmt.Errorf("collection reordering is not supported on the SQLite user store")
 }
 
-func (s *SQLiteUserStore) ReorderCollections(_ context.Context, _ string, _ *string, _ []string) error {
+func (s *SQLiteUserStore) ReorderCollections(_ context.Context, _ string, _ []string) error {
 	return fmt.Errorf("collection reordering is not supported on the SQLite user store")
 }
 
@@ -340,8 +441,15 @@ func (s *SQLiteUserStore) ListSectionOverrides(_ context.Context, profileID, sco
 	return ListSectionOverrides(s.db, profileID, scope, libraryID)
 }
 
-func (s *SQLiteUserStore) SaveSectionOverrides(_ context.Context, profileID, scope, libraryID string, overrides []userstore.SectionOverride) error {
-	return SaveSectionOverrides(s.db, profileID, scope, libraryID, overrides)
+func (s *SQLiteUserStore) SaveSectionOverrides(ctx context.Context, profileID, scope, libraryID string, listed []string, overrides []userstore.SectionOverride) error {
+	if listed == nil {
+		return SaveSectionOverrides(s.db, profileID, scope, libraryID, overrides)
+	}
+	return s.saveScopedSectionOverrides(ctx, profileID, scope, libraryID, listed, overrides)
+}
+
+func (s *SQLiteUserStore) RenameCollectionRows(ctx context.Context, kind, collectionID, oldTitle, newTitle string, visibleTo func(profileID string) bool) error {
+	return RenameCollectionRows(ctx, s.db, kind, collectionID, oldTitle, newTitle, visibleTo)
 }
 
 func (s *SQLiteUserStore) ResetSectionOverrides(_ context.Context, profileID, scope, libraryID string) error {
@@ -462,6 +570,12 @@ func (s *SQLiteUserStore) GetCollectionSortPreference(_ context.Context, profile
 	return GetCollectionSortPreference(s.db, profileID, collectionKind, collectionID)
 }
 
+var _ userstore.CollectionSortPreferenceLister = (*SQLiteUserStore)(nil)
+
+func (s *SQLiteUserStore) ListCollectionSortPreferences(ctx context.Context, profileID string) ([]userstore.CollectionSortPreference, error) {
+	return ListCollectionSortPreferences(ctx, s.db, profileID)
+}
+
 func (s *SQLiteUserStore) ClearCollectionSortPreference(_ context.Context, profileID, collectionKind, collectionID string) error {
 	return ClearCollectionSortPreference(s.db, profileID, collectionKind, collectionID)
 }
@@ -550,6 +664,6 @@ func (s *SQLiteUserStore) DeleteExpiredSettingMutations(_ context.Context, befor
 	return DeleteExpiredSettingMutations(s.db, before)
 }
 
-func (s *SQLiteUserStore) ListAdminSettingValuesPage(ctx context.Context, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
-	return listAdminSettingValuesPage(ctx, s.db, after, limit)
+func (s *SQLiteUserStore) ListAdminSettingValuesPage(ctx context.Context, filter userstore.AdminSettingValueFilter, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
+	return listAdminSettingValuesPage(ctx, s.db, filter, after, limit)
 }

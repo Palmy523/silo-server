@@ -6,20 +6,24 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/oklog/ulid/v2"
+
 	"github.com/Silo-Server/silo-server/internal/adminjob"
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	evt "github.com/Silo-Server/silo-server/internal/events"
 	"github.com/Silo-Server/silo-server/internal/historyimport"
+	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/notifications"
 	"github.com/Silo-Server/silo-server/internal/scanqueue"
 	"github.com/Silo-Server/silo-server/internal/taskmanager"
-	"github.com/gorilla/websocket"
-	"github.com/oklog/ulid/v2"
+
+	"github.com/Silo-Server/silo-server/internal/wsconn"
 )
 
 type historyImportActiveLister interface {
@@ -75,7 +79,6 @@ type activeScanLister interface {
 type EventsHandler struct {
 	hub            *evt.Hub
 	jobs           *AdminJobsHandler
-	admin          *AdminHandler
 	tasks          taskInfoLister
 	scans          *evt.ScanRegistry
 	persistedScans activeScanLister
@@ -94,7 +97,6 @@ func (h *EventsHandler) SetNotificationsSystem(system *notifications.System) {
 func NewEventsHandler(
 	hub *evt.Hub,
 	jobs *AdminJobsHandler,
-	admin *AdminHandler,
 	tasks taskInfoLister,
 	scans *evt.ScanRegistry,
 	persistedScans *scanqueue.Service,
@@ -103,7 +105,6 @@ func NewEventsHandler(
 	return &EventsHandler{
 		hub:            hub,
 		jobs:           jobs,
-		admin:          admin,
 		tasks:          tasks,
 		scans:          scans,
 		persistedScans: persistedScans,
@@ -111,43 +112,12 @@ func NewEventsHandler(
 	}
 }
 
-func (h *EventsHandler) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.hub == nil {
-		http.Error(w, "events unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	claims := apimw.GetClaims(r.Context())
-	if claims == nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Browsers cannot set custom headers on websocket handshakes, so profile
-	// identity arrives as a short-lived single-use ticket minted via
-	// POST /events/ws-ticket. A connection without a ticket stays unbound and
-	// simply cannot subscribe to the profile-scoped notifications channel.
-	boundProfileID := ""
-	if ticket := r.URL.Query().Get("ticket"); ticket != "" && h.notifications != nil {
-		ticketUserID, ticketProfileID, ok := h.notifications.Tickets.Consume(r.Context(), ticket)
-		if ok && ticketUserID == claims.UserID {
-			boundProfileID = ticketProfileID
-		} else {
-			// Expired, reused, consumed on a different node, or minted for
-			// another user: degrade to an unbound connection instead of
-			// failing the handshake. The binding grants nothing on its own —
-			// the client retries it when its notifications subscription is
-			// rejected — whereas a hard 403 would take down every realtime
-			// channel over a notifications-only concern.
-			slog.WarnContext(r.Context(), "events: websocket ticket rejected; connection unbound", "component", "api",
-				"user_id", claims.UserID)
-		}
-	}
-
-	h.serveWebSocket(w, r, claims, boundProfileID, wsUpgrader)
-}
-
-func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, claims *auth.Claims, boundProfileID string, upgrader websocket.Upgrader) {
+// serveWebSocket runs one events connection. When accessChanged closes, the
+// loop tells the client its access changed and closes the connection with
+// SocketCloseAccessChanged; a nil channel never fires. When the request
+// context ends with a cause socketCloseFrame names (a v2 recheck or the
+// lifetime deadline), the connection ends with that close frame.
+func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, claims *auth.Claims, boundProfileID string, upgrader websocket.Upgrader, accessChanged <-chan struct{}) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		// The Android/KMP client has a long history of silent handshake
@@ -167,8 +137,9 @@ func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, c
 		)
 		return
 	}
-	defer conn.Close()
-	stopClose := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	closer := newSocketCloser(conn)
+	defer func() { closer.close(context.Cause(r.Context())) }()
+	stopClose := closer.closeWhenDone(r.Context())
 	defer stopClose()
 	configureWebSocket(conn)
 	conn.SetReadLimit(maxEventsFrameBytes)
@@ -182,7 +153,7 @@ func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, c
 		return writeWebSocketControl(conn, websocket.PingMessage, nil)
 	})
 
-	allowedChannels := allowedChannelsForRole(claims.Role)
+	allowedChannels := allowedChannelsForClaims(claims)
 
 	// A connection may declare its channels on the URL instead of sending a
 	// subscribe frame. That is all an observer needs — subscribe is the only
@@ -234,7 +205,7 @@ func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, c
 	go func() {
 		defer close(readDone)
 		for {
-			_, data, readErr := conn.ReadMessage()
+			_, data, readErr := wsconn.ReadMessage(conn, maxEventsFrameBytes)
 			if readErr != nil {
 				return
 			}
@@ -286,6 +257,12 @@ func (h *EventsHandler) serveWebSocket(w http.ResponseWriter, r *http.Request, c
 		case <-ctx.Done():
 			return
 		case <-readDone:
+			return
+		case <-accessChanged:
+			// The frame goes first, so a client that reads frames but not
+			// close codes still learns why.
+			_ = writeWebSocketJSON(conn, evt.EventsAccessChangedMessage{Type: eventsAccessChanged})
+			closer.close(errSocketAccessChanged)
 			return
 		case <-deadlineC:
 			writeWebSocketError(conn, "bad_request", "subscribe is required within "+subscribeGracePeriod.String())
@@ -505,6 +482,42 @@ func parseDeclaredChannels(query url.Values) ([]evt.EventChannel, bool) {
 	return channels, true
 }
 
+// allowedChannelsForClaims is allowedChannelsForRole, less the household
+// channels a remote-playback handoff may not see (history imports cover every
+// profile on the account), and narrowed to its scopes for a scoped API key.
+func allowedChannelsForClaims(claims *auth.Claims) []evt.EventChannel {
+	if claims.IsRemotePlayback() {
+		return []evt.EventChannel{evt.ChannelCatalog, evt.ChannelUserState, evt.ChannelUserSettings, evt.ChannelNotifications}
+	}
+	if len(claims.APIKeyScopes) > 0 {
+		if claims.Role == models.RoleAdmin && slices.Contains(claims.APIKeyScopes, auth.ScopeAdminMonitorRead) {
+			return slices.Clone(monitorKeyChannels)
+		}
+		// A user key gets the channel of each event scope it holds. The
+		// rest stay closed: settings and history imports have no user
+		// scope.
+		var channels []evt.EventChannel
+		if slices.Contains(claims.APIKeyScopes, auth.ScopeCatalogRead) {
+			channels = append(channels, evt.ChannelCatalog)
+		}
+		if slices.Contains(claims.APIKeyScopes, auth.ScopeWatchRead) {
+			channels = append(channels, evt.ChannelUserState)
+		}
+		if slices.Contains(claims.APIKeyScopes, auth.ScopeNotifications) {
+			channels = append(channels, evt.ChannelNotifications)
+		}
+		return channels
+	}
+	return allowedChannelsForRole(claims.Role)
+}
+
+// monitorKeyChannels are what an admin:monitor:read key may subscribe to:
+// live sessions, catalog changes and download changes. Jobs carry artifact
+// URLs and request payloads and scans carry library paths, which monitoring
+// never reads; download_preparations stays closed so a future preparation
+// event is not handed to scoped keys unreviewed.
+var monitorKeyChannels = []evt.EventChannel{evt.ChannelCatalog, evt.ChannelSessions, evt.ChannelDownloads}
+
 func allowedChannelsForRole(role string) []evt.EventChannel {
 	channels := []evt.EventChannel{
 		evt.ChannelCatalog,
@@ -520,6 +533,8 @@ func allowedChannelsForRole(role string) []evt.EventChannel {
 			evt.ChannelTasks,
 			evt.ChannelScans,
 			evt.ChannelSettings,
+			evt.ChannelDownloadPreparations,
+			evt.ChannelDownloads,
 		)
 	}
 	return channels
@@ -539,7 +554,32 @@ func allowsEventForClaims(claims *auth.Claims, boundProfileID string, env evt.En
 			env.UserID == claims.UserID &&
 			env.ProfileID == boundProfileID
 	}
+	switch env.Channel {
+	case evt.ChannelUserState:
+		// Personal state never inherits the administrator's account-wide reach.
+		if env.UserID <= 0 || env.UserID != claims.UserID || boundProfileID == "" || env.ProfileID != boundProfileID {
+			return false
+		}
+	case evt.ChannelUserSettings:
+		// An administrator default reaches every viewer: it names no account
+		// or profile and carries the key, never a value.
+		if env.AllViewers && env.UserID == 0 && env.ProfileID == "" {
+			return true
+		}
+		// An empty profile identifies an account-scoped settings change.
+		if env.UserID <= 0 || env.UserID != claims.UserID {
+			return false
+		}
+		if env.ProfileID != "" && (boundProfileID == "" || env.ProfileID != boundProfileID) {
+			return false
+		}
+	}
 	if env.UserID > 0 && claims.Role != "admin" && env.UserID != claims.UserID {
+		return false
+	}
+	// A remote-playback handoff sees its bound profile's events, not those
+	// of the account's other profiles.
+	if claims.IsRemotePlayback() && env.ProfileID != "" && env.ProfileID != claims.ProfileID {
 		return false
 	}
 	return true
@@ -563,7 +603,12 @@ func (h *EventsHandler) snapshotForChannel(
 	channel evt.EventChannel,
 ) (json.RawMessage, error) {
 	switch channel {
-	case evt.ChannelCatalog, evt.ChannelUserState:
+	case evt.ChannelCatalog, evt.ChannelUserState, evt.ChannelSessions:
+		// Session frames are cues: clients re-read GET /api/v2/admin/sessions.
+		return json.RawMessage("null"), nil
+	case evt.ChannelDownloadPreparations, evt.ChannelDownloads:
+		// Events only say what changed; clients re-read the admin list, and a
+		// null snapshot tells a reconnecting client to do so.
 		return json.RawMessage("null"), nil
 	case evt.ChannelNotifications:
 		// Recent unread deliveries for the bound profile so reconnecting
@@ -572,7 +617,7 @@ func (h *EventsHandler) snapshotForChannel(
 		if h == nil || h.notifications == nil || boundProfileID == "" {
 			return json.RawMessage("[]"), nil
 		}
-		rows, err := h.notifications.Deliveries.RecentUnread(r.Context(), boundProfileID, 25)
+		rows, err := h.notifications.Deliveries.RecentUnread(r.Context(), claims.UserID, boundProfileID, 25)
 		if err != nil {
 			return nil, err
 		}
@@ -590,15 +635,6 @@ func (h *EventsHandler) snapshotForChannel(
 			response = append(response, adminJobToResponse(r, job, h.jobs.store))
 		}
 		return marshalJSON(response), nil
-	case evt.ChannelSessions:
-		if h == nil || h.admin == nil {
-			return json.RawMessage("[]"), nil
-		}
-		sessions, err := h.admin.loadPlaybackSessions(r.Context(), r)
-		if err != nil {
-			return nil, err
-		}
-		return marshalJSON(sessions), nil
 	case evt.ChannelTasks:
 		if h == nil || h.tasks == nil {
 			return json.RawMessage("[]"), nil
@@ -639,6 +675,9 @@ func (h *EventsHandler) snapshotForChannel(
 		runs, err := h.historyImports.ListActiveRuns(r.Context(), claims.UserID)
 		if err != nil {
 			return nil, err
+		}
+		for i := range runs {
+			runs[i] = historyimport.PublicRun(runs[i])
 		}
 		return marshalJSON(runs), nil
 	default:
@@ -683,7 +722,7 @@ func (h *EventsHandler) writeEventFrame(
 	env evt.Envelope,
 ) error {
 	data := env.Data
-	if len(data) == 0 || (env.Channel == evt.ChannelSessions && env.Event == "sessions.replaced") {
+	if len(data) == 0 {
 		snapshot, err := h.snapshotForChannel(r, claims, boundProfileID, env.Channel)
 		if err != nil {
 			// Drop the frame but keep the stream open (same contract as

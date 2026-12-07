@@ -11,35 +11,74 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/lang"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
-const browseSortRecentlyAdded = "recently_added"
+const (
+	browseSortRecentlyAdded  = "recently_added"
+	browseTypeEpisode        = "episode"
+	BrowseSortTitle          = "sort_title"
+	BrowseSortReleaseDate    = "release_date"
+	BrowseSortCreatedAt      = "created_at"
+	BrowseSortYear           = "year"
+	BrowseSortRatingIMDB     = "rating_imdb"
+	BrowseSortRatingRTCritic = "rating_rt_critic"
+	BrowseOrderDescending    = "desc"
+)
 
 // BrowseFilters represents all supported filter, sort, and pagination parameters
 // for the /items browse endpoint.
 type BrowseFilters struct {
-	Type               string   // single type ("movie") or comma-separated ("movie,series")
-	Genre              string   // single genre filter (GIN index)
-	NamePrefix         string   // case-insensitive prefix filter on sort_title/title
+	Type               string // single type ("movie") or comma-separated ("movie,series")
+	Genre              string // single genre filter (GIN index)
+	UserID             int
+	ProfileID          string
+	IsFavorite         bool
+	IsPlayed           *bool
+	IsResumable        bool
+	Genres             []string // any matching genre
+	Years              []int    // exact release years
+	SearchTerm         string   // case-insensitive literal title substring
+	NamePrefix         string   // case-insensitive prefix filter on the sort_title order key
 	ContentIDs         []string // optional allowlist of exact content IDs
 	LibraryID          int      // filter by specific library
 	LibraryIDs         []int    // accessible library IDs (nil = all)
 	DisabledLibraryIDs []int    // libraries whose membership globally hides an item
-	MaxContentRating   string   // maximum allowed content rating ceiling
+	// MaturityLimits mirrors AccessFilter.MaturityLimits.
+	access.MaturityLimits
 	YearMin            int      // minimum year (inclusive)
 	YearMax            int      // maximum year (inclusive)
 	ContentRating      []string // comma-separated content ratings (e.g., PG-13, TV-MA)
 	Status             string   // pending, matched, unmatched (optional filter)
 	PersonID           int64    // filter items by person (joins item_people)
-	Sort               string   // created_at, release_date, rating_imdb, rating_tmdb, year, sort_title, recently_added
+	Sort               string   // created_at, release_date, rating_imdb, rating_tmdb, rating_rt_critic, year, sort_title, recently_added
 	Order              string   // asc, desc
 	Limit              int
 	MaxLimit           int // optional caller-specific cap; zero keeps the default browse cap
 	Offset             int
 	SnapshotAt         *time.Time // pagination fence: exclude items created after this timestamp
 	RequireBackdrop    bool       // only return items with a non-empty backdrop_path (Jellyfin ImageTypes=Backdrop filter)
+	AudioLanguages     []string   // any accessible file has an audio track in one of these languages
+	SubtitleLanguages  []string   // any accessible file has an embedded or external subtitle in one of these languages
+	MaxPlaybackQuality string     // viewer quality ceiling for file-level language predicates and facets
+	// Jellyfin-compat predicates, applied by appendCompatBrowsePredicates.
+	// NameLessThan and NameStartsWithOrGreater compare the sort_title order key
+	// so a count of the preceding rows is a grid position (letter jump).
+	NameLessThan            string
+	NameStartsWithOrGreater string
+	ExcludeContentIDs       []string
+	Studios                 []string // any matching studio name
+	OfficialRatings         []string // exact content ratings
+	MinCommunityRating      float64  // minimum rating_imdb, the compat CommunityRating
+	MinCriticRating         float64  // minimum rating_rt_critic, the compat CriticRating
+	MinPremiereDate         string   // inclusive YYYY-MM-DD on release/first-air date
+	MaxPremiereDate         string   // inclusive YYYY-MM-DD on release/first-air date
+	// ScopeFacetFilesToAccess limits the audio/subtitle language facets to
+	// files the viewer may play (library lists and MaxPlaybackQuality), as the
+	// Jellyfin-compat Filters2 languages must agree with its language filters.
+	ScopeFacetFilesToAccess bool
 	// Internal source scope stays in SQL instead of materializing an ID allowlist.
 	contentSourceSQL  string
 	contentSourceArgs []any
@@ -55,11 +94,26 @@ type BrowseResult struct {
 // BrowseRepository provides browse/filter queries on the media_items table.
 type BrowseRepository struct {
 	pool *pgxpool.Pool
+	// facetValues caches facet value lists for typeahead; every resolver
+	// over this repository shares it.
+	facetValues *facetValueCache
+	// technicalFacets caches the resolution and track language lists of
+	// scopes; see technicalFacetCache.
+	technicalFacets *technicalFacetCache
 }
 
 // NewBrowseRepository creates a new BrowseRepository.
 func NewBrowseRepository(pool *pgxpool.Pool) *BrowseRepository {
-	return &BrowseRepository{pool: pool}
+	return &BrowseRepository{
+		pool:            pool,
+		facetValues:     newFacetValueCache(facetValueCacheTTL, facetValueCacheBudget),
+		technicalFacets: newTechnicalFacetCache(),
+	}
+}
+
+// facetFetcher returns the production facetFetcher over this repository.
+func (r *BrowseRepository) facetFetcher() *pgxFacetFetcher {
+	return &pgxFacetFetcher{pool: r.pool, values: r.facetValues, technical: r.technicalFacets}
 }
 
 // Pool returns the underlying pgx pool for ad-hoc queries.
@@ -128,6 +182,28 @@ func (r *BrowseRepository) browse(ctx context.Context, filters BrowseFilters, in
 		Total:   total,
 		HasMore: hasMore,
 	}, nil
+}
+
+// BrowseCount returns the total a browse of filters would report without
+// fetching a page (Jellyfin's Limit=0).
+func (r *BrowseRepository) BrowseCount(ctx context.Context, filters BrowseFilters) (int, error) {
+	// The sort never changes which items match, and the count has no ORDER
+	// BY, so leave it out: recently_added would join and group every
+	// membership row only to order them.
+	filters.Sort = ""
+	plan, earlyEmpty, err := r.buildBrowsePlan(filters)
+	if err != nil {
+		return 0, err
+	}
+	if earlyEmpty {
+		return 0, nil
+	}
+	countSQL, countArgs := plan.countSQL()
+	var total int
+	if err := r.pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("count browse: %w", err)
+	}
+	return total, nil
 }
 
 // BrowseRecentlyAddedAcrossLibraries serves a recently_added browse spanning
@@ -374,6 +450,20 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 	if filters.Offset < 0 {
 		filters.Offset = 0
 	}
+	// scopeLibraryIDs restricts which library rows the browse joins. A browse
+	// of one library that also carries the viewer's allowed libraries (as every
+	// Jellyfin library browse does) is still a single-library browse: the
+	// allowed list either contains that library and adds nothing, or leaves
+	// nothing to return. Leaving it out keeps the single-library index walk
+	// below. filters.LibraryIDs itself stays set: the file-level predicates
+	// (audio and subtitle languages) still limit files to allowed libraries.
+	scopeLibraryIDs := filters.LibraryIDs
+	if filters.LibraryID > 0 && filters.LibraryIDs != nil {
+		if !slices.Contains(filters.LibraryIDs, filters.LibraryID) {
+			return browseQueryPlan{}, true, nil
+		}
+		scopeLibraryIDs = nil
+	}
 	if filters.Order == "" {
 		filters.Order = "desc"
 	}
@@ -410,6 +500,7 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 	}
 
 	appendBrowseContentSource(filters, &conditions, &args, &argIdx)
+	appendCompatBrowsePredicates(filters, &conditions, &args, &argIdx)
 
 	// Genre filter (GIN array containment).
 	if filters.Genre != "" {
@@ -419,16 +510,7 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 	}
 
 	if prefix := strings.TrimSpace(filters.NamePrefix); prefix != "" {
-		// Dual-column OR so titles without a curated sort_title still match.
-		// First arm matches the idx_media_items_sort_key expression
-		// (LOWER(COALESCE(NULLIF(BTRIM(sort_title),''), title))) so the
-		// anchored LIKE is sargable; second arm uses idx_media_items_search_exact_title
-		// (LOWER(title)). Both arms are equivalent when sort_title is empty,
-		// which is harmless — the planner can BitmapOr the two index scans.
-		conditions = append(conditions, fmt.Sprintf(
-			"(LOWER(COALESCE(NULLIF(BTRIM(mi.sort_title), ''), mi.title)) LIKE $%d ESCAPE '\\' OR LOWER(mi.title) LIKE $%d ESCAPE '\\')",
-			argIdx, argIdx,
-		))
+		conditions = append(conditions, sortTitlePrefixCondition(argIdx))
 		args = append(args, likePrefixPattern(prefix))
 		argIdx++
 	}
@@ -466,8 +548,13 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 		conditions = append(conditions, "NULLIF(BTRIM(mi.backdrop_path), '') IS NOT NULL")
 	}
 
-	// Library access control: restrict to user's accessible libraries.
-	needsLibJoin := filters.LibraryID > 0 || filters.LibraryIDs != nil || filters.Sort == browseSortRecentlyAdded
+	// Library access control: restrict to user's accessible libraries. A
+	// library allowance is an EXISTS membership check (see below), not a join:
+	// joining it fans a title in several allowed libraries out into rows that
+	// a GROUP BY over every item column then has to sort back together. Only
+	// the recently_added sort, which orders by the earliest first_seen_at
+	// among the allowed libraries, joins and aggregates the membership rows.
+	needsLibJoin := filters.LibraryID > 0 || filters.Sort == browseSortRecentlyAdded
 	needsPersonJoin := filters.PersonID > 0
 	// When filtering by exactly one library and no person join, each
 	// content_id matches at most one mil row, so the GROUP BY usually added
@@ -475,7 +562,7 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 	// mil.first_seen_at exploit idx_item_libraries_folder_seen_content
 	// directly — turning a full-library scan + heapsort into a top-N index
 	// walk.
-	singleLibraryNoDedup := filters.LibraryID > 0 && filters.LibraryIDs == nil && !needsPersonJoin
+	singleLibraryNoDedup := filters.LibraryID > 0 && scopeLibraryIDs == nil && !needsPersonJoin
 
 	if filters.PersonID > 0 {
 		conditions = append(conditions, fmt.Sprintf("ip.person_id = $%d", argIdx))
@@ -489,22 +576,31 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 		argIdx++
 	}
 
-	if filters.LibraryIDs != nil {
-		if len(filters.LibraryIDs) == 0 {
+	// allowedArgIdx is the placeholder of the allowed library IDs when the
+	// allowance is an EXISTS check, so the select list can reuse it for the
+	// item's added_at; 0 otherwise.
+	allowedArgIdx := 0
+	if scopeLibraryIDs != nil {
+		if len(scopeLibraryIDs) == 0 {
 			// User has empty library access — return no results.
 			return browseQueryPlan{}, true, nil
 		}
-		conditions = append(conditions, fmt.Sprintf("mil.media_folder_id = ANY($%d)", argIdx))
-		args = append(args, filters.LibraryIDs)
+		if needsLibJoin {
+			conditions = append(conditions, fmt.Sprintf("mil.media_folder_id = ANY($%d)", argIdx))
+		} else {
+			allowedArgIdx = argIdx
+			conditions = append(conditions, libraryAccessConditions("mi.content_id", allowedArgIdx, 0)...)
+		}
+		args = append(args, scopeLibraryIDs)
 		argIdx++
 	}
 
+	// Without the membership join or an allowance an item must still belong to
+	// some library; the allowance's EXISTS already requires that.
+	if !needsLibJoin && allowedArgIdx == 0 {
+		conditions = append(conditions, InSomeLibraryWhere("mi.content_id"))
+	}
 	if len(filters.DisabledLibraryIDs) > 0 {
-		if !needsLibJoin {
-			conditions = append(conditions,
-				"EXISTS (SELECT 1 FROM media_item_libraries mil_scope_any WHERE mil_scope_any.content_id = mi.content_id)",
-			)
-		}
 		conditions = append(conditions, fmt.Sprintf(
 			"NOT EXISTS (SELECT 1 FROM media_item_libraries mil_scope_out WHERE mil_scope_out.content_id = mi.content_id AND mil_scope_out.media_folder_id = ANY($%d))",
 			argIdx,
@@ -513,7 +609,7 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 		argIdx++
 	}
 
-	applyAccessFilter("mi", AccessFilter{MaxContentRating: filters.MaxContentRating}, &conditions, &args, &argIdx)
+	applyAccessFilter("mi", AccessFilter{MaturityLimits: filters.MaturityLimits}, &conditions, &args, &argIdx)
 
 	// Manga chapters (type='ebook' rows linked into a manga series) are internal
 	// sub-units and must never surface as standalone catalog items.
@@ -562,10 +658,22 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 		// Project mil.first_seen_at directly so ORDER BY can use the index.
 		selectClause += ", mil.first_seen_at"
 	case needsLibJoin:
-		// Multi-library or disabled-library filter: dedup with GROUP BY and
-		// expose the earliest first_seen_at as the "added at" timestamp.
+		// recently_added across libraries, or one library with a person join:
+		// dedup with GROUP BY and expose the earliest first_seen_at as the
+		// "added at" timestamp.
 		selectClause += ", MIN(mil.first_seen_at)"
 		groupByClause = "GROUP BY " + browseGroupByColumns("mi")
+	case allowedArgIdx > 0:
+		// Library allowance: "added at" is still the earliest first_seen_at
+		// among the allowed libraries. Only the returned page evaluates it,
+		// as no ORDER BY here reads it.
+		selectClause += fmt.Sprintf(
+			", (SELECT MIN(added.first_seen_at) FROM media_item_libraries added WHERE added.content_id = mi.content_id AND added.media_folder_id = ANY($%d))",
+			allowedArgIdx,
+		)
+		if needsPersonJoin {
+			groupByClause = "GROUP BY " + browseGroupByColumns("mi")
+		}
 	case needsPersonJoin:
 		// Person join needs GROUP BY to deduplicate, but mil is not available.
 		selectClause += ", mi.created_at"
@@ -589,10 +697,14 @@ func (r *BrowseRepository) buildBrowsePlan(filters BrowseFilters) (browseQueryPl
 	}, false, nil
 }
 
-// filterWhereClause builds the common WHERE clause and FROM clause used by the
-// ListXxx distinct-value methods.  If the returned earlyEmpty flag is true the
-// caller should return an empty result immediately (e.g. when LibraryIDs is an
-// empty slice).
+// RestrictToLibraryCollection limits a browse to the members of a stored
+// library collection. The membership is joined in SQL rather than passed as a
+// ContentIDs allowlist, so a large collection costs one page, not every ID.
+func (f *BrowseFilters) RestrictToLibraryCollection(collectionID string) {
+	f.contentSourceSQL = "SELECT media_item_id FROM library_collection_items WHERE collection_id = $1"
+	f.contentSourceArgs = []any{collectionID}
+}
+
 func appendBrowseContentSource(filters BrowseFilters, conditions *[]string, args *[]any, argIdx *int) {
 	if filters.contentSourceSQL == "" {
 		return
@@ -602,6 +714,10 @@ func appendBrowseContentSource(filters BrowseFilters, conditions *[]string, args
 	*argIdx += len(filters.contentSourceArgs)
 }
 
+// filterWhereClause builds the common WHERE clause and FROM clause used by the
+// ListXxx distinct-value methods.  If the returned earlyEmpty flag is true the
+// caller should return an empty result immediately (e.g. when LibraryIDs is an
+// empty slice).
 func filterWhereClause(filters BrowseFilters) (fromClause, whereClause string, args []any, earlyEmpty bool) {
 	return filterWhereClauseForSource(filters, "media_items mi", "")
 }
@@ -625,12 +741,7 @@ func filterWhereClauseForSource(filters BrowseFilters, baseRelation string, medi
 		}
 	}
 	if prefix := strings.TrimSpace(filters.NamePrefix); prefix != "" {
-		// Same dual-column shape as filterWhereClauseForSource's primary
-		// browse path — see comment there for index-alignment rationale.
-		conditions = append(conditions, fmt.Sprintf(
-			"(LOWER(COALESCE(NULLIF(BTRIM(mi.sort_title), ''), mi.title)) LIKE $%d ESCAPE '\\' OR LOWER(mi.title) LIKE $%d ESCAPE '\\')",
-			argIdx, argIdx,
-		))
+		conditions = append(conditions, sortTitlePrefixCondition(argIdx))
 		args = append(args, likePrefixPattern(prefix))
 		argIdx++
 	}
@@ -659,6 +770,7 @@ func filterWhereClauseForSource(filters BrowseFilters, baseRelation string, medi
 		argIdx++
 	}
 	appendBrowseContentSource(filters, &conditions, &args, &argIdx)
+	appendCompatBrowsePredicates(filters, &conditions, &args, &argIdx)
 
 	if filters.LibraryIDs != nil {
 		if len(filters.LibraryIDs) == 0 {
@@ -678,15 +790,18 @@ func filterWhereClauseForSource(filters BrowseFilters, baseRelation string, medi
 		))
 	}
 
+	// With no library named, an item must still belong to one (see
+	// InSomeLibraryWhere), so a filter value never comes only from an item the
+	// listing leaves out. The membership table follows the scope here.
+	if len(positiveLibraryConditions) == 0 && (len(filters.DisabledLibraryIDs) > 0 || !isEpisodeCatalogScope(mediaScope)) {
+		conditions = append(conditions, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM %s mil_scope_any WHERE mil_scope_any.%s = %s)",
+			membershipTable,
+			membershipKey,
+			libraryContentExpr,
+		))
+	}
 	if len(filters.DisabledLibraryIDs) > 0 {
-		if len(positiveLibraryConditions) == 0 {
-			conditions = append(conditions, fmt.Sprintf(
-				"EXISTS (SELECT 1 FROM %s mil_scope_any WHERE mil_scope_any.%s = %s)",
-				membershipTable,
-				membershipKey,
-				libraryContentExpr,
-			))
-		}
 		conditions = append(conditions, fmt.Sprintf(
 			"NOT EXISTS (SELECT 1 FROM %s mil_scope_out WHERE mil_scope_out.%s = %s AND mil_scope_out.media_folder_id = ANY($%d))",
 			membershipTable,
@@ -706,9 +821,10 @@ func filterWhereClauseForSource(filters BrowseFilters, baseRelation string, medi
 			parentAccess.AllowedLibraryIDs = []int{filters.LibraryID}
 		}
 		appendEpisodeParentLibraryAccessByEpisodeID(libraryContentExpr, parentAccess, &conditions, &args, &argIdx)
+		applyEpisodeRelationAccessFilter("mi", AccessFilter{MaturityLimits: filters.MaturityLimits}, &conditions, &args, &argIdx)
+	} else {
+		applyAccessFilter("mi", AccessFilter{MaturityLimits: filters.MaturityLimits}, &conditions, &args, &argIdx)
 	}
-
-	applyAccessFilter("mi", AccessFilter{MaxContentRating: filters.MaxContentRating}, &conditions, &args, &argIdx)
 
 	fromClause = baseRelation
 	if filters.PersonID > 0 {
@@ -752,7 +868,7 @@ func listDistinctArrayColumnWithSource(
 		LIMIT %d
 	`, column, fromClause, whereClause, catalogFacetMaxValues)
 
-	rows, err := pool.Query(ctx, query, args...)
+	rows, err := pool.Query(ctx, query, facetPlanArgs(pool, args)...)
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", column, err)
 	}
@@ -817,7 +933,7 @@ func listDistinctScalarColumnWithSource(
 		`, column, fromClause, column, column, catalogFacetMaxValues)
 	}
 
-	rows, err := pool.Query(ctx, query, args...)
+	rows, err := pool.Query(ctx, query, facetPlanArgs(pool, args)...)
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", column, err)
 	}
@@ -873,12 +989,52 @@ func (r *BrowseRepository) ListOriginalLanguages(ctx context.Context, filters Br
 }
 
 func (r *BrowseRepository) ListResolutions(ctx context.Context, filters BrowseFilters) ([]string, error) {
-	return listResolutionsWithSource(ctx, r.pool, filters, "media_items mi", "")
+	return listResolutionsWithSource(ctx, r.pool, r.technicalFacets, filters, "media_items mi", "")
+}
+
+const (
+	// technicalFacetCacheTTL bounds how stale a scope's resolution and track
+	// language lists can be. Building one reads every present file in the
+	// scope, seconds for a library of a million episodes, and a list changes
+	// only when a file brings a value no other file in the scope has or
+	// takes away its last one. Each node keeps its own lists.
+	technicalFacetCacheTTL = 5 * time.Minute
+	// technicalFacetCacheBudget caps the values held across all cached
+	// lists; one list holds a few dozen.
+	technicalFacetCacheBudget = 100_000
+	// technicalFacetFillLimit caps how many lists one node builds at once.
+	technicalFacetFillLimit = 4
+	// technicalFacetLoadTimeout bounds one list build. It matches the API
+	// listener's write timeout, so the cache never fails a build that the
+	// request itself would have waited for.
+	technicalFacetLoadTimeout = 2 * time.Minute
+)
+
+// technicalFacetCache holds the resolution, audio language and subtitle
+// language lists of catalog scopes; see queryCache. A list weighs its value
+// count.
+type technicalFacetCache = queryCache[[]string]
+
+func newTechnicalFacetCache() *technicalFacetCache {
+	return newQueryCache(technicalFacetCacheTTL, technicalFacetCacheBudget, technicalFacetFillLimit, technicalFacetLoadTimeout,
+		func(values []string) int { return len(values) })
+}
+
+// cachedTechnicalFacet answers a technical facet query from cache, running
+// load on a miss. Each caller gets its own copy of the cached list.
+func cachedTechnicalFacet(ctx context.Context, cache *technicalFacetCache, query string, args []any, load func(context.Context) ([]string, error)) ([]string, error) {
+	key, ok := queryCacheKey(query, args)
+	if !ok {
+		return load(ctx)
+	}
+	values, err := cache.get(ctx, key, load)
+	return slices.Clone(values), err
 }
 
 func listResolutionsWithSource(
 	ctx context.Context,
 	pool *pgxpool.Pool,
+	cache *technicalFacetCache,
 	filters BrowseFilters,
 	baseRelation string,
 	mediaScope string,
@@ -889,17 +1045,24 @@ func listResolutionsWithSource(
 	}
 	mediaFileJoin := catalogMediaFileJoinConditionForScope(mediaScope, "mf", "mi")
 
+	// Highest resolution first, ranked as overlays rank a file (4320p, 2160p,
+	// 1080p, 720p, 480p); labels that tie or have no rank follow text order.
+	// GROUP BY replaces DISTINCT because PostgreSQL only orders a DISTINCT
+	// result by expressions in its select list.
 	query := fmt.Sprintf(`
-		SELECT DISTINCT mf.resolution
+		SELECT mf.resolution
 		FROM %s
 		JOIN media_files mf ON %s
 		%s
 		  AND mf.missing_since IS NULL
 		  AND mf.resolution IS NOT NULL
 		  AND BTRIM(mf.resolution) <> ''
-		ORDER BY mf.resolution ASC
-	`, fromClause, mediaFileJoin, browseFilterPrefix(whereClause))
-	return queryDistinctStrings(ctx, pool, query, args)
+		GROUP BY mf.resolution
+		ORDER BY %s DESC, mf.resolution ASC
+	`, fromClause, mediaFileJoin, browseFilterPrefix(whereClause), overlaySummaryResolutionRankSQL)
+	return cachedTechnicalFacet(ctx, cache, query, args, func(ctx context.Context) ([]string, error) {
+		return queryDistinctStrings(ctx, pool, query, args)
+	})
 }
 
 func (r *BrowseRepository) ListAudioLanguages(ctx context.Context, filters BrowseFilters) ([]string, error) {
@@ -907,12 +1070,13 @@ func (r *BrowseRepository) ListAudioLanguages(ctx context.Context, filters Brows
 }
 
 func (r *BrowseRepository) ListSubtitleLanguages(ctx context.Context, filters BrowseFilters) ([]string, error) {
-	return listSubtitleLanguagesWithSource(ctx, r.pool, filters, "media_items mi", "")
+	return listSubtitleLanguagesWithSource(ctx, r.pool, r.technicalFacets, filters, "media_items mi", "")
 }
 
 func listSubtitleLanguagesWithSource(
 	ctx context.Context,
 	pool *pgxpool.Pool,
+	cache *technicalFacetCache,
 	filters BrowseFilters,
 	baseRelation string,
 	mediaScope string,
@@ -922,6 +1086,7 @@ func listSubtitleLanguagesWithSource(
 		return nil, nil
 	}
 	mediaFileJoin := catalogMediaFileJoinConditionForScope(mediaScope, "mf", "mi")
+	fileAccess, args := facetFileAccessSQL(filters, args)
 
 	// Embedded subtitles use the migration 104 generated text[]
 	// `subtitle_language_codes`; external subs still need a JSONB unnest
@@ -940,7 +1105,7 @@ func listSubtitleLanguagesWithSource(
 			JOIN media_files mf ON %s
 			CROSS JOIN LATERAL UNNEST(mf.subtitle_language_codes) AS lang
 			%s
-			  AND mf.missing_since IS NULL
+			  AND mf.missing_since IS NULL%s
 
 			UNION ALL
 
@@ -949,17 +1114,19 @@ func listSubtitleLanguagesWithSource(
 			JOIN media_files mf ON %s
 			CROSS JOIN LATERAL jsonb_array_elements(COALESCE(mf.external_subtitles, '[]'::jsonb)) AS track
 			%s
-			  AND mf.missing_since IS NULL
+			  AND mf.missing_since IS NULL%s
 		) languages
 		WHERE value IS NOT NULL AND value <> ''
 		ORDER BY value ASC
 		LIMIT %d
-	`, fromClause, mediaFileJoin, browseFilterPrefix(whereClause), fromClause, mediaFileJoin, browseFilterPrefix(whereClause), catalogFacetMaxValues)
-	values, err := queryDistinctStrings(ctx, pool, query, args)
-	if err != nil {
-		return nil, err
-	}
-	return canonicalSubtitleFacetValues(values), nil
+	`, fromClause, mediaFileJoin, browseFilterPrefix(whereClause), fileAccess, fromClause, mediaFileJoin, browseFilterPrefix(whereClause), fileAccess, catalogFacetMaxValues)
+	return cachedTechnicalFacet(ctx, cache, query, args, func(ctx context.Context) ([]string, error) {
+		values, err := queryDistinctStrings(ctx, pool, query, args)
+		if err != nil {
+			return nil, err
+		}
+		return canonicalSubtitleFacetValues(values), nil
+	})
 }
 
 // canonicalSubtitleFacetValues restores canonical BCP 47 casing to facet
@@ -989,7 +1156,7 @@ func canonicalSubtitleFacetValues(values []string) []string {
 }
 
 func (r *BrowseRepository) listDistinctJSONBLanguageWithFilters(ctx context.Context, column string, filters BrowseFilters) ([]string, error) {
-	return listDistinctJSONBLanguageWithSource(ctx, r.pool, column, filters, "media_items mi", "")
+	return listDistinctJSONBLanguageWithSource(ctx, r.pool, r.technicalFacets, column, filters, "media_items mi", "")
 }
 
 // listDistinctPeopleByKindWithSource returns distinct people.name values for a
@@ -1062,91 +1229,10 @@ func listDistinctAudiobookSeriesWithSource(
 	return queryDistinctStrings(ctx, pool, query, args)
 }
 
-// searchDistinctArrayColumnWithSource prefix-searches the distinct values
-// of an array column (genres, studios, networks, countries) within the
-// scoped result set. Returns up to limit matches in alphabetical order
-// plus a hasMore flag (true when the underlying result set held more
-// rows than limit).
-func searchDistinctArrayColumnWithSource(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	column string,
-	filters BrowseFilters,
-	baseRelation string,
-	mediaScope string,
-	prefix string,
-	limit int,
-) ([]string, bool, error) {
-	prefix = strings.TrimSpace(prefix)
-	if limit <= 0 {
-		return []string{}, false, nil
-	}
-	fromClause, whereClause, args, empty := filterWhereClauseForSource(filters, baseRelation, mediaScope)
-	if empty {
-		return []string{}, false, nil
-	}
-	args = append(args, prefix+"%")
-	prefixIdx := len(args)
-	// LOWER() in ORDER BY: this query is already wrapped in a subquery
-	// (the DISTINCT UNNEST), so the outer ORDER BY can reference any
-	// expression freely.
-	query := fmt.Sprintf(`
-		SELECT name FROM (
-			SELECT DISTINCT UNNEST(mi.%s) AS name
-			FROM %s
-			%s
-		) vals
-		WHERE name IS NOT NULL
-		  AND BTRIM(name) <> ''
-		  AND LOWER(name) LIKE LOWER($%d)
-		ORDER BY LOWER(name) ASC
-		LIMIT %d
-	`, column, fromClause, whereClause, prefixIdx, limit+1)
-	return queryFacetSearchResults(ctx, pool, query, args, limit)
-}
-
-// searchDistinctScalarColumnWithSource is the scalar (e.g. content_rating)
-// variant of searchDistinctArrayColumnWithSource.
-func searchDistinctScalarColumnWithSource(
-	ctx context.Context,
-	pool *pgxpool.Pool,
-	column string,
-	filters BrowseFilters,
-	baseRelation string,
-	mediaScope string,
-	prefix string,
-	limit int,
-) ([]string, bool, error) {
-	prefix = strings.TrimSpace(prefix)
-	if limit <= 0 {
-		return []string{}, false, nil
-	}
-	fromClause, whereClause, args, empty := filterWhereClauseForSource(filters, baseRelation, mediaScope)
-	if empty {
-		return []string{}, false, nil
-	}
-	args = append(args, prefix+"%")
-	prefixIdx := len(args)
-	// DISTINCT in an inline subquery so the outer ORDER BY can apply
-	// LOWER() without violating the SELECT DISTINCT rule.
-	query := fmt.Sprintf(`
-		SELECT name FROM (
-			SELECT DISTINCT mi.%s AS name
-			FROM %s
-			%s
-			  AND mi.%s IS NOT NULL
-			  AND BTRIM(mi.%s) <> ''
-			  AND LOWER(mi.%s) LIKE LOWER($%d)
-		) matches
-		ORDER BY LOWER(name) ASC
-		LIMIT %d
-	`, column, fromClause, browseFilterPrefix(whereClause), column, column, column, prefixIdx, limit+1)
-	return queryFacetSearchResults(ctx, pool, query, args, limit)
-}
-
 // searchDistinctPeopleByKindWithSource is the typeahead equivalent of
-// listDistinctPeopleByKindWithSource; powers /api/v1/catalog/filters/search
-// for facet=author and facet=narrator.
+// listDistinctPeopleByKindWithSource, for facet=author and facet=narrator:
+// names whose lowercased form matches the LIKE pattern, ordered by
+// LOWER(name), each with its title count. The pattern is lowercased in SQL.
 func searchDistinctPeopleByKindWithSource(
 	ctx context.Context,
 	pool *pgxpool.Pool,
@@ -1154,76 +1240,74 @@ func searchDistinctPeopleByKindWithSource(
 	filters BrowseFilters,
 	baseRelation string,
 	mediaScope string,
-	prefix string,
+	pattern string,
 	limit int,
-) ([]string, bool, error) {
-	prefix = strings.TrimSpace(prefix)
+) ([]FacetValue, bool, error) {
 	if limit <= 0 {
-		return []string{}, false, nil
+		return []FacetValue{}, false, nil
 	}
 	fromClause, whereClause, args, empty := filterWhereClauseForSource(filters, baseRelation, mediaScope)
 	if empty {
-		return []string{}, false, nil
+		return []FacetValue{}, false, nil
 	}
 	args = append(args, int(kind))
 	kindIdx := len(args)
-	args = append(args, prefix+"%")
-	prefixIdx := len(args)
-	// DISTINCT in an inline subquery so the outer ORDER BY can apply
-	// LOWER() without violating Postgres' "ORDER BY expressions must
-	// appear in select list" rule for SELECT DISTINCT.
+	args = append(args, pattern)
+	patternIdx := len(args)
 	query := fmt.Sprintf(`
-		SELECT name FROM (
-			SELECT DISTINCT p.name AS name
+		SELECT name, n FROM (
+			SELECT p.name AS name, count(DISTINCT mi.content_id) AS n
 			FROM %s
 			JOIN item_people ip ON ip.content_id = mi.content_id AND ip.kind = $%d
 			JOIN people p ON p.id = ip.person_id
 			%s
 			  AND p.name IS NOT NULL
 			  AND BTRIM(p.name) <> ''
-			  AND LOWER(p.name) LIKE LOWER($%d)
+			  AND LOWER(p.name) LIKE LOWER($%d) ESCAPE '\'
+			GROUP BY p.name
 		) matches
-		ORDER BY LOWER(name) ASC
+		ORDER BY LOWER(name), name
 		LIMIT %d
-	`, fromClause, kindIdx, browseFilterPrefix(whereClause), prefixIdx, limit+1)
-	return queryFacetSearchResults(ctx, pool, query, args, limit)
+	`, fromClause, kindIdx, browseFilterPrefix(whereClause), patternIdx, limit+1)
+	return searchFacetValues(ctx, pool, query, args, limit)
 }
 
 // searchDistinctAudiobookSeriesWithSource is the typeahead equivalent of
-// listDistinctAudiobookSeriesWithSource.
+// listDistinctAudiobookSeriesWithSource, matching and ordering like
+// searchDistinctPeopleByKindWithSource.
 func searchDistinctAudiobookSeriesWithSource(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	filters BrowseFilters,
 	baseRelation string,
 	mediaScope string,
-	prefix string,
+	pattern string,
 	limit int,
-) ([]string, bool, error) {
-	prefix = strings.TrimSpace(prefix)
+) ([]FacetValue, bool, error) {
 	if limit <= 0 {
-		return []string{}, false, nil
+		return []FacetValue{}, false, nil
 	}
 	fromClause, whereClause, args, empty := filterWhereClauseForSource(filters, baseRelation, mediaScope)
 	if empty {
-		return []string{}, false, nil
+		return []FacetValue{}, false, nil
 	}
-	args = append(args, prefix+"%")
-	prefixIdx := len(args)
+	args = append(args, pattern)
+	patternIdx := len(args)
 	query := fmt.Sprintf(`
-		SELECT name FROM (
-			SELECT DISTINCT BTRIM(s.series_name) AS name
+		SELECT name, n FROM (
+			SELECT BTRIM(s.series_name) AS name, count(DISTINCT mi.content_id) AS n
 			FROM %s
 			JOIN %s s ON s.content_id = mi.content_id
 			%s
 			  AND s.series_name IS NOT NULL
 			  AND BTRIM(s.series_name) <> ''
-			  AND LOWER(BTRIM(s.series_name)) LIKE LOWER($%d)
+			  AND LOWER(BTRIM(s.series_name)) LIKE LOWER($%d) ESCAPE '\'
+			GROUP BY 1
 		) names
-		ORDER BY LOWER(name) ASC
+		ORDER BY LOWER(name), name
 		LIMIT %d
-	`, fromClause, bookSeriesTableForMediaScope(mediaScope), browseFilterPrefix(whereClause), prefixIdx, limit+1)
-	return queryFacetSearchResults(ctx, pool, query, args, limit)
+	`, fromClause, bookSeriesTableForMediaScope(mediaScope), browseFilterPrefix(whereClause), patternIdx, limit+1)
+	return searchFacetValues(ctx, pool, query, args, limit)
 }
 
 func bookSeriesTableForMediaScope(mediaScope string) string {
@@ -1233,42 +1317,10 @@ func bookSeriesTableForMediaScope(mediaScope string) string {
 	return "audiobook_series"
 }
 
-// queryFacetSearchResults executes a facet search query that was built
-// with LIMIT N+1 and returns the first N rows plus a hasMore flag
-// indicating whether an additional row was present (i.e. the result set
-// exceeded the requested limit).
-func queryFacetSearchResults(ctx context.Context, pool *pgxpool.Pool, query string, args []any, limit int) ([]string, bool, error) {
-	rows, err := pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	values := make([]string, 0, limit)
-	hasMore := false
-	for rows.Next() {
-		var value string
-		if err := rows.Scan(&value); err != nil {
-			return nil, false, err
-		}
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if len(values) >= limit {
-			hasMore = true
-			continue
-		}
-		values = append(values, value)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	return values, hasMore, nil
-}
-
 func listDistinctJSONBLanguageWithSource(
 	ctx context.Context,
 	pool *pgxpool.Pool,
+	cache *technicalFacetCache,
 	column string,
 	filters BrowseFilters,
 	baseRelation string,
@@ -1279,6 +1331,7 @@ func listDistinctJSONBLanguageWithSource(
 		return nil, nil
 	}
 	mediaFileJoin := catalogMediaFileJoinConditionForScope(mediaScope, "mf", "mi")
+	fileAccess, args := facetFileAccessSQL(filters, args)
 
 	// Migration 104 added STORED text[] generated columns derived from the
 	// JSONB tracks. Use them when available so this listing UNNESTs an
@@ -1292,13 +1345,15 @@ func listDistinctJSONBLanguageWithSource(
 			JOIN media_files mf ON %s
 			CROSS JOIN LATERAL UNNEST(mf.%s) AS lang
 			%s
-			  AND mf.missing_since IS NULL
+			  AND mf.missing_since IS NULL%s
 			  AND lang IS NOT NULL
 			  AND lang <> ''
 			ORDER BY value ASC
 			LIMIT %d
-		`, fromClause, mediaFileJoin, arrayColumn, browseFilterPrefix(whereClause), catalogFacetMaxValues)
-		return queryDistinctStrings(ctx, pool, query, args)
+		`, fromClause, mediaFileJoin, arrayColumn, browseFilterPrefix(whereClause), fileAccess, catalogFacetMaxValues)
+		return cachedTechnicalFacet(ctx, cache, query, args, func(ctx context.Context) ([]string, error) {
+			return queryDistinctStrings(ctx, pool, query, args)
+		})
 	}
 
 	query := fmt.Sprintf(`
@@ -1307,12 +1362,14 @@ func listDistinctJSONBLanguageWithSource(
 		JOIN media_files mf ON %s
 		CROSS JOIN LATERAL jsonb_array_elements(COALESCE(mf.%s, '[]'::jsonb)) AS track
 		%s
-		  AND mf.missing_since IS NULL
+		  AND mf.missing_since IS NULL%s
 		  AND COALESCE(track->>'language', '') <> ''
 		ORDER BY value ASC
 		LIMIT %d
-	`, fromClause, mediaFileJoin, column, browseFilterPrefix(whereClause), catalogFacetMaxValues)
-	return queryDistinctStrings(ctx, pool, query, args)
+	`, fromClause, mediaFileJoin, column, browseFilterPrefix(whereClause), fileAccess, catalogFacetMaxValues)
+	return cachedTechnicalFacet(ctx, cache, query, args, func(ctx context.Context) ([]string, error) {
+		return queryDistinctStrings(ctx, pool, query, args)
+	})
 }
 
 // generatedLanguageColumnFor returns the migration-104 STORED text[] column
@@ -1335,8 +1392,32 @@ func browseFilterPrefix(whereClause string) string {
 	return whereClause
 }
 
+// facetPlanArgs runs catalog facet queries without server-side named prepared
+// statements so PostgreSQL plans each execution for its bound values (media
+// type, library list, person kind, content ID allowlist) instead of switching
+// to a generic plan after five executions. When the pool uses cached statements
+// it selects QueryExecModeCacheDescribe (or QueryExecModeDescribeExec if the
+// description cache is disabled); pools already configured with an unnamed or
+// simple execution mode keep their configured mode.
+func facetPlanArgs(pool *pgxpool.Pool, args []any) []any {
+	if pool != nil {
+		if cfg := pool.Config(); cfg != nil && cfg.ConnConfig != nil {
+			switch cfg.ConnConfig.DefaultQueryExecMode {
+			case 0, pgx.QueryExecModeCacheStatement:
+				if cfg.ConnConfig.DescriptionCacheCapacity <= 0 {
+					return append([]any{pgx.QueryExecModeDescribeExec}, args...)
+				}
+				return append([]any{pgx.QueryExecModeCacheDescribe}, args...)
+			default:
+				return args
+			}
+		}
+	}
+	return append([]any{pgx.QueryExecModeCacheDescribe}, args...)
+}
+
 func queryDistinctStrings(ctx context.Context, pool *pgxpool.Pool, query string, args []any) ([]string, error) {
-	rows, err := pool.Query(ctx, query, args...)
+	rows, err := pool.Query(ctx, query, facetPlanArgs(pool, args)...)
 	if err != nil {
 		return nil, err
 	}
@@ -1367,15 +1448,26 @@ func browseItemColumns(alias string) string {
 		"rating_imdb", "rating_tmdb", "rating_rt_critic", "rating_rt_audience",
 		"imdb_id", "tmdb_id", "tvdb_id",
 		"poster_path", "poster_thumbhash", "backdrop_path", "backdrop_thumbhash", "logo_path",
+		bannerPathColumn, thumbPathColumn, clearArtPathColumn, discPathColumn,
 		"metadata_s3_path", "metadata_etag", "season_count",
 		"studios", "networks", "countries", "keywords", "original_language", "release_date::text", "first_air_date", "last_air_date",
 		"show_status",
+		episodeLabelsColumn,
 		"matched_at", "episode_metadata_incomplete", "episode_metadata_last_checked_at", "status", "created_at", "updated_at",
+		advisoryAgeColumn, advisorySourceColumn,
 	}
 	prefixed := make([]string, len(cols))
 	for i, col := range cols {
 		if col == "last_air_date" {
 			prefixed[i] = effectiveLastAirDateExpr(alias)
+			continue
+		}
+		if col == advisorySourceColumn {
+			// Nullable in the table but a plain string on MediaItem, so it is
+			// coalesced here the way item_repo coalesces its nullable string
+			// columns. browseGroupByColumns groups by the bare column, which
+			// this expression depends on and nothing else.
+			prefixed[i] = "COALESCE(" + alias + "." + advisorySourceColumn + ", '') AS " + advisorySourceColumn
 			continue
 		}
 		prefixed[i] = alias + "." + col
@@ -1449,10 +1541,13 @@ func browseGroupByColumns(alias string) string {
 		"rating_imdb", "rating_tmdb", "rating_rt_critic", "rating_rt_audience",
 		"imdb_id", "tmdb_id", "tvdb_id",
 		"poster_path", "poster_thumbhash", "backdrop_path", "backdrop_thumbhash", "logo_path",
+		bannerPathColumn, thumbPathColumn, clearArtPathColumn, discPathColumn,
 		"metadata_s3_path", "metadata_etag", "season_count",
 		"studios", "networks", "countries", "keywords", "original_language", "release_date::text", "first_air_date", "last_air_date",
 		"show_status",
+		episodeLabelsColumn,
 		"matched_at", "episode_metadata_incomplete", "episode_metadata_last_checked_at", "status", "created_at", "updated_at",
+		advisoryAgeColumn, advisorySourceColumn,
 	}
 	prefixed := make([]string, len(cols))
 	for i, col := range cols {
@@ -1467,6 +1562,14 @@ func browseGroupByColumns(alias string) string {
 // the browse path and the query_executor preview path.
 func likePrefixPattern(prefix string) string {
 	return escapePrefixForLike(prefix) + "%"
+}
+
+// sortTitlePrefixCondition matches a name_prefix (alphabetical jump) against
+// sortTitleKeyExpr, the key title sorting orders by, which falls back to title
+// when sort_title is empty. Matching the raw title too would list "The Hobbit"
+// (sort_title "Hobbit, The") under both T and H.
+func sortTitlePrefixCondition(argIdx int) string {
+	return fmt.Sprintf("%s LIKE $%d ESCAPE '\\'", sortTitleKeyExpr, argIdx)
 }
 
 // scanBrowseItems scans rows returned by the browse query, which include an
@@ -1499,6 +1602,10 @@ func scanBrowseItems(rows pgx.Rows) ([]*models.MediaItem, error) {
 			&item.BackdropPath,
 			&item.BackdropThumbhash,
 			&item.LogoPath,
+			&item.BannerPath,
+			&item.ThumbPath,
+			&item.ClearArtPath,
+			&item.DiscPath,
 			&item.MetadataS3Path,
 			&item.MetadataEtag,
 			&item.SeasonCount,
@@ -1511,12 +1618,15 @@ func scanBrowseItems(rows pgx.Rows) ([]*models.MediaItem, error) {
 			&item.FirstAirDate,
 			&item.LastAirDate,
 			&item.ShowStatus,
+			&item.EpisodeLabels,
 			&item.MatchedAt,
 			&item.EpisodeMetadataIncomplete,
 			&item.EpisodeMetadataLastCheckedAt,
 			&item.Status,
 			&item.CreatedAt,
 			&item.UpdatedAt,
+			&item.AdvisoryAge,
+			&item.AdvisorySource,
 			&item.MangaChapterCount,
 			&item.MangaVolumeCount,
 			&item.AddedAt,
@@ -1569,14 +1679,15 @@ func buildOrderByPlan(sort, order string, snapshot *time.Time, argIdx int, singl
 			return fmt.Sprintf("ORDER BY mi.release_date %s%s, mi.content_id ASC", direction, nullsClause), nil
 		}
 		return fmt.Sprintf(
-			"ORDER BY COALESCE(mi.release_date::text, NULLIF(BTRIM(mi.first_air_date), '')) %s%s, mi.content_id ASC",
+			"ORDER BY %s %s%s, mi.content_id ASC",
+			premiereDateKeyExpr,
 			direction,
 			nullsClause,
 		), nil
 	case "last_air_date":
 		return fmt.Sprintf(
 			"ORDER BY %s %s%s, mi.content_id ASC",
-			effectiveLastAirDateExpr("mi"),
+			latestAvailableAirDateSortExpr("mi"),
 			direction,
 			nullsClause,
 		), nil
@@ -1591,6 +1702,8 @@ func buildOrderByPlan(sort, order string, snapshot *time.Time, argIdx int, singl
 		return fmt.Sprintf("ORDER BY mi.rating_imdb %s%s, mi.content_id ASC", direction, nullsClause), nil
 	case "rating_tmdb":
 		return fmt.Sprintf("ORDER BY mi.rating_tmdb %s%s, mi.content_id ASC", direction, nullsClause), nil
+	case BrowseSortRatingRTCritic:
+		return fmt.Sprintf("ORDER BY mi.rating_rt_critic %s%s, mi.content_id ASC", direction, nullsClause), nil
 	case "year":
 		return fmt.Sprintf("ORDER BY mi.year %s, mi.content_id ASC", direction), nil
 	case "title", "sort_title":
@@ -1668,4 +1781,190 @@ func splitTypes(s string) []string {
 		}
 	}
 	return result
+}
+
+// sortTitleKeyExpr is the sort_title order key (see the sort_title ORDER BY).
+const sortTitleKeyExpr = "LOWER(COALESCE(NULLIF(BTRIM(mi.sort_title), ''), mi.title))"
+
+// premiereDateKeyExpr is the release_date order key; first_air_date is text, so
+// both sides compare as ISO dates.
+var premiereDateKeyExpr = ReleaseDateSortSQL("mi")
+
+func appendCompatBrowsePredicates(filters BrowseFilters, conditions *[]string, args *[]any, argIdx *int) {
+	add := func(sql string, value any) {
+		*conditions = append(*conditions, fmt.Sprintf(sql, *argIdx))
+		*args = append(*args, value)
+		*argIdx++
+	}
+	if len(filters.Genres) > 0 {
+		add("mi.genres && $%d::text[]", filters.Genres)
+	}
+	if len(filters.Years) > 0 {
+		add("mi.year = ANY($%d::int[])", filters.Years)
+	}
+	if filters.SearchTerm != "" {
+		add("mi.title ILIKE $%d ESCAPE '\\'", "%"+strings.TrimSuffix(likePrefixPattern(filters.SearchTerm), "%")+"%")
+	}
+	if value := strings.TrimSpace(filters.NameLessThan); value != "" {
+		add(sortTitleKeyExpr+" < LOWER($%d)", value)
+	}
+	if value := strings.TrimSpace(filters.NameStartsWithOrGreater); value != "" {
+		add(sortTitleKeyExpr+" >= LOWER($%d)", value)
+	}
+	if len(filters.ExcludeContentIDs) > 0 {
+		add("NOT (mi.content_id = ANY($%d::text[]))", filters.ExcludeContentIDs)
+	}
+	if len(filters.Studios) > 0 {
+		add("mi.studios && $%d::text[]", filters.Studios)
+	}
+	if len(filters.OfficialRatings) > 0 {
+		add("mi.content_rating = ANY($%d::text[])", filters.OfficialRatings)
+	}
+	if filters.MinCommunityRating > 0 {
+		add("mi.rating_imdb >= $%d", filters.MinCommunityRating)
+	}
+	if filters.MinCriticRating > 0 {
+		// The score is a whole percentage; compare as float so a fractional
+		// minimum (Jellyfin sends a double) binds.
+		add("mi.rating_rt_critic >= $%d::float8", filters.MinCriticRating)
+	}
+	if filters.MinPremiereDate != "" {
+		add(premiereDateKeyExpr+" >= $%d", filters.MinPremiereDate)
+	}
+	if filters.MaxPremiereDate != "" {
+		add(premiereDateKeyExpr+" <= $%d", filters.MaxPremiereDate)
+	}
+	audioCodes := languageFilterCodes(filters.AudioLanguages)
+	subtitleCodes := languageFilterCodes(filters.SubtitleLanguages)
+	if len(audioCodes) > 0 || len(subtitleCodes) > 0 {
+		bind := func(value any) int {
+			*args = append(*args, value)
+			*argIdx++
+			return *argIdx - 1
+		}
+		// Only files the viewer may play count, matching the versions the
+		// detail path lists.
+		fileScope := playableFileExists
+		for _, condition := range mediaFileAccessConditions("mf", compatMediaFileAccess(filters), bind) {
+			fileScope += " AND " + condition
+		}
+		mediaFileJoin := catalogMediaFileJoinConditionForScope(filters.Type, "mf", "mi")
+		if len(audioCodes) > 0 {
+			*conditions = append(*conditions, fmt.Sprintf(`EXISTS (SELECT 1 FROM media_files mf WHERE %s AND %s AND mf.audio_language_codes && $%d::text[])`, mediaFileJoin, fileScope, bind(audioCodes)))
+		}
+		if len(subtitleCodes) > 0 {
+			*conditions = append(*conditions, fmt.Sprintf(`EXISTS (SELECT 1 FROM media_files mf WHERE %s AND %s AND (mf.subtitle_language_codes && $%[3]d::text[] OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(mf.external_subtitles, '[]'::jsonb)) AS track WHERE LOWER(COALESCE(track->>'language', '')) = ANY($%[3]d::text[]))))`, mediaFileJoin, fileScope, bind(subtitleCodes)))
+		}
+	}
+	if !filters.IsFavorite && filters.IsPlayed == nil && !filters.IsResumable {
+		return
+	}
+	if filters.UserID <= 0 || filters.ProfileID == "" {
+		*conditions = append(*conditions, "FALSE")
+		return
+	}
+	userArg, profileArg := *argIdx, *argIdx+1
+	if filters.IsFavorite || filters.IsResumable {
+		*args = append(*args, filters.UserID, filters.ProfileID)
+		*argIdx += 2
+	}
+	if filters.IsFavorite {
+		*conditions = append(*conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM user_favorites uf WHERE uf.user_id = $%d AND uf.profile_id = $%d AND uf.media_item_id = mi.content_id)", userArg, profileArg))
+	}
+	if filters.IsPlayed != nil {
+		builder := NewQueryBuilder("mi").WithUserScope(filters.UserID, filters.ProfileID)
+		builder.argIdx = *argIdx
+		builder.mediaScope = filters.Type
+		predicate := builder.userStateCompletionClause()
+		*args = append(*args, builder.args...)
+		*argIdx = builder.argIdx
+		if !*filters.IsPlayed {
+			predicate = "NOT (" + predicate + ")"
+		}
+		*conditions = append(*conditions, predicate)
+	}
+	if filters.IsResumable {
+		*conditions = append(*conditions, fmt.Sprintf(`EXISTS (SELECT 1 FROM user_watch_progress uwp WHERE uwp.user_id = $%d AND uwp.profile_id = $%d AND uwp.media_item_id = mi.content_id AND uwp.position_seconds > 0 AND NOT uwp.completed AND NOT EXISTS (SELECT 1 FROM user_history_hidden_items hhi WHERE hhi.user_id = uwp.user_id AND hhi.profile_id = uwp.profile_id AND hhi.media_item_id = uwp.media_item_id AND uwp.updated_at <= hhi.hidden_before))`, userArg, profileArg))
+	}
+}
+
+// compatMediaFileAccess is the file-level part of the viewer's access carried
+// on BrowseFilters.
+func compatMediaFileAccess(filters BrowseFilters) AccessFilter {
+	return AccessFilter{
+		AllowedLibraryIDs:  filters.LibraryIDs,
+		DisabledLibraryIDs: filters.DisabledLibraryIDs,
+		MaxPlaybackQuality: filters.MaxPlaybackQuality,
+	}
+}
+
+// facetFileAccessSQL returns " AND ..." conditions restricting a facet
+// query's media_files alias mf to files the viewer may play, or "" when the
+// filters do not ask for it. Placeholders continue after args.
+func facetFileAccessSQL(filters BrowseFilters, args []any) (string, []any) {
+	if !filters.ScopeFacetFilesToAccess {
+		return "", args
+	}
+	conditions, args := MediaFileAccessSQL("mf", compatMediaFileAccess(filters), args)
+	if len(conditions) == 0 {
+		return "", args
+	}
+	return " AND " + strings.Join(conditions, " AND "), args
+}
+
+// languageFilterCodes lowercases requested track languages into the stored
+// form of media_files.audio_language_codes / subtitle_language_codes. Both the
+// canonical tag ("eng" -> "en") and the raw code are kept, because the stored
+// columns canonicalize only a fixed ISO 639-2 table and keep other codes as
+// written.
+func languageFilterCodes(values []string) []string {
+	out := make([]string, 0, len(values)*2)
+	seen := make(map[string]struct{}, len(values)*2)
+	addCode := func(code string) {
+		code = strings.ToLower(strings.TrimSpace(code))
+		if code == "" {
+			return
+		}
+		if _, dup := seen[code]; dup {
+			return
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+	}
+	// External subtitle tags keep the spelling of their filename ("spa",
+	// "ger"), while facets offer the canonical code, so match every alias.
+	for _, value := range values {
+		for _, alias := range lang.CodeAliases(value) {
+			addCode(alias)
+		}
+		addCode(value)
+	}
+	return out
+}
+
+// ListYears returns release years from the same viewer-scoped facet relation.
+func (r *BrowseRepository) ListYears(ctx context.Context, filters BrowseFilters) ([]int, error) {
+	from, where, args, empty := filterWhereClauseForSource(filters, "media_items mi", "")
+	if empty {
+		return []int{}, nil
+	}
+	if where == "" {
+		where = "WHERE mi.year > 0"
+	} else {
+		where += " AND mi.year > 0"
+	}
+	rows, err := r.pool.Query(ctx, "SELECT DISTINCT mi.year FROM "+from+" "+where+fmt.Sprintf(" ORDER BY mi.year DESC LIMIT %d", catalogFacetMaxValues), facetPlanArgs(r.pool, args)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	years := []int{}
+	for rows.Next() {
+		var year int
+		if err := rows.Scan(&year); err != nil {
+			return nil, err
+		}
+		years = append(years, year)
+	}
+	return years, rows.Err()
 }

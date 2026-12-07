@@ -9,15 +9,17 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/telemetry"
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 
 	"github.com/Silo-Server/silo-server/internal/logredact"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
 	"github.com/Silo-Server/silo-server/internal/transcodenode"
+	"github.com/Silo-Server/silo-server/internal/transcodeproxy"
 )
 
 // startLocalPlaybackTransport is the shared local ffmpeg launch primitive for
@@ -44,9 +46,12 @@ func (h *PlaybackHandler) startRemotePlaybackTransport(ctx context.Context, node
 		return transcodenode.TranscodeStartResponse{}, 0, logredact.SanitizeURLError(err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+h.JWTSecret)
-	response, err := telemetry.DoTrustedNode(http.DefaultClient, httpRequest, "transcode_start")
+	if err := nodeauth.SignTranscode(httpRequest, nodeURL, h.NodeKeys); err != nil {
+		return transcodenode.TranscodeStartResponse{}, 0, err
+	}
+	response, err := transcodeproxy.DoNode(transcodeproxy.NodeClient(), httpRequest, nodeURL, "transcode_start")
 	if err != nil {
+		nodepool.ReportConnectFailure(h.NodePlanner, nodeURL, err)
 		return transcodenode.TranscodeStartResponse{}, 0, logredact.SanitizeURLError(err)
 	}
 	defer response.Body.Close()
@@ -54,6 +59,12 @@ func (h *PlaybackHandler) startRemotePlaybackTransport(ctx context.Context, node
 		// Drain the (small) error body so the transport can reuse the
 		// connection instead of tearing it down on every failed start.
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		// A node at its own job cap takes no new work from here until its
+		// next health check; the caller tries another executor, as it does
+		// after any refused start.
+		if nodepool.RefusedAtCapacity(response) {
+			nodepool.ReportAtCapacity(h.NodePlanner, nodeURL)
+		}
 		if request.ToneMapMode != "" {
 			if validationErr := transcodenode.ToneMapExecutionErrorForResponse(
 				response.StatusCode,
@@ -80,6 +91,14 @@ func (h *PlaybackHandler) startRemotePlaybackTransport(ctx context.Context, node
 
 func (h *PlaybackHandler) remotePlaybackTransportTimeout(nodeURL string, request transcodenode.TranscodeStartRequest) time.Duration {
 	if request.ToneMapMode == "" {
+		if request.RequireReady && (remoteAutoFallbackPossibleV3(request) || remoteHardwareRetryPossibleV3(request)) {
+			// The node answers only after its first manifest, which can
+			// follow an early exit on each safer path: hw_accel=auto's
+			// fallback, or under an explicit hardware backend the CPU-decode
+			// and software retries after a decoder rejection. Each attempt
+			// may use its whole readiness wait before it exits.
+			return transcodenode.TranscodeStartReadyMaxDuration + 5*time.Second
+		}
 		return playback.ManifestStartupTimeout + 5*time.Second
 	}
 	timeout := h.remoteToneMapProbeTimeoutV3(nodeURL) + playback.ManifestStartupTimeout
@@ -92,8 +111,29 @@ func (h *PlaybackHandler) remotePlaybackTransportTimeout(nodeURL string, request
 	return timeout
 }
 
-func fetchRemoteTranscodeCapabilities(ctx context.Context, nodeURL, jwtSecret string) (playback.HWAccelInfo, error) {
-	info, status, err := transcodenode.FetchHWCapabilities(ctx, http.DefaultClient, nodeURL, jwtSecret)
+// remoteAutoFallbackPossibleV3 reports whether a node may walk the hw_accel=auto
+// fallback for this start: a video transcode dispatched as auto. The node
+// resolves auto against its live hardware, so the budget follows the request
+// rather than a stored capability report that may be missing or stale.
+func remoteAutoFallbackPossibleV3(request transcodenode.TranscodeStartRequest) bool {
+	return strings.EqualFold(strings.TrimSpace(request.HWAccel), "auto") &&
+		!strings.EqualFold(strings.TrimSpace(request.TargetCodecVideo), "copy")
+}
+
+// remoteHardwareRetryPossibleV3 reports whether a node start under an explicit
+// hardware backend may retry after an early exit: a video transcode whose
+// configured acceleration is neither auto nor none.
+func remoteHardwareRetryPossibleV3(request transcodenode.TranscodeStartRequest) bool {
+	hwAccel := strings.ToLower(strings.TrimSpace(request.HWAccel))
+	return hwAccel != "" && hwAccel != playback.HWAccelAuto && hwAccel != playback.HWAccelNone &&
+		!strings.EqualFold(strings.TrimSpace(request.TargetCodecVideo), "copy")
+}
+
+// fetchRemoteNodeCapabilities reads the capability report of the worker of
+// kind target at nodeURL. Proxies serve the same route as transcode nodes, so
+// the caller names the kind it holds the URL as, never inferred from the URL.
+func fetchRemoteNodeCapabilities(ctx context.Context, target nodeauth.Target, nodeURL string, nodeKeys nodeauth.Keyring) (playback.HWAccelInfo, error) {
+	info, status, err := transcodenode.FetchHWCapabilities(ctx, transcodeproxy.NodeClient(), nodeURL, target, nodeKeys)
 	if err != nil {
 		return playback.HWAccelInfo{}, err
 	}

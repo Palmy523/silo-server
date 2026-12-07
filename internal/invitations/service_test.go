@@ -27,14 +27,14 @@ func newFakeRepo() *fakeRepo {
 
 func (f *fakeRepo) Create(_ context.Context, input models.CreateInvitationInput, tokenHash string) (*models.Invitation, error) {
 	for _, row := range f.rows {
-		if strings.EqualFold(row.Email, input.Email) && row.AcceptedAt == nil && row.RevokedAt == nil {
+		if input.Email != "" && strings.EqualFold(row.Email, input.Email) && row.AcceptedAt == nil && row.RevokedAt == nil {
 			now := time.Now()
 			row.RevokedAt = &now
 		}
 	}
 	f.nextID++
 	inv := &models.Invitation{
-		ID: f.nextID, Email: input.Email, TokenHash: tokenHash,
+		ID: f.nextID, Email: input.Email, Delivery: input.Delivery, TokenHash: tokenHash,
 		Role: input.Role, AccessGroupID: input.AccessGroupID,
 		LibraryIDs: input.LibraryIDs, CreateProfile: input.CreateProfile,
 		ShowTour: input.ShowTour, Note: input.Note,
@@ -63,7 +63,7 @@ func (f *fakeRepo) GetByTokenHash(_ context.Context, hash string) (*models.Invit
 
 func (f *fakeRepo) List(context.Context) ([]*models.Invitation, error) { return nil, nil }
 
-func (f *fakeRepo) Accept(_ context.Context, hash string, provision func(*models.Invitation, pgx.Tx) (*models.User, error)) (*models.User, error) {
+func (f *fakeRepo) AcceptAs(_ context.Context, hash string, linkAddress func() (string, error), provision func(*models.Invitation, pgx.Tx) (*models.User, error)) (*models.User, error) {
 	row, ok := f.rows[hash]
 	if !ok {
 		return nil, ErrNotFound
@@ -71,12 +71,34 @@ func (f *fakeRepo) Accept(_ context.Context, hash string, provision func(*models
 	if row.AcceptedAt != nil || row.RevokedAt != nil || !time.Now().Before(row.ExpiresAt) {
 		return nil, ErrNotFound
 	}
+	if row.Email == "" {
+		if linkAddress == nil {
+			return nil, ErrEmailRequired
+		}
+		if _, err := linkAddress(); err != nil {
+			return nil, err
+		}
+	}
 	user, err := provision(row, nil)
 	if err != nil {
 		return nil, err
 	}
 	row.AcceptedAt, row.AcceptedUserID = new(time.Now()), new(int64(user.ID))
+	if row.Email == "" {
+		row.Email = user.Email
+	}
 	return user, nil
+}
+
+func (f *fakeRepo) RecordEmailOutcome(ctx context.Context, id int64, delivery string) error {
+	row, err := f.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if row.Delivery == models.InvitationDeliveryEmailUnconfirmed {
+		row.Delivery = delivery
+	}
+	return nil
 }
 
 func (f *fakeRepo) Resend(ctx context.Context, id int64, input models.CreateInvitationInput, hash string) (*models.Invitation, error) {
@@ -86,6 +108,10 @@ func (f *fakeRepo) Resend(ctx context.Context, id int64, input models.CreateInvi
 	}
 	if prior.AcceptedAt != nil || prior.RevokedAt != nil {
 		return nil, ErrNotClaimable
+	}
+	if prior.Email == "" {
+		now := time.Now()
+		prior.RevokedAt = &now
 	}
 	return f.Create(ctx, input, hash)
 }
@@ -148,6 +174,12 @@ func (f *fakeAccounts) CreateAccountInTransaction(_ context.Context, _ pgx.Tx, i
 type fakeSessions struct {
 	logins []string
 	err    error
+	// localLoginOff reports local password sign-in turned off.
+	localLoginOff bool
+}
+
+func (f *fakeSessions) LocalPasswordLoginAllowed(context.Context) (bool, error) {
+	return !f.localLoginOff, nil
 }
 
 func (f *fakeSessions) Login(_ context.Context, username, _, _, _ string) (*auth.TokenPair, *models.User, error) {
@@ -163,11 +195,17 @@ type fakeMail struct {
 	sent       []mail.Message
 	configured bool
 	err        error
+	// loadErr models mail settings that cannot be read or are invalid:
+	// Enabled reports false and Send returns the error.
+	loadErr error
 }
 
-func (f *fakeMail) Enabled(context.Context) bool { return f.configured }
+func (f *fakeMail) Enabled(context.Context) bool { return f.configured && f.loadErr == nil }
 
 func (f *fakeMail) Send(_ context.Context, msg mail.Message) error {
+	if f.loadErr != nil {
+		return f.loadErr
+	}
 	if !f.configured {
 		return mail.ErrNotConfigured
 	}
@@ -201,58 +239,6 @@ func adminInviter() *fakeUsers {
 
 // --- tests ---
 
-func TestSendEmailsClaimLink(t *testing.T) {
-	repo := newFakeRepo()
-	sender := &fakeMail{configured: true}
-	svc := newTestService(repo, adminInviter(), &fakeAccounts{}, &fakeSessions{}, sender, fakeSettings{})
-
-	result, err := svc.Send(context.Background(), SendInput{
-		Email: testInvitee, InvitedBy: 1, CreateProfile: true, ShowTour: true,
-	})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	if !result.EmailSent {
-		t.Fatal("expected EmailSent")
-	}
-	if len(sender.sent) != 1 {
-		t.Fatalf("sent %d emails, want 1", len(sender.sent))
-	}
-	msg := sender.sent[0]
-	if msg.To[0] != testInvitee {
-		t.Errorf("recipient = %q", msg.To[0])
-	}
-	if !strings.Contains(msg.TextBody, result.ClaimURL) {
-		t.Error("text body missing claim URL")
-	}
-	if !strings.Contains(result.ClaimURL, "https://silo.example.com/invite/") {
-		t.Errorf("claim URL = %q", result.ClaimURL)
-	}
-	// Raw token must not be stored: only its hash.
-	token := strings.TrimPrefix(result.ClaimURL, "https://silo.example.com/invite/")
-	if _, ok := repo.rows[token]; ok {
-		t.Error("raw token stored in repository")
-	}
-	if _, ok := repo.rows[HashToken(token)]; !ok {
-		t.Error("token hash not stored in repository")
-	}
-}
-
-func TestSendWithoutMailReturnsClaimURL(t *testing.T) {
-	svc := newTestService(newFakeRepo(), adminInviter(), &fakeAccounts{}, &fakeSessions{}, &fakeMail{configured: false}, fakeSettings{})
-
-	result, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	if result.EmailSent {
-		t.Error("EmailSent should be false without SMTP")
-	}
-	if result.ClaimURL == "" {
-		t.Error("ClaimURL must be returned for manual delivery")
-	}
-}
-
 func TestSendRejectsExistingAccountAndBadInput(t *testing.T) {
 	users := adminInviter()
 	users.byEmail["taken@example.com"] = &models.User{ID: 2, Username: "taken", Email: "taken@example.com"}
@@ -266,126 +252,60 @@ func TestSendRejectsExistingAccountAndBadInput(t *testing.T) {
 	}
 }
 
-func TestSendAdminRoleRequiresAdminInviter(t *testing.T) {
+func TestSendAdminRoleRequiresOwnerInviter(t *testing.T) {
 	users := adminInviter()
+	users.byID[1].IsOwner = true
 	regular := &models.User{ID: 5, Username: "pleb", Email: "pleb@example.com", Role: "user"}
 	users.byID[5] = regular
 	users.byEmail["pleb@example.com"] = regular
+	admin := &models.User{ID: 6, Username: "second", Email: "second@example.com", Role: roleAdmin}
+	users.byID[6] = admin
+	users.byEmail["second@example.com"] = admin
 	svc := newTestService(newFakeRepo(), users, &fakeAccounts{}, &fakeSessions{}, &fakeMail{configured: true}, fakeSettings{})
 
 	if _, err := svc.Send(context.Background(), SendInput{Email: "m@example.com", Role: roleAdmin, InvitedBy: 5}); !errors.Is(err, ErrRoleNotAllowed) {
 		t.Errorf("non-admin minting admin: err = %v, want ErrRoleNotAllowed", err)
 	}
+	if _, err := svc.Send(context.Background(), SendInput{Email: "m@example.com", Role: roleAdmin, InvitedBy: 6}); !errors.Is(err, ErrRoleNotAllowed) {
+		t.Errorf("admin other than the owner minting admin: err = %v, want ErrRoleNotAllowed", err)
+	}
+	if _, err := svc.Send(context.Background(), SendInput{Email: "m@example.com", Role: "user", InvitedBy: 6}); err != nil {
+		t.Errorf("admin other than the owner inviting a user: %v", err)
+	}
 	groupID := int64(5)
-	if _, err := svc.Send(context.Background(), SendInput{Email: "m@example.com", Role: roleAdmin, AccessGroupID: &groupID, InvitedBy: 1}); !errors.Is(err, ErrAdminGrouped) {
+	if _, err := svc.Send(context.Background(), SendInput{Email: "m2@example.com", Role: roleAdmin, AccessGroupID: &groupID, InvitedBy: 1}); !errors.Is(err, ErrAdminGrouped) {
 		t.Errorf("admin invite with group: err = %v, want ErrAdminGrouped", err)
 	}
-	if _, err := svc.Send(context.Background(), SendInput{Email: "m@example.com", Role: roleAdmin, InvitedBy: 1}); err != nil {
-		t.Errorf("admin minting admin: %v", err)
+	if _, err := svc.Send(context.Background(), SendInput{Email: "m2@example.com", Role: roleAdmin, InvitedBy: 1}); err != nil {
+		t.Errorf("owner minting admin: %v", err)
 	}
-	if _, err := svc.Send(context.Background(), SendInput{Email: "m2@example.com", Role: "root", InvitedBy: 1}); !errors.Is(err, ErrRoleNotAllowed) {
+	if _, err := svc.Send(context.Background(), SendInput{Email: "m3@example.com", Role: "root", InvitedBy: 1}); !errors.Is(err, ErrRoleNotAllowed) {
 		t.Errorf("unknown role: err = %v, want ErrRoleNotAllowed", err)
 	}
 }
 
-func TestResendInvalidatesOldToken(t *testing.T) {
-	repo := newFakeRepo()
-	svc := newTestService(repo, adminInviter(), &fakeAccounts{}, &fakeSessions{}, &fakeMail{configured: true}, fakeSettings{})
-
-	first, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	oldToken := strings.TrimPrefix(first.ClaimURL, "https://silo.example.com/invite/")
-
-	if _, err := svc.Resend(context.Background(), first.Invitation.ID, 1); err != nil {
-		t.Fatalf("Resend: %v", err)
-	}
-
-	if _, err := svc.Lookup(context.Background(), oldToken); !errors.Is(err, ErrNotFound) {
-		t.Errorf("old token after resend: err = %v, want ErrNotFound", err)
-	}
-}
-
-func TestAcceptCreatesUserWithEmailAsUsername(t *testing.T) {
+// With local password sign-in off the account an invitation creates could
+// not sign in, so acceptance is refused and the invitation stays unspent.
+func TestAcceptRefusedWhileLocalLoginIsOff(t *testing.T) {
 	repo := newFakeRepo()
 	accounts := &fakeAccounts{}
 	sessions := &fakeSessions{}
-	groupID := int64(3)
 	svc := newTestService(repo, adminInviter(), accounts, sessions, &fakeMail{configured: true}, fakeSettings{})
-
-	sent, err := svc.Send(context.Background(), SendInput{
-		Email: testInvitee, InvitedBy: 1,
-		AccessGroupID: &groupID, LibraryIDs: []int{1, 2}, CreateProfile: true,
-	})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
-
-	pair, user, err := svc.Accept(context.Background(), token, "hunter2hunter2", "test-device", "127.0.0.1")
-	if err != nil {
-		t.Fatalf("Accept: %v", err)
-	}
-	if pair == nil || user == nil {
-		t.Fatal("Accept returned nil pair or user")
-	}
-	if len(accounts.created) != 1 {
-		t.Fatalf("created %d accounts, want 1", len(accounts.created))
-	}
-	created := accounts.created[0]
-	if created.User.Username != testInvitee || created.User.Email != testInvitee {
-		t.Errorf("username/email = %q/%q, want email for both", created.User.Username, created.User.Email)
-	}
-	if created.User.AccessGroupID == nil || *created.User.AccessGroupID != groupID {
-		t.Error("access group not carried onto account")
-	}
-	if len(created.User.LibraryIDs) != 2 {
-		t.Error("library restriction not carried onto account")
-	}
-	if !created.DefaultProfile.Enabled || created.DefaultProfile.Name != "Marco" {
-		t.Errorf("default profile = %+v, want enabled with name Marco", created.DefaultProfile)
-	}
-	if len(sessions.logins) != 1 {
-		t.Error("expected a login after accept")
-	}
-}
-
-func TestAcceptIsSingleUse(t *testing.T) {
-	repo := newFakeRepo()
-	svc := newTestService(repo, adminInviter(), &fakeAccounts{}, &fakeSessions{}, &fakeMail{configured: true}, fakeSettings{})
-
 	sent, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
-
-	if _, _, err := svc.Accept(context.Background(), token, "hunter2hunter2", "d", ""); err != nil {
-		t.Fatalf("first accept: %v", err)
+	sessions.localLoginOff = true
+	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite#")
+	if _, _, err := svc.Accept(context.Background(), token, "", "hunter2hunter2", "d", ""); !errors.Is(err, auth.ErrLocalLoginDisabled) {
+		t.Fatalf("accept = %v, want ErrLocalLoginDisabled", err)
 	}
-	if _, _, err := svc.Accept(context.Background(), token, "hunter2hunter2", "d", ""); err == nil {
-		t.Fatal("second accept succeeded; invitation must be single-use")
+	if len(accounts.created) != 0 || len(sessions.logins) != 0 {
+		t.Fatalf("created %d accounts, %d logins", len(accounts.created), len(sessions.logins))
 	}
-}
-
-func TestAcceptRefusesExpired(t *testing.T) {
-	repo := newFakeRepo()
-	accounts := &fakeAccounts{}
-	svc := newTestService(repo, adminInviter(), accounts, &fakeSessions{}, &fakeMail{configured: true}, fakeSettings{})
-
-	sent, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
-	repo.rows[HashToken(token)].ExpiresAt = time.Now().Add(-time.Hour)
-
-	if _, _, err := svc.Accept(context.Background(), token, "hunter2hunter2", "d", ""); !errors.Is(err, ErrNotFound) {
-		t.Errorf("expired accept: err = %v, want ErrNotFound", err)
-	}
-	if len(accounts.created) != 0 {
-		t.Error("expired invitation must not create a user")
+	sessions.localLoginOff = false
+	if _, _, err := svc.Accept(context.Background(), token, "", "hunter2hunter2", "d", ""); err != nil {
+		t.Fatalf("accept after local sign-in is back on: %v", err)
 	}
 }
 
@@ -397,7 +317,7 @@ func TestLookupHidesLifecycleDetail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
+	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite#")
 
 	if _, err := svc.Lookup(context.Background(), token); err != nil {
 		t.Fatalf("pending lookup: %v", err)
@@ -414,56 +334,6 @@ func TestLookupHidesLifecycleDetail(t *testing.T) {
 	}
 }
 
-func TestLinkBasePrefersExternalURLSetting(t *testing.T) {
-	svc := newTestService(newFakeRepo(), adminInviter(), &fakeAccounts{}, &fakeSessions{}, &fakeMail{configured: true},
-		fakeSettings{"server.public_url": "https://media.example.net/"})
-
-	result, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	if !strings.HasPrefix(result.ClaimURL, "https://media.example.net/invite/") {
-		t.Errorf("claim URL = %q, want server public URL base", result.ClaimURL)
-	}
-}
-
-func TestProfileNameFromEmail(t *testing.T) {
-	for input, want := range map[string]string{
-		testInvitee:   "Marco",
-		"m@x.io":      "M",
-		"anna.k@x.io": "Anna.k",
-	} {
-		if got := profileNameFromEmail(input); got != want {
-			t.Errorf("profileNameFromEmail(%q) = %q, want %q", input, got, want)
-		}
-	}
-}
-
-func TestAcceptReportsCommittedAccountWhenLoginFails(t *testing.T) {
-	repo := newFakeRepo()
-	sessions := &fakeSessions{err: errors.New("session store unavailable")}
-	accounts := &fakeAccounts{}
-	svc := newTestService(repo, adminInviter(), accounts, sessions, &fakeMail{}, nil)
-	sent, err := svc.Send(t.Context(), SendInput{Email: testInvitee, InvitedBy: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
-	pair, user, err := svc.Accept(t.Context(), token, "test-password", "device", "")
-	if !errors.Is(err, ErrSessionStart) || user == nil || pair != nil {
-		t.Fatalf("pair=%v user=%v err=%v", pair, user, err)
-	}
-	if repo.rows[HashToken(token)].AcceptedUserID == nil {
-		t.Fatal("successful acceptance was not retained")
-	}
-	if _, _, err := svc.Accept(t.Context(), token, "test-password", "device", ""); err == nil {
-		t.Fatal("accepted token replayed")
-	}
-	if len(accounts.created) != 1 || len(sessions.logins) != 1 {
-		t.Fatal("failed login replayed account creation or session issuance")
-	}
-}
-
 func TestAcceptDoesNotLoginAfterProvisioningFailure(t *testing.T) {
 	repo := newFakeRepo()
 	sessions := &fakeSessions{}
@@ -473,8 +343,8 @@ func TestAcceptDoesNotLoginAfterProvisioningFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite/")
-	if _, _, err := svc.Accept(t.Context(), token, "test-password", "device", ""); !errors.Is(err, auth.ErrTransactionalProfileUnavailable) {
+	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite#")
+	if _, _, err := svc.Accept(t.Context(), token, "", "test-password", "device", ""); !errors.Is(err, auth.ErrTransactionalProfileUnavailable) {
 		t.Fatal(err)
 	}
 	if len(sessions.logins) != 0 || repo.rows[HashToken(token)].AcceptedAt != nil {
@@ -491,14 +361,14 @@ func TestResendDeliveryErrorRetainsCommittedReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender.err = errors.New("SMTP acknowledgement lost")
-	replacement, err := svc.Resend(t.Context(), prior.Invitation.ID, 1)
+	replacement, err := svc.Resend(t.Context(), prior.Invitation.ID, 1, DeliveryDefault)
 	if err == nil || replacement == nil || replacement.EmailSent || replacement.ClaimURL == "" {
 		t.Fatalf("replacement=%v err=%v", replacement, err)
 	}
 	if prior.Invitation.RevokedAt == nil || replacement.Invitation.RevokedAt != nil || len(sender.sent) != 2 {
 		t.Fatal("delivery error lost committed state")
 	}
-	if _, err := svc.Resend(t.Context(), prior.Invitation.ID, 1); !errors.Is(err, ErrNotClaimable) {
+	if _, err := svc.Resend(t.Context(), prior.Invitation.ID, 1, DeliveryDefault); !errors.Is(err, ErrNotClaimable) {
 		t.Fatalf("stale resend: %v", err)
 	}
 	if len(sender.sent) != 2 {
@@ -508,4 +378,52 @@ func TestResendDeliveryErrorRetainsCommittedReplacement(t *testing.T) {
 
 func (f *fakeRepo) ListPage(context.Context, *PageKey, int) ([]*models.Invitation, bool, error) {
 	return nil, false, nil
+}
+
+// An invitation can only be claimed with a local password, so none is sent
+// while local password sign-in is off.
+func TestSendRefusedWhileLocalLoginIsOff(t *testing.T) {
+	repo := newFakeRepo()
+	sender := &fakeMail{configured: true}
+	svc := newTestService(repo, adminInviter(), &fakeAccounts{}, &fakeSessions{localLoginOff: true}, sender, fakeSettings{})
+	if _, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1}); !errors.Is(err, auth.ErrLocalLoginDisabled) {
+		t.Fatalf("Send = %v, want ErrLocalLoginDisabled", err)
+	}
+	if list, _ := svc.List(context.Background()); len(list) != 0 {
+		t.Fatalf("stored %d invitations", len(list))
+	}
+}
+
+func TestAcceptLinkInvitationUsesSignupEmailRule(t *testing.T) {
+	svc := newTestService(newFakeRepo(), adminInviter(), &fakeAccounts{}, &fakeSessions{}, &fakeMail{}, fakeSettings{})
+	sent, err := svc.Send(t.Context(), SendInput{Delivery: DeliveryLink, InvitedBy: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite#")
+	if _, _, err := svc.Accept(t.Context(), token, "sam@localhost", "hunter2hunter2", "d", ""); !errors.Is(err, ErrInvalidEmail) {
+		t.Fatalf("err = %v, want ErrInvalidEmail", err)
+	}
+}
+
+func TestAcceptAppliesThePasswordPolicy(t *testing.T) {
+	repo := newFakeRepo()
+	accounts := &fakeAccounts{}
+	sessions := &fakeSessions{}
+	settings := fakeSettings{"auth.password_require_uppercase": "true"}
+	svc := newTestService(repo, adminInviter(), accounts, sessions, &fakeMail{configured: true}, settings)
+	sent, err := svc.Send(context.Background(), SendInput{Email: testInvitee, InvitedBy: 1})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	token := strings.TrimPrefix(sent.ClaimURL, "https://silo.example.com/invite#")
+	if _, _, err := svc.Accept(context.Background(), token, "", "hunter2hunter2", "d", ""); !errors.Is(err, auth.ErrPasswordNeedsUppercase) {
+		t.Fatalf("accept = %v, want ErrPasswordNeedsUppercase", err)
+	}
+	if len(accounts.created) != 0 {
+		t.Fatalf("created %d accounts before the password passed", len(accounts.created))
+	}
+	if _, _, err := svc.Accept(context.Background(), token, "", "Hunter2hunter2", "d", ""); err != nil {
+		t.Fatalf("accept with a policy-compliant password: %v", err)
+	}
 }

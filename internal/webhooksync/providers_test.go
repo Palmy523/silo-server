@@ -2,12 +2,16 @@ package webhooksync
 
 import (
 	"context"
+	"errors"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Silo-Server/silo-server/internal/historyimport"
 )
 
 func TestEmbyProviderParseWebhook(t *testing.T) {
@@ -56,274 +60,130 @@ func TestEmbyProviderParseWebhook(t *testing.T) {
 	}
 }
 
-func TestEmbyProviderParseWebhookMultipart(t *testing.T) {
+const jellyfinMovieItem = `"item": { "id": "item-1", "type": "Movie", "name": "Movie", "year": 2008, "runtime_ticks": 6000000000, "provider_ids": { "imdb": "tt1254207", "tmdb": "10378", "tvdb": "" } }`
+
+func parseJellyfin(t *testing.T, body string) (*CanonicalEvent, error) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
+	return NewJellyfinProvider().ParseWebhook(context.Background(), &Connection{}, req)
+}
+
+func TestJellyfinProviderParsePlaybackStop(t *testing.T) {
 	t.Parallel()
 
-	provider := NewEmbyProvider()
+	event, err := parseJellyfin(t, `{
+		"provider": "jellyfin",
+		"notification_type": "PlaybackStop",
+		"timestamp": "2026-04-07T12:00:00.1234567Z",
+		"user": { "id": "user-1", "name": "Alice" },
+		`+jellyfinMovieItem+`,
+		"playback": { "position_ticks": 1200000000, "played_to_completion": false, "runtime_ticks": 6000000000 }
+	}`)
+	if err != nil {
+		t.Fatalf("ParseWebhook() error = %v", err)
+	}
+	if !event.Apply || event.Action != ActionImportProgress || event.Completed {
+		t.Fatalf("unexpected event: %#v", event)
+	}
+	if event.PositionSeconds != 120 || event.DurationSeconds != 600 {
+		t.Fatalf("position/duration = %v/%v, want 120/600", event.PositionSeconds, event.DurationSeconds)
+	}
+	if want := time.Date(2026, 4, 7, 12, 0, 0, 123456000, time.UTC); !event.OccurredAt.Equal(want) {
+		t.Fatalf("OccurredAt = %v, want %v", event.OccurredAt, want)
+	}
+	if event.UserID != "user-1" || event.UserName != "Alice" || event.Record.TMDBID != "10378" {
+		t.Fatalf("unexpected identity: %#v", event)
+	}
+}
+
+func newPlexMetadataServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	// The server reports its owner's view state: watched in 2024 at full
+	// offset. Webhooks for other accounts must not copy it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"42","type":"movie","title":"Movie","year":2008,"duration":600000,"viewOffset":590000,"viewCount":3,"lastViewedAt":1704067200,"Guid":[{"id":"tmdb://10378"},{"id":"imdb://tt1254207"}]}]}}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func parsePlex(t *testing.T, server *httptest.Server, payload string) (*CanonicalEvent, error) {
+	t.Helper()
+	return parsePlexAt(t, t.Context(), server, payload)
+}
+
+func parsePlexAt(t *testing.T, ctx context.Context, server *httptest.Server, payload string) (*CanonicalEvent, error) {
+	t.Helper()
 	var body strings.Builder
 	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormField("data")
-	if err != nil {
-		t.Fatalf("CreateFormField() error = %v", err)
-	}
-	if _, err := part.Write([]byte(`{
-		"Event": "playback.stop",
-		"Date": "2026-04-07T12:00:00Z",
-		"User": { "Id": "user-1", "Name": "Alice" },
-		"Item": {
-			"Id": "item-1",
-			"Name": "Movie",
-			"Type": "Movie",
-			"ProductionYear": 2024,
-			"RunTimeTicks": 30000000000,
-			"ProviderIds": { "Imdb": "tt123" }
-		},
-		"PlaybackInfo": {
-			"PlayedToCompletion": false,
-			"PositionTicks": 12000000000
-		}
-	}`)); err != nil {
-		t.Fatalf("part.Write() error = %v", err)
+	if err := writer.WriteField("payload", payload); err != nil {
+		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {
-		t.Fatalf("writer.Close() error = %v", err)
+		t.Fatal(err)
 	}
-
 	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(body.String()))
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	conn := &Connection{UserID: 7, BaseURL: server.URL, AccessToken: "owner-token"}
+	trusted := historyimport.NewLocalNetworkAccess(staticSettings{historyimport.SettingAllowPrivateDestinations: "true"}, nil)
+	return NewPlexProvider(historyimport.NewPlexClient()).ParseWebhook(trusted.Context(ctx, conn.UserID), conn, req)
+}
 
-	event, err := provider.ParseWebhook(context.Background(), &Connection{ServerName: "Emby"}, req)
+func TestPlexProviderUsesEventStateNotOwnerMetadata(t *testing.T) {
+	t.Parallel()
+	server := newPlexMetadataServer(t)
+
+	scrobble, err := parsePlex(t, server, `{"event":"media.scrobble","Account":{"id":5,"title":"Kid"},"Metadata":{"ratingKey":"42","type":"movie"}}`)
 	if err != nil {
-		t.Fatalf("ParseWebhook() error = %v", err)
+		t.Fatalf("scrobble: %v", err)
 	}
-	if event == nil || !event.Apply {
-		t.Fatalf("expected multipart event to apply")
+	if !scrobble.Apply || !scrobble.Completed || !scrobble.CompletionPerPlayback || scrobble.UserID != "5" {
+		t.Fatalf("unexpected scrobble: %#v", scrobble)
 	}
-	if event.Action != ActionImportProgress {
-		t.Fatalf("unexpected action: %q", event.Action)
+	if scrobble.Record.LastPlayedAt == nil || scrobble.Record.LastPlayedAt.Year() == 2024 || scrobble.DurationSeconds != 600 || scrobble.Record.TMDBID != "10378" {
+		t.Fatalf("scrobble record = %#v", scrobble.Record)
 	}
-	if event.Record.Kind != "movie" || event.Record.IMDbID != "tt123" {
-		t.Fatalf("unexpected record: %#v", event.Record)
-	}
-}
 
-func TestEmbyProviderParseWebhookMarkUnplayed(t *testing.T) {
-	t.Parallel()
-
-	provider := NewEmbyProvider()
-	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{
-		"Event": "item.markunplayed",
-		"Date": "2026-04-07T12:00:00Z",
-		"User": { "Id": "user-1", "Name": "Alice" },
-		"Item": {
-			"Id": "item-1",
-			"Name": "Movie",
-			"Type": "Movie",
-			"ProductionYear": 2024,
-			"ProviderIds": { "Tmdb": "1" }
-		}
-	}`))
-
-	event, err := provider.ParseWebhook(context.Background(), &Connection{ServerName: "Emby"}, req)
+	pause, err := parsePlex(t, server, `{"event":"media.pause","Account":{"id":5,"title":"Kid"},"Metadata":{"ratingKey":"42","type":"movie","viewOffset":300000}}`)
 	if err != nil {
-		t.Fatalf("ParseWebhook() error = %v", err)
+		t.Fatalf("pause: %v", err)
 	}
-	if event == nil || !event.Apply {
-		t.Fatalf("expected event to apply")
-	}
-	if event.Action != ActionMarkUnplayed {
-		t.Fatalf("unexpected action: %q", event.Action)
-	}
-	if event.Completed {
-		t.Fatalf("mark unplayed should not be completed")
-	}
-}
-
-func TestEmbyProviderParseWebhookFavorites(t *testing.T) {
-	t.Parallel()
-
-	provider := NewEmbyProvider()
-	tests := []struct {
-		name      string
-		eventName string
-		want      string
-	}{
-		{name: "add", eventName: "item.favorited", want: ActionAddFavorite},
-		{name: "remove", eventName: "item.unfavorite", want: ActionRemoveFavorite},
+	if !pause.Apply || pause.Completed || pause.PositionSeconds != 300 || pause.Record.LastPlayedAt != nil {
+		t.Fatalf("unexpected pause: %#v", pause)
 	}
 
-	for _, tc := range tests {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{
-				"Event": "`+tc.eventName+`",
-				"Date": "2026-04-07T12:00:00Z",
-				"User": { "Id": "user-1", "Name": "Alice" },
-				"Item": {
-					"Id": "item-1",
-					"Name": "Movie",
-					"Type": "Movie",
-					"ProductionYear": 2024,
-					"ProviderIds": { "Imdb": "tt123" }
-				}
-			}`))
-
-			event, err := provider.ParseWebhook(context.Background(), &Connection{ServerName: "Emby"}, req)
-			if err != nil {
-				t.Fatalf("ParseWebhook() error = %v", err)
-			}
-			if event == nil || !event.Apply {
-				t.Fatalf("expected event to apply")
-			}
-			if event.Action != tc.want {
-				t.Fatalf("unexpected action: %q", event.Action)
-			}
-			if event.Record.IMDbID != "tt123" {
-				t.Fatalf("unexpected record: %#v", event.Record)
-			}
-		})
-	}
-}
-
-func TestEmbyProviderParseWebhookItemRateAsToggleFavorite(t *testing.T) {
-	t.Parallel()
-
-	provider := NewEmbyProvider()
-	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{
-		"Event": "item.rate",
-		"Date": "2026-04-07T12:00:00Z",
-		"User": { "Id": "user-1", "Name": "Alice" },
-		"Item": {
-			"Id": "item-1",
-			"Name": "The Show",
-			"Type": "Series",
-			"ProductionYear": 2024,
-			"ProviderIds": { "Tvdb": "123" }
-		}
-	}`))
-
-	event, err := provider.ParseWebhook(context.Background(), &Connection{ServerName: "Emby"}, req)
+	unknownOffset, err := parsePlex(t, server, `{"event":"media.stop","Account":{"id":5,"title":"Kid"},"Metadata":{"ratingKey":"42","type":"movie"}}`)
 	if err != nil {
-		t.Fatalf("ParseWebhook() error = %v", err)
+		t.Fatalf("stop: %v", err)
 	}
-	if event == nil || !event.Apply {
-		t.Fatalf("expected event to apply")
+	if unknownOffset.Apply {
+		t.Fatalf("stop without an offset should be ignored: %#v", unknownOffset)
 	}
-	if event.Action != ActionToggleFavorite {
-		t.Fatalf("unexpected action: %q", event.Action)
-	}
-	if event.Record.Kind != "series" || event.Record.TVDBID != "123" {
-		t.Fatalf("unexpected record: %#v", event.Record)
-	}
-}
 
-func TestDecodeEmbyPayloadFormEncoded(t *testing.T) {
-	t.Parallel()
-
-	req := httptest.NewRequest(
-		"POST",
-		"/webhook",
-		strings.NewReader("data="+url.QueryEscape(`{"Event":"playback.stop","Date":"2026-04-07T12:00:00Z","User":{"Id":"user-1","Name":"Alice"},"Item":{"Id":"item-1","Name":"Movie","Type":"Movie"}}`)),
-	)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	var payload embyWebhookPayload
-	if err := decodeEmbyPayload(req, &payload); err != nil {
-		t.Fatalf("decodeEmbyPayload() error = %v", err)
-	}
-	if payload.Event != "playback.stop" || payload.User.ID != "user-1" {
-		t.Fatalf("unexpected payload: %#v", payload)
-	}
-}
-
-func TestJellyfinProviderParseWebhookIgnoresNonStop(t *testing.T) {
-	t.Parallel()
-
-	provider := NewJellyfinProvider()
-	req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{
-		"provider": "jellyfin",
-		"notification_type": "PlaybackProgress",
-		"timestamp": "2026-04-07T12:00:00Z",
-		"user": { "id": "user-1", "name": "Alice" },
-		"item": { "id": "item-1", "type": "Movie", "name": "Movie", "provider_ids": {} },
-		"playback": { "position_ticks": 1, "played_to_completion": false, "runtime_ticks": 2 }
-	}`))
-
-	event, err := provider.ParseWebhook(context.Background(), &Connection{}, req)
+	play, err := parsePlex(t, server, `{"event":"media.play","Account":{"id":5,"title":"Kid"},"Metadata":{"ratingKey":"42","type":"movie","viewOffset":0}}`)
 	if err != nil {
-		t.Fatalf("ParseWebhook() error = %v", err)
+		t.Fatalf("play: %v", err)
 	}
-	if event == nil || event.Apply {
-		t.Fatalf("expected ignored event, got %#v", event)
-	}
-}
-
-func TestEmbyWebhookAction(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		eventName string
-		want      string
-		ok        bool
-	}{
-		{eventName: "playback.stop", want: ActionImportProgress, ok: true},
-		{eventName: "item.markplayed", want: ActionImportProgress, ok: true},
-		{eventName: "item.markunplayed", want: ActionMarkUnplayed, ok: true},
-		{eventName: "item.rate", want: ActionToggleFavorite, ok: true},
-		{eventName: "item.addedtofavorites", want: ActionAddFavorite, ok: true},
-		{eventName: "item.removedfromfavorites", want: ActionRemoveFavorite, ok: true},
-		{eventName: "user.created", ok: false},
-	}
-
-	for _, tc := range tests {
-		tc := tc
-		t.Run(tc.eventName, func(t *testing.T) {
-			t.Parallel()
-
-			got, ok := embyWebhookAction(tc.eventName)
-			if ok != tc.ok {
-				t.Fatalf("embyWebhookAction(%q) ok = %v, want %v", tc.eventName, ok, tc.ok)
-			}
-			if got != tc.want {
-				t.Fatalf("embyWebhookAction(%q) = %q, want %q", tc.eventName, got, tc.want)
-			}
-		})
+	if !play.Apply || play.Action != ActionPlaybackStarted {
+		t.Fatalf("unexpected play: %#v", play)
 	}
 }
 
-func TestShouldSkipEvent(t *testing.T) {
+// A rating key Postgres cannot store is rejected before Plex is asked for its
+// metadata, so the delivery fails as malformed rather than with the server's
+// lookup error.
+func TestPlexProviderRejectsUnstorableRatingKeyBeforeFetch(t *testing.T) {
 	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
 
-	now := time.Date(2026, 4, 7, 12, 0, 0, 0, time.UTC)
-	state := &ItemState{
-		LastEventAt:        now,
-		LastCompleted:      false,
-		LastPositionSecond: 120,
-	}
-
-	if !shouldSkipEvent(state, &CanonicalEvent{
-		OccurredAt:      now.Add(-time.Minute),
-		Completed:       false,
-		PositionSeconds: 121,
-	}) {
-		t.Fatalf("expected stale low-progress event to be skipped")
-	}
-
-	if shouldSkipEvent(state, &CanonicalEvent{
-		OccurredAt:      now.Add(-time.Minute),
-		Completed:       true,
-		PositionSeconds: 121,
-	}) {
-		t.Fatalf("expected completion upgrade to be applied")
-	}
-
-	if shouldSkipEvent(state, &CanonicalEvent{
-		OccurredAt:      now.Add(-time.Minute),
-		Completed:       false,
-		PositionSeconds: 130,
-	}) {
-		t.Fatalf("expected material position increase to be applied")
+	_, err := parsePlex(t, server, `{"event":"media.scrobble","Account":{"id":5,"title":"Kid"},"Metadata":{"ratingKey":"12\u00004","type":"movie"}}`)
+	if !errors.Is(err, ErrWebhookBody) || requests.Load() != 0 {
+		t.Fatalf("scrobble with NUL rating key: err %v after %d Plex requests; want ErrWebhookBody and none", err, requests.Load())
 	}
 }

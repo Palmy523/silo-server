@@ -1,4 +1,5 @@
 import { Skeleton } from "@/components/ui/skeleton";
+import { useT } from "@/i18n";
 import { formatRelativeTime } from "@/lib/date";
 import { cn } from "@/lib/utils";
 
@@ -12,7 +13,7 @@ import { cn } from "@/lib/utils";
 export function ChartEmptyState({
   height = 160,
   fill = false,
-  message = "No data yet",
+  message,
   since,
   detail,
   className,
@@ -26,21 +27,26 @@ export function ChartEmptyState({
   detail?: string;
   className?: string;
 }) {
+  const t = useT();
   const collectingSince = since ? formatRelativeTime(since) : null;
-  const headline = collectingSince ? "Collecting data" : message;
-  const sub = collectingSince ? `Samples since ${collectingSince}` : detail;
+  const headline = collectingSince
+    ? t("web.admin.dashboard.chart.collectingData")
+    : (message ?? t("web.admin.dashboard.chart.noDataYet"));
+  const sub = collectingSince
+    ? t("web.admin.dashboard.chart.samplesSince", { since: collectingSince })
+    : detail;
 
   return (
     <div
       className={cn(
         "text-muted-foreground flex flex-col items-center justify-center gap-1 text-center",
-        fill && "min-h-0 flex-1",
+        fill && "admin-chart-fill",
         className,
       )}
       style={fill ? undefined : { minHeight: height }}
     >
       <div className="text-sm">{headline}</div>
-      {sub ? <div className="text-[11px] opacity-80">{sub}</div> : null}
+      {sub ? <div className="text-[0.6875rem] opacity-80">{sub}</div> : null}
     </div>
   );
 }
@@ -49,7 +55,7 @@ export function ChartEmptyState({
 export function ChartSkeleton({ height = 160, fill = false }: { height?: number; fill?: boolean }) {
   return (
     <Skeleton
-      className={cn("w-full rounded-md", fill && "min-h-0 flex-1")}
+      className={cn("w-full rounded-md", fill && "admin-chart-fill")}
       style={fill ? undefined : { height }}
     />
   );

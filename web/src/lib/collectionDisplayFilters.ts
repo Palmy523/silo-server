@@ -4,51 +4,68 @@ import type {
   UserCollectionMediaFilter,
   UserCollectionWatchFilter,
 } from "@/api/types";
+import { t } from "@/i18n";
 
 export const COLLECTION_WATCH_FILTER_OPTIONS: Array<{
   value: UserCollectionWatchFilter;
   label: string;
 }> = [
-  { value: "all", label: "All" },
-  { value: "unwatched", label: "Unwatched" },
-  { value: "watched", label: "Watched" },
+  {
+    value: "all",
+    get label() {
+      return t("web.collections.displayFilters.watch.all");
+    },
+  },
+  {
+    value: "unwatched",
+    get label() {
+      return t("web.collections.displayFilters.watch.unwatched");
+    },
+  },
+  {
+    value: "watched",
+    get label() {
+      return t("web.collections.displayFilters.watch.watched");
+    },
+  },
 ];
 
 export const COLLECTION_MEDIA_FILTER_OPTIONS: Array<{
   value: UserCollectionMediaFilter;
   label: string;
 }> = [
-  { value: "all", label: "All" },
-  { value: "movie", label: "Movies" },
-  { value: "series", label: "Shows" },
+  {
+    value: "all",
+    get label() {
+      return t("web.collections.displayFilters.media.all");
+    },
+  },
+  {
+    value: "movie",
+    get label() {
+      return t("web.collections.displayFilters.media.movie");
+    },
+  },
+  {
+    value: "series",
+    get label() {
+      return t("web.collections.displayFilters.media.series");
+    },
+  },
 ];
 
 export function collectionWatchFilterLabel(value: UserCollectionWatchFilter): string {
-  return COLLECTION_WATCH_FILTER_OPTIONS.find((option) => option.value === value)?.label ?? "All";
+  return (
+    COLLECTION_WATCH_FILTER_OPTIONS.find((option) => option.value === value)?.label ??
+    t("web.collections.displayFilters.watch.all")
+  );
 }
 
 export function collectionMediaFilterLabel(value: UserCollectionMediaFilter): string {
-  return COLLECTION_MEDIA_FILTER_OPTIONS.find((option) => option.value === value)?.label ?? "All";
-}
-
-export function collectionWatchFilterOptionsFromPresets(
-  presets: readonly UserCollectionWatchFilter[] | undefined,
-): typeof COLLECTION_WATCH_FILTER_OPTIONS {
-  if (!presets) {
-    return COLLECTION_WATCH_FILTER_OPTIONS;
-  }
-  const allowed = new Set<UserCollectionWatchFilter>(presets);
-  return COLLECTION_WATCH_FILTER_OPTIONS.filter((option) => allowed.has(option.value));
-}
-
-export function collectionMediaFilterOptionsFromPresets(
-  presets: readonly UserCollectionMediaFilter[] | undefined,
-): typeof COLLECTION_MEDIA_FILTER_OPTIONS {
-  if (!presets) {
-    return COLLECTION_MEDIA_FILTER_OPTIONS;
-  }
-  const allowed = new Set<UserCollectionMediaFilter>(presets);
-  return COLLECTION_MEDIA_FILTER_OPTIONS.filter((option) => allowed.has(option.value));
+  return (
+    COLLECTION_MEDIA_FILTER_OPTIONS.find((option) => option.value === value)?.label ??
+    t("web.collections.displayFilters.media.all")
+  );
 }
 
 // The display filters are persisted as a filter-only QueryDefinition fragment:

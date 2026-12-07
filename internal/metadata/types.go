@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 
+	"github.com/Silo-Server/silo-server/internal/bookid"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -41,9 +42,28 @@ const (
 	FieldImages
 	FieldAirSchedule
 	FieldVideos
-	// FieldReleaseDates locks Year, ReleaseDate, and First/LastAirDate so a
-	// refresh (or an NFO at priority 1) cannot overwrite manual corrections.
+	// FieldReleaseDates locks Year, ReleaseDate, the home release dates, and
+	// First/LastAirDate so a refresh (or an NFO at priority 1) cannot
+	// overwrite manual corrections.
 	FieldReleaseDates
+	// FieldPoster, FieldBackdrop, FieldLogo and FieldStill each lock one
+	// image on the row that holds the lock: a movie or series (poster,
+	// backdrop, logo), a season (poster, backdrop) or an episode (still).
+	// An admin image pick sets the one it fills. FieldImages still locks
+	// every image of a movie or series, and of a series' seasons and
+	// episodes. Their values (14-17) are part of the API contract.
+	FieldPoster
+	FieldBackdrop
+	FieldLogo
+	FieldStill
+	// FieldSeries locks an audiobook's series and its position in it, which
+	// a scan otherwise reads from the tags. Its value (18) is part of the API
+	// contract.
+	FieldSeries
+	// FieldLanguage locks an item's original_language so a scan does not
+	// overwrite a manual edit (including clearing it). Its value (19) is part
+	// of the API contract.
+	FieldLanguage
 )
 
 // RefreshPriority controls queue ordering.
@@ -72,6 +92,50 @@ type ProcessRequest struct {
 	// metadata language actually re-fetches titles/overviews.
 	AdoptLanguage            bool
 	recordedStaleProviderIDs providerIDValueSet
+	// callerProviderIDs is ProviderIDs as the caller sent it, before
+	// prepareProcessRequest merges in the item's durable IDs.
+	callerProviderIDs map[string]string
+	// durableProviderIDs is the item's stored provider-ID rows as loaded,
+	// before any request IDs are merged with them.
+	durableProviderIDs map[string]string
+	// identityCorrection is set when an Identify, or an NFO on a manual
+	// refresh, corrects the item's stored match (identityChoiceCorrects).
+	identityCorrection bool
+	// resetToProvider marks an admin's Reset to Provider: the item's locks are
+	// cleared and every unlocked field takes the providers' value, empty
+	// included. See resetToProvider in mergeAndPersist.
+	resetToProvider bool
+	// rebuildMatch marks the refresh that ends a Complete Refresh
+	// (RebuildItemForLibrary): like a reset, every unlocked field takes the
+	// providers' value, empty included, but the item keeps its locks.
+	rebuildMatch bool
+	// enrichmentOnly marks a bulk enrichment write: one enrichment provider's
+	// fields merged into an item that is already matched. See
+	// persistEnrichment for how it differs from a scheduled refresh.
+	enrichmentOnly bool
+	// localReapply marks a write of an item's changed local sidecar metadata
+	// (local_reapply.go): the local provider's fields replace unlocked stored
+	// ones, and like an enrichment write it leaves identity, refresh
+	// bookkeeping, videos, seasons and episodes alone.
+	localReapply bool
+	// fallback is the fallback-language text processInternal fetched for the
+	// gaps its providers left; mergeAndPersist applies it to a base-row write.
+	fallback *fallbackText
+}
+
+// writesFieldsOnly reports whether the request merges provider fields into an
+// existing item without the rest of a refresh.
+func (r ProcessRequest) writesFieldsOnly() bool {
+	return r.enrichmentOnly || r.localReapply
+}
+
+// clearsUnsentValues reports whether the write empties the unlocked stored
+// values its providers don't send: a Reset to Provider, or the refresh that
+// ends a Complete Refresh. Such a write stops when a provider doesn't answer
+// (resetProviderFailure), since it can't tell a value the provider lacks from
+// one it failed to send.
+func (r ProcessRequest) clearsUnsentValues() bool {
+	return r.resetToProvider || r.rebuildMatch
 }
 
 // ProcessResult is the output of MetadataService.Process().
@@ -80,15 +144,29 @@ type ProcessResult struct {
 	IsNew     bool // True if this was an initial match (new item created)
 	Updated   bool // True if any fields were changed
 	Decision  *MatchDecision
+	// Pinned reports that automatic matching skipped an item an admin left
+	// unmatched on purpose, by ignoring it or by splitting it off unmatched.
+	// It is a completed outcome, not a failure.
+	Pinned bool
 }
 
 // MatchDecision is a bounded, persistence-safe explanation of an automatic
 // matcher outcome. It intentionally excludes artwork and provider payloads.
 type MatchDecision struct {
-	Outcome        MatchOutcome             `json:"outcome"`
-	CandidateCount int                      `json:"candidate_count"`
-	Threshold      float64                  `json:"threshold"`
-	TopCandidates  []MatchDecisionCandidate `json:"top_candidates,omitempty"`
+	Outcome        MatchOutcome `json:"outcome"`
+	CandidateCount int          `json:"candidate_count"`
+	Threshold      float64      `json:"threshold"`
+	// Rejection names the rule that turned down a candidate_rejected outcome's
+	// candidates, and RequiredScore the score it required when that rule is a
+	// score bar. Threshold stays the general acceptance floor, which a rule
+	// other than the floor can reject a candidate above.
+	Rejection     MatchRejection           `json:"rejection,omitempty"`
+	RequiredScore float64                  `json:"required_score,omitempty"`
+	TopCandidates []MatchDecisionCandidate `json:"top_candidates,omitempty"`
+	// localSidecarUnreadable marks a transient outcome caused by a local
+	// sidecar (NFO) the server could not read rather than by a provider, so
+	// the queue's message points at the share instead of a provider outage.
+	localSidecarUnreadable bool
 }
 
 type MatchDecisionCandidate struct {
@@ -123,6 +201,27 @@ const (
 	MatchOutcomeProviderPermanent     MatchOutcome = "provider_permanent"
 )
 
+// MatchRejection is the automatic-selection rule behind a candidate_rejected
+// outcome. It is exposed in the match queue's failure detail, so keep
+// additions backward-compatible.
+type MatchRejection string
+
+const (
+	// The best candidate scored below the acceptance floor.
+	MatchRejectionBelowFloor MatchRejection = "below_floor"
+	// The best candidate's year is more than two years from the parsed year.
+	MatchRejectionYearMismatch MatchRejection = "year_mismatch"
+	// A single candidate that nothing corroborates scored below the
+	// lone-candidate bar.
+	MatchRejectionLoneCandidate MatchRejection = "lone_candidate"
+	// The top candidates scored within the tie window and no tie-breaker
+	// chose between them.
+	MatchRejectionAmbiguous MatchRejection = "ambiguous"
+	// No candidate carried the item's trusted provider ID, whether it came from
+	// the name, an NFO, or a group override.
+	MatchRejectionTrustedIDMissing MatchRejection = "trusted_id_missing"
+)
+
 // MatchHints carries scanner-extracted data into the pipeline.
 // Adapted from matcher.MatchHints with FilePath added for local providers.
 type MatchHints struct {
@@ -142,6 +241,7 @@ type MatchHints struct {
 	ObservedRootPath          string
 	AllGroupFilePaths         []string
 	PrimarySidecarSearchPaths []string
+	LibraryRoots              []string // Internal naming context; configured containers do not identify series or seasons.
 	// AlternateIdentities are independently parsed title/year hypotheses from
 	// the filename and surrounding directories. They are tried only after the
 	// primary scanner identity fails, keeping provider traffic bounded while
@@ -188,7 +288,7 @@ type SearchResult struct {
 // TitleAlias is a provider-confirmed title for the same work.
 type TitleAlias struct {
 	Title    string `json:"title"`
-	Language string `json:"language,omitempty"`
+	Language string `json:"language,omitempty" doc:"Language of the alias as the provider reports it, usually ISO 639-1"`
 	Kind     string `json:"kind"`
 	Provider string `json:"provider,omitempty"`
 }
@@ -237,8 +337,14 @@ type PersonDetailResult struct {
 
 // MetadataResult carries structured metadata from a single provider.
 type MetadataResult struct {
-	HasMetadata          bool
-	ProviderIDs          map[string]string
+	HasMetadata bool
+	ProviderIDs map[string]string
+	// WorkClaims are the work ids of an audiobook or ebook, kept out of
+	// ProviderIDs (bookid.SplitWorkIDs): one entry per GetMetadata answer
+	// merged in, which catalog.ApplyWorkClaimsTx writes with the item.
+	// Results are merged only after admission; a caller that merges an
+	// unadmitted result carries its claims too.
+	WorkClaims           []bookid.WorkClaims
 	Title                string
 	OriginalTitle        string
 	SortTitle            string
@@ -256,6 +362,13 @@ type MetadataResult struct {
 	TitleAliasesComplete bool
 	TitleLanguage        string
 	TitleIsFallback      bool
+	// OverviewLanguage is the language of Overview and Tagline when a provider
+	// reported them in a language other than the requested one; empty means
+	// the requested language or unknown.
+	OverviewLanguage string
+	// taglineLanguage is OverviewLanguage of the provider Tagline came from,
+	// which need not be the one Overview came from.
+	taglineLanguage string
 	// titleAliasProviders records whether each contributing provider declared
 	// its aliases to be an authoritative snapshot. False means merge-only,
 	// which is the safe default for legacy plugins and partial responses.
@@ -266,21 +379,42 @@ type MetadataResult struct {
 	// replacedProviderIDKeys forces an owning-provider consensus replacement to
 	// overwrite the corresponding stored provider-ID column during merge.
 	replacedProviderIDKeys map[string]struct{}
+	// rejectedIdentityProviderIDs holds the stored identity values an Identify
+	// or corrected NFO rejected. They are suppressed by value, so a re-anchor
+	// that merges into another item keeps that item's own IDs.
+	rejectedIdentityProviderIDs providerIDValueSet
 	// recordedStaleProviderIDs contains provider values known dead before this
 	// refresh and suppresses them when durable state is merged.
 	recordedStaleProviderIDs providerIDValueSet
 	// sameRunStaleProviderIDs contains identity values that 404ed during this
 	// refresh and prevents them from being persisted by the same operation.
 	sameRunStaleProviderIDs providerIDValueSet
-	ContentRating           string
-	Ratings                 Ratings
-	People                  []models.ItemPerson
+	// localLists records, on a pipeline run's accumulator, which lists the
+	// local provider supplied; remote results may not extend them.
+	localLists    localListFields
+	ContentRating string
+	// AdvisoryAge is a recommended minimum viewer age from an advisory service,
+	// 0 when none was reported. It never feeds a content-rating ceiling.
+	AdvisoryAge int
+	// AdvisorySource attributes AdvisoryAge; empty when AdvisoryAge is 0.
+	AdvisorySource string
+	Ratings        Ratings
+	// RatingSources holds per-source ratings on a 0-100 scale, keyed by the
+	// canonical source name (models.RatingSourceIMDB, ...). They merge one
+	// source at a time under FieldRating, like Ratings.
+	RatingSources map[string]RatingSource
+	People        []models.ItemPerson
 	// Images (S3 paths or URLs).
 	PosterPath        string
 	PosterThumbhash   string
 	BackdropPath      string
 	BackdropThumbhash string
 	LogoPath          string
+	// DigitalReleaseDate and PhysicalReleaseDate are a movie's earliest
+	// digital and physical (disc) releases in any country, YYYY-MM-DD. The
+	// calendar lists the movie on the earlier of the two.
+	DigitalReleaseDate  string
+	PhysicalReleaseDate string
 	// Series-specific
 	ReleaseDate  string
 	SeasonCount  int
@@ -291,6 +425,9 @@ type MetadataResult struct {
 	// ShowStatus is the publication/airing status ("Ongoing", "Completed",
 	// "Continuing", "Ended") when the provider reports one.
 	ShowStatus string
+	// EpisodeLabels is how clients label a series' episodes: "" for season
+	// and episode numbers, models.EpisodeLabelsAirDate for the air date.
+	EpisodeLabels string
 	// Videos are remote promotional/supplemental videos (trailers, teasers,
 	// ...) hosted on external sites. Accumulated across providers with
 	// (Provider, ProviderKey) dedup, gated by FieldVideos and the library's
@@ -321,11 +458,24 @@ type Ratings struct {
 	RTAudience float64
 }
 
+// RatingSource is one source's rating of an item on a common 0-100 scale. It
+// persists as a media_item_rating_sources row.
+type RatingSource struct {
+	Score float64
+	// Votes is the number of votes behind Score, 0 when unknown.
+	Votes int64
+	// Provider is the slug of the metadata provider that reported the rating.
+	Provider string
+}
+
 // ImageRequest is passed to ImageProvider.GetImages().
 type ImageRequest struct {
 	ProviderIDs map[string]string
 	ContentType string
 	Language    string
+	// SeasonNumber is present only for an exact season artwork gallery. A
+	// pointer distinguishes Specials (0) from an item-level request.
+	SeasonNumber *int
 	// Local sidecar context (additive; empty for purely remote providers).
 	// RepresentativeFilePath is the group's representative media file,
 	// AllGroupFilePaths are every file in the content group, and
@@ -346,6 +496,7 @@ type RemoteImage struct {
 	Height       int
 	Rating       float64 // Vote average for ordering
 	IncludesText *bool   // nil when the provider does not report text presence
+	SeasonNumber *int    // present only when the provider confirms exact season scope
 }
 
 // ImageType classifies image purpose.
@@ -357,6 +508,10 @@ const (
 	ImageLogo
 	ImageStill // Episode stills
 	ImageProfile
+	ImageBanner   // Wide banner strip (Kodi banner.jpg)
+	ImageThumb    // Landscape thumb (Kodi landscape.jpg)
+	ImageClearArt // Transparent cut-out art (clearart.png)
+	ImageDisc     // Disc art (disc.png, cdart.png, discart.png)
 )
 
 // CacheImageRequest describes an image to be cached. For season posters
@@ -412,13 +567,19 @@ type SeasonsRequest struct {
 	ProviderIDs map[string]string
 	ContentType string
 	Language    string
+	// Ordering names one of the provider's episode orders (ListEpisodeOrders);
+	// empty is its default order.
+	Ordering string
 	// Local sidecar context (additive, internal — mirrors MetadataRequest).
 	// SeriesRootPaths are directories already validated as safe for
 	// directory-level sidecars (the series root); SeasonDirectoryPaths maps
 	// each directory-derived season number to its candidate directories.
-	// Both are empty for purely remote providers, which key off ProviderIDs.
+	// ShowFilePaths lists every cataloged media file of the show; a local
+	// provider reads a season folder only while one of them is still in it.
+	// All are empty for purely remote providers, which key off ProviderIDs.
 	SeriesRootPaths      []string
 	SeasonDirectoryPaths map[int][]string
+	ShowFilePaths        []string
 }
 
 // EpisodesRequest is passed to EpisodeProvider.GetEpisodes().
@@ -426,38 +587,88 @@ type EpisodesRequest struct {
 	ProviderIDs  map[string]string
 	SeasonNumber int
 	Language     string
+	// Ordering as on SeasonsRequest; SeasonNumber is a season of that order.
+	Ordering string
 	// Local sidecar context (additive, internal). SeriesRootPaths as on
 	// SeasonsRequest; EpisodeFilePaths maps each filename-derived episode
 	// number within SeasonNumber to that episode's media file paths.
+	// ShowFilePaths lists every cataloged media file of the show; a local
+	// provider checks them, with EpisodeFilePaths' files, to tell a deleted
+	// file from a missing share (seasons can share one folder), and reads
+	// sidecars only for EpisodeFilePaths.
 	SeriesRootPaths  []string
 	EpisodeFilePaths map[int][]string
+	ShowFilePaths    []string
 }
 
 // SeasonResult carries season data from a provider.
 type SeasonResult struct {
-	ContentID        string
-	SeasonNumber     int
-	Title            string
-	Overview         string
+	ContentID    string
+	SeasonNumber int
+	Title        string
+	Overview     string
+	// TitleLanguage and OverviewLanguage follow MetadataResult.OverviewLanguage.
+	TitleLanguage    string
+	OverviewLanguage string
 	AirDate          string
 	PosterPath       string
 	PosterSourcePath string
 	PosterThumbhash  string
-	Episodes         []EpisodeResult
+	// BackdropPath is the season's landscape art, a provider path. Seasons
+	// take no local backdrop.
+	BackdropPath string
+	Episodes     []EpisodeResult
+
+	// remotePosterPath keeps the best remote poster when a local sidecar
+	// poster won the merge (preferLocalSeasonPoster). Local art belongs to the
+	// base season row, so a write that only touches the localization row uses
+	// this provider poster instead.
+	remotePosterPath      string
+	remotePosterThumbhash string
+	// customPoster is an admin's uploaded poster for an arranged season
+	// (applyCustomLayout); it replaces the provider's poster on the row.
+	customPoster *CustomSeasonPoster
 }
 
 // EpisodeResult carries episode data from a provider.
 type EpisodeResult struct {
-	ContentID       string
-	ProviderIDs     map[string]string
-	SeasonNumber    int
-	EpisodeNumber   int
-	Title           string
-	Overview        string
-	AirDate         string
-	Runtime         int
-	Ratings         Ratings
-	StillPath       string
-	StillSourcePath string
-	StillThumbhash  string
+	ContentID     string
+	ProviderIDs   map[string]string
+	SeasonNumber  int
+	EpisodeNumber int
+	Title         string
+	Overview      string
+	// TitleLanguage and OverviewLanguage follow MetadataResult.OverviewLanguage.
+	TitleLanguage    string
+	OverviewLanguage string
+	AirDate          string
+	Runtime          int
+	Ratings          Ratings
+	StillPath        string
+	StillSourcePath  string
+	StillThumbhash   string
+	// DefaultSeasonNumber and DefaultEpisodeNumber place the episode in the
+	// provider's default order when it was fetched in another order; nil
+	// when the provider did not say.
+	DefaultSeasonNumber  *int
+	DefaultEpisodeNumber *int
+	// FileSeasonNumber and FileEpisodeNumber are the numbers a file name
+	// gives this episode, in the order the series' files are named in;
+	// FileNumbered is false when that order does not have the episode.
+	// Set by assignFileNumbers before persisting.
+	FileSeasonNumber  int
+	FileEpisodeNumber int
+	FileNumbered      bool
+	// ProviderSeasonNumber and ProviderEpisodeNumber place the episode in
+	// its structure provider's default order, for services that address
+	// episodes by number. Set by assignProviderNumbers before a layout.
+	ProviderSeasonNumber  int
+	ProviderEpisodeNumber int
+
+	// stillFallback is the remote still a local one displaced while results
+	// merged; the episode shows it until the local copy is cached.
+	stillFallback string
+	// titleLocal marks a title from the library's own files, which stands
+	// even when it looks like a numbered stand-in.
+	titleLocal bool
 }

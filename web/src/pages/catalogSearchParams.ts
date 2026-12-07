@@ -6,6 +6,7 @@ import {
   type QueryGroup,
   type QueryRule,
 } from "@/api/types";
+import { parseRuleValueParam } from "@/components/collections/collectionBuilderFields";
 import { normalizeQuerySortField } from "@/lib/querySortOptions";
 
 const GROUP_MATCH_PATTERN = /^groups\[(\d+)\]\[match\]$/;
@@ -40,14 +41,6 @@ export interface SectionCatalogDestination {
   title?: string;
 }
 
-const SECTION_BROWSE_SUPPORT_TYPES = new Set([
-  "collection",
-  "custom_filter",
-  "genre",
-  "random",
-  "recently_added",
-]);
-
 interface GroupBuilder {
   match?: "all" | "any";
   rules: Map<number, RuleBuilder>;
@@ -56,8 +49,8 @@ interface GroupBuilder {
 interface RuleBuilder {
   field?: string;
   op?: string;
-  value?: unknown;
-  values?: Map<number, unknown>;
+  value?: string;
+  values?: Map<number, string>;
 }
 
 const overlaySources = new Set<CatalogSource>([
@@ -84,6 +77,14 @@ export function catalogSourceSupportsSourceOrder(source: CatalogSource): boolean
     source === "favorites" ||
     source === "history"
   );
+}
+
+/**
+ * Whether a text search ranks by relevance: the server's default for a query
+ * until the viewer picks another sort, and `sort=relevance` itself.
+ */
+export function searchSortsByRelevance(state: CatalogSearchState): boolean {
+  return state.query_definition.sort.field === "relevance" || !state.explicit_sort;
 }
 
 export function catalogSourceAllowsOverlay(source: CatalogSource): boolean {
@@ -154,8 +155,13 @@ export function parseCatalogSearchParams(searchParams: URLSearchParams): Catalog
     });
   }
 
-  const rawSort = readString(searchParams.get("sort"));
-  const rawOrder = readString(searchParams.get("order"));
+  // Relevance ranks search text, and the server rejects it without any. A URL
+  // that kept it after the search was cleared gets the default sort instead.
+  const sortWithoutText =
+    normalizeQuerySortField(readString(searchParams.get("sort"))) === "relevance" &&
+    !baseState.q?.trim();
+  const rawSort = sortWithoutText ? undefined : readString(searchParams.get("sort"));
+  const rawOrder = sortWithoutText ? undefined : readString(searchParams.get("order"));
   const sort = normalizeQuerySortField(rawSort);
   const hasExplicitSort = Boolean(rawSort || rawOrder);
   const queryLimit = parsePositiveInt(searchParams.get("query_limit")) ?? undefined;
@@ -230,6 +236,17 @@ export function buildCatalogFilterSearchParams(state: CatalogSearchState): URLSe
   if (state.source === "query" && !state.type_override && !state.query_definition.media_scope) {
     params.set("type", "all");
   }
+  // A library browse requests its Date Added default, but nobody chose it:
+  // in the URL it would read back as a choice, and a search typed from the
+  // browse would keep it instead of ranking by relevance.
+  if (
+    state.source === "query" &&
+    !state.explicit_sort &&
+    state.query_definition.sort.field === "added_at"
+  ) {
+    params.delete("sort");
+    params.delete("order");
+  }
   return params;
 }
 
@@ -240,6 +257,32 @@ export function buildCatalogQueryUpdateHref(state: CatalogSearchState, q: string
     q,
   });
   return `/catalog?${params.toString()}`;
+}
+
+/**
+ * The search URL parameter holding the Request to add grid's page, so Back,
+ * a reload, and a shared link return to it. Filter and query changes build
+ * fresh params without it, which starts the grid over.
+ */
+export const CATALOG_REQUEST_PAGE_PARAM = "request_page";
+
+/** The Request to add page a search URL asks for; 1 when absent or invalid. */
+export function readCatalogRequestPage(searchParams: URLSearchParams): number {
+  return parsePositiveInt(searchParams.get(CATALOG_REQUEST_PAGE_PARAM)) ?? 1;
+}
+
+/** A copy of the params that shows the Request to add grid at this page. */
+export function withCatalogRequestPage(
+  searchParams: URLSearchParams,
+  page: number,
+): URLSearchParams {
+  const next = new URLSearchParams(searchParams);
+  if (page > 1) {
+    next.set(CATALOG_REQUEST_PAGE_PARAM, String(page));
+  } else {
+    next.delete(CATALOG_REQUEST_PAGE_PARAM);
+  }
+  return next;
 }
 
 export function buildQueryCatalogHref(q?: string): string {
@@ -257,7 +300,35 @@ export function buildPersonalCatalogHref(source: "favorites" | "watchlist" | "hi
 }
 
 export function buildPersonCatalogHref(personId: string): string {
-  return `/person/${personId}`;
+  return `/person/${encodeURIComponent(personId)}`;
+}
+
+/**
+ * The titles whose `field` (an exact-match rule field such as studio, network,
+ * or series) is `value`, limited to mediaType. With a library, the library's
+ * own browse; without one, a catalog query across the viewer's libraries,
+ * headed by the value.
+ */
+export function buildFieldFilterHref(
+  field: "studio" | "network" | "series",
+  value: string,
+  scope: { libraryId?: number; mediaType?: "movie" | "series" },
+): string {
+  const rule = new URLSearchParams({
+    "groups[0][rules][0][field]": field,
+    "groups[0][rules][0][op]": "is",
+    "groups[0][rules][0][value]": value,
+  });
+  // A mixed library honors the type too, so a movie's studio lists only movies.
+  const params = new URLSearchParams(
+    scope.libraryId !== undefined ? { tab: "library" } : { source: "query" },
+  );
+  if (scope.mediaType) params.set("type", scope.mediaType);
+  if (scope.libraryId !== undefined) {
+    return `/library/${scope.libraryId}?${params.toString()}&${rule.toString()}`;
+  }
+  params.set("title", value);
+  return `/catalog?${params.toString()}&${rule.toString()}`;
 }
 
 export function buildSectionCatalogHref(destination: SectionCatalogDestination): string {
@@ -294,6 +365,17 @@ export function buildUserCollectionCatalogHref(collectionId: string, title?: str
     uses_source_order: true,
     query_definition: createEmptyQueryDefinition(),
   });
+}
+
+/** The catalog page of a personal collection, or of a server collection in libraryId. */
+export function buildCollectionCatalogHref(
+  collection: { id: string; title?: string },
+  personal: boolean,
+  libraryId?: number,
+): string {
+  return personal
+    ? buildUserCollectionCatalogHref(collection.id, collection.title)
+    : buildLibraryCollectionCatalogHref(collection.id, collection.title, libraryId);
 }
 
 export function buildLegacyBrowseCatalogHref(searchParams: URLSearchParams): string | null {
@@ -337,10 +419,6 @@ export function buildLegacyBrowseCatalogHref(searchParams: URLSearchParams): str
     sectionId,
     title: readString(searchParams.get("title")),
   });
-}
-
-export function isSectionBrowseSupported(sectionType: string): boolean {
-  return SECTION_BROWSE_SUPPORT_TYPES.has(sectionType);
 }
 
 export function buildCatalogApiSearchParams(state: CatalogSearchState): URLSearchParams {
@@ -399,10 +477,11 @@ export function buildCatalogApiSearchParams(state: CatalogSearchState): URLSearc
     !state.sort_from_server &&
     state.query_definition.sort.field &&
     (state.query_definition.sort.field !== "added_at" ||
-      // A library browse defaults to Date Added; an unscoped query only sends
-      // it when the viewer or an editor chose it, so text search keeps the
-      // server's relevance ranking.
-      (state.source === "query" && (effectiveLibraryID != null || state.explicit_sort)) ||
+      // A library browse defaults to Date Added; a text search, in a library
+      // or not, only sends it when the viewer or an editor chose it, so it
+      // keeps the server's relevance ranking.
+      (state.source === "query" &&
+        ((effectiveLibraryID != null && !state.q?.trim()) || state.explicit_sort)) ||
       // These sources default to source order, so an explicit Date Added pick
       // must be sent to distinguish it (the server maps it to list added-at).
       // Dropping it would round-trip back through parse as source order and
@@ -495,7 +574,7 @@ function parseCatalogGroups(searchParams: URLSearchParams): QueryGroup[] {
       } else if (fieldName === "op") {
         rule.op = rawValue;
       } else {
-        rule.value = parseScalar(rawValue);
+        rule.value = rawValue;
       }
       return;
     }
@@ -506,8 +585,8 @@ function parseCatalogGroups(searchParams: URLSearchParams): QueryGroup[] {
       const ruleIndex = Number(indexedValueMatch[2]);
       const valueIndex = Number(indexedValueMatch[3]);
       const rule = ensureRule(groups, groupIndex, ruleIndex);
-      rule.values ??= new Map<number, unknown>();
-      rule.values.set(valueIndex, parseScalar(rawValue));
+      rule.values ??= new Map<number, string>();
+      rule.values.set(valueIndex, rawValue);
     }
   });
 
@@ -517,16 +596,21 @@ function parseCatalogGroups(searchParams: URLSearchParams): QueryGroup[] {
       match: group.match ?? "all",
       rules: Array.from(group.rules.entries())
         .sort(([left], [right]) => left - right)
-        .map(([, rule]) => ({
-          field: rule.field ?? "genre",
-          op: rule.op ?? "is",
-          value:
-            rule.values && rule.values.size > 0
-              ? (Array.from(rule.values.entries())
-                  .sort(([left], [right]) => left - right)
-                  .map(([, value]) => value) as QueryRule["value"])
-              : ((rule.value ?? "") as QueryRule["value"]),
-        })),
+        .map(([, rule]) => {
+          // The field may follow its value in the URL, so values are typed
+          // once the whole rule is read.
+          const field = rule.field ?? "genre";
+          return {
+            field,
+            op: rule.op ?? "is",
+            value:
+              rule.values && rule.values.size > 0
+                ? (Array.from(rule.values.entries())
+                    .sort(([left], [right]) => left - right)
+                    .map(([, value]) => parseRuleValueParam(field, value)) as QueryRule["value"])
+                : (parseRuleValueParam(field, rule.value ?? "") as QueryRule["value"]),
+          };
+        }),
     }))
     .filter((group) => group.rules.length > 0);
 }
@@ -552,17 +636,4 @@ function ensureRule(
     group.rules.set(ruleIndex, rule);
   }
   return rule;
-}
-
-function parseScalar(value: string): string | number | boolean {
-  if (value === "true") {
-    return true;
-  }
-  if (value === "false") {
-    return false;
-  }
-  if (/^-?\d+$/.test(value)) {
-    return Number(value);
-  }
-  return value;
 }

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sync"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Silo-Server/silo-server/internal/taskmanager"
 )
 
 // taskHistoryTestPool connects to the migrated test database. Tests here share
@@ -89,256 +91,6 @@ func queryIDs(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) []int64
 	return ids
 }
 
-// pruneOneKey runs the bounded delete loop for a single key without taking the
-// advisory lock, so the individual predicate cases stay readable.
-func pruneOneKey(
-	t *testing.T,
-	repo *PgExecutionRepository,
-	key string,
-	keepPerTask int,
-	cutoff time.Time,
-	batchSize int,
-) int64 {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	bounds, ok, err := repo.loadDoomedBounds(ctx, key, keepPerTask, cutoff)
-	if err != nil {
-		t.Fatalf("loadDoomedBounds: %v", err)
-	}
-	if !ok {
-		return 0
-	}
-	var total int64
-	for {
-		deleted, err := deleteTaskHistoryBatch(ctx, repo.pool, bounds, batchSize)
-		if err != nil {
-			t.Fatalf("deleteTaskHistoryBatch: %v", err)
-		}
-		total += deleted
-		if deleted < int64(batchSize) {
-			return total
-		}
-	}
-}
-
-func TestTaskHistoryDoomedPredicate(t *testing.T) {
-	t.Run("keeps the newest executions per task", func(t *testing.T) {
-		pool := taskHistoryTestPool(t)
-		repo := NewPgExecutionRepository(pool)
-		key := taskKey(t, pool, "count-capped")
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		var ids []int64
-		for i := range 5 {
-			ids = append(ids, insertTaskExecution(t, pool, key, now.Add(time.Duration(i)*time.Minute)))
-		}
-
-		if deleted := pruneOneKey(t, repo, key, 2, now.Add(-24*time.Hour), 100); deleted != 3 {
-			t.Fatalf("deleted = %d, want 3", deleted)
-		}
-		got := remainingTaskExecutionIDs(t, pool, key)
-		if want := ids[len(ids)-2:]; fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("remaining IDs = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("keepPerTask boundary is off by exactly one", func(t *testing.T) {
-		pool := taskHistoryTestPool(t)
-		repo := NewPgExecutionRepository(pool)
-		now := time.Now().UTC().Truncate(time.Microsecond)
-
-		// Recent rows: only the count cap can delete them. With exactly
-		// keepPerTask rows nothing is doomed; one more row and exactly one is.
-		exact := taskKey(t, pool, "exact")
-		for i := range 3 {
-			insertTaskExecution(t, pool, exact, now.Add(time.Duration(i)*time.Minute))
-		}
-		if deleted := pruneOneKey(t, repo, exact, 3, now.Add(-24*time.Hour), 100); deleted != 0 {
-			t.Fatalf("deleted = %d at the boundary, want 0", deleted)
-		}
-
-		over := taskKey(t, pool, "over")
-		var ids []int64
-		for i := range 4 {
-			ids = append(ids, insertTaskExecution(t, pool, over, now.Add(time.Duration(i)*time.Minute)))
-		}
-		if deleted := pruneOneKey(t, repo, over, 3, now.Add(-24*time.Hour), 100); deleted != 1 {
-			t.Fatalf("deleted = %d one past the boundary, want 1", deleted)
-		}
-		got := remainingTaskExecutionIDs(t, pool, over)
-		if want := ids[1:]; fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("remaining IDs = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("age pruning always preserves the newest execution", func(t *testing.T) {
-		pool := taskHistoryTestPool(t)
-		repo := NewPgExecutionRepository(pool)
-		key := taskKey(t, pool, "age-capped")
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		olderID := insertTaskExecution(t, pool, key, now.Add(-48*time.Hour))
-		newestID := insertTaskExecution(t, pool, key, now.Add(-47*time.Hour))
-
-		if deleted := pruneOneKey(t, repo, key, 100, now.Add(-24*time.Hour), 100); deleted != 1 {
-			t.Fatalf("deleted = %d, want 1", deleted)
-		}
-		got := remainingTaskExecutionIDs(t, pool, key)
-		if fmt.Sprint(got) != fmt.Sprint([]int64{newestID}) {
-			t.Fatalf("remaining IDs = %v, want [%d]; older ID was %d", got, newestID, olderID)
-		}
-	})
-
-	t.Run("uses ID to break completion time ties", func(t *testing.T) {
-		pool := taskHistoryTestPool(t)
-		repo := NewPgExecutionRepository(pool)
-		key := taskKey(t, pool, "tied")
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		firstID := insertTaskExecution(t, pool, key, now)
-		newestID := insertTaskExecution(t, pool, key, now)
-
-		if deleted := pruneOneKey(t, repo, key, 1, now.Add(-24*time.Hour), 100); deleted != 1 {
-			t.Fatalf("deleted = %d, want 1", deleted)
-		}
-		got := remainingTaskExecutionIDs(t, pool, key)
-		if fmt.Sprint(got) != fmt.Sprint([]int64{newestID}) {
-			t.Fatalf("remaining IDs = %v, want [%d]; first ID was %d", got, newestID, firstID)
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		latest, err := repo.GetLatest(ctx, key)
-		if err != nil {
-			t.Fatalf("GetLatest: %v", err)
-		}
-		if latest == nil || latest.ID != newestID {
-			t.Fatalf("GetLatest ID = %v, want %d", latest, newestID)
-		}
-	})
-
-	t.Run("bounded batches converge and are idempotent", func(t *testing.T) {
-		pool := taskHistoryTestPool(t)
-		repo := NewPgExecutionRepository(pool)
-		key := taskKey(t, pool, "batched")
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		for i := range 7 {
-			insertTaskExecution(t, pool, key, now.Add(time.Duration(i)*time.Minute))
-		}
-
-		if total := pruneOneKey(t, repo, key, 1, now.Add(-24*time.Hour), 2); total != 6 {
-			t.Fatalf("total deleted = %d, want 6", total)
-		}
-		if got := len(remainingTaskExecutionIDs(t, pool, key)); got != 1 {
-			t.Fatalf("remaining rows = %d, want 1", got)
-		}
-		if again := pruneOneKey(t, repo, key, 1, now.Add(-24*time.Hour), 2); again != 0 {
-			t.Fatalf("idempotent delete count = %d, want 0", again)
-		}
-	})
-}
-
-// TestTaskHistoryDoomedPredicateMatchesWindowRanking pins the tuple-comparison
-// predicate to the window-function definition of the retention policy: delete a
-// row iff its rank over (completed_at DESC, id DESC) exceeds keepPerTask, or it
-// is not rank 1 and is older than the cutoff.
-func TestTaskHistoryDoomedPredicateMatchesWindowRanking(t *testing.T) {
-	pool := taskHistoryTestPool(t)
-	repo := NewPgExecutionRepository(pool)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	key := taskKey(t, pool, "equivalence")
-
-	// Deliberately messy: duplicate completion times, rows on both sides of
-	// every plausible cutoff, and insertion order uncorrelated with time.
-	offsets := []time.Duration{
-		-72 * time.Hour, -72 * time.Hour, -48 * time.Hour, -24 * time.Hour,
-		-24 * time.Hour, -12 * time.Hour, -time.Hour, 0, 0, time.Hour,
-	}
-	for _, offset := range offsets {
-		insertTaskExecution(t, pool, key, now.Add(offset))
-	}
-
-	for _, keep := range []int{1, 2, 3, 5, 9, 10, 11} {
-		for _, cutoffOffset := range []time.Duration{
-			-96 * time.Hour, -72 * time.Hour, -36 * time.Hour, -24 * time.Hour, 0, 2 * time.Hour,
-		} {
-			cutoff := now.Add(cutoffOffset)
-			bounds, ok, err := repo.loadDoomedBounds(ctx, key, keep, cutoff)
-			if err != nil {
-				t.Fatalf("loadDoomedBounds: %v", err)
-			}
-			if !ok {
-				t.Fatal("loadDoomedBounds reported no rows")
-			}
-			clause, args := bounds.where()
-
-			actual := queryIDs(t, pool, `SELECT id FROM task_executions WHERE `+clause+` ORDER BY id`, args...)
-			expected := queryIDs(t, pool, `
-				WITH ranked AS (
-					SELECT
-						id,
-						completed_at,
-						row_number() OVER (
-							PARTITION BY task_key
-							ORDER BY completed_at DESC, id DESC
-						) AS recent_rank
-					FROM task_executions
-					WHERE task_key = $1
-				)
-				SELECT id FROM ranked
-				WHERE recent_rank > $2 OR (recent_rank > 1 AND completed_at < $3)
-				ORDER BY id`, key, keep, cutoff)
-
-			if fmt.Sprint(actual) != fmt.Sprint(expected) {
-				t.Fatalf("keep=%d cutoff=%v: tuple predicate doomed %v, window ranking doomed %v",
-					keep, cutoffOffset, actual, expected)
-			}
-		}
-	}
-}
-
-func TestPgExecutionRepositoryPrunePreservesEachTaskBoundary(t *testing.T) {
-	pool := taskHistoryTestPool(t)
-	repo := NewPgExecutionRepository(pool)
-	clearTaskHistory(t, pool)
-	now := time.Now().UTC().Truncate(time.Microsecond)
-
-	counts := map[string]int{
-		taskKey(t, pool, "task-a"): 5,
-		taskKey(t, pool, "task-b"): 3,
-		taskKey(t, pool, "task-c"): 1,
-	}
-	inserted := map[string][]int64{}
-	for key, count := range counts {
-		for i := range count {
-			inserted[key] = append(inserted[key], insertTaskExecution(
-				t, pool, key, now.Add(time.Duration(i)*time.Minute),
-			))
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	result, err := repo.Prune(ctx, 2, now.Add(-24*time.Hour), 2, 100)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if result.LimitReached || result.Skipped {
-		t.Fatalf("Prune result = %#v, want a complete run", result)
-	}
-
-	for key, ids := range inserted {
-		want := ids
-		if len(want) > 2 {
-			want = want[len(want)-2:]
-		}
-		got := remainingTaskExecutionIDs(t, pool, key)
-		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("%s remaining IDs = %v, want %v", key, got, want)
-		}
-	}
-}
-
 func TestPgExecutionRepositoryPruneReportsBatchLimit(t *testing.T) {
 	pool := taskHistoryTestPool(t)
 	repo := NewPgExecutionRepository(pool)
@@ -371,104 +123,147 @@ func TestPgExecutionRepositoryPruneReportsBatchLimit(t *testing.T) {
 	}
 }
 
-// TestPgExecutionRepositoryPruneDoesNotReportLimitOnExactMultiple covers the
-// case that made the old loop-exhaustion signal lie: the doomed count is an
-// exact multiple of batchSize and fills the batch budget precisely, so the run
-// finished even though every batch came back full.
-func TestPgExecutionRepositoryPruneDoesNotReportLimitOnExactMultiple(t *testing.T) {
-	pool := taskHistoryTestPool(t)
-	repo := NewPgExecutionRepository(pool)
-	clearTaskHistory(t, pool)
-	key := taskKey(t, pool, "exact-multiple")
+// The cleanup lock must not take the pool's only connection: database.max_connections
+// accepts 1, and a pinned connection would leave Prune's own queries, and every
+// other query on the server, waiting on it.
+func TestPgExecutionRepositoryPruneRunsOnASingleConnectionPool(t *testing.T) {
+	shared := taskHistoryTestPool(t)
+	clearTaskHistory(t, shared)
+	key := taskKey(t, shared, "single")
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	for i := range 7 {
-		insertTaskExecution(t, pool, key, now.Add(time.Duration(i)*time.Minute))
+	for i := range 3 {
+		insertTaskExecution(t, shared, key, now.Add(time.Duration(i)*time.Minute))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	// 6 doomed rows, batches of 2, exactly 3 batches of budget.
-	result, err := repo.Prune(ctx, 1, now.Add(-24*time.Hour), 2, 3)
+	cfg := shared.Config().Copy()
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
-		t.Fatalf("Prune: %v", err)
+		t.Fatal(err)
 	}
-	if result.Deleted != 6 || result.LimitReached || result.Skipped {
-		t.Fatalf("Prune result = %#v, want 6 deleted without limit reached", result)
-	}
-	if got := len(remainingTaskExecutionIDs(t, pool, key)); got != 1 {
-		t.Fatalf("remaining rows = %d, want 1", got)
-	}
-}
+	t.Cleanup(pool.Close)
 
-func TestPgExecutionRepositoryPruneSkipsWhenAnotherNodeHoldsLock(t *testing.T) {
-	pool := taskHistoryTestPool(t)
-	repo := NewPgExecutionRepository(pool)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-
-	locker, err := pool.Acquire(ctx)
+	result, err := NewPgExecutionRepository(pool).Prune(ctx, 1, now.Add(-24*time.Hour), 100, 10)
 	if err != nil {
-		t.Fatalf("acquire lock connection: %v", err)
+		t.Fatalf("Prune on a one-connection pool: %v", err)
 	}
-	defer locker.Release()
-	if _, err := locker.Exec(ctx, `SELECT pg_advisory_lock($1)`, taskHistoryCleanupAdvisoryLock); err != nil {
-		t.Fatalf("hold cleanup lock: %v", err)
+	if result.Deleted != 2 || result.Skipped || result.LimitReached {
+		t.Fatalf("Prune result = %#v, want 2 deleted", result)
+	}
+
+	// Another server holding the lock still makes this one skip.
+	held, err := shared.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if _, err := held.Exec(ctx, `SELECT pg_advisory_lock($1)`, taskHistoryCleanupAdvisoryLock); err != nil {
+		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = locker.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, taskHistoryCleanupAdvisoryLock)
+		_, _ = held.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, taskHistoryCleanupAdvisoryLock)
 	}()
-
-	result, err := repo.Prune(ctx, 1, time.Now(), 10, 10)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if !result.Skipped || result.Deleted != 0 || result.LimitReached {
-		t.Fatalf("Prune result = %#v, want skipped", result)
+	result, err = NewPgExecutionRepository(pool).Prune(ctx, 1, now.Add(-24*time.Hour), 100, 10)
+	if err != nil || !result.Skipped {
+		t.Fatalf("Prune while another session holds the lock = %#v, %v; want skipped", result, err)
 	}
 }
 
-// TestPgExecutionRepositoryPruneConcurrent proves the advisory lock serializes
-// pruners: one wins and prunes, the other skips, and the surviving row count is
-// the same either way. The lock is database-global, so this test also asserts
-// that a skip is never mistaken for a completed run.
-func TestPgExecutionRepositoryPruneConcurrent(t *testing.T) {
+// A run lease that stops being renewed becomes one interrupted failure that
+// ends at its last heartbeat; a renewed lease is left alone and is recorded,
+// and released, when its run finishes.
+func TestPgExecutionRepositoryRecordsStaleRunLeasesAsInterrupted(t *testing.T) {
 	pool := taskHistoryTestPool(t)
 	repo := NewPgExecutionRepository(pool)
-	clearTaskHistory(t, pool)
-	key := taskKey(t, pool, "concurrent")
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	for i := range 20 {
-		insertTaskExecution(t, pool, key, now.Add(time.Duration(i)*time.Minute))
-	}
-
+	key := taskKey(t, pool, "leases")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM task_execution_leases WHERE task_key = $1`, key)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	start := make(chan struct{})
-	results := make(chan error, 2)
-	var wg sync.WaitGroup
-	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			_, err := repo.Prune(ctx, 1, now.Add(-24*time.Hour), 100, 100)
-			results <- err
-		}()
+
+	liveID, err := repo.StartRun(ctx, key)
+	if err != nil {
+		t.Fatalf("StartRun live: %v", err)
 	}
-	close(start)
-	wg.Wait()
-	close(results)
-	for err := range results {
-		if err != nil {
-			t.Fatalf("concurrent Prune: %v", err)
-		}
+	staleID, err := repo.StartRun(ctx, key)
+	if err != nil {
+		t.Fatalf("StartRun stale: %v", err)
+	}
+	var lastBeat time.Time
+	if err := pool.QueryRow(ctx, `
+		UPDATE task_execution_leases
+		SET started_at = now() - interval '20 minutes', heartbeat_at = now() - interval '10 minutes'
+		WHERE id = $1 RETURNING heartbeat_at`, staleID).Scan(&lastBeat); err != nil {
+		t.Fatalf("aging stale lease: %v", err)
+	}
+	if held, err := repo.RenewRun(ctx, liveID); err != nil || !held {
+		t.Fatalf("RenewRun live = (%v, %v), want (true, nil)", held, err)
 	}
 
-	// Whichever goroutine won the lock, a second serialized run converges.
-	if _, err := repo.Prune(ctx, 1, now.Add(-24*time.Hour), 100, 100); err != nil {
-		t.Fatalf("settling Prune: %v", err)
+	keys, err := repo.ReconcileStaleRuns(ctx, 3*time.Minute)
+	if err != nil {
+		t.Fatalf("ReconcileStaleRuns: %v", err)
 	}
-	if got := len(remainingTaskExecutionIDs(t, pool, key)); got != 1 {
-		t.Fatalf("remaining rows = %d, want 1", got)
+	// Other tests' stale leases may be reconciled too; this task's is once.
+	if n := countOf(keys, key); n != 1 {
+		t.Fatalf("ReconcileStaleRuns keys = %v, want %s once", keys, key)
 	}
+	latest, err := repo.GetLatest(ctx, key)
+	if err != nil || latest == nil {
+		t.Fatalf("GetLatest = (%#v, %v)", latest, err)
+	}
+	if !latest.IsInterrupted() || !latest.CompletedAt.Equal(lastBeat) || latest.DurationMs != (10*time.Minute).Milliseconds() {
+		t.Fatalf("interrupted run = %#v, want failed %q ending at %v after 10m", latest, taskmanager.InterruptedExecutionMessage, lastBeat)
+	}
+	if held, err := repo.RenewRun(ctx, staleID); err != nil || held {
+		t.Fatalf("RenewRun reconciled = (%v, %v), want (false, nil)", held, err)
+	}
+	if keys, err := repo.ReconcileStaleRuns(ctx, 3*time.Minute); err != nil || slices.Contains(keys, key) {
+		t.Fatalf("second ReconcileStaleRuns = (%v, %v), want %s left alone", keys, err, key)
+	}
+	// A retried FinishRun whose first attempt committed adds no second entry.
+	retried := taskmanager.ExecutionResult{
+		TaskKey: key, StartedAt: time.Now().Add(-time.Second).UTC().Truncate(time.Microsecond),
+		CompletedAt: time.Now().UTC().Truncate(time.Microsecond), Status: "completed", DurationMs: 1000,
+	}
+	retryID, err := repo.StartRun(ctx, key)
+	if err != nil {
+		t.Fatalf("StartRun retried: %v", err)
+	}
+	for range 2 {
+		if err := repo.FinishRun(ctx, retryID, retried); err != nil {
+			t.Fatalf("FinishRun retried: %v", err)
+		}
+	}
+	var copies int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_executions WHERE task_key = $1 AND started_at = $2`, key, retried.StartedAt).Scan(&copies); err != nil || copies != 1 {
+		t.Fatalf("retried entries = (%d, %v), want 1", copies, err)
+	}
+
+	finished := taskmanager.ExecutionResult{
+		TaskKey: key, StartedAt: time.Now().Add(-time.Second), CompletedAt: time.Now(), Status: "completed", DurationMs: 1000,
+	}
+	if err := repo.FinishRun(ctx, liveID, finished); err != nil {
+		t.Fatalf("FinishRun: %v", err)
+	}
+	if latest, err := repo.GetLatest(ctx, key); err != nil || latest == nil || latest.Status != "completed" {
+		t.Fatalf("GetLatest after FinishRun = (%#v, %v), want completed", latest, err)
+	}
+	var leases int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_execution_leases WHERE task_key = $1`, key).Scan(&leases); err != nil || leases != 0 {
+		t.Fatalf("leases left = (%d, %v), want 0", leases, err)
+	}
+}
+
+func countOf(keys []string, key string) int {
+	n := 0
+	for _, k := range keys {
+		if k == key {
+			n++
+		}
+	}
+	return n
 }

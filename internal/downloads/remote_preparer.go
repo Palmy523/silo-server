@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +15,10 @@ import (
 	"github.com/Silo-Server/silo-server/internal/config"
 	"github.com/Silo-Server/silo-server/internal/downloadprepare"
 	"github.com/Silo-Server/silo-server/internal/logredact"
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
+	"github.com/Silo-Server/silo-server/internal/nodesource"
 	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
 	"github.com/Silo-Server/silo-server/internal/transcodenode"
@@ -25,10 +30,13 @@ import (
 // The node retains completed bytes behind an authenticated opaque-id endpoint;
 // integrated installations and unavailable pools fall back to local work.
 type NodeAwarePreparer struct {
-	local            EncodePreparer
-	planner          nodepool.TranscodeWorkPlanner
-	liveCfg          func() *config.Config
-	remote           downloadprepare.RemotePreparer
+	local   EncodePreparer
+	planner nodepool.TranscodeWorkPlanner
+	liveCfg func() *config.Config
+	remote  downloadprepare.RemotePreparer
+	// nodeKeys signs every request to a node; without it every job runs
+	// locally and remote artifacts are unreachable.
+	nodeKeys         nodeauth.Keyring
 	originLookup     artifactOriginLookup
 	settings         SettingsReader
 	probeClient      *http.Client
@@ -41,6 +49,30 @@ type NodeAwarePreparer struct {
 	// flight when an operator changed the node's policy writes the report it
 	// was sent to collect, restoring the pre-edit inventory for a full TTL.
 	capabilityInvalidations map[string]uint64
+	// storageFull reports a node over its prepared-file budget or disk
+	// ceiling with nothing left to free; such a node gets no new jobs.
+	storageFull func(nodeID int) bool
+	// sourceGrants grants a node each job's source; nil sends none.
+	sourceGrants nodesource.FileGranter
+}
+
+// SetNodeKeys wires the keyring that signs requests to transcode nodes.
+func (p *NodeAwarePreparer) SetNodeKeys(keys nodeauth.Keyring) {
+	p.nodeKeys = keys
+}
+
+// SetSourceGrants wires the grants every remote job's source is sent with.
+func (p *NodeAwarePreparer) SetSourceGrants(grants nodesource.FileGranter) {
+	p.sourceGrants = grants
+}
+
+// SetStorageGate wires the storage check placement applies to every job.
+func (p *NodeAwarePreparer) SetStorageGate(full func(nodeID int) bool) {
+	p.storageFull = full
+}
+
+func (p *NodeAwarePreparer) hasStorage(n *nodepool.Node) bool {
+	return n != nil && (p.storageFull == nil || !p.storageFull(n.ID))
 }
 
 // remoteToneMapCapabilities caches one node's validated inventory; an empty
@@ -48,6 +80,7 @@ type NodeAwarePreparer struct {
 type remoteToneMapCapabilities struct {
 	capabilities        tonemap.Capabilities
 	transformations     []playback.TransformationV3
+	transportFeatures   []string
 	err                 error
 	expiresAt           time.Time
 	probeRequestTimeout time.Duration
@@ -59,14 +92,10 @@ const (
 	remoteToneMapProbeMinTimeout    = 5 * time.Second
 )
 
-func normalizeRemoteToneMapProbeTimeout(millis int64) time.Duration {
-	return playback.NormalizeProbeRequestTimeout(millis, remoteToneMapProbeMinTimeout)
-}
-
 // eligibleTranscodeWorkPlanner reserves work only on nodes that satisfy a
 // lock-safe capability predicate.
 type eligibleTranscodeWorkPlanner interface {
-	ReserveTranscodeWorkWith(workID string, eligible func(*nodepool.Node) bool) (*nodepool.Node, func())
+	ReserveTranscodeWorkWith(workID string, kind nodepool.JobKind, eligible func(*nodepool.Node) bool) (*nodepool.Node, func())
 }
 
 type transcodeWorkCapacityPlanner interface {
@@ -130,61 +159,74 @@ func (p *NodeAwarePreparer) prepareLocally(ctx context.Context, artifactID strin
 	if !p.LocalFallbackAllowed(ctx) {
 		return PreparedArtifact{}, errors.New("no eligible transcode node and local transcode fallback is disabled")
 	}
+	if p.storageFull != nil && p.storageFull(0) {
+		return PreparedArtifact{}, ErrStorageFull
+	}
 	return p.local.PrepareFile(ctx, artifactID, opts, outputPath)
 }
 
+// maxCapacityRefusals bounds how many nodes in a row may refuse one
+// preparation at their own job cap or prepared-download budget before it
+// takes the path any other refusal takes.
+const maxCapacityRefusals = 4
+
 // PrepareFile routes an artifact job to a compatible node or allowed local fallback.
 func (p *NodeAwarePreparer) PrepareFile(ctx context.Context, artifactID string, opts playback.TranscodeOpts, outputPath string) (PreparedArtifact, error) {
+	return p.prepareFile(ctx, artifactID, opts, outputPath, 0, nil)
+}
+
+// prepareFile is PrepareFile after refusals nodes gave it at their own job
+// cap or prepared-download budget. Such a node started nothing. One at its
+// job cap is held back by the planner; one at its budget is in storageFull,
+// which the next reservation leaves out and counts as turned away for space.
+// Either way the next reservation picks another node, or none and the local
+// fallback.
+func (p *NodeAwarePreparer) prepareFile(ctx context.Context, artifactID string, opts playback.TranscodeOpts, outputPath string, refusals int, storageFull map[string]struct{}) (PreparedArtifact, error) {
 	cfg := p.config()
-	jwtSecret := ""
-	if cfg != nil {
-		jwtSecret = strings.TrimSpace(cfg.Auth.JWTSecret)
-	}
-	if cfg == nil || jwtSecret == "" || p.remote == nil || p.planner == nil || !downloadprepare.ValidArtifactID(artifactID) {
+	keys := p.nodeKeys
+	if cfg == nil || keys == nil || p.remote == nil || p.planner == nil || !downloadprepare.ValidArtifactID(artifactID) {
 		return p.prepareLocally(ctx, artifactID, opts, outputPath)
 	}
 	request := downloadprepare.NewRequest(artifactID, opts)
-	var node *nodepool.Node
-	var release func()
-	if request.ToneMapRequested() || request.StereoDownmixBoostRequested() {
-		selector, ok := p.planner.(eligibleTranscodeWorkPlanner)
-		if ok {
-			toneMapCapable := map[string]struct{}{}
-			if request.ToneMapRequested() {
-				toneMapCapable = p.capableToneMapNodeURLs(ctx, opts.ToneMapMode, opts.ToneMapSourceKind)
-			}
-			audioBoostCapable := map[string]struct{}{}
-			if request.StereoDownmixBoostRequested() {
-				audioBoostCapable = p.audioBoostCapableNodeURLs(ctx)
-			}
-			node, release = selector.ReserveTranscodeWorkWith("download-prepare-"+artifactID, func(candidate *nodepool.Node) bool {
-				if candidate == nil {
-					return false
-				}
-				nodeURL := strings.TrimRight(candidate.URL, "/")
-				if request.ToneMapRequested() {
-					if _, supported := toneMapCapable[nodeURL]; !supported {
-						return false
-					}
-				}
-				if request.StereoDownmixBoostRequested() {
-					if _, supported := audioBoostCapable[nodeURL]; !supported {
-						return false
-					}
-				}
-				return true
-			})
-		}
-	} else {
-		node, release = p.planner.ReserveTranscodeWork("download-prepare-" + artifactID)
-	}
+	node, release, storageRejected := p.reserveNode(ctx, artifactID, request, opts, storageFull)
 	if node == nil {
+		if storageRejected && !p.LocalFallbackAllowed(ctx) {
+			return PreparedArtifact{}, ErrStorageFull
+		}
 		return p.prepareLocally(ctx, artifactID, opts, outputPath)
 	}
 
+	grant, err := nodesource.GrantFile(ctx, p.sourceGrants, node.ID, &models.MediaFile{ID: opts.MediaFileID, FilePath: opts.InputPath})
+	if err != nil {
+		release()
+		slog.WarnContext(ctx, "remote download artifact prepare cannot grant its source; falling back to local", "component", "downloads", "artifact_id", artifactID, "node", node.URL, "error", err)
+		return p.prepareLocally(ctx, artifactID, opts, outputPath)
+	}
+	request.SourceGrant = grant
 	slog.InfoContext(ctx, "dispatching download artifact prepare", "component", "downloads", "artifact_id", artifactID, "node", node.URL)
-	result, err := p.remote.Prepare(ctx, node.URL, jwtSecret, request)
+	observer := prepareObserverFrom(ctx)
+	nodeID := node.ID
+	observer.prepareWorker(&nodeID, node.Name)
+	stopProgress := p.pollRemoteProgress(ctx, node.URL, keys, artifactID, observer)
+	result, err := p.remote.Prepare(ctx, node.URL, keys, request)
+	stopProgress()
 	release()
+	if errors.Is(err, downloadprepare.ErrNodeAtCapacity) {
+		nodepool.ReportAtCapacity(p.planner, node.URL)
+	}
+	if errors.Is(err, downloadprepare.ErrNodeAtCapacity) && refusals+1 < maxCapacityRefusals && ctx.Err() == nil {
+		slog.InfoContext(ctx, "transcode node is at its job limit; placing the download artifact prepare again", "component", "downloads", "artifact_id", artifactID, "node", node.URL)
+		return p.prepareFile(ctx, artifactID, opts, outputPath, refusals+1, storageFull)
+	}
+	if errors.Is(err, downloadprepare.ErrNodeStorageFull) && refusals+1 < maxCapacityRefusals && ctx.Err() == nil {
+		slog.InfoContext(ctx, "transcode node's prepared-download directory is at its budget; placing the download artifact prepare again", "component", "downloads", "artifact_id", artifactID, "node", node.URL)
+		full := maps.Clone(storageFull)
+		if full == nil {
+			full = map[string]struct{}{}
+		}
+		full[strings.TrimRight(node.URL, "/")] = struct{}{}
+		return p.prepareFile(ctx, artifactID, opts, outputPath, refusals+1, full)
+	}
 	prepareReturned := err == nil
 	if prepareReturned {
 		if remotePrepareResultMatches(result, artifactID, request) {
@@ -196,7 +238,7 @@ func (p *NodeAwarePreparer) PrepareFile(ctx context.Context, artifactID string, 
 		return remotePreparedArtifact(node, downloadprepare.Result{ArtifactID: artifactID}), ctx.Err()
 	}
 	if prepareReturned {
-		if deleteErr := p.remote.Delete(ctx, node.URL, jwtSecret, artifactID); deleteErr != nil {
+		if deleteErr := p.remote.Delete(ctx, node.URL, keys, artifactID); deleteErr != nil {
 			return remotePreparedArtifact(node, downloadprepare.Result{ArtifactID: artifactID}),
 				errors.Join(err, fmt.Errorf("delete rejected remote download artifact: %w", deleteErr))
 		}
@@ -205,13 +247,13 @@ func (p *NodeAwarePreparer) PrepareFile(ctx context.Context, artifactID string, 
 	}
 	// A completed encode can outlive a lost HTTP response. Probe the same opaque
 	// id before falling back so retry/recovery does not duplicate expensive work.
-	if recovered, statErr := p.remote.Stat(ctx, node.URL, jwtSecret, artifactID); statErr == nil {
+	if recovered, statErr := p.remote.Stat(ctx, node.URL, keys, artifactID); statErr == nil {
 		if remotePrepareResultMatches(recovered, artifactID, request) {
 			slog.InfoContext(ctx, "recovered completed download artifact after lost response", "component", "downloads", "artifact_id", artifactID, "node", node.URL)
 			return remotePreparedArtifact(node, recovered), nil
 		}
 		recoveryErr := rejectedRemotePrepareResultError("recovery", recovered, artifactID)
-		if deleteErr := p.remote.Delete(ctx, node.URL, jwtSecret, artifactID); deleteErr != nil {
+		if deleteErr := p.remote.Delete(ctx, node.URL, keys, artifactID); deleteErr != nil {
 			return remotePreparedArtifact(node, downloadprepare.Result{ArtifactID: artifactID}),
 				errors.Join(err, recoveryErr, fmt.Errorf("delete rejected remote download artifact: %w", deleteErr))
 		}
@@ -228,6 +270,131 @@ func (p *NodeAwarePreparer) PrepareFile(ctx context.Context, artifactID string, 
 	}
 	slog.WarnContext(ctx, "remote download artifact prepare unavailable; falling back to local", "component", "downloads", "artifact_id", artifactID, "node", node.URL, "error", err)
 	return p.prepareLocally(ctx, artifactID, opts, outputPath)
+}
+
+// reserveNode reserves the node a preparation runs on: one that can run its
+// recipe and has room for it. storageRejected reports a node turned away only
+// for want of space, so a job no node can take says it waits for space rather
+// than failing. A nil node means none. refusedForStorage holds the nodes that
+// already refused this preparation at their own budget: they are left out,
+// and count as turned away for space.
+func (p *NodeAwarePreparer) reserveNode(ctx context.Context, artifactID string, request downloadprepare.Request, opts playback.TranscodeOpts, refusedForStorage map[string]struct{}) (node *nodepool.Node, release func(), storageRejected bool) {
+	hasStorage := func(n *nodepool.Node) bool {
+		if n != nil {
+			if _, refused := refusedForStorage[strings.TrimRight(n.URL, "/")]; refused {
+				storageRejected = true
+				return false
+			}
+		}
+		if p.hasStorage(n) {
+			return true
+		}
+		storageRejected = true
+		return false
+	}
+	workID := "download-prepare-" + artifactID
+	// Classed by the work it does, as the node counts it: a download that
+	// re-encodes video competes with playback encodes for the same GPU.
+	downloadJobKind := request.JobKind()
+	selector, selective := p.planner.(eligibleTranscodeWorkPlanner)
+	switch {
+	case request.ToneMapRequested() || request.StereoDownmixBoostRequested() || request.PreparedTracksRequested():
+		if selective {
+			node, release = selector.ReserveTranscodeWorkWith(workID, downloadJobKind, p.recipeCapable(ctx, request, opts, hasStorage))
+		}
+	case selective && (p.storageFull != nil || len(refusedForStorage) > 0):
+		node, release = selector.ReserveTranscodeWorkWith(workID, downloadJobKind, hasStorage)
+	case len(refusedForStorage) > 0:
+		// This planner cannot leave a node out, so no other node is tried.
+		storageRejected = true
+	default:
+		node, release = p.planner.ReserveTranscodeWork(workID, downloadJobKind)
+	}
+	return node, release, storageRejected
+}
+
+// recipeCapable is the reservation predicate of a preparation whose recipe
+// needs node capabilities: tone mapping, the stereo downmix boost, or
+// prepared tracks. hasStorage runs last, so only a node that could run the
+// recipe counts as turned away for space.
+func (p *NodeAwarePreparer) recipeCapable(ctx context.Context, request downloadprepare.Request, opts playback.TranscodeOpts, hasStorage func(*nodepool.Node) bool) func(*nodepool.Node) bool {
+	var required []map[string]struct{}
+	if request.ToneMapRequested() {
+		required = append(required, p.capableToneMapNodeURLs(ctx, opts.ToneMapMode, opts.ToneMapSourceKind))
+	}
+	if request.StereoDownmixBoostRequested() {
+		required = append(required, p.audioBoostCapableNodeURLs(ctx))
+	}
+	if request.PreparedTracksRequested() {
+		required = append(required, p.preparedTracksCapableNodeURLs(ctx))
+	}
+	return func(candidate *nodepool.Node) bool {
+		if candidate == nil {
+			return false
+		}
+		nodeURL := strings.TrimRight(candidate.URL, "/")
+		for _, capable := range required {
+			if _, supported := capable[nodeURL]; !supported {
+				return false
+			}
+		}
+		return hasStorage(candidate)
+	}
+}
+
+// remoteProgressReader is implemented by remote preparers that can read a
+// node's live progress for an attempt in flight.
+type remoteProgressReader interface {
+	Progress(ctx context.Context, nodeURL string, keys nodeauth.Keyring, artifactID string) (downloadprepare.Progress, error)
+}
+
+// remoteProgressPollInterval matches the attempt observer's flush interval, so
+// each flush has a reading that is at most one interval old.
+var remoteProgressPollInterval = progressFlushInterval
+
+// pollRemoteProgress relays a node's progress for one attempt to observer
+// until the returned stop function is called. A node that predates the
+// progress endpoint is reported once as unable to report progress.
+func (p *NodeAwarePreparer) pollRemoteProgress(ctx context.Context, nodeURL string, keys nodeauth.Keyring, artifactID string, observer prepareObserver) func() {
+	reader, ok := p.remote.(remoteProgressReader)
+	if !ok {
+		observer.prepareProgressUnavailable()
+		return func() {}
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(remoteProgressPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pollCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			progress, err := reader.Progress(pollCtx, nodeURL, keys, artifactID)
+			switch {
+			case errors.Is(err, downloadprepare.ErrProgressUnsupported):
+				observer.prepareProgressUnavailable()
+				return
+			case err != nil:
+				if pollCtx.Err() == nil {
+					slog.DebugContext(pollCtx, "reading remote download prepare progress failed", "component", "downloads", "artifact_id", artifactID, "node", nodeURL, "error", err)
+				}
+			case progress.Running:
+				observer.PrepareProgress(playback.PrepareProgress{
+					EncodedSeconds:  progress.EncodedSeconds,
+					DurationSeconds: progress.DurationSeconds,
+					Speed:           progress.Speed,
+				})
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func remotePrepareResultMatches(result downloadprepare.Result, artifactID string, request downloadprepare.Request) bool {
@@ -312,9 +479,26 @@ func (p *NodeAwarePreparer) capableToneMapNodeURLs(ctx context.Context, mode ton
 }
 
 // audioBoostCapableNodeURLs returns nodes advertising the exact audio_to_aac
-// recipe version that consumes SourceAudioChannels. Capability fetches share
-// the existing bounded cache and singleflight used by tone-map discovery.
+// recipe version that consumes SourceAudioChannels.
 func (p *NodeAwarePreparer) audioBoostCapableNodeURLs(ctx context.Context) map[string]struct{} {
+	return p.nodeURLsSupporting(ctx, func(entry remoteToneMapCapabilities) bool {
+		return supportsAudioBoostTransformation(entry.transformations)
+	})
+}
+
+// preparedTracksCapableNodeURLs returns nodes that execute the multi-track
+// prepared-download layout. An older node would encode the legacy layout and
+// fail attestation only after spending the whole encode.
+func (p *NodeAwarePreparer) preparedTracksCapableNodeURLs(ctx context.Context) map[string]struct{} {
+	return p.nodeURLsSupporting(ctx, func(entry remoteToneMapCapabilities) bool {
+		return slices.Contains(entry.transportFeatures, playback.TransportFeaturePreparedTracksV1)
+	})
+}
+
+// nodeURLsSupporting returns the normalized URLs of enabled nodes whose
+// capability report satisfies supports. Capability fetches share the existing
+// bounded cache and singleflight used by tone-map discovery.
+func (p *NodeAwarePreparer) nodeURLsSupporting(ctx context.Context, supports func(remoteToneMapCapabilities) bool) map[string]struct{} {
 	result := make(map[string]struct{})
 	enumerator, ok := p.planner.(transcodeNodeEnumerator)
 	if !ok {
@@ -327,7 +511,7 @@ func (p *NodeAwarePreparer) audioBoostCapableNodeURLs(ctx context.Context) map[s
 		wg.Add(1)
 		go func(i int, nodeURL string) {
 			defer wg.Done()
-			supported[i], _ = p.audioBoostCapabilityForNode(ctx, nodeURL)
+			supported[i], _ = p.nodeCapabilitySupports(ctx, nodeURL, supports)
 		}(i, nodeURL)
 	}
 	wg.Wait()
@@ -339,10 +523,10 @@ func (p *NodeAwarePreparer) audioBoostCapableNodeURLs(ctx context.Context) map[s
 	return result
 }
 
-func (p *NodeAwarePreparer) audioBoostCapabilityForNode(ctx context.Context, nodeURL string) (bool, error) {
+func (p *NodeAwarePreparer) nodeCapabilitySupports(ctx context.Context, nodeURL string, supports func(remoteToneMapCapabilities) bool) (bool, error) {
 	nodeURL = nodepool.NormalizeNodeURL(nodeURL)
 	if entry, ok := p.cachedRemoteCapabilitiesForNode(nodeURL, time.Now()); ok {
-		return supportsAudioBoostTransformation(entry.transformations), entry.err
+		return supports(entry), entry.err
 	}
 	if _, err := p.toneMapCapabilitiesForNode(ctx, nodeURL); err != nil {
 		return false, err
@@ -351,7 +535,7 @@ func (p *NodeAwarePreparer) audioBoostCapabilityForNode(ctx context.Context, nod
 	if !ok {
 		return false, errors.New("transcode node capability result was not cached")
 	}
-	return supportsAudioBoostTransformation(entry.transformations), entry.err
+	return supports(entry), entry.err
 }
 
 func supportsAudioBoostTransformation(transformations []playback.TransformationV3) bool {
@@ -455,15 +639,14 @@ func (p *NodeAwarePreparer) fetchToneMapCapabilitiesForNode(ctx context.Context,
 	// Snapshotted before the node is asked anything, so an invalidation landing
 	// during the request is visible at install time.
 	generation := p.capabilityInvalidationsFor(nodeURL)
-	cfg := p.config()
-	if cfg == nil || strings.TrimSpace(cfg.Auth.JWTSecret) == "" {
+	if p.nodeKeys == nil {
 		err := errors.New("transcode node credentials unavailable")
 		p.cacheToneMapCapabilityFailure(nodeURL, generation, err)
 		return nil, err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, p.remoteToneMapProbeTimeout(nodeURL))
 	defer cancel()
-	info, status, err := transcodenode.FetchHWCapabilities(requestCtx, p.probeClient, nodeURL, cfg.Auth.JWTSecret)
+	info, status, err := transcodenode.FetchHWCapabilities(requestCtx, p.probeClient, nodeURL, nodeauth.TargetTranscode, p.nodeKeys)
 	if err != nil {
 		p.cacheToneMapCapabilityFailure(nodeURL, generation, err)
 		return nil, err
@@ -476,8 +659,9 @@ func (p *NodeAwarePreparer) fetchToneMapCapabilitiesForNode(ctx context.Context,
 	entry := remoteToneMapCapabilities{
 		capabilities:        append(tonemap.Capabilities(nil), info.ToneMapCapabilities...),
 		transformations:     append([]playback.TransformationV3(nil), info.Transformations...),
+		transportFeatures:   append([]string(nil), info.TransportFeatures...),
 		expiresAt:           time.Now().Add(remoteToneMapCapabilityTTL),
-		probeRequestTimeout: normalizeRemoteToneMapProbeTimeout(info.ProbeRequestTimeoutMillis),
+		probeRequestTimeout: playback.NormalizeProbeRequestTimeout(info.ProbeRequestTimeoutMillis, remoteToneMapProbeMinTimeout),
 	}
 	p.capabilityMu.Lock()
 	if p.capabilityInvalidations[nodeURL] == generation {
@@ -677,11 +861,11 @@ func (p *NodeAwarePreparer) StatArtifact(ctx context.Context, artifact *Artifact
 	if err := p.ResolveArtifact(ctx, artifact); err != nil {
 		return downloadprepare.Result{}, err
 	}
-	secret, err := p.remoteCredentials(artifact)
+	keys, err := p.remoteCredentials(artifact)
 	if err != nil {
 		return downloadprepare.Result{}, err
 	}
-	return p.remote.Stat(ctx, artifact.OriginNodeURL, secret, artifact.OriginArtifactID)
+	return p.remote.Stat(ctx, artifact.OriginNodeURL, keys, artifact.OriginArtifactID)
 }
 
 func (p *NodeAwarePreparer) DeleteArtifact(ctx context.Context, artifact *Artifact) error {
@@ -689,22 +873,21 @@ func (p *NodeAwarePreparer) DeleteArtifact(ctx context.Context, artifact *Artifa
 	// deleted node has no newer record, so retain the last persisted URL as the
 	// best-effort cleanup target.
 	_ = p.ResolveArtifact(ctx, artifact)
-	secret, err := p.remoteCredentials(artifact)
+	keys, err := p.remoteCredentials(artifact)
 	if err != nil {
 		return err
 	}
-	return p.remote.Delete(ctx, artifact.OriginNodeURL, secret, artifact.OriginArtifactID)
+	return p.remote.Delete(ctx, artifact.OriginNodeURL, keys, artifact.OriginArtifactID)
 }
 
-func (p *NodeAwarePreparer) remoteCredentials(artifact *Artifact) (string, error) {
+func (p *NodeAwarePreparer) remoteCredentials(artifact *Artifact) (nodeauth.Keyring, error) {
 	if artifact == nil || strings.TrimSpace(artifact.OriginNodeURL) == "" || !downloadprepare.ValidArtifactID(artifact.OriginArtifactID) {
-		return "", errors.New("remote artifact locator is incomplete")
+		return nil, errors.New("remote artifact locator is incomplete")
 	}
-	cfg := p.config()
-	if cfg == nil || strings.TrimSpace(cfg.Auth.JWTSecret) == "" || p.remote == nil {
-		return "", errors.New("remote artifact credentials are unavailable")
+	if p.nodeKeys == nil || p.remote == nil {
+		return nil, errors.New("remote artifact credentials are unavailable")
 	}
-	return strings.TrimSpace(cfg.Auth.JWTSecret), nil
+	return p.nodeKeys, nil
 }
 
 func (p *NodeAwarePreparer) config() *config.Config {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
+	"github.com/Silo-Server/silo-server/internal/auth"
 	"github.com/Silo-Server/silo-server/internal/plugins"
 )
 
@@ -18,15 +19,20 @@ type AdminPluginConfigurationService interface {
 	SetAdminPluginConfig(context.Context, int, handlers.PluginConfigInput) error
 	TestAdminPluginConfig(context.Context, int, handlers.PluginConfigInput) (handlers.PluginConnectionCheckResult, error)
 	SetAdminPluginAuthBinding(context.Context, int, handlers.PluginAuthBindingInput) error
-	SetAdminPluginTaskBinding(context.Context, int, string, handlers.PluginTaskBindingInput) error
+	SetAdminPluginTaskBinding(context.Context, int, string, handlers.PluginTaskBindingInput) (restartRequired bool, err error)
 }
 
 // AdminPluginConfigWrite is one global configuration entry as the operator
-// submits it. Manifest-declared secret fields left blank keep their stored
-// value; a secret is removed only when named in clear_secrets.
+// submits it, merged over the stored entry: an omitted field keeps its stored
+// value. A declared non-secret top-level field sent as null or a blank string
+// is removed, so the plugin's default applies; undeclared fields are never
+// cleared that way. Manifest-declared secret fields left blank keep their
+// stored value; a secret is removed only when named in clear_secrets. A
+// connection test keeps a stored secret only while the rest of the entry is
+// unchanged and no secret in it is entered.
 type AdminPluginConfigWrite struct {
 	Key          string          `json:"key" minLength:"1" maxLength:"256" doc:"The manifest global_config_schema key"`
-	Value        PluginJSONValue `json:"value" doc:"The entry's fields; blank secret fields preserve the stored secret"`
+	Value        PluginJSONValue `json:"value" doc:"The entry's fields, merged over the stored entry. A declared non-secret top-level field sent as null or a blank string is removed so the plugin default applies; blank secret fields preserve the stored secret. A connection test reuses a stored secret only while the rest of the entry is unchanged and no secret in it is entered (a secret object or list sent in it counts as entered); otherwise it also leaves out stored top-level fields the schema does not declare"`
 	ClearSecrets []string        `json:"clear_secrets,omitempty" maxItems:"64" doc:"Secret fields to remove; each must be a manifest-declared secret of this key"`
 }
 type AdminPluginConfigInput struct {
@@ -45,8 +51,9 @@ type AdminPluginAuthBindingWrite struct {
 	CapabilityID  string `json:"capability_id" minLength:"1" maxLength:"256"`
 	Enabled       bool   `json:"enabled"`
 	DisplayOrder  int    `json:"display_order" minimum:"0" maximum:"100000"`
-	AutoProvision bool   `json:"auto_provision"`
+	AutoProvision *bool  `json:"auto_provision,omitempty" doc:"Create an account for a person who passes the provider's rules on first sign-in; omitted means true"`
 	DefaultLogin  bool   `json:"default_login"`
+	CallbackMode  string `json:"callback_mode,omitempty" enum:"installation,stable" doc:"OAuth only. Omit to preserve the stored mode or to use installation for a new binding"`
 }
 type AdminPluginAuthBindingInput struct {
 	ID      ID `path:"id" pattern:"^[1-9][0-9]*$"`
@@ -54,13 +61,13 @@ type AdminPluginAuthBindingInput struct {
 	Body    AdminPluginAuthBindingWrite
 }
 type AdminPluginAuthBindingOutput struct {
-	RestartRequired string `header:"X-Silo-Restart-Required" doc:"Always true: bindings load at server start"`
+	RestartRequired string `header:"X-Silo-Restart-Required" doc:"Always false: sign-in providers rebuild on every node when a binding changes"`
 }
 
 // AdminPluginTaskBindingWrite is the whole-row task binding assignment.
 type AdminPluginTaskBindingWrite struct {
 	Enabled bool            `json:"enabled"`
-	Trigger PluginJSONValue `json:"trigger,omitempty" doc:"Plugin-defined trigger document; omitted stores an empty object"`
+	Trigger PluginJSONValue `json:"trigger,omitempty" doc:"The task's schedule as a task trigger (type interval, daily, weekly or startup with that type's fields). The task runs it unless the task has a saved schedule (a task-page edit, or a schedule an earlier server release saved from the binding trigger); an empty or unrunnable trigger leaves the manifest default_trigger, else one run at server start. Omitted stores an empty object"`
 }
 type AdminPluginTaskBindingInput struct {
 	ID           ID     `path:"id" pattern:"^[1-9][0-9]*$"`
@@ -69,13 +76,14 @@ type AdminPluginTaskBindingInput struct {
 	Body         AdminPluginTaskBindingWrite
 }
 type AdminPluginTaskBindingResult struct {
-	RestartRequired bool `json:"restart_required" doc:"Always true: bindings load at server start"`
+	RestartRequired bool `json:"restart_required" doc:"False when the binding applies without a restart: this server attempts a plugin task sync before answering and retries a failed one, and every other API server applies it at its next successful sync. True only on a server with no task scheduler, where it applies at the next start"`
 }
 type AdminPluginTaskBindingOutput struct{ Body AdminPluginTaskBindingResult }
 
-// restartRequiredHeaderValue is the fixed X-Silo-Restart-Required value:
-// bindings load at server start, so every successful write requires one.
-const restartRequiredHeaderValue = "true"
+// authBindingRestartRequired is the fixed X-Silo-Restart-Required value of an
+// auth binding write: the sign-in provider registry rebuilds on every node,
+// so no restart is needed. The header stays in the contract.
+const authBindingRestartRequired = "false"
 
 func adminPluginInstallationID(id ID) (int, *Problem) {
 	n, p := id.positive("path.id")
@@ -88,12 +96,41 @@ func adminPluginInstallationID(id ID) (int, *Problem) {
 // adminPluginMutationProblem maps the seam's typed errors. Validation detail
 // from the plugin's own schema is the operator's feedback and is kept.
 func adminPluginMutationProblem(err error) error {
+	if errors.Is(err, plugins.ErrManagedByEnvironment) {
+		location := locationBody
+		if locked, ok := errors.AsType[*plugins.ManagedByEnvironmentError](err); ok && locked.Field != "" {
+			location += "." + locked.Field
+		}
+		return validationProblem(location, codeManagedByEnvironment, "Set by the environment. Change it there and restart the affected service.")
+	}
+	// A package the install or update refused (download, checksum, platform,
+	// API version, identity) is the admin's to act on, so say why. An
+	// unreachable catalog or download host may answer a retry.
+	if packageErr, rejected := plugins.AsPackageError(err); rejected {
+		if packageErr.Transient {
+			return NewProblem(TypeDependencyUnavailable, packageErr.Message).WithRetryAfter(30)
+		}
+		return NewProblem(TypeValidationFailed, packageErr.Message).
+			WithErrors(ProblemError{Location: locationBody, Code: codeInvalid, Detail: packageErr.Message})
+	}
 	var validation *plugins.ConfigValidationError
 	switch {
 	case errors.Is(err, plugins.ErrInstallationNotFound):
 		return NewProblem(TypeNotFound, "Plugin installation not found.")
+	case errors.Is(err, plugins.ErrInstallationChanged):
+		return NewProblem(TypeConflict, "Another install or update replaced this plugin while its package downloaded, so Silo didn't install it. Check the installed version and try again.")
+	case errors.Is(err, plugins.ErrPluginAlreadyInstalled):
+		return NewProblem(TypeConflict, "Another install of this plugin finished first, so Silo didn't install it again. Check the installed version and try again.")
 	case errors.Is(err, handlers.ErrPluginBuiltinInstallation):
 		return NewProblem(TypeConflict, "Built-in host providers cannot be modified.")
+	case errors.Is(err, plugins.ErrAuthBindingIneligible):
+		return NewProblem(TypeConflict, "An enabled sign-in binding is incompatible with this plugin release. Disable or update the binding before enabling the plugin or replacing the release.")
+	case errors.Is(err, plugins.ErrInstallationBusy):
+		return NewProblem(TypeDependencyUnavailable, "This plugin's sign-in accounts are being changed right now, so it was not uninstalled. Try again in a moment.").WithRetryAfter(1)
+	case errors.Is(err, auth.ErrSignInProviderRequired):
+		return NewProblem(TypeSignInProviderRequired, "Password sign-in is off, and this is the last sign-in provider people can use. Turn password sign-in back on first. Break-glass administrators can sign in with a password either way.")
+	case errors.Is(err, plugins.ErrAuthProviderAlreadyEnabled):
+		return NewProblem(TypeProviderAlreadyEnabled, "Another sign-in provider is already enabled. Turn it off first: a server has one external sign-in provider.")
 	case errors.As(err, &validation):
 		return validationProblem(locationBody, codeInvalid, validation.Error())
 	}
@@ -106,7 +143,7 @@ func registerAdminPluginConfiguration(reg *Registry) {
 		o.Errors = []int{http.StatusNotFound, http.StatusConflict}
 		return o
 	}
-	write := op("PUT", "config", "updateAdminPluginInstallationConfig", "Replace one global configuration entry after validating it against the plugin manifest, then stop the running plugin so it rebinds. Blank secret fields keep stored secrets; clear_secrets removes them. Repeating the same request converges on one stored entry.", RetrySafetyNaturalIdempotent)
+	write := op("PUT", "config", "updateAdminPluginInstallationConfig", "Replace one global configuration entry after validating it against the plugin manifest, then stop the running plugin so it rebinds. Omitted fields keep their stored values. A declared non-secret top-level field sent as null or a blank string is removed from the stored entry, so the plugin default applies; undeclared fields are kept. Blank secret fields keep stored secrets; only clear_secrets removes them. Repeating the same request converges on one stored entry.", RetrySafetyNaturalIdempotent)
 	write.DefaultStatus = http.StatusNoContent
 	Register(reg, write, func(ctx context.Context, in *AdminPluginConfigInput) (*struct{}, error) {
 		if reg.deps.AdminPluginConfiguration == nil {
@@ -148,7 +185,7 @@ func registerAdminPluginConfiguration(reg *Registry) {
 		}
 		return &AdminPluginConnectionCheckOutput{Body: AdminPluginConnectionCheck{Success: result.Success, Message: result.Message}}, nil
 	})
-	auth := op("PUT", "auth-binding", "updateAdminPluginAuthBinding", "Replace the auth provider binding for one capability and mark a server restart required. The whole row is assigned, so repeating the request converges on one stored binding.", RetrySafetyNaturalIdempotent)
+	auth := op("PUT", "auth-binding", "updateAdminPluginAuthBinding", "Replace the auth provider binding for one capability. Sign-in providers rebuild on every node without a restart. Enabling a binding while another one is enabled is 409 provider_already_enabled. Turning off the last OIDC or LDAP binding people can sign in with while auth.local_password_login is off is 409 sign_in_provider_required. The whole row is assigned, so repeating the request converges on one stored binding.", RetrySafetyNaturalIdempotent)
 	auth.DefaultStatus = http.StatusNoContent
 	Register(reg, auth, func(ctx context.Context, in *AdminPluginAuthBindingInput) (*AdminPluginAuthBindingOutput, error) {
 		if reg.deps.AdminPluginConfiguration == nil {
@@ -165,12 +202,13 @@ func registerAdminPluginConfiguration(reg *Registry) {
 			return nil, validationProblem(locationBody+".capability_id", codeInvalid, "A capability ID is required.")
 		}
 		b := in.Body
-		if err := reg.deps.AdminPluginConfiguration.SetAdminPluginAuthBinding(ctx, id, handlers.PluginAuthBindingInput{CapabilityID: b.CapabilityID, Enabled: b.Enabled, DisplayOrder: b.DisplayOrder, AutoProvision: b.AutoProvision, DefaultLogin: b.DefaultLogin}); err != nil {
+		autoProvision := b.AutoProvision == nil || *b.AutoProvision
+		if err := reg.deps.AdminPluginConfiguration.SetAdminPluginAuthBinding(ctx, id, handlers.PluginAuthBindingInput{CapabilityID: b.CapabilityID, Enabled: b.Enabled, DisplayOrder: b.DisplayOrder, AutoProvision: autoProvision, DefaultLogin: b.DefaultLogin, CallbackMode: b.CallbackMode}); err != nil {
 			return nil, adminPluginMutationProblem(err)
 		}
-		return &AdminPluginAuthBindingOutput{RestartRequired: restartRequiredHeaderValue}, nil
+		return &AdminPluginAuthBindingOutput{RestartRequired: authBindingRestartRequired}, nil
 	})
-	task := op("PUT", "task-bindings/{capability_id}", "updateAdminPluginTaskBinding", "Replace the scheduled task binding for one capability and mark a server restart required. The whole row is assigned, so repeating the request converges on one stored binding.", RetrySafetyNaturalIdempotent)
+	task := op("PUT", "task-bindings/{capability_id}", "updateAdminPluginTaskBinding", "Replace the scheduled task binding for one capability and apply it on every API server: a disabled binding removes the task and cancels a run in progress, an enabled one registers it while its installation is enabled, and a changed trigger becomes its default schedule. The whole row is assigned, so repeating the request converges on one stored binding.", RetrySafetyNaturalIdempotent)
 	Register(reg, task, func(ctx context.Context, in *AdminPluginTaskBindingInput) (*AdminPluginTaskBindingOutput, error) {
 		if reg.deps.AdminPluginConfiguration == nil {
 			return nil, unavailable("plugin configuration")
@@ -185,9 +223,10 @@ func registerAdminPluginConfiguration(reg *Registry) {
 		if strings.TrimSpace(in.CapabilityID) == "" {
 			return nil, validationProblem("path.capability_id", codeInvalid, "A capability ID is required.")
 		}
-		if err := reg.deps.AdminPluginConfiguration.SetAdminPluginTaskBinding(ctx, id, in.CapabilityID, handlers.PluginTaskBindingInput{Enabled: in.Body.Enabled, Trigger: map[string]any(in.Body.Trigger)}); err != nil {
+		restartRequired, err := reg.deps.AdminPluginConfiguration.SetAdminPluginTaskBinding(ctx, id, in.CapabilityID, handlers.PluginTaskBindingInput{Enabled: in.Body.Enabled, Trigger: map[string]any(in.Body.Trigger)})
+		if err != nil {
 			return nil, adminPluginMutationProblem(err)
 		}
-		return &AdminPluginTaskBindingOutput{Body: AdminPluginTaskBindingResult{RestartRequired: true}}, nil
+		return &AdminPluginTaskBindingOutput{Body: AdminPluginTaskBindingResult{RestartRequired: restartRequired}}, nil
 	})
 }

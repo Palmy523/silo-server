@@ -1,5 +1,5 @@
 {
-  "revision": "2ae4e70fd65d971c41d9e2f17bb34398a6052871e435c86d81065ddff49ce87e",
+  "revision": "25b10c53e78e06f77ffd8a81ac79d4bb1d84119b8fc23f01ebbd3147fb499f22",
   "state": "available",
   "allowed": false,
   "schema_version": 1,
@@ -17,6 +17,8 @@
     "user_state",
     "user_settings",
     "settings",
-    "notifications"
+    "notifications",
+    "download_preparations",
+    "downloads"
   ]
 }

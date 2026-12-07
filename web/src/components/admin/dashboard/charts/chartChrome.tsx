@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
  */
 
 export interface ChartLegendEntry {
+  /** React identity when labels may repeat; defaults to the label. */
+  id?: string;
   label: string;
   /** A `var(--chart-N)` token, from `chartSeriesColor`. */
   color: string;
@@ -35,12 +37,12 @@ export function ChartLegend({
   return (
     <div
       className={cn(
-        "text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]",
+        "text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.6875rem]",
         className,
       )}
     >
       {entries.map((entry) => (
-        <span key={entry.label} className="flex items-center gap-1.5">
+        <span key={entry.id ?? entry.label} className="flex items-center gap-1.5">
           <span
             aria-hidden="true"
             className={cn(
@@ -86,12 +88,22 @@ export function ChartTooltip({
       className={cn("pointer-events-none absolute top-0 z-10", className)}
       style={{ left: `${ratio * 100}%`, transform: `translateX(${shift})` }}
     >
-      <div className="border-border bg-popover/95 text-popover-foreground rounded-md border px-2.5 py-1.5 shadow-md">
-        <div className="text-muted-foreground mb-1 text-[10px] whitespace-nowrap tabular-nums">
-          {title}
-        </div>
-        {children}
+      <ChartTooltipCard title={title}>{children}</ChartTooltipCard>
+    </div>
+  );
+}
+
+/**
+ * The readout's frame without the positioning, for charts that anchor it
+ * themselves (the heatmap puts it in a floating tooltip on the hovered cell).
+ */
+export function ChartTooltipCard({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <div className="border-border bg-popover/95 text-popover-foreground rounded-md border px-2.5 py-1.5 shadow-md">
+      <div className="text-muted-foreground mb-1 text-[0.625rem] whitespace-nowrap tabular-nums">
+        {title}
       </div>
+      {children}
     </div>
   );
 }
@@ -110,7 +122,7 @@ export function ChartTooltipRow({
   value: string;
 }) {
   return (
-    <div className="flex items-center gap-2 text-[11px] whitespace-nowrap">
+    <div className="flex items-center gap-2 text-[0.6875rem] whitespace-nowrap">
       {color ? (
         <span
           aria-hidden="true"

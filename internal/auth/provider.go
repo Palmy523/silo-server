@@ -7,6 +7,7 @@ import (
 	netmail "net/mail"
 	"strings"
 
+	"github.com/Silo-Server/silo-server/internal/auth/passwordhash"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -54,8 +55,34 @@ func looksLikeEmail(identifier string) bool {
 	return err == nil && parsed.Address == identifier
 }
 
+// LoginDirectory is the account lookup behind a typed sign-in name.
+// Satisfied by *UserRepository.
+type LoginDirectory interface {
+	GetByUsername(ctx context.Context, username string) (*models.User, error)
+	GetByEmail(ctx context.Context, email string) (*models.User, error)
+}
+
+// LookupLogin resolves what someone types as their sign-in name to an
+// account. The identifier may also be an email address: when the username
+// lookup misses and the input parses as an email, the email column is tried.
+// Invited accounts have username == email, but someone who signed up with a
+// separate username should still be able to type the address they remember.
+// Both columns are citext UNIQUE, and the user_login_identifiers table keeps
+// them one identity space (no username equals another account's email), so
+// the fallback cannot resolve ambiguously for accounts written since then.
+func LookupLogin(ctx context.Context, users LoginDirectory, identifier string) (*models.User, error) {
+	user, err := users.GetByUsername(ctx, identifier)
+	if err != nil && IsNotFound(err) && looksLikeEmail(identifier) {
+		user, err = users.GetByEmail(ctx, identifier)
+	}
+	return user, err
+}
+
 // NewLocalProvider creates a new LocalProvider backed by the given repositories.
 func NewLocalProvider(users *UserRepository, sessions *SessionRepository) *LocalProvider {
+	// Hash the placeholder now so the first sign-in that needs it does not
+	// also pay for creating it.
+	placeholderPasswordHash()
 	return &LocalProvider{
 		users:    users,
 		sessions: sessions,
@@ -64,37 +91,94 @@ func NewLocalProvider(users *UserRepository, sessions *SessionRepository) *Local
 
 // Authenticate validates the username/password pair against the database.
 // Returns ErrInvalidCredentials if the user is not found or the password
-// does not match. Returns ErrUserDisabled if the user's account is disabled.
-//
-// The identifier may also be an email address: when the username lookup
-// misses and the input parses as an email, the email column is tried.
-// Invited accounts have username == email, but someone who signed up with a
-// separate username should still be able to type the address they remember.
-// Both columns are citext UNIQUE over the same identity space, so the
-// fallback cannot resolve ambiguously.
+// does not match. Returns ErrUserDisabled if the user's account is disabled,
+// ErrLocalLoginDisabled when the server turned local password sign-in off
+// and the account is not a break-glass admin, and ErrNotPermitted while a
+// network identity provider refuses the account's person (networkRefused).
+// Every password surface (v1, v2, Jellyfin and Audiobookshelf compatibility)
+// reaches this check.
+// The username may also be the account's email address (see LookupLogin).
 func (p *LocalProvider) Authenticate(ctx context.Context, creds Credentials) (*models.User, error) {
-	user, err := p.users.GetByUsername(ctx, creds.Username)
-	if err != nil && IsNotFound(err) && looksLikeEmail(creds.Username) {
-		user, err = p.users.GetByEmail(ctx, creds.Username)
-	}
+	user, err := checkLocalPassword(ctx, p.users, creds)
 	if err != nil {
-		if IsNotFound(err) {
-			return nil, ErrInvalidCredentials
-		}
-		return nil, fmt.Errorf("looking up user: %w", err)
-	}
-	if !user.LocalPasswordLoginEnabled {
-		return nil, ErrInvalidCredentials
-	}
-
-	if !CheckPassword(user, creds.Password) {
-		return nil, ErrInvalidCredentials
+		return nil, err
 	}
 
 	if !user.Enabled {
-		return nil, ErrUserDisabled
+		return nil, &signInRefusalError{err: ErrUserDisabled, reason: "account disabled", user: user}
 	}
 
+	// The server-wide switch and a network provider's refusal are checked
+	// after the password, so a refusal does not tell a stranger which names
+	// have accounts.
+	if err := localPasswordPolicy(ctx, p.users.pool, user); err != nil {
+		if errors.Is(err, ErrLocalLoginDisabled) {
+			return nil, &signInRefusalError{err: err, reason: "local password sign-in turned off", user: user}
+		}
+		if errors.Is(err, ErrNotPermitted) {
+			return nil, &signInRefusalError{err: err, reason: "not permitted", user: user}
+		}
+		return nil, err
+	}
+
+	return user, nil
+}
+
+// localPasswordPolicy is what refuses an enabled account's correct local
+// password: ErrLocalLoginDisabled while the server-wide switch is off, and
+// ErrNotPermitted while a network identity provider refuses the account's
+// person (networkRefused). Break-glass accounts are exempt so the server can
+// always be recovered.
+func localPasswordPolicy(ctx context.Context, db rowQuerier, user *models.User) error {
+	if user.BreakGlass {
+		return nil
+	}
+	allowed, err := localPasswordLoginAllowed(ctx, db)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrLocalLoginDisabled
+	}
+	refused, err := networkRefused(ctx, db, user.ID)
+	if err != nil {
+		return err
+	}
+	if refused {
+		return ErrNotPermitted
+	}
+	return nil
+}
+
+// checkLocalPassword resolves the sign-in name (see LookupLogin) and checks
+// the password against the account's local password. Every rejection costs
+// one bcrypt comparison: a name with no account, or an account without a
+// local password (HasLocalPassword), is checked against
+// placeholderPasswordHash, so the response time does not tell a stranger
+// which names have accounts. When the
+// server is too busy to compare, every name gets the same
+// passwordhash.ErrBusy, for the same reason.
+func checkLocalPassword(ctx context.Context, users LoginDirectory, creds Credentials) (*models.User, error) {
+	user, err := LookupLogin(ctx, users, creds.Username)
+	if err != nil && !IsNotFound(err) {
+		return nil, fmt.Errorf("looking up user: %w", err)
+	}
+	if err != nil || !user.HasLocalPassword() {
+		if err := comparePasswordHash(ctx, placeholderPasswordHash(), []byte(creds.Password)); errors.Is(err, passwordhash.ErrBusy) {
+			return nil, err
+		}
+		if err != nil {
+			return nil, &signInRefusalError{err: ErrInvalidCredentials, reason: "unknown name"}
+		}
+		return nil, &signInRefusalError{err: ErrInvalidCredentials, reason: "no local password", user: user}
+	}
+	ok, err := CheckPassword(ctx, user, creds.Password)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, &signInRefusalError{err: ErrInvalidCredentials, reason: "wrong password", user: user}
+	}
 	return user, nil
 }
 

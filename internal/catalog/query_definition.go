@@ -3,9 +3,12 @@ package catalog
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const defaultSortField = "added_at"
@@ -70,6 +73,131 @@ var queryFieldDefs = map[string]queryFieldDef{
 		executable: true,
 		validOps:   map[string]bool{"is": true, "is_not": true},
 	},
+
+	ruleFieldShowTitle: {executable: true, validOps: textRuleOps},
+	querySortTitle:     {columnSQL: querySortTitle, executable: true, validOps: textRuleOps},
+	// decade takes the decade's first year (1990 matches 1990 to 1999).
+	ruleFieldDecade: {executable: true, validOps: map[string]bool{"is": true, "is_not": true}},
+	// runtime holds minutes; 0 means unknown and matches no bound.
+	querySortRuntime:          {columnSQL: "NULLIF(%s.runtime, 0)", executable: true, validOps: numberRuleOps},
+	querySortRatingTMDb:       {columnSQL: querySortRatingTMDb, executable: true, validOps: numberRuleOps},
+	querySortRatingRTCritic:   {columnSQL: querySortRatingRTCritic, executable: true, validOps: numberRuleOps},
+	querySortRatingRTAudience: {columnSQL: querySortRatingRTAudience, executable: true, validOps: numberRuleOps},
+	// A show's newest episode with a file: when the file arrived, and when
+	// the episode aired.
+	querySortLatestEpisodeAdded: {columnSQL: latestEpisodeAddedColumn, executable: true, validOps: dateRuleOps},
+	querySortLastAirDate:        {columnSQL: latestAvailableAirDateColumn, executable: true, validOps: dateRuleOps},
+}
+
+// Rule operators and fields named in several places, and the columns the
+// newest-episode fields read.
+const (
+	ruleOpInLast                 = "in_last"
+	ruleOpNotInLast              = "not_in_last"
+	ruleOpNotContains            = "not_contains"
+	ruleOpBeginsWith             = "begins_with"
+	ruleOpEndsWith               = "ends_with"
+	ruleFieldDecade              = "decade"
+	ruleFieldShowTitle           = "show_title"
+	latestEpisodeAddedColumn     = "latest_episode_added_at"
+	latestAvailableAirDateColumn = "latest_available_episode_air_date_at"
+)
+
+// textRuleOps compare a free-text field ignoring case, whole (is, is_not) or
+// in part (contains, not_contains, begins_with, ends_with).
+var textRuleOps = map[string]bool{"is": true, "is_not": true, "contains": true, ruleOpNotContains: true, ruleOpBeginsWith: true, ruleOpEndsWith: true}
+
+// numberRuleOps compare a number with a bound or an inclusive range.
+var numberRuleOps = map[string]bool{"gt": true, "gte": true, "lt": true, "lte": true, "between": true}
+
+// dateRuleOps compare a date with absolute bounds or a span ending now ("30d").
+var dateRuleOps = map[string]bool{"gt": true, "lt": true, "between": true, ruleOpInLast: true}
+
+// allows reports whether the field takes op. not_in_last is the complement of
+// in_last among titles that have the date (a title without one matches
+// neither), so every field that takes in_last takes it too.
+func (d queryFieldDef) allows(op string) bool {
+	return d.validOps[op] || (op == ruleOpNotInLast && d.validOps[ruleOpInLast])
+}
+
+// validateRuleValue rejects a value the SQL builder cannot use, so a malformed
+// span or a new field's malformed value fails validation instead of the
+// query that runs it.
+func validateRuleValue(rule QueryRule) error {
+	if rule.Op == ruleOpInLast || rule.Op == ruleOpNotInLast {
+		_, err := ruleInterval(rule)
+		return err
+	}
+	if booleanRuleFields[rule.Field] {
+		if _, ok := ruleBool(rule.Value); !ok {
+			return fmt.Errorf("%s requires true or false", rule.Field)
+		}
+		return nil
+	}
+	switch rule.Field {
+	case querySortTitle, ruleFieldShowTitle:
+		// An empty value would make contains, begins_with and ends_with match
+		// every title.
+		if text, ok := rule.Value.(string); !ok || strings.TrimSpace(text) == "" {
+			return fmt.Errorf("%s requires a non-empty string", rule.Field)
+		}
+	case ruleFieldDecade:
+		if _, ok := decadeStart(rule.Value); !ok {
+			return fmt.Errorf("decade requires a year such as 1990")
+		}
+	case "rating_imdb", querySortRuntime, querySortRatingTMDb, querySortRatingRTCritic, querySortRatingRTAudience:
+		if rule.Op == "between" {
+			if _, ok := catalogFloatRange(rule.Value); !ok {
+				return fmt.Errorf("%s between requires [min, max] numbers", rule.Field)
+			}
+		} else if _, ok := catalogFloat(rule.Value); !ok {
+			return fmt.Errorf("%s requires a number", rule.Field)
+		}
+	case querySortLatestEpisodeAdded, querySortLastAirDate:
+		if rule.Op == "between" {
+			bounds, ok := catalogStringRange(rule.Value)
+			if !ok || !isRuleDate(bounds[0]) || !isRuleDate(bounds[1]) {
+				return fmt.Errorf("%s between requires [from, to] dates such as 2024-01-31", rule.Field)
+			}
+		} else if bound, ok := rule.Value.(string); !ok || !isRuleDate(bound) {
+			return fmt.Errorf("%s requires a date such as 2024-01-31", rule.Field)
+		}
+	}
+	return nil
+}
+
+// booleanRuleFields take true or false.
+var booleanRuleFields = map[string]bool{
+	"watched": true, "in_progress": true, "favorited": true,
+	"in_watchlist": true, "hdr": true, "dolby_vision": true,
+}
+
+// ruleBool reads a boolean rule's value. Released clients (Android TV
+// v1.0.0-beta.27) send the JSON strings "true" and "false", and saved
+// definitions may hold them, so exactly those two strings count as booleans.
+func ruleBool(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		// Exactly "true" or "false": ParseBool alone would also take "1" or "T".
+		if parsed, err := strconv.ParseBool(v); err == nil && strconv.FormatBool(parsed) == v {
+			return parsed, true
+		}
+	}
+	return false, false
+}
+
+// isRuleDate reports whether a date rule's bound is a calendar date
+// (2024-01-31) or an RFC 3339 time, the forms the editor and clients send.
+// PostgreSQL has no year 0, so the year must be 1 or later.
+func isRuleDate(value string) bool {
+	value = strings.TrimSpace(value)
+	parsed, err := time.Parse(time.DateOnly, value)
+	if err != nil {
+		parsed, err = time.Parse(time.RFC3339, value)
+	}
+	return err == nil && parsed.Year() >= 1
 }
 
 var querySortDefs = map[string]querySortDef{
@@ -116,8 +244,18 @@ type QueryDefinition struct {
 // underlying media_items.type values via MediaScopeItemTypes.
 const MediaScopeVideo = "video"
 
+// MediaScopeVideoWithEpisodes is a search-only scope: a text search over
+// movies, series, and TV episodes. Episodes live in the episode catalog rather
+// than media_items, so only the text-search path can mix them with media
+// items. Stored definitions (smart collections, sections) reject it through
+// IsValidMediaScope; a request parser that accepts it records it as
+// CatalogRequest.SearchMediaScope and narrows every non-search read of the
+// request to MediaScopeVideo.
+const MediaScopeVideoWithEpisodes = "video_with_episodes"
+
 // IsValidMediaScope reports whether scope (already normalized to lowercase)
-// is an accepted media_scope value. Empty means unscoped and is valid.
+// is an accepted media_scope value. Empty means unscoped and is valid. The
+// search-only MediaScopeVideoWithEpisodes is not a definition scope.
 func IsValidMediaScope(scope string) bool {
 	switch scope {
 	case "", "movie", "series", "episode", "audiobook", "ebook", "manga", MediaScopeVideo:
@@ -137,6 +275,8 @@ func MediaScopeItemTypes(scope string) []string {
 		return nil
 	case MediaScopeVideo:
 		return []string{"movie", "series"}
+	case MediaScopeVideoWithEpisodes:
+		return []string{"movie", "series", "episode"}
 	default:
 		return []string{scope}
 	}
@@ -297,6 +437,45 @@ func EncodeCollectionDefaultSort(qs QuerySort, ok bool) (string, error) {
 	return string(encoded), nil
 }
 
+// HasCompleteRule reports whether the definition holds a rule complete enough
+// to filter: a field, an operator and a filled-in value. With none, the query
+// matches every title, so a smart collection must have one. The web editor's
+// hasCompleteRule applies the same test before it saves.
+func (q QueryDefinition) HasCompleteRule() bool {
+	for _, group := range q.Groups {
+		for _, rule := range group.Rules {
+			if strings.TrimSpace(rule.Field) != "" && strings.TrimSpace(rule.Op) != "" && ruleValueFilled(rule.Value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ruleValueFilled reports whether a rule's value is filled in: a blank string,
+// a missing value, or a range with an open end filters nothing yet. Numbers and
+// booleans, zero and false included, are values.
+func ruleValueFilled(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		if len(v) == 0 {
+			return false
+		}
+		for _, entry := range v {
+			if !ruleValueFilled(entry) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
 func (q QueryDefinition) Normalize() QueryDefinition {
 	normalized := q
 	normalized.MediaScope = strings.ToLower(strings.TrimSpace(normalized.MediaScope))
@@ -319,6 +498,12 @@ func (q QueryDefinition) Normalize() QueryDefinition {
 			}
 			normalized.Groups[i].Rules[j].Field = field
 			normalized.Groups[i].Rules[j].Op = strings.ToLower(strings.TrimSpace(normalized.Groups[i].Rules[j].Op))
+			if booleanRuleFields[field] {
+				// The SQL builder reads only real booleans.
+				if value, ok := ruleBool(normalized.Groups[i].Rules[j].Value); ok {
+					normalized.Groups[i].Rules[j].Value = value
+				}
+			}
 		}
 	}
 
@@ -357,16 +542,19 @@ func (q QueryDefinition) ValidateWithOptions(allowPersonalizedSorts, allowPerson
 		for j, rule := range group.Rules {
 			def, ok := queryFieldDefs[rule.Field]
 			if !ok {
-				return fmt.Errorf("groups[%d].rules[%d].field %q is not supported", i, j, rule.Field)
+				return fmt.Errorf("groups[%d].rules[%d].field is not supported", i, j)
 			}
 			if def.personalized && !allowPersonalizedFields {
-				return fmt.Errorf("groups[%d].rules[%d].field %q requires profile scope", i, j, rule.Field)
+				return fmt.Errorf("groups[%d].rules[%d].field requires profile scope", i, j)
 			}
 			if normalized.MediaScope == "ebook" && rule.Field == "narrator" {
-				return fmt.Errorf("groups[%d].rules[%d].field %q is not supported for ebook media_scope", i, j, rule.Field)
+				return fmt.Errorf("groups[%d].rules[%d].field is not supported for ebook media_scope", i, j)
 			}
-			if !def.validOps[rule.Op] {
-				return fmt.Errorf("groups[%d].rules[%d].op %q is not supported for field %q", i, j, rule.Op, rule.Field)
+			if !def.allows(rule.Op) {
+				return fmt.Errorf("groups[%d].rules[%d].op is not supported for this field", i, j)
+			}
+			if err := validateRuleValue(rule); err != nil {
+				return fmt.Errorf("groups[%d].rules[%d]: %w", i, j, err)
 			}
 		}
 	}
@@ -374,13 +562,13 @@ func (q QueryDefinition) ValidateWithOptions(allowPersonalizedSorts, allowPerson
 	if normalized.Sort.Field != "" {
 		def, ok := querySortDefs[normalized.Sort.Field]
 		if !ok {
-			return fmt.Errorf("sort.field %q is not supported", normalized.Sort.Field)
+			return errors.New("sort.field is not supported")
 		}
 		if def.personalized && !allowPersonalizedSorts {
-			return fmt.Errorf("sort.field %q requires profile scope", normalized.Sort.Field)
+			return errors.New("sort.field requires profile scope")
 		}
 		if normalized.MediaScope == "ebook" && normalized.Sort.Field == "narrator" {
-			return fmt.Errorf("sort.field %q is not supported for ebook media_scope", normalized.Sort.Field)
+			return errors.New("sort.field is not supported for ebook media_scope")
 		}
 	}
 	if normalized.Sort.Order != "" && normalized.Sort.Order != "asc" && normalized.Sort.Order != "desc" {
@@ -467,7 +655,7 @@ func NormalizeLegacySectionFilter(config json.RawMessage) (QueryDefinition, erro
 	}
 	if len(config) > 0 {
 		if err := json.Unmarshal(config, &legacy); err != nil {
-			return QueryDefinition{}, err
+			return QueryDefinition{}, ConfigDecodeError(err, invalidQueryDefinitionText)
 		}
 	}
 
@@ -523,6 +711,13 @@ func normalizeLibraryIDs(ids []int) []int {
 	}
 	sort.Ints(normalized)
 	return normalized
+}
+
+// ReleaseDateSortSQL is the value the Release Date sort orders by for the
+// media_items row aliased as alias: the release date, or a series' premiere
+// when it has none. NULL when the item has neither.
+func ReleaseDateSortSQL(alias string) string {
+	return queryColumnSQL(alias, querySortDefs["release_date"].columnSQL)
 }
 
 func queryColumnSQL(alias string, raw string) string {

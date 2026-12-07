@@ -1,16 +1,40 @@
 package userstore
 
-import "time"
+import (
+	"context"
+	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"time"
+)
 
 // Profile represents a user profile.
 type Profile struct {
-	ID                         string
-	Name                       string
-	Avatar                     string
-	PINHash                    string
-	IsChild                    bool
-	IsPrimary                  bool
-	MaxContentRating           string
+	ID               string
+	Name             string
+	Avatar           string
+	PINHash          string
+	IsChild          bool
+	IsPrimary        bool
+	MaxContentRating string
+	// MaxAdvisoryAge is the profile's advisory-age limit (see
+	// access.MaturityLimits.MaxAdvisoryAge); 0 means no limit and is stored
+	// as NULL.
+	MaxAdvisoryAge int
+	// PINRevision advances whenever this profile's PIN is set, changed or
+	// cleared. Profile verification tokens are bound to it, so a PIN change
+	// invalidates the profile's outstanding tokens while edits to any other
+	// field, or to another profile, leave them valid.
+	PINRevision int64
+	// RequireAdvisoryAge hides titles with no advisory age from the profile
+	// (see access.MaturityLimits.RequireAdvisoryAge). It only takes effect
+	// with a MaxAdvisoryAge limit.
+	RequireAdvisoryAge bool
+	// RequestsBlocked keeps the profile out of requests and request discovery
+	// even when its account may request. Stored as a block, not an allow, so
+	// the zero value of a profile built anywhere keeps today's behavior.
+	RequestsBlocked            bool
 	QualityPreference          string
 	Language                   string
 	PreferredMetadataLanguage  string // ISO 639-1; "" = inherit library metadata language
@@ -23,9 +47,15 @@ type Profile struct {
 	ShowForcedSubtitles        bool
 	LibraryRestrictionsEnabled bool
 	AllowedLibraryIDs          []int
-	MaxPlaybackQuality         string
-	CreatedAt                  string
-	UpdatedAt                  string
+	// AllowedTitleIDs are the movies and series the profile may watch above
+	// its maturity limits (access.MaturityLimits.AllowedTitleIDs): its title
+	// allowances plus the titles of its live-allowed collections, sorted.
+	// Read-only here; only single-profile reads fill it, and the allowance
+	// service writes the rows.
+	AllowedTitleIDs    []string
+	MaxPlaybackQuality string
+	CreatedAt          string
+	UpdatedAt          string
 }
 
 // DeviceSettingEntry is a server-managed setting override scoped to one
@@ -54,11 +84,21 @@ type DeviceEntry struct {
 
 // UpdateProfileInput holds optional fields for updating a profile.
 type UpdateProfileInput struct {
-	Name                       *string
-	Avatar                     *string
-	PIN                        *string
-	IsChild                    *bool
-	MaxContentRating           *string
+	Name   *string
+	Avatar *string
+	// PINHash replaces the profile's PIN: a bcrypt hash the caller made
+	// (passwordhash.Generate) before opening any transaction, or "" to remove
+	// the PIN.
+	PINHash          *string
+	IsChild          *bool
+	MaxContentRating *string
+	// MaxAdvisoryAge: nil leaves the limit untouched, 0 clears it, and a
+	// positive age sets it.
+	MaxAdvisoryAge *int
+	// RequireAdvisoryAge: nil leaves it untouched.
+	RequireAdvisoryAge *bool
+	// RequestsBlocked: nil leaves it untouched.
+	RequestsBlocked            *bool
 	QualityPreference          *string
 	Language                   *string
 	PreferredMetadataLanguage  *string
@@ -86,10 +126,10 @@ type ProgressKey struct {
 	MediaItemID string
 }
 
-// ListKey is the keyset position ListFavoritesPage and ListWatchlistPage
-// resume after: the (AddedAt, MediaItemID) of the last row a caller already
-// holds, copied verbatim from a Favorite or WatchlistEntry the page returned.
-// media_item_id is unique per profile in both tables, so with the fixed
+// ListKey is the keyset position ListFavoritesPage, ListWatchlistPage and
+// ListNotInterestedPage resume after: the (AddedAt, MediaItemID) of the last
+// row a caller already holds, copied verbatim from an entry the page
+// returned. media_item_id is unique per profile in each table, so with the fixed
 // ORDER BY added_at DESC, media_item_id DESC the pair orders every row
 // totally, and a row added or removed between pages neither repeats nor
 // hides another.
@@ -113,11 +153,15 @@ type WatchProgress struct {
 	DurationSeconds float64
 	Completed       bool
 	UpdatedAt       string
-	LastFileID      *int
-	LastResolution  *string
-	LastHDR         *bool
-	LastCodecVideo  *string
-	LastEditionKey  *string
+	// UpdatedAtTime is UpdatedAt at the store's full precision, which
+	// UpdatedAt's whole seconds can lose. Zero when the store sets only
+	// UpdatedAt.
+	UpdatedAtTime  time.Time
+	LastFileID     *int
+	LastResolution *string
+	LastHDR        *bool
+	LastCodecVideo *string
+	LastEditionKey *string
 }
 
 const (
@@ -157,6 +201,36 @@ const (
 	WatchHistorySourceMDBList     WatchHistorySource = "mdblist"
 )
 
+// pluginWatchSource is the source of plays a watch-sync plugin imported:
+// plugin:<installation id>:<capability id>, the plugin provider key
+// (watchsync.PluginProviderKey). A watch-sync capability id is a lowercase
+// path-safe slug, as the plugin manifest requires.
+var pluginWatchSource = regexp.MustCompile(`^plugin:([1-9][0-9]{0,9}):([a-z0-9]+(?:[._-][a-z0-9]+)*)$`)
+
+// maxPluginCapabilityID bounds a plugin watch source's capability id.
+const maxPluginCapabilityID = 128
+
+// PluginWatchSource is the source of a play a watch-sync plugin capability
+// of an installation imported.
+func PluginWatchSource(installationID int, capabilityID string) WatchHistorySource {
+	return WatchHistorySource(fmt.Sprintf("plugin:%d:%s", installationID, capabilityID))
+}
+
+// ParsePluginWatchSource reads PluginWatchSource; false for anything else,
+// including a zero or overflowing installation id and an overlong or
+// malformed capability id.
+func ParsePluginWatchSource(source string) (installationID int, capabilityID string, ok bool) {
+	m := pluginWatchSource.FindStringSubmatch(source)
+	if m == nil || len(m[2]) > maxPluginCapabilityID {
+		return 0, "", false
+	}
+	id, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || id <= 0 || id > math.MaxInt32 {
+		return 0, "", false
+	}
+	return int(id), m[2], true
+}
+
 // WatchIdentity is the write-once archive payload stored with each history
 // row so that StableIdentityResolver can re-resolve a content ID after a
 // rescan or catalog rebind without hitting the catalog at query time.
@@ -169,14 +243,38 @@ type WatchIdentity struct {
 }
 
 type WatchHistoryEntry struct {
-	ID              string
-	ProfileID       string
-	MediaItemID     string
-	WatchedAt       string
+	ID          string
+	ProfileID   string
+	MediaItemID string
+	WatchedAt   string
+	// WatchedAtTime is WatchedAt at the store's full precision, which
+	// WatchedAt's whole seconds can lose. Zero when the store sets only
+	// WatchedAt.
+	WatchedAtTime   time.Time
 	DurationSeconds float64
 	Completed       bool
 	Source          WatchHistorySource
 	Identity        WatchIdentity
+}
+
+// CompletedHistoryKey is the keyset position ListCompletedHistory resumes
+// after: the last row a caller already holds, in the fixed (watched_at ASC,
+// id ASC) order. Build it with WatchHistoryEntry.CompletedHistoryKey so
+// WatchedAt keeps the store's full precision; a whole-second key would
+// repeat or skip rows that share its second.
+type CompletedHistoryKey struct {
+	WatchedAt string
+	ID        string
+}
+
+// CompletedHistoryKey returns the keyset position of e, a row
+// ListCompletedHistory returned.
+func (e WatchHistoryEntry) CompletedHistoryKey() *CompletedHistoryKey {
+	watchedAt := e.WatchedAt
+	if !e.WatchedAtTime.IsZero() {
+		watchedAt = e.WatchedAtTime.Format(time.RFC3339Nano)
+	}
+	return &CompletedHistoryKey{WatchedAt: watchedAt, ID: e.ID}
 }
 
 type CompletedHistoryQuery struct {
@@ -184,8 +282,12 @@ type CompletedHistoryQuery struct {
 	MediaItemIDs   []string
 	IncludeSources []WatchHistorySource
 	ExcludeSources []WatchHistorySource
-	Limit          int
-	Offset         int
+	// After, when set, starts the page after this row. Paging by key reads
+	// only the page; Offset re-reads every row before it, and a row added or
+	// hidden mid-walk shifts later pages.
+	After  *CompletedHistoryKey
+	Limit  int
+	Offset int
 }
 
 type CompletedHistoryItemQuery struct {
@@ -195,9 +297,13 @@ type CompletedHistoryItemQuery struct {
 	ExcludeSources []WatchHistorySource
 }
 
+// CompletedHistoryItem is one item's visible completed plays:
+// ListCompletedHistoryItems sets WatchedAt to the latest play and PlayCount to
+// how many plays it has.
 type CompletedHistoryItem struct {
 	MediaItemID string
 	WatchedAt   string
+	PlayCount   int
 }
 
 // Favorite represents a favorited media item.
@@ -214,7 +320,16 @@ type WatchlistEntry struct {
 	AddedAt     string
 }
 
-// Collection represents a user-created collection.
+// NotInterestedEntry is a movie or series a profile marked Not interested.
+type NotInterestedEntry struct {
+	ProfileID   string
+	MediaItemID string
+	AddedAt     string
+}
+
+// Collection represents a user-created collection. CreatorProfileID owns it:
+// only that profile changes it. IsShared shows it to every profile on the
+// login, including profiles added later; otherwise only its creator sees it.
 type Collection struct {
 	ID                         string
 	ProfileID                  string
@@ -223,7 +338,6 @@ type Collection struct {
 	Description                string
 	CollectionType             string
 	IsShared                   bool
-	AllowedProfileIDs          []string
 	QueryDefinition            string
 	SortConfig                 string
 	SourceURL                  string
@@ -242,6 +356,14 @@ type Collection struct {
 	GroupID                    *string
 	CreatedAt                  string
 	UpdatedAt                  string
+}
+
+// VisibleTo reports whether profileID, a profile on the collection's login,
+// may read the collection: it created it, or the collection is shared. Stores
+// only return collections of the login they serve, so this never crosses
+// logins.
+func (c *Collection) VisibleTo(profileID string) bool {
+	return c != nil && profileID != "" && (c.CreatorProfileID == profileID || c.IsShared)
 }
 
 type GroupSortMode string
@@ -273,7 +395,6 @@ type CreateCollectionInput struct {
 	Description                string
 	CollectionType             string
 	IsShared                   bool
-	AllowedProfileIDs          []string
 	QueryDefinition            string
 	SortConfig                 string
 	SourceURL                  string
@@ -287,17 +408,16 @@ type CreateCollectionInput struct {
 
 type UpdateCollectionInput struct {
 	// ExpectedRevision, when set, is atomically checked in the mutation transaction.
-	ExpectedRevision  *int64
-	ID                string
-	RequestProfileID  string
-	Name              *string
-	Description       *string
-	IsShared          *bool
-	AllowedProfileIDs *[]string
-	QueryDefinition   *string
-	SortConfig        *string
-	SourceURL         *string
-	SourceConfig      *string
+	ExpectedRevision *int64
+	ID               string
+	RequestProfileID string
+	Name             *string
+	Description      *string
+	IsShared         *bool
+	QueryDefinition  *string
+	SortConfig       *string
+	SourceURL        *string
+	SourceConfig     *string
 	// SourceConfigPatch atomically merges only present top-level source config members.
 	// Imported collections are supported only by the PostgreSQL store.
 	SourceConfigPatch          *string
@@ -319,6 +439,20 @@ type UpdateCollectionSyncStateInput struct {
 	ItemCount  int
 	LastSyncAt time.Time
 	NextSyncAt *time.Time
+	// ScheduleAtStart and NextSyncAtAtStart are the collection's sync_schedule
+	// and next_sync_at when the sync began. NextSyncAt is written only while
+	// the stored row still holds both, so a schedule edited during the sync,
+	// on any node, keeps the next_sync_at the edit wrote, even when the edit
+	// saved the same cadence again. The rest of the sync state is written
+	// either way.
+	ScheduleAtStart   *string
+	NextSyncAtAtStart *time.Time
+	// RequireLastSyncAt writes nothing unless the stored last_sync_at still
+	// equals LastSyncAtAtStart (nil for never synced). A failed sync sets
+	// it, so it never overwrites a sync that started later and finished
+	// first.
+	RequireLastSyncAt bool
+	LastSyncAtAtStart *time.Time
 }
 
 type CollectionItemReplacement struct {
@@ -404,6 +538,15 @@ type AudioPreference struct {
 	UpdatedAt       string               `json:"updated_at"`
 }
 
+// AudioPreferenceBatchReader reads, in one round trip, the profile's stored
+// audio preferences for several series (or movies), each identical to what
+// GetAudioPreference returns for it. Ids with no stored preference are absent.
+// ok is false when the backing store cannot answer, and the caller reads each
+// preference instead; a wrapper forwards the backing store's answer.
+type AudioPreferenceBatchReader interface { //nolint:iface // implemented by pgstore, asserted by the catalog detail batch
+	ListAudioPreferences(ctx context.Context, profileID string, seriesIDs []string) (prefs map[string]*AudioPreference, ok bool, err error)
+}
+
 // SeriesPlaybackPreference stores per-series file version traits.
 type SeriesPlaybackPreference struct {
 	ProfileID  string `json:"profile_id"`
@@ -411,6 +554,10 @@ type SeriesPlaybackPreference struct {
 	Resolution string `json:"resolution"`
 	HDR        bool   `json:"hdr"`
 	CodecVideo string `json:"codec_video"`
+	// FileID and EditionKey name the exact version for a row keyed by a
+	// movie's own content ID; series rows leave them empty.
+	FileID     int    `json:"file_id,omitempty"`
+	EditionKey string `json:"edition_key,omitempty"`
 	UpdatedAt  string `json:"updated_at"`
 }
 

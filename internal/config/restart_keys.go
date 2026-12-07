@@ -67,16 +67,19 @@ var restartRequiredKeys = map[string]bool{
 	"matcher.enable_tv_series_root_queue":  true,
 	"matcher.enable_tv_series_group_queue": true,
 
-	// External API clients built once at startup. watchsync.trakt.client_id is
-	// deliberately absent: the collection adapter re-reads it from the settings
-	// repo before each upstream call (atomic setter on the shared client), and
-	// the watch-sync OAuth flows always read both credentials live.
+	// External API clients built once at startup. The watch-sync client
+	// credentials are deliberately absent: the OAuth flows read them live.
 	"tmdb.api_key": true,
+
+	// The LAN discovery responder starts once with the API listener.
+	ServerLANDiscoverySettingKey: true,
 
 	// Compat listeners and session stores.
 	"audiobookshelf_compat.enabled": true,
 	// public_url / server_name / emulated_server_version are read live per
-	// request; Jellyfin Web settings are read from the settings repo by
+	// request, as is address_stream_grant_enabled (by each credential-less
+	// static stream request that reaches the address-only grant); Jellyfin
+	// Web settings are read from the settings repo by
 	// the dynamic web handler; server_id is generate-once and baked into
 	// the resource mapper; the session TTLs are baked into store constructors.
 	"jellyfin_compat.enabled":              true,

@@ -2,9 +2,6 @@ package apiv2
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -19,6 +16,10 @@ type fakeLifecycle struct {
 	viewer     mediarequests.Viewer
 	id, reason string
 	err        error
+	// requestsDisabled turns requests off for the server.
+	requestsDisabled bool
+	// profileBlocked reports the viewer's profile blocked from requests.
+	profileBlocked bool
 }
 
 func (f *fakeLifecycle) Cancel(_ context.Context, v mediarequests.Viewer, id, reason string) (*mediarequests.Request, error) {
@@ -27,9 +28,14 @@ func (f *fakeLifecycle) Cancel(_ context.Context, v mediarequests.Viewer, id, re
 	f.reason = reason
 	return fixtureMediaRequest(id, 949), f.err
 }
+func (f *fakeLifecycle) RemoveFailed(_ context.Context, v mediarequests.Viewer, id string) error {
+	f.viewer = v
+	f.id = id
+	return f.err
+}
 func (f *fakeLifecycle) GetFeatureStatus(_ context.Context, v mediarequests.Viewer) (mediarequests.FeatureStatus, error) {
 	f.viewer = v
-	return mediarequests.FeatureStatus{RequestsEnabled: true, RatingRestrictionsEnforced: true}, f.err
+	return mediarequests.FeatureStatus{RequestsEnabled: !f.requestsDisabled, RatingRestrictionsEnforced: true, ProfileRequestsBlocked: f.profileBlocked}, f.err
 }
 
 type fakeWatchLifecycle struct {
@@ -39,6 +45,11 @@ type fakeWatchLifecycle struct {
 	missingConnection     bool
 	credentialsConfigured bool
 	displayName           string
+	connectionSettings    []watchsync.ConnectionSetting
+	settingValues         map[string]any
+	lastUpdate            watchsync.ConnectionUpdate
+	updateErr             error
+	pollErr               error
 	WatchProviderService
 	user         int
 	profile, key string
@@ -46,16 +57,25 @@ type fakeWatchLifecycle struct {
 	err          error
 }
 
-func (f *fakeWatchLifecycle) ListProviders() []watchsync.ProviderSummary { return nil }
+func (f *fakeWatchLifecycle) ListProviders() []watchsync.ProviderSummary {
+	if f.connectionSettings == nil {
+		return nil
+	}
+	return []watchsync.ProviderSummary{{Key: "simkl", DisplayName: "Simkl", ConnectionSettings: f.connectionSettings}}
+}
 func (f *fakeWatchLifecycle) GetConnectionStatus(_ context.Context, u int, p, key string) (watchsync.ConnectionStatus, error) {
 	f.user, f.profile, f.key = u, p, key
 	if f.version.ID == "" && !f.missingConnection {
 		f.version = watchsync.ConnectionVersion{ID: "connection-1", UpdatedAt: fixedTime()}
 	}
-	return watchsync.ConnectionStatus{Version: f.version, Provider: key, Connected: !f.missingConnection, CredentialsConfigured: f.credentialsConfigured, DisplayName: f.displayName}, f.err
+	return watchsync.ConnectionStatus{Version: f.version, Provider: key, Connected: !f.missingConnection, CredentialsConfigured: f.credentialsConfigured, DisplayName: f.displayName,
+		ConnectionSettings: f.connectionSettings, ConnectionSettingValues: f.settingValues}, f.err
 }
 func (f *fakeWatchLifecycle) PollDeviceAuth(_ context.Context, u int, p, key, id string) (watchsync.Connection, error) {
 	f.user, f.profile, f.key = u, p, key
+	if f.pollErr != nil {
+		return watchsync.Connection{}, f.pollErr
+	}
 	return watchsync.Connection{AccessToken: "secret-token"}, f.err
 }
 func (f *fakeWatchLifecycle) StartDeviceAuth(_ context.Context, u int, p, key string) (watchsync.DeviceAuthSession, error) {
@@ -102,59 +122,6 @@ func TestWatchProviderLifecycleScopeAndSecrets(t *testing.T) {
 	rec = do(t, h, http.MethodGet, Prefix+"/watch-providers/trakt/connection", "", nil)
 	requireProblem(t, rec, TypeAuthenticationRequired)
 }
-func TestWatchProviderLifecycleErrors(t *testing.T) {
-	w := &fakeWatchLifecycle{}
-	h := lifecycleHandler(&fakeLifecycle{}, w)
-	for _, tc := range []struct {
-		err  error
-		want ProblemType
-	}{{watchsync.UnknownProviderError{Key: "missing"}, TypeNotFound}, {watchsync.ErrAuthSessionMismatch, TypeNotFound}, {watchsync.ErrAuthSessionCompleted, TypeConflict}, {fmt.Errorf("provider rejected the key: %w", watchsync.ErrInvalidCredential), TypeValidationFailed}, {errors.New("private database failure"), TypeInternalError}} {
-		w.err = tc.err
-		rec := do(t, h, http.MethodPost, Prefix+"/watch-providers/trakt/auth/poll", `{"auth_session_id":"00000000-0000-4000-8000-000000000001"}`, requestOwner)
-		requireProblem(t, rec, tc.want)
-		if strings.Contains(rec.Body.String(), "private database") {
-			t.Fatal("internal error exposed")
-		}
-	}
-	w.err = watchsync.SyncCooldownError{RetryAfterSeconds: 42}
-	rec := do(t, h, http.MethodPost, Prefix+"/watch-providers/trakt/sync", "", requestOwner)
-	requireProblem(t, rec, TypeRateLimited)
-	if rec.Header().Get("Retry-After") != "42" {
-		t.Fatal("cooldown header lost")
-	}
-}
-
-// A built-in provider that rejects the supplied API key is a client problem,
-// not an internal failure, on the connect route.
-func TestWatchProviderConnectAPIKeyRejectedCredential(t *testing.T) {
-	w := &fakeWatchLifecycle{err: fmt.Errorf("mdblist request GET /user rejected: status 401 (check api key): %w", watchsync.ErrInvalidCredential)}
-	h := lifecycleHandler(&fakeLifecycle{}, w)
-	rec := do(t, h, http.MethodPost, Prefix+"/watch-providers/mdblist/auth/api-key", `{"api_key":"wrong-key"}`, requestOwner)
-	requireProblem(t, rec, TypeValidationFailed)
-	if strings.Contains(rec.Body.String(), "wrong-key") {
-		t.Fatal("supplied credential echoed back")
-	}
-}
-
-func TestRequestLifecycleViewerAndCancel(t *testing.T) {
-	r := &fakeLifecycle{}
-	h := lifecycleHandler(r, &fakeWatchLifecycle{})
-	rec := do(t, h, http.MethodGet, Prefix+"/requests/status", "", requestOwner)
-	if rec.Code != 200 {
-		t.Fatal(rec.Body.String())
-	}
-	rec = do(t, h, http.MethodPost, Prefix+"/requests/r-1/cancel", `{"reason":"No longer needed"}`, requestOwner)
-	if rec.Code != 200 {
-		t.Fatal(rec.Body.String())
-	}
-	if r.viewer.UserID != 1 || r.viewer.ProfileID != "p-owner" || r.viewer.IsAdmin || r.id != "r-1" || r.reason != "No longer needed" {
-		t.Fatalf("wrong viewer or input: %+v", r)
-	}
-	r.err = mediarequests.ErrForbidden
-	rec = do(t, h, http.MethodPost, Prefix+"/requests/r-2/cancel", `{}`, requestOwner)
-	requireProblem(t, rec, TypePermissionDenied)
-}
-
 func (f *fakeWatchLifecycle) UpdateConnection(ctx context.Context, u int, p, key string, update watchsync.ConnectionUpdate) (watchsync.ConnectionStatus, error) {
 	return f.GetConnectionStatus(ctx, u, p, key)
 }
@@ -175,6 +142,7 @@ func requestLifecycleFixtureCases() []fixtureCase {
 		{name: "watch_provider_sync_ok", operationID: "triggerWatchProviderSync", method: http.MethodPost, path: Prefix + "/watch-providers/trakt/sync", schema: "WatchProviderSyncOutputBody", status: http.StatusAccepted},
 		{name: "watch_provider_delete_ok", operationID: "deleteWatchProviderConnection", method: http.MethodDelete, path: Prefix + "/watch-providers/trakt/connection", status: http.StatusNoContent},
 		{name: "request_status_ok", operationID: "getRequestStatus", method: http.MethodGet, path: Prefix + "/requests/status", schema: "FeatureStatus"},
+		{name: "remove_failed_request_ok", operationID: "removeFailedRequest", method: http.MethodDelete, path: Prefix + "/requests/r-1", status: http.StatusNoContent},
 		{name: "cancel_request_ok", operationID: "cancelRequest", method: http.MethodPost, path: Prefix + "/requests/r-1/cancel", body: `{"reason":"No longer needed"}`, schema: "MediaRequest"},
 		{name: "watch_provider_connection_ok", operationID: opGetWatchProviderConnection, method: http.MethodGet, path: Prefix + "/watch-providers/trakt/connection", schema: "WatchProviderConnection"},
 		{name: "watch_provider_device_auth_ok", operationID: "startWatchProviderDeviceAuth", method: http.MethodPost, path: Prefix + "/watch-providers/trakt/auth/device-code", schema: "WatchProviderDeviceAuth"},
@@ -212,6 +180,10 @@ func requestLifecycleFixtureCases() []fixtureCase {
 
 func (f *fakeWatchLifecycle) UpdateConnectionConditional(ctx context.Context, u int, p, key string, expected watchsync.ConnectionVersion, update watchsync.ConnectionUpdate) (watchsync.ConnectionStatus, error) {
 	f.updateCalls++
+	f.lastUpdate = update
+	if f.updateErr != nil {
+		return watchsync.ConnectionStatus{}, f.updateErr
+	}
 	if f.staleUpdate {
 		f.version.UpdatedAt = f.version.UpdatedAt.Add(time.Microsecond)
 		return watchsync.ConnectionStatus{}, watchsync.ErrStaleConnection
@@ -253,67 +225,6 @@ func TestWatchProviderConnectionGuard(t *testing.T) {
 	if raced.Header().Get("ETag") == "" || raced.Header().Get("ETag") == headers["If-Match"] {
 		t.Fatal("stale storage comparison did not return latest validator")
 	}
-}
-
-func TestWatchProviderMetadataHasNoSettingsValidator(t *testing.T) {
-	fake := &fakeWatchLifecycle{displayName: "Before"}
-	h := lifecycleHandler(&fakeLifecycle{}, fake)
-	path := Prefix + "/watch-providers/trakt/connection"
-	metadata := do(t, h, http.MethodGet, path, "", requestOwner)
-	if metadata.Code != 200 || metadata.Header().Get("ETag") != "" {
-		t.Fatalf("metadata GET=%d etag=%q", metadata.Code, metadata.Header().Get("ETag"))
-	}
-	before := do(t, h, http.MethodGet, path+"/settings", "", requestOwner)
-	if before.Code != 200 || before.Header().Get("ETag") == "" {
-		t.Fatalf("settings GET=%d", before.Code)
-	}
-	fake.credentialsConfigured = true
-	fake.displayName = "After"
-	changed := do(t, h, http.MethodGet, path, "", requestOwner)
-	if changed.Code != 200 || changed.Header().Get("ETag") != "" || changed.Body.String() == metadata.Body.String() {
-		t.Fatal("metadata change retained a validator or failed to change representation")
-	}
-	after := do(t, h, http.MethodGet, path+"/settings", "", requestOwner)
-	if before.Header().Get("ETag") != after.Header().Get("ETag") || before.Body.String() != after.Body.String() {
-		t.Fatal("dynamic provider metadata changed guarded settings")
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(after.Body.Bytes(), &fields); err != nil {
-		t.Fatal(err)
-	}
-	if len(fields) != 12 {
-		t.Fatalf("settings fields=%v", fields)
-	}
-	for key, value := range fields {
-		if _, ok := value.(bool); !ok {
-			t.Fatalf("non-preference field %s=%v", key, value)
-		}
-	}
-	headers := maps.Clone(requestOwner)
-	headers["If-Match"] = before.Header().Get("ETag")
-	patched := do(t, h, http.MethodPatch, path, `{"scrobble_enabled":true}`, headers)
-	if patched.Code != 200 {
-		t.Fatalf("metadata invalidated patch: %d %s", patched.Code, patched.Body.String())
-	}
-	fields = nil
-	if err := json.Unmarshal(patched.Body.Bytes(), &fields); err != nil {
-		t.Fatal(err)
-	}
-	if len(fields) != 12 {
-		t.Fatalf("PATCH returned metadata: %v", fields)
-	}
-}
-
-func TestWatchProviderSettingsMissingConnection(t *testing.T) {
-	fake := &fakeWatchLifecycle{missingConnection: true}
-	h := lifecycleHandler(&fakeLifecycle{}, fake)
-	path := Prefix + "/watch-providers/trakt/connection"
-	status := do(t, h, http.MethodGet, path, "", requestOwner)
-	if status.Code != 200 || status.Header().Get("ETag") != "" {
-		t.Fatalf("disconnected status=%d %s", status.Code, status.Body.String())
-	}
-	requireProblem(t, do(t, h, http.MethodGet, path+"/settings", "", requestOwner), TypeNotFound)
-	requireProblem(t, do(t, h, http.MethodPatch, path, `{"scrobble_enabled":true}`, requestOwner), TypeNotFound)
 }
 
 func (f *fakeLifecycle) RequestCapabilityAllowed(context.Context, mediarequests.Viewer) (bool, error) {

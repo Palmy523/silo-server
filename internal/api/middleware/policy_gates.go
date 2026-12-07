@@ -6,10 +6,13 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/access"
-	"github.com/Silo-Server/silo-server/internal/clientip"
-	"github.com/Silo-Server/silo-server/internal/policy"
 	"github.com/go-chi/chi/v5"
+
+	"github.com/Silo-Server/silo-server/internal/access"
+	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/policy"
 )
 
 const (
@@ -27,55 +30,35 @@ type PermissionDecider interface {
 	CheckPermission(context.Context, policy.PermissionInput) (policy.PermissionDecision, policy.Meta, error)
 }
 
-// NewPolicyActingAdminMiddleware enforces the acting-admin gate through the
-// policy PDP while preserving RequireActingAdmin's response contract.
-func NewPolicyActingAdminMiddleware(pdp PermissionDecider, primaryChecker PrimaryProfileChecker) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			claims := GetClaims(r.Context())
-			if claims == nil {
-				writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
-				return
-			}
-
-			if claims.Role != "admin" {
-				writeForbidden(w, "Admin access required")
-				return
-			}
-
-			declaredProfileID, actingAsPrimary, err := resolveActingAdminFacts(r, claims.UserID, primaryChecker)
-			if err != nil {
-				writeInternalError(w, activeProfileVerificationFailedMsg)
-				return
-			}
-			if pdp == nil {
-				writeInternalError(w, activeProfileVerificationFailedMsg)
-				return
-			}
-
-			decision, _, err := pdp.CheckPermission(r.Context(), policy.PermissionInput{
-				SchemaVersion:     1,
-				UserID:            claims.UserID,
-				Role:              claims.Role,
-				UserEnabled:       true,
-				Permission:        policy.PermissionActingAdmin,
-				DeclaredProfileID: declaredProfileID,
-				ActingAsPrimary:   actingAsPrimary,
-				RequestTime:       policyRequestTime(),
-				DeviceID:          policyDeviceID(r),
-				ClientIP:          clientip.FromContext(r.Context()),
-			})
-			if err != nil {
-				writeInternalError(w, activeProfileVerificationFailedMsg)
-				return
-			}
-			if !decision.Allowed {
-				writeForbidden(w, "Admin access requires the account's primary profile")
-				return
-			}
-
-			next.ServeHTTP(w, r)
+// NewPolicyActingAdminDecider is the acting-admin decision evaluated by the
+// policy PDP, the one production wires into both the admin route gate and
+// ProvideActingAdmin.
+func NewPolicyActingAdminDecider(pdp PermissionDecider, primaryChecker PrimaryProfileChecker, household HouseholdProfileRequirement) ActingAdminDecider {
+	return func(ctx context.Context, in ActingAdminRequest) (bool, error) {
+		facts, err := resolveActingAdminFactsFor(ctx, in.Claims, in.ProfileID, primaryChecker, household)
+		if err != nil {
+			return false, err
+		}
+		if pdp == nil {
+			return false, errMissingPolicyDecider{}
+		}
+		decision, _, err := pdp.CheckPermission(ctx, policy.PermissionInput{
+			SchemaVersion:            1,
+			UserID:                   in.Claims.UserID,
+			Role:                     in.Claims.Role,
+			UserEnabled:              true,
+			Permission:               policy.PermissionActingAdmin,
+			DeclaredProfileID:        facts.declaredProfileID,
+			ActingAsPrimary:          facts.actingAsPrimary,
+			HouseholdRequiresProfile: facts.householdRequiresProfile,
+			RequestTime:              policyRequestTime(),
+			DeviceID:                 in.DeviceID,
+			ClientIP:                 clientip.FromContext(ctx),
 		})
+		if err != nil {
+			return false, err
+		}
+		return decision.Allowed, nil
 	}
 }
 
@@ -85,6 +68,7 @@ type PolicyPermissionMiddleware struct {
 	users        PermissionUserLoader
 	libraries    MetadataTargetLibraryResolver
 	checkPrimary PrimaryProfileChecker
+	household    HouseholdProfileRequirement
 	pdp          PermissionDecider
 	groups       access.GroupPolicyProvider
 }
@@ -94,6 +78,7 @@ func NewPolicyPermissionMiddleware(
 	users PermissionUserLoader,
 	libraries MetadataTargetLibraryResolver,
 	checkPrimary PrimaryProfileChecker,
+	household HouseholdProfileRequirement,
 	pdp PermissionDecider,
 	groups ...access.GroupPolicyProvider,
 ) *PolicyPermissionMiddleware {
@@ -105,6 +90,7 @@ func NewPolicyPermissionMiddleware(
 		users:        users,
 		libraries:    libraries,
 		checkPrimary: checkPrimary,
+		household:    household,
 		pdp:          pdp,
 		groups:       groupProvider,
 	}
@@ -116,77 +102,16 @@ func NewPolicyPermissionMiddleware(
 // lookup ordering and outward error mapping.
 func (m *PolicyPermissionMiddleware) RequireMetadataCurationForItem(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		claims := GetClaims(r.Context())
-		if claims == nil {
-			writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
+		curator, ok := m.authorizeCurator(w, r, true)
+		if !ok {
 			return
 		}
-
-		declaredProfileID, actingAsPrimary, err := resolveActingAdminFacts(r, claims.UserID, m.primaryChecker())
-		if err != nil {
-			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, activeProfileVerificationFailedMsg)
+		if curator.actingAdmin {
+			next.ServeHTTP(w, r.WithContext(access.WithMetadataCurationAuthorizer(r.Context(), func(ctx context.Context, _ []int) error { return ctx.Err() })))
 			return
 		}
-		if claims.Role == "admin" {
-			actingAdmin, err := m.checkPermission(r, policy.PermissionInput{
-				UserID:            claims.UserID,
-				Role:              claims.Role,
-				UserEnabled:       true,
-				Permission:        policy.PermissionActingAdmin,
-				DeclaredProfileID: declaredProfileID,
-				ActingAsPrimary:   actingAsPrimary,
-			})
-			if err != nil {
-				writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, activeProfileVerificationFailedMsg)
-				return
-			}
-			if actingAdmin.Allowed {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
-		if m == nil || m.users == nil || m.libraries == nil || m.pdp == nil {
-			writeForbidden(w, metadataCurationRequiredMsg)
-			return
-		}
-
 		contentID := chi.URLParam(r, "id")
-		if contentID == "" {
-			writePermissionErrorReason(w, http.StatusBadRequest, "bad_request", itemIDRequiredMsg, ReasonItemIDRequired)
-			return
-		}
-
-		user, err := m.users.GetByID(r.Context(), claims.UserID)
-		if err != nil || user == nil || !user.Enabled {
-			writeForbidden(w, metadataCurationRequiredMsg)
-			return
-		}
-		effective, err := access.EffectivePolicyForUser(r.Context(), user, m.groups)
-		if err != nil {
-			writeForbidden(w, metadataCurationRequiredMsg)
-			return
-		}
-
-		permissionOnlyInput := policy.PermissionInput{
-			UserID:              user.ID,
-			Role:                user.Role,
-			UserEnabled:         user.Enabled,
-			AssignedPermissions: slices.Clone(effective.Permissions),
-			Permission:          policy.PermissionMetadataCuration,
-			DeclaredProfileID:   declaredProfileID,
-			ActingAsPrimary:     actingAsPrimary,
-			TargetLibraryIDs:    []int{0},
-		}
-		permissionOnly, err := m.checkPermission(r, permissionOnlyInput)
-		if err != nil {
-			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, "Failed to verify metadata curation permission")
-			return
-		}
-		if !permissionOnly.Allowed {
-			writeForbidden(w, metadataCurationRequiredMsg)
-			return
-		}
-
+		user, effective, facts := curator.user, curator.effective, curator.facts
 		targetLibraries, err := m.libraries.ResolveMetadataTargetLibraryIDs(r.Context(), contentID)
 		if err != nil {
 			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, "Failed to resolve item libraries")
@@ -197,18 +122,20 @@ func (m *PolicyPermissionMiddleware) RequireMetadataCurationForItem(next http.Ha
 			return
 		}
 
-		decision, err := m.checkPermission(r, policy.PermissionInput{
-			UserID:                  user.ID,
-			Role:                    user.Role,
-			UserEnabled:             user.Enabled,
-			AssignedPermissions:     slices.Clone(effective.Permissions),
-			Permission:              policy.PermissionMetadataCuration,
-			DeclaredProfileID:       declaredProfileID,
-			ActingAsPrimary:         actingAsPrimary,
-			TargetLibraryIDs:        slices.Clone(targetLibraries),
-			UserLibraryIDs:          slices.Clone(effective.LibraryIDs),
-			UserLibrariesRestricted: effective.LibraryIDs != nil,
-		})
+		input := policy.PermissionInput{
+			UserID:                   user.ID,
+			Role:                     user.Role,
+			UserEnabled:              user.Enabled,
+			AssignedPermissions:      slices.Clone(effective.Permissions),
+			Permission:               policy.PermissionMetadataCuration,
+			DeclaredProfileID:        facts.declaredProfileID,
+			ActingAsPrimary:          facts.actingAsPrimary,
+			HouseholdRequiresProfile: facts.householdRequiresProfile,
+			TargetLibraryIDs:         slices.Clone(targetLibraries),
+			UserLibraryIDs:           slices.Clone(effective.LibraryIDs),
+			UserLibrariesRestricted:  effective.LibraryIDs != nil,
+		}
+		decision, err := m.checkPermission(r, input)
 		if err != nil {
 			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, "Failed to verify metadata curation permission")
 			return
@@ -222,7 +149,139 @@ func (m *PolicyPermissionMiddleware) RequireMetadataCurationForItem(next http.Ha
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		input.SchemaVersion = 1
+		input.DeviceID = policyDeviceID(r)
+		input.ClientIP = clientip.FromContext(r.Context())
+		authorize := func(ctx context.Context, libraries []int) error {
+			current := input
+			current.TargetLibraryIDs = slices.Clone(libraries)
+			current.RequestTime = policyRequestTime()
+			decision, _, err := m.pdp.CheckPermission(ctx, current)
+			if err != nil {
+				return err
+			}
+			if !decision.Allowed {
+				return access.ErrMetadataCurationScope
+			}
+			return nil
+		}
+		// Queued work can't reach the PDP inputs of this request (device,
+		// client IP, request time), so it is held to the curator's libraries.
+		ctx := access.WithMetadataCurationScope(r.Context(), access.MetadataCurationScope{LibraryIDs: slices.Clone(effective.LibraryIDs)})
+		next.ServeHTTP(w, r.WithContext(access.WithMetadataCurationAuthorizer(ctx, authorize)))
+	})
+}
+
+// curatorCheck is what the curation gates learn about the caller: an acting
+// admin, or a delegated curator with the given effective policy.
+type curatorCheck struct {
+	actingAdmin bool
+	user        *models.User
+	effective   access.EffectiveUserPolicy
+	facts       actingAdminFacts
+}
+
+// authorizeCurator admits an acting admin or an account holding
+// metadata_curation, before any library check. needItem refuses a request
+// without an {id} once the admin bypass is ruled out, as the item gate always
+// has. A refusal is written to w and ok is false.
+func (m *PolicyPermissionMiddleware) authorizeCurator(w http.ResponseWriter, r *http.Request, needItem bool) (curatorCheck, bool) {
+	claims := GetClaims(r.Context())
+	if claims == nil {
+		writeUnauthorized(w, "Authentication required", ReasonAuthenticationRequired)
+		return curatorCheck{}, false
+	}
+
+	facts, err := m.actingAdminFacts(r, claims)
+	if err != nil {
+		writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, activeProfileVerificationFailedMsg)
+		return curatorCheck{}, false
+	}
+	if claims.Role == models.RoleAdmin {
+		actingAdmin, err := m.checkPermission(r, policy.PermissionInput{
+			UserID:                   claims.UserID,
+			Role:                     claims.Role,
+			UserEnabled:              true,
+			Permission:               policy.PermissionActingAdmin,
+			DeclaredProfileID:        facts.declaredProfileID,
+			ActingAsPrimary:          facts.actingAsPrimary,
+			HouseholdRequiresProfile: facts.householdRequiresProfile,
+		})
+		if err != nil {
+			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, activeProfileVerificationFailedMsg)
+			return curatorCheck{}, false
+		}
+		if actingAdmin.Allowed {
+			return curatorCheck{actingAdmin: true}, true
+		}
+	}
+	if m == nil || m.users == nil || m.pdp == nil || needItem && m.libraries == nil {
+		writeForbidden(w, metadataCurationRequiredMsg)
+		return curatorCheck{}, false
+	}
+
+	if needItem && chi.URLParam(r, "id") == "" {
+		writePermissionErrorReason(w, http.StatusBadRequest, "bad_request", itemIDRequiredMsg, ReasonItemIDRequired)
+		return curatorCheck{}, false
+	}
+
+	user, err := m.users.GetByID(r.Context(), claims.UserID)
+	if err != nil || user == nil || !user.Enabled {
+		writeForbidden(w, metadataCurationRequiredMsg)
+		return curatorCheck{}, false
+	}
+	effective, err := access.EffectivePolicyForUser(r.Context(), user, m.groups)
+	if err != nil {
+		writeForbidden(w, metadataCurationRequiredMsg)
+		return curatorCheck{}, false
+	}
+
+	permissionOnlyInput := policy.PermissionInput{
+		UserID:                   user.ID,
+		Role:                     user.Role,
+		UserEnabled:              user.Enabled,
+		AssignedPermissions:      slices.Clone(effective.Permissions),
+		Permission:               policy.PermissionMetadataCuration,
+		DeclaredProfileID:        facts.declaredProfileID,
+		ActingAsPrimary:          facts.actingAsPrimary,
+		HouseholdRequiresProfile: facts.householdRequiresProfile,
+		TargetLibraryIDs:         []int{0},
+	}
+	permissionOnly, err := m.checkPermission(r, permissionOnlyInput)
+	if err != nil {
+		writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, "Failed to verify metadata curation permission")
+		return curatorCheck{}, false
+	}
+	if !permissionOnly.Allowed {
+		writeForbidden(w, metadataCurationRequiredMsg)
+		return curatorCheck{}, false
+	}
+	return curatorCheck{user: user, effective: effective, facts: facts}, true
+}
+
+// RequireMetadataCurationLibraries admits an acting admin or an account
+// holding metadata_curation to a request with no single target item, such as
+// the Metadata Manager listing. A curator's assigned libraries are recorded as
+// the request's MetadataCurationScope; the handler holds its results to them.
+// An acting admin carries no scope.
+func (m *PolicyPermissionMiddleware) RequireMetadataCurationLibraries(next http.Handler) http.Handler {
+	return curationLibrariesGate(m.authorizeCurator, next)
+}
+
+// curationLibrariesGate runs a listing behind authorize: an acting admin as
+// is, a curator with their assigned libraries recorded as the request's scope.
+func curationLibrariesGate(authorize func(http.ResponseWriter, *http.Request, bool) (curatorCheck, bool), next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		curator, ok := authorize(w, r, false)
+		if !ok {
+			return
+		}
+		if curator.actingAdmin {
+			next.ServeHTTP(w, r)
+			return
+		}
+		scope := access.MetadataCurationScope{LibraryIDs: slices.Clone(curator.effective.LibraryIDs)}
+		next.ServeHTTP(w, r.WithContext(access.WithMetadataCurationScope(r.Context(), scope)))
 	})
 }
 
@@ -241,7 +300,9 @@ func (m *PolicyPermissionMiddleware) RequireMarkerEdit(next http.Handler) http.H
 			return
 		}
 
-		declaredProfileID, actingAsPrimary, err := resolveActingAdminFacts(r, claims.UserID, m.primaryChecker())
+		// The admin grant for marker_edit is an acting-admin decision (#1911),
+		// so the policy needs the same profile and household facts.
+		facts, err := m.actingAdminFacts(r, claims)
 		if err != nil {
 			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, activeProfileVerificationFailedMsg)
 			return
@@ -258,13 +319,14 @@ func (m *PolicyPermissionMiddleware) RequireMarkerEdit(next http.Handler) http.H
 		}
 
 		decision, err := m.checkPermission(r, policy.PermissionInput{
-			UserID:              user.ID,
-			Role:                user.Role,
-			UserEnabled:         user.Enabled,
-			AssignedPermissions: slices.Clone(effective.Permissions),
-			Permission:          policy.PermissionMarkerEdit,
-			DeclaredProfileID:   declaredProfileID,
-			ActingAsPrimary:     actingAsPrimary,
+			UserID:                   user.ID,
+			Role:                     user.Role,
+			UserEnabled:              user.Enabled,
+			AssignedPermissions:      slices.Clone(effective.Permissions),
+			Permission:               policy.PermissionMarkerEdit,
+			DeclaredProfileID:        facts.declaredProfileID,
+			ActingAsPrimary:          facts.actingAsPrimary,
+			HouseholdRequiresProfile: facts.householdRequiresProfile,
 		})
 		if err != nil {
 			writePermissionError(w, http.StatusInternalServerError, policyInternalErrorCode, "Failed to verify marker edit permission")
@@ -279,11 +341,11 @@ func (m *PolicyPermissionMiddleware) RequireMarkerEdit(next http.Handler) http.H
 	})
 }
 
-func (m *PolicyPermissionMiddleware) primaryChecker() PrimaryProfileChecker {
+func (m *PolicyPermissionMiddleware) actingAdminFacts(r *http.Request, claims *auth.Claims) (actingAdminFacts, error) {
 	if m == nil {
-		return nil
+		return resolveActingAdminFacts(r, claims, nil, nil)
 	}
-	return m.checkPrimary
+	return resolveActingAdminFacts(r, claims, m.checkPrimary, m.household)
 }
 
 func (m *PolicyPermissionMiddleware) checkPermission(r *http.Request, input policy.PermissionInput) (policy.PermissionDecision, error) {
@@ -304,19 +366,39 @@ func (errMissingPolicyDecider) Error() string {
 	return "missing policy permission decider"
 }
 
-func resolveActingAdminFacts(r *http.Request, userID int, checkPrimary PrimaryProfileChecker) (string, bool, error) {
-	profileID := declaredProfileID(r)
+// actingAdminFacts are the Go-side lookups the acting-admin policy rule reads:
+// Rego never touches the database.
+type actingAdminFacts struct {
+	declaredProfileID        string
+	actingAsPrimary          bool
+	householdRequiresProfile bool
+}
+
+// resolveActingAdminFacts precomputes the acting-admin inputs. With a declared
+// profile it reports whether that profile is the account's primary. Without
+// one it reports, for an admin login session, whether the household requires
+// a declared profile (profileLessAdminRefused); API keys and non-admins never
+// pay that lookup.
+func resolveActingAdminFacts(r *http.Request, claims *auth.Claims, checkPrimary PrimaryProfileChecker, household HouseholdProfileRequirement) (actingAdminFacts, error) {
+	return resolveActingAdminFactsFor(r.Context(), claims, declaredProfileID(r), checkPrimary, household)
+}
+
+func resolveActingAdminFactsFor(ctx context.Context, claims *auth.Claims, profileID string, checkPrimary PrimaryProfileChecker, household HouseholdProfileRequirement) (actingAdminFacts, error) {
 	if profileID == "" {
-		return "", false, nil
+		if claims == nil || claims.Role != models.RoleAdmin {
+			return actingAdminFacts{}, nil
+		}
+		refused, err := profileLessAdminRefused(ctx, claims, household)
+		return actingAdminFacts{householdRequiresProfile: refused}, err
 	}
 	if checkPrimary == nil {
-		return profileID, true, nil
+		return actingAdminFacts{declaredProfileID: profileID, actingAsPrimary: true}, nil
 	}
-	isPrimary, found, err := checkPrimary(r.Context(), userID, profileID)
+	isPrimary, found, err := checkPrimary(ctx, claims.UserID, profileID)
 	if err != nil {
-		return profileID, false, err
+		return actingAdminFacts{declaredProfileID: profileID}, err
 	}
-	return profileID, found && isPrimary, nil
+	return actingAdminFacts{declaredProfileID: profileID, actingAsPrimary: found && isPrimary}, nil
 }
 
 func policyRequestTime() string {

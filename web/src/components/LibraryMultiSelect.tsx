@@ -9,6 +9,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ChevronDown } from "lucide-react";
+import { useT, type Translate } from "@/i18n";
 
 interface LibraryOption {
   id: number;
@@ -24,6 +25,7 @@ function isLibraryEligible(library: LibraryOption, eligibleKinds?: string[]): bo
 }
 
 function formatLibraryFilterSummary(
+  t: Translate,
   libraryIds: number[],
   libraries: LibraryOption[],
   emptyLabel: string,
@@ -36,16 +38,29 @@ function formatLibraryFilterSummary(
     .map((libraryId) => libraries.find((library) => library.id === libraryId)?.name)
     .filter((name): name is string => Boolean(name));
 
+  if (libraryIds.length === 1) {
+    return names[0] ?? t("web.profiles.libraries.count", { count: 1, count_text: 1 });
+  }
   if (names.length === 0) {
-    return `${libraryIds.length} libraries`;
+    return t("web.profiles.libraries.count", {
+      count: libraryIds.length,
+      count_text: libraryIds.length,
+    });
   }
-  if (names.length === 1) {
-    return names[0] ?? "1 library";
+  const fallback = t("web.profiles.librarySelect.libraryFallback");
+  // Unnamed IDs (deleted or not yet loaded) still count toward "+N more".
+  if (libraryIds.length === 2 && names.length === 2) {
+    return t("web.profiles.librarySelect.pair", {
+      first: names[0] ?? fallback,
+      second: names[1] ?? fallback,
+    });
   }
-  if (names.length === 2) {
-    return `${names[0] ?? "Library"}, ${names[1] ?? "Library"}`;
-  }
-  return `${names[0] ?? "Library"} +${names.length - 1} more`;
+  const more = libraryIds.length - 1;
+  return t("web.profiles.librarySelect.more", {
+    count: more,
+    count_text: more,
+    name: names[0] ?? fallback,
+  });
 }
 
 function toggleLibrarySelection(
@@ -64,20 +79,31 @@ export default function LibraryMultiSelect({
   value,
   onChange,
   eligibleKinds,
-  emptyLabel = "All Libraries",
+  emptyLabel: emptyLabelProp,
+  allOptionLabel: allOptionLabelProp,
   hideAllOption = false,
   ineligibleReason,
   triggerClassName,
+  disabled,
+  triggerLabel,
 }: {
   libraries: LibraryOption[];
   value: number[];
   onChange: (libraryIds: number[]) => void;
   eligibleKinds?: string[];
   emptyLabel?: string;
+  /** The menu's reset item, when it should read differently from the empty summary. */
+  allOptionLabel?: string;
   hideAllOption?: boolean;
   ineligibleReason?: string;
   triggerClassName?: string;
+  disabled?: boolean;
+  /** Read before the summary by screen readers, when no visible label names the button. */
+  triggerLabel?: string;
 }) {
+  const t = useT();
+  const emptyLabel = emptyLabelProp ?? t("web.profiles.librarySelect.allLibraries");
+  const allOptionLabel = allOptionLabelProp ?? emptyLabel;
   const hasIneligible =
     Array.isArray(eligibleKinds) &&
     eligibleKinds.length > 0 &&
@@ -90,11 +116,17 @@ export default function LibraryMultiSelect({
           type="button"
           variant="outline"
           className={triggerClassName ?? "w-full justify-between"}
+          disabled={disabled}
         >
           <span className="truncate">
-            {formatLibraryFilterSummary(value, libraries, emptyLabel)}
+            {triggerLabel ? (
+              <span className="sr-only">
+                {t("web.profiles.librarySelect.triggerLabel", { label: triggerLabel })}
+              </span>
+            ) : null}
+            {formatLibraryFilterSummary(t, value, libraries, emptyLabel)}
           </span>
-          <ChevronDown className="ml-2 h-4 w-4 shrink-0" />
+          <ChevronDown className="ms-2 h-4 w-4 shrink-0" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent className="w-[260px]" align="start">
@@ -107,7 +139,7 @@ export default function LibraryMultiSelect({
                 onChange([]);
               }}
             >
-              {emptyLabel}
+              {allOptionLabel}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
           </>

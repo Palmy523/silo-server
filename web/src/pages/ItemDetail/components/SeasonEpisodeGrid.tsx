@@ -1,19 +1,27 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { Play } from "lucide-react";
 import type { EpisodeListItem } from "@/api/types";
+import CardPlayOverlay from "@/components/CardPlayOverlay";
 import { WatchedCheckIndicator } from "@/components/CardWatchedBadge";
 import { toEpisodeUserState } from "@/components/episodeUserState";
 import MediaItemMenu from "@/components/MediaItemMenu";
+import UnreadableFileBadge, { episodeFilesUnreadable } from "@/components/UnreadableFileBadge";
 import CardOverlays from "@/components/overlays/CardOverlays";
 import ViewTransitionLink from "@/components/ViewTransitionLink";
+import { useEpisodeSpoilerPrefs, type EpisodeSpoilerPrefs } from "@/hooks/useEpisodeSpoilerPrefs";
 import { useOverlayPrefs } from "@/hooks/useOverlayPrefs";
-import { usePrefetchCatalogItemDetail } from "@/hooks/queries/catalogRead";
-import { useDwellPrefetch } from "@/hooks/useDwellPrefetch";
 import { useGridRowCap } from "@/hooks/useGridRowCap";
 import type { CardQuickActionMode } from "@/lib/cardQuickActions";
+import { buildItemHref } from "@/lib/mediaNavigation";
+import { isEpisodeStill, isEpisodeUnwatched, SPOILER_IMAGE_CLASS } from "@/lib/episodeSpoilers";
 import { overlayDataFromEpisodeListItem, type CardOverlayPrefs } from "@/lib/overlays";
+import { cn } from "@/lib/utils";
 import { EpisodeGridSkeleton } from "./SectionSkeletons";
-import type { EpisodeNavigationState } from "../itemDetailLayout";
+import { useT } from "@/i18n";
+import { episodeAirDateLabel } from "@/lib/episodeCardLabels";
+import EpisodeCardCaption from "./EpisodeCardCaption";
+import { episodeLinkLibraryId, type EpisodeNavigationState } from "../itemDetailLayout";
+import WatchProgressBar from "@/components/WatchProgressBar";
 
 /**
  * How much of a season stays visible before the section scrolls, so a long one
@@ -28,18 +36,36 @@ const VISIBLE_EPISODE_ROWS = 4;
 
 interface SeasonEpisodeGridProps {
   episodes: EpisodeListItem[];
+  /**
+   * The same episodes with every file playback can use (see
+   * useEpisodePlaybackList). Play and the unreadable badge follow these;
+   * defaults to `episodes`.
+   */
+  playbackEpisodes?: EpisodeListItem[];
   isLoading: boolean;
   episodeLinkState?: EpisodeNavigationState;
+  /** The page's library scope, kept on each episode link. */
+  libraryId?: number;
+  /** The series' episode labels; "air_date" leads each caption with its title, not its code. */
+  episodeLabels?: string;
 }
 
 export default function SeasonEpisodeGrid({
   episodes,
+  playbackEpisodes,
   isLoading,
   episodeLinkState,
+  libraryId,
+  episodeLabels,
 }: SeasonEpisodeGridProps) {
+  const t = useT();
   const { prefs: overlayPrefs, quickActionMode } = useOverlayPrefs();
-  const prefetchEpisodeDetail = usePrefetchCatalogItemDetail();
+  const spoilerPrefs = useEpisodeSpoilerPrefs();
   const setGridRef = useGridRowCap<HTMLDivElement>(VISIBLE_EPISODE_ROWS, episodes.length);
+  const playbackById = useMemo(
+    () => new Map((playbackEpisodes ?? []).map((episode) => [episode.content_id, episode])),
+    [playbackEpisodes],
+  );
 
   if (isLoading) {
     return <EpisodeGridSkeleton />;
@@ -48,7 +74,7 @@ export default function SeasonEpisodeGrid({
   if (episodes.length === 0) {
     return (
       <div className="border-border text-muted-foreground bg-surface rounded-lg border p-5 text-sm">
-        No episodes are available for this season yet.
+        {t("web.detail.seasons.noEpisodes")}
       </div>
     );
   }
@@ -64,10 +90,13 @@ export default function SeasonEpisodeGrid({
         <SeasonEpisodeCard
           key={episode.content_id}
           episode={episode}
+          playbackEpisode={playbackById.get(episode.content_id) ?? episode}
           episodeLinkState={episodeLinkState}
+          libraryId={libraryId}
+          episodeLabels={episodeLabels}
           overlayPrefs={overlayPrefs}
           quickActionMode={quickActionMode}
-          onPrefetch={() => prefetchEpisodeDetail(episode.content_id)}
+          spoilerPrefs={spoilerPrefs}
         />
       ))}
     </div>
@@ -76,31 +105,51 @@ export default function SeasonEpisodeGrid({
 
 function SeasonEpisodeCard({
   episode,
+  playbackEpisode,
   episodeLinkState,
+  libraryId,
+  episodeLabels,
   overlayPrefs,
   quickActionMode,
-  onPrefetch,
+  spoilerPrefs,
 }: {
   episode: EpisodeListItem;
+  playbackEpisode: EpisodeListItem;
   episodeLinkState?: EpisodeNavigationState;
+  libraryId?: number;
+  episodeLabels?: string;
   overlayPrefs: CardOverlayPrefs | null;
   quickActionMode: CardQuickActionMode;
-  onPrefetch: () => void;
+  spoilerPrefs: EpisodeSpoilerPrefs;
 }) {
+  const t = useT();
   const cardRef = useRef<HTMLDivElement>(null);
-  const prefetchHandlers = useDwellPrefetch(onPrefetch);
   const hasPartialProgress =
     !episode.user_data?.played &&
     (episode.user_data?.position_seconds ?? 0) > 0 &&
     (episode.user_data?.duration_seconds ?? 0) > 0;
-  const episodeTitle = episode.title || `Episode ${episode.episode_number}`;
+  const episodeTitle =
+    episode.title ||
+    episodeAirDateLabel(episodeLabels, episode.air_date) ||
+    t("web.detail.episodes.numbered", { episode: episode.episode_number });
+  const unwatched = isEpisodeUnwatched(episode.user_data);
+  const hideImage =
+    spoilerPrefs.hideImages && unwatched && isEpisodeStill(episode.still_is_episode_still);
+  const hideOverview = spoilerPrefs.hideOverviews && unwatched;
+  const episodeHref = buildItemHref({
+    contentId: episode.content_id,
+    libraryId: episodeLinkLibraryId(episode, libraryId),
+  });
+  const unreadable = episodeFilesUnreadable(playbackEpisode);
+  const playable = (playbackEpisode.files ?? []).some((file) => !file.unreadable);
 
   return (
-    <div ref={cardRef} className="group/card media-card media-card-longpress" {...prefetchHandlers}>
-      <div className="relative">
+    <div ref={cardRef} className="group/card media-card media-card-longpress">
+      <div className="group/media relative">
         <ViewTransitionLink
-          to={`/item/${episode.content_id}`}
+          to={episodeHref}
           state={episodeLinkState}
+          prefetchOn="intent"
           className="group block"
         >
           <div className="media-card-image relative aspect-video">
@@ -109,7 +158,10 @@ function SeasonEpisodeCard({
                 src={episode.still_url}
                 alt={episodeTitle}
                 decoding="async"
-                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                className={cn(
+                  "h-full w-full object-cover transition-transform duration-300",
+                  hideImage ? SPOILER_IMAGE_CLASS : "group-hover:scale-[1.03]",
+                )}
                 loading="lazy"
               />
             ) : (
@@ -122,29 +174,26 @@ function SeasonEpisodeCard({
                 data={overlayDataFromEpisodeListItem(episode)}
                 prefs={overlayPrefs}
                 variant="wide"
+                hasProgressBar={hasPartialProgress}
               />
             )}
+            {/* Hover dim behind the play button */}
+            {playable && <div className="media-card-hover-dim absolute inset-0" />}
             {hasPartialProgress && (
-              <div className="absolute inset-x-2 bottom-1.5 h-[3px] overflow-hidden rounded-full bg-black/40">
-                <div
-                  className="progress-fill h-full rounded-full"
-                  style={{
-                    width: `${Math.max(
-                      0,
-                      Math.min(
-                        100,
-                        ((episode.user_data?.position_seconds ?? 0) /
-                          (episode.user_data?.duration_seconds ?? 1)) *
-                          100,
-                      ),
-                    )}%`,
-                    background: "var(--primary)",
-                  }}
-                />
-              </div>
+              <WatchProgressBar
+                percent={
+                  ((episode.user_data?.position_seconds ?? 0) /
+                    (episode.user_data?.duration_seconds ?? 1)) *
+                  100
+                }
+                animate
+              />
             )}
           </div>
         </ViewTransitionLink>
+        {playable && (
+          <CardPlayOverlay contentId={episode.content_id} title={episodeTitle} type="episode" />
+        )}
         <MediaItemMenu
           contentId={episode.content_id}
           mediaType="episode"
@@ -153,40 +202,20 @@ function SeasonEpisodeCard({
           showCollectionActions={false}
           showWatchedShortcut
           hasPartialProgress={hasPartialProgress}
+          hasResumePosition={(episode.user_data?.position_seconds ?? 0) > 0}
           quickActionMode={quickActionMode}
           longPressRef={cardRef}
           itemTitle={episodeTitle}
         />
       </div>
-      <ViewTransitionLink
-        to={`/item/${episode.content_id}`}
-        state={episodeLinkState}
-        className="block"
-      >
-        <div className="text-muted-foreground mt-2 flex items-center gap-2 text-xs">
-          <span>Episode {episode.episode_number}</span>
-          {episode.user_data?.played && <WatchedCheckIndicator className="ml-auto" />}
-        </div>
-        <p className="text-foreground truncate text-sm font-semibold">{episodeTitle}</p>
-        <div className="mt-1.5 space-y-1">
-          <div className="text-muted-foreground flex items-center gap-2 text-xs">
-            {episode.runtime > 0 && <span>{episode.runtime}m</span>}
-            {episode.air_date && (
-              <span>
-                {new Intl.DateTimeFormat(undefined, {
-                  month: "short",
-                  day: "numeric",
-                  year: "numeric",
-                }).format(new Date(episode.air_date))}
-              </span>
-            )}
-          </div>
-          {episode.overview && (
-            <p className="text-muted-foreground line-clamp-2 text-xs leading-relaxed">
-              {episode.overview}
-            </p>
-          )}
-        </div>
+      <ViewTransitionLink to={episodeHref} state={episodeLinkState} className="block">
+        <EpisodeCardCaption
+          episode={episode}
+          episodeLabels={episodeLabels}
+          hideOverview={hideOverview}
+          badges={episode.user_data?.played && <WatchedCheckIndicator />}
+          notice={unreadable && <UnreadableFileBadge />}
+        />
       </ViewTransitionLink>
     </div>
   );

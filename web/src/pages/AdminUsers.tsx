@@ -1,28 +1,19 @@
-import { useState, useId, useMemo, useRef } from "react";
-import type { FormEvent, ReactNode } from "react";
+import { useState, useMemo, useRef } from "react";
+import type { ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
-import type { AdminUser, CreateUserRequest, UpdateUserRequest } from "@/api/types";
+import type { AdminUser } from "@/api/types";
 import {
   useAdminUsers,
-  useCreateUser,
-  useUpdateUser,
   useAdminUserCapabilities,
+  useViewerIsOwner,
 } from "@/hooks/queries/admin/users";
 import { useAdminServerSettings } from "@/hooks/queries/admin/settings";
-import { useAdminLibraries } from "@/hooks/queries/admin/libraries";
 import { useAccessGroups } from "@/hooks/queries/admin/accessGroups";
-import {
-  PolicyAccessFields,
-  PolicyLimitFields,
-  effectiveAccessGroupID,
-  policyCreateFields,
-  policyInheritHints,
-  policyStateFromUser,
-  policyUpdateFields,
-} from "@/components/UserPolicyFields";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { AdminUserImpersonationDialog } from "@/components/AdminUserImpersonationDialog";
+import { PageHeader } from "@/components/page/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -32,13 +23,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
+import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -46,13 +31,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
   History,
+  UserRound,
   Plus,
   Pencil,
   Trash2,
@@ -68,22 +53,36 @@ import {
   getAdminUser,
   type AdminUserEditor,
 } from "@/api/v2/adminUsers";
-import { V2ProblemError } from "@/api/v2/request";
 import { Skeleton } from "@/components/ui/skeleton";
 import InvitationsTab from "./admin-settings/InvitationsTab";
 import InviteCodesTab from "./admin-settings/InviteCodesTab";
 import {
-  PERMISSION_MARKER_EDIT,
-  PERMISSION_METADATA_CURATION,
-  hasAssignedPermission,
-  setAssignedPermission,
-} from "@/lib/permissions";
-import { formatDateTime as formatDateTimePreferred } from "@/lib/datetime";
-import { INVALID_EMAIL_MESSAGE, isValidEmail } from "@/lib/email";
+  SortControl,
+  TOUCH_CONTROL_CLASS,
+} from "@/components/admin/libraries/DiagnosticsListParts";
+import { useWideTableLayout } from "@/components/admin/libraries/diagnosticsListState";
+import { AdminUserCompactList } from "@/components/admin/users/AdminUserCompactList";
+import {
+  AdminUserRoleBadge,
+  AdminUserStatusBadge,
+  BreakableEmail,
+} from "@/components/admin/users/AdminUserRowParts";
+import {
+  USER_SORT_FIELDS,
+  defaultSortDirection,
+  formatDateTime,
+  formatFullDateTime,
+  sortAdminUsers,
+  type SortDirection,
+  type UserSortField,
+} from "@/components/admin/users/adminUserList";
+import { CreateUserDialogContent } from "@/components/admin/users/CreateUserForm";
+import { useAdminUserRows } from "@/components/admin/users/useAdminUserRows";
+import { useT } from "@/i18n";
+import { emailDir } from "@/lib/direction";
+import { cn } from "@/lib/utils";
 
 const PAGE_SIZE_OPTIONS = ["25", "50", "100"] as const;
-type UserSortField = "username" | "email" | "role" | "enabled" | "created_at" | "last_active_at";
-type SortDirection = "asc" | "desc";
 
 // Tab ids are a URL contract: other pages deep-link here (General settings
 // points at ?tab=invite-codes), so reuse the trigger values verbatim.
@@ -99,8 +98,11 @@ export default function AdminUsers() {
   return <AdminUsersPage key={adminUserScope()} />;
 }
 function AdminUsersPage() {
+  const t = useT();
   const usersQuery = useAdminUsers();
   const { data: users = [], isLoading } = usersQuery;
+  const viewerId = useAuth().user?.id;
+  const viewerIsOwner = useViewerIsOwner(viewerId);
   const capabilities = useAdminUserCapabilities();
   const available = capabilities.data?.available === true;
   const [authority] = useState(captureAdminUserAuthority);
@@ -112,21 +114,38 @@ function AdminUsersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = normalizeAdminUsersTab(searchParams.get("tab"));
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [editingUser, setEditingUser] = useState<AdminUserEditor | null>(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<AdminUserEditor | null>(null);
+  const [impersonatingUser, setImpersonatingUser] = useState<AdminUser | null>(null);
   const [search, setSearch] = useState("");
+  // "all", "none" (regular accounts outside every group), or a group id.
+  const [groupFilter, setGroupFilter] = useState("all");
+  const accessGroupsQuery = useAccessGroups();
+  const accessGroups = useMemo(() => accessGroupsQuery.data ?? [], [accessGroupsQuery.data]);
+  const groupNames = useMemo(
+    () => new Map(accessGroups.map((group) => [String(group.id), group.name])),
+    [accessGroups],
+  );
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
   const [sortField, setSortField] = useState<UserSortField>("username");
   const [sortDir, setSortDir] = useState<SortDirection>("asc");
+  // The table from xl up, compact rows below: at lg the admin sidebar leaves the
+  // table too little room. Tests have no matchMedia and get the table.
+  const showTable = useWideTableLayout();
 
   const filteredUsers = useMemo(() => {
-    if (!search) return users;
     const q = search.toLowerCase();
-    return users.filter(
-      (u) => u.username?.toLowerCase().includes(q) || u.email?.toLowerCase().includes(q),
-    );
-  }, [users, search]);
+    return users.filter((u) => {
+      if (q && !(u.username?.toLowerCase().includes(q) || u.email?.toLowerCase().includes(q))) {
+        return false;
+      }
+      if (groupFilter === "all") return true;
+      // Admin accounts can't join groups, so they only appear under "All groups".
+      if (u.role === "admin") return false;
+      if (groupFilter === "none") return u.access_group_id == null;
+      return String(u.access_group_id) === groupFilter;
+    });
+  }, [users, search, groupFilter]);
 
   const sortedUsers = useMemo(
     () => sortAdminUsers(filteredUsers, sortField, sortDir),
@@ -143,28 +162,30 @@ function AdminUsersPage() {
       return;
     }
     setSortField(field);
-    setSortDir(field === "created_at" || field === "last_active_at" ? "desc" : "asc");
+    setSortDir(defaultSortDirection(field));
   }
 
-  async function loadEditor(u: AdminUser, deleting = false) {
+  // The Sort control with the cards: picking a field acts like clicking its header.
+  function handleSortFieldChange(field: UserSortField) {
+    if (field !== sortField) handleSort(field);
+  }
+
+  function handleSortDirChange(dir: SortDirection) {
+    setPage(0);
+    setSortDir(dir);
+  }
+
+  async function handleDelete(u: AdminUser) {
     if (busy.current || !available) return;
     busy.current = true;
     setActionError("");
     try {
-      const editor = await getAdminUser(u.id, authority);
-      if (deleting) setConfirmDeleteUser(editor);
-      else {
-        setEditingUser(editor);
-        setDialogOpen(true);
-      }
+      setConfirmDeleteUser(await getAdminUser(u.id, authority));
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not load user.");
+      setActionError(err instanceof Error ? err.message : t("web.admin.users.list.userLoadFailed"));
     } finally {
       busy.current = false;
     }
-  }
-  function handleDelete(u: AdminUser) {
-    void loadEditor(u, true);
   }
 
   function setActiveTab(value: string) {
@@ -180,6 +201,22 @@ function AdminUsersPage() {
 
     setSearchParams(next, { replace: true });
   }
+
+  const rowFor = useAdminUserRows({
+    viewerId,
+    viewerIsOwner,
+    available,
+    groupNames,
+    onViewAs: setImpersonatingUser,
+    onDelete: (u) => void handleDelete(u),
+  });
+  const paginatedRows = paginatedUsers.map(rowFor);
+
+  const reloadUsersButton = (
+    <Button className="max-lg:h-11" onClick={() => void usersQuery.refetch()}>
+      {t("web.admin.users.list.reload")}
+    </Button>
+  );
 
   if (isLoading)
     return (
@@ -200,229 +237,392 @@ function AdminUsersPage() {
           onDeleted={() => setConfirmDeleteUser(null)}
         />
       )}
-      {actionError && <p role="alert">{actionError}</p>}
-      {usersQuery.isError && (
-        <div role="alert">
-          Could not load users.{" "}
-          <Button onClick={() => void usersQuery.refetch()}>Reload users</Button>
-        </div>
+      {impersonatingUser && (
+        <AdminUserImpersonationDialog
+          user={impersonatingUser}
+          returnPath="/admin/users"
+          onClose={() => setImpersonatingUser(null)}
+          onError={setActionError}
+        />
       )}
-      {!available && <p role="status">User administration is unavailable.</p>}
-      <div className="page-header">
-        <div className="space-y-3">
-          <h1 className="page-title text-[clamp(2rem,4vw,3rem)]">Users</h1>
-          <p className="page-subtitle text-sm sm:text-base">
-            Manage access, defaults, and invite flow for the people using Silo.
-          </p>
-          {serverSettings !== undefined && (
-            <Link
-              to="/admin/settings/general"
-              className="inline-flex w-fit items-center gap-1 hover:opacity-80"
-            >
-              <Badge
-                variant={signupsEnabled ? "outline" : "secondary"}
-                className={
-                  signupsEnabled
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
-                    : undefined
-                }
+      <PageHeader
+        title={t("web.admin.users.list.title")}
+        subtitle={t("web.admin.users.list.subtitle")}
+        actions={
+          // Below lg the actions take the full width and Add User its own row.
+          <div className="flex flex-wrap items-center gap-2 max-lg:w-full">
+            {serverSettings !== undefined && (
+              <Link
+                to="/admin/settings/sign-in"
+                // The badge keeps its size; the link around it is the 44px target.
+                className="inline-flex w-fit items-center gap-1 hover:opacity-80 max-lg:min-h-11"
               >
-                {signupsEnabled ? "Public signups on" : "Public signups off"}
-                <ArrowRight className="h-3 w-3" aria-hidden="true" />
-              </Badge>
-            </Link>
-          )}
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/admin/access-groups">
-              <Settings2 className="mr-1 h-4 w-4" /> Access Groups
-            </Link>
-          </Button>
-          <Dialog
-            open={dialogOpen}
-            onOpenChange={(open) => {
-              if (formBusy.current || (open && !available)) return;
-              setDialogOpen(open);
-              if (!open) setEditingUser(null);
-            }}
-          >
-            <DialogTrigger asChild>
-              <Button size="sm">
-                <Plus className="mr-1 h-4 w-4" /> Add User
-              </Button>
-            </DialogTrigger>
-            <DialogContent className="sm:max-w-2xl">
-              <DialogHeader>
-                <DialogTitle>{editingUser ? "Edit User" : "Create User"}</DialogTitle>
-              </DialogHeader>
-              <UserForm
-                initialEditor={editingUser}
+                <Badge
+                  variant={signupsEnabled ? "outline" : "secondary"}
+                  className={
+                    signupsEnabled
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                      : undefined
+                  }
+                >
+                  {signupsEnabled
+                    ? t("web.admin.users.list.signupsOn")
+                    : t("web.admin.users.list.signupsOff")}
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Badge>
+              </Link>
+            )}
+            <Button variant="outline" size="sm" className="max-lg:h-11" asChild>
+              <Link to="/admin/access-groups">
+                <Settings2 className="me-1 h-4 w-4" /> {t("web.admin.users.list.accessGroupsLink")}
+              </Link>
+            </Button>
+            <Dialog
+              open={dialogOpen}
+              onOpenChange={(open) => {
+                if (formBusy.current || (open && !available)) return;
+                setDialogOpen(open);
+              }}
+            >
+              <DialogTrigger asChild>
+                <Button size="sm" className="max-lg:h-11 max-lg:basis-full">
+                  <Plus className="me-1 h-4 w-4" /> {t("web.admin.users.list.addUser")}
+                </Button>
+              </DialogTrigger>
+              <CreateUserDialogContent
                 onBusy={(value) => {
                   formBusy.current = value;
                 }}
-                onClose={() => {
-                  setDialogOpen(false);
-                  setEditingUser(null);
-                }}
+                onClose={() => setDialogOpen(false)}
               />
-            </DialogContent>
-          </Dialog>
+            </Dialog>
+          </div>
+        }
+      />
+      {actionError && <p role="alert">{actionError}</p>}
+      {usersQuery.isError && (
+        <div role="alert" className="max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:gap-2">
+          {t("web.admin.users.list.loadFailed")} {reloadUsersButton}
         </div>
-      </div>
+      )}
+      {!available && <p role="status">{t("web.admin.users.list.unavailable")}</p>}
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList variant="line" className="border-border w-full justify-start border-b">
-          <TabsTrigger value="users">Users</TabsTrigger>
-          <TabsTrigger value="invitations">Invitations</TabsTrigger>
-          <TabsTrigger value="invite-codes">Invite Codes</TabsTrigger>
+        <TabsList
+          variant="line"
+          className="border-border w-full justify-start border-b max-lg:h-auto!"
+        >
+          <TabsTrigger value="users" className="max-lg:h-11">
+            {t("web.admin.users.list.tab.users")}
+          </TabsTrigger>
+          <TabsTrigger value="invitations" className="max-lg:h-11">
+            {t("web.admin.users.list.tab.invitations")}
+          </TabsTrigger>
+          <TabsTrigger value="invite-codes" className="max-lg:h-11">
+            {t("web.admin.users.list.tab.inviteCodes")}
+          </TabsTrigger>
         </TabsList>
         <TabsContent value="users" className="pt-4">
-          <div className="relative mb-4">
-            <Search className="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
-            <Input
-              placeholder="Search by username or email..."
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(0);
-              }}
-              className="pr-9 pl-9"
-            />
-            {search && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => {
-                  setSearch("");
+          {/* With the cards: search on its own row, then the group filter and Sort
+              (stacked below sm). This follows showTable rather than xl, because a larger
+              text size moves the switch to cards past xl. */}
+          <div className={cn("mb-4 flex gap-2", showTable ? "flex-row" : "flex-col")}>
+            <div className="relative flex-1">
+              <Search className="text-muted-foreground absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2" />
+              <Input
+                placeholder={t("web.admin.users.list.searchPlaceholder")}
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
                   setPage(0);
                 }}
-                className="text-muted-foreground hover:text-foreground absolute top-1/2 right-3 -translate-y-1/2"
+                // 16px below sm so focusing it does not zoom the page on iOS.
+                className="ps-9 pe-9 max-lg:h-11 max-lg:pe-11 max-sm:text-base"
+              />
+              {search && (
+                <button
+                  type="button"
+                  aria-label={t("web.admin.users.list.clearSearch")}
+                  onClick={() => {
+                    setSearch("");
+                    setPage(0);
+                  }}
+                  className="text-muted-foreground hover:text-foreground absolute end-3 top-1/2 -translate-y-1/2 max-lg:end-0 max-lg:flex max-lg:size-11 max-lg:items-center max-lg:justify-center"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Select
+                value={groupFilter}
+                onValueChange={(value) => {
+                  setGroupFilter(value);
+                  setPage(0);
+                }}
               >
-                <X className="h-4 w-4" />
-              </button>
-            )}
+                <SelectTrigger
+                  className={cn("max-sm:w-full sm:w-56", TOUCH_CONTROL_CLASS)}
+                  aria-label={t("web.admin.users.list.groupFilterLabel")}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t("web.admin.users.list.groupFilterAll")}</SelectItem>
+                  {accessGroups.map((group) => (
+                    <SelectItem key={group.id} value={String(group.id)}>
+                      {group.name}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value="none">{t("web.admin.users.list.noGroup")}</SelectItem>
+                </SelectContent>
+              </Select>
+              {showTable ? null : (
+                // SortControl carries its own bottom margin for the cards; the row's gap spaces it here.
+                <div className="min-w-0 flex-1 *:mb-0!">
+                  <SortControl
+                    options={USER_SORT_FIELDS.map(({ value, label }) => ({
+                      value,
+                      label: t(label),
+                    }))}
+                    sortField={sortField}
+                    sortDir={sortDir}
+                    onFieldChange={handleSortFieldChange}
+                    onDirChange={handleSortDirChange}
+                  />
+                </div>
+              )}
+            </div>
           </div>
+          {accessGroupsQuery.isError && (
+            <div role="alert" className="mb-4 flex flex-wrap items-center gap-2 text-sm">
+              {t("web.admin.users.list.groupsLoadFailed")}
+              <Button
+                variant="outline"
+                size="sm"
+                className="max-lg:h-11"
+                onClick={() => void accessGroupsQuery.refetch()}
+              >
+                {t("common.retry")}
+              </Button>
+            </div>
+          )}
           <div className="surface-panel overflow-x-auto rounded-2xl border-0">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <SortableUserHead
-                    field="username"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Username
-                  </SortableUserHead>
-                  <SortableUserHead
-                    field="email"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Email
-                  </SortableUserHead>
-                  <SortableUserHead
-                    field="role"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Role
-                  </SortableUserHead>
-                  <SortableUserHead
-                    field="enabled"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Status
-                  </SortableUserHead>
-                  <SortableUserHead
-                    field="created_at"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Created
-                  </SortableUserHead>
-                  <SortableUserHead
-                    field="last_active_at"
-                    activeField={sortField}
-                    activeDir={sortDir}
-                    onSort={handleSort}
-                  >
-                    Last Active
-                  </SortableUserHead>
-                  <TableHead className="w-24">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {paginatedUsers.map((u) => (
-                  <TableRow key={u.id}>
-                    <TableCell>
-                      <Link to={`/admin/users/${u.id}`} className="font-medium hover:underline">
-                        {u.username}
-                      </Link>
-                    </TableCell>
-                    <TableCell>{u.email}</TableCell>
-                    <TableCell>
-                      <Badge variant={u.role === "admin" ? "default" : "secondary"}>{u.role}</Badge>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={u.enabled ? "outline" : "destructive"}>
-                        {u.enabled ? "Active" : "Disabled"}
-                      </Badge>
-                    </TableCell>
-                    <TableCell title={formatFullDateTime(u.created_at)}>
-                      {formatDateTime(u.created_at)}
-                    </TableCell>
-                    <TableCell title={u.last_active_at ? formatFullDateTime(u.last_active_at) : ""}>
-                      {formatRelativeTime(u.last_active_at, "Never")}
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex gap-1">
-                        <Button asChild variant="ghost" size="icon" className="h-7 w-7">
-                          <Link
-                            to={`/admin/history?user_id=${u.id}`}
-                            aria-label={`View ${u.username} playback history`}
-                          >
-                            <History className="h-3 w-3" aria-hidden="true" />
-                          </Link>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          aria-label={`Edit ${u.username}`}
-                          onClick={() => {
-                            void loadEditor(u);
-                          }}
-                        >
-                          <Pencil className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          aria-label={`Delete ${u.username}`}
-                          onClick={() => handleDelete(u)}
-                        >
-                          <Trash2 className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      </div>
-                    </TableCell>
+            {showTable ? (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <SortableUserHead
+                      field="username"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.username")}
+                    </SortableUserHead>
+                    <SortableUserHead
+                      field="email"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.email")}
+                    </SortableUserHead>
+                    <SortableUserHead
+                      field="role"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.role")}
+                    </SortableUserHead>
+                    <TableHead>{t("web.admin.users.list.column.group")}</TableHead>
+                    <SortableUserHead
+                      field="enabled"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.status")}
+                    </SortableUserHead>
+                    <SortableUserHead
+                      field="created_at"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.created")}
+                    </SortableUserHead>
+                    <SortableUserHead
+                      field="last_active_at"
+                      activeField={sortField}
+                      activeDir={sortDir}
+                      onSort={handleSort}
+                    >
+                      {t("web.admin.users.list.column.lastActive")}
+                    </SortableUserHead>
+                    <TableHead className="w-32">
+                      {t("web.admin.users.list.column.actions")}
+                    </TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+                </TableHeader>
+                <TableBody>
+                  {paginatedRows.map((row) => {
+                    const u = row.user;
+                    return (
+                      <TableRow key={u.id}>
+                        {/* Usernames, emails and group names wrap, so a long one
+                            can't push the last columns out of view. */}
+                        <TableCell className="whitespace-normal">
+                          <Link
+                            to={row.detailPath}
+                            dir="auto"
+                            className="align-with-page block w-fit max-w-full font-medium wrap-anywhere hover:underline"
+                          >
+                            {u.username}
+                          </Link>
+                        </TableCell>
+                        <TableCell className="whitespace-normal">
+                          {/* Left to right unless it starts in a right-to-left script,
+                              as in the compact rows; w-fit keeps it on the page's start side. */}
+                          <span
+                            dir={emailDir(u.email)}
+                            className="align-with-page block w-fit max-w-full wrap-anywhere"
+                          >
+                            <BreakableEmail email={u.email} />
+                          </span>
+                        </TableCell>
+                        <TableCell>
+                          <AdminUserRoleBadge user={u} />
+                        </TableCell>
+                        {/* At least 6rem, so a squeezed table keeps a group name's
+                            ordinary words whole and gives way in the username and email. */}
+                        <TableCell className="min-w-24 whitespace-normal">
+                          {row.group.kind === "admin" ? (
+                            <span className="text-muted-foreground">
+                              {t("web.admin.users.list.adminGroupNone")}
+                            </span>
+                          ) : row.group.kind === "none" ? (
+                            <span className="text-muted-foreground">
+                              {t("web.admin.users.list.noGroup")}
+                            </span>
+                          ) : (
+                            <Link
+                              to={`/admin/access-groups/${row.group.id}`}
+                              dir="auto"
+                              className="align-with-page block w-fit max-w-full wrap-anywhere hover:underline"
+                            >
+                              {row.group.name}
+                            </Link>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <AdminUserStatusBadge user={u} />
+                        </TableCell>
+                        <TableCell title={formatFullDateTime(u.created_at)}>
+                          {formatDateTime(u.created_at)}
+                        </TableCell>
+                        <TableCell title={row.lastActiveTitle}>{row.lastActive}</TableCell>
+                        <TableCell>
+                          <TooltipProvider delayDuration={0}>
+                            <div className="flex gap-1">
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button asChild variant="ghost" size="icon" className="h-7 w-7">
+                                    <Link
+                                      to={row.historyPath}
+                                      aria-label={t("web.admin.users.list.historyAria", {
+                                        username: u.username,
+                                      })}
+                                    >
+                                      <History className="h-3 w-3" aria-hidden="true" />
+                                    </Link>
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  {t("web.admin.users.list.historyTooltip")}
+                                </TooltipContent>
+                              </Tooltip>
+                              {row.viewAs && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      className="h-7 w-7"
+                                      aria-label={t("web.admin.users.list.viewAsAria", {
+                                        username: u.username,
+                                      })}
+                                      onClick={row.viewAs}
+                                    >
+                                      <UserRound className="h-3 w-3" aria-hidden="true" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t("web.admin.users.list.viewAsTooltip")}
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
+                              {row.editPath && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button asChild variant="ghost" size="icon" className="h-7 w-7">
+                                      <Link
+                                        to={row.editPath}
+                                        aria-label={t("web.admin.users.list.editAria", {
+                                          username: u.username,
+                                        })}
+                                      >
+                                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                                      </Link>
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t("web.admin.users.list.editTooltip")}
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
+                              {row.remove && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      className="h-7 w-7"
+                                      aria-label={t("web.admin.users.list.deleteAria", {
+                                        username: u.username,
+                                      })}
+                                      onClick={row.remove}
+                                    >
+                                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t("web.admin.users.list.deleteTooltip")}
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
+                            </div>
+                          </TooltipProvider>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            ) : usersQuery.isError && paginatedRows.length === 0 ? null : (
+              <AdminUserCompactList rows={paginatedRows} />
+            )}
             {total > pageSize && (
-              <div className="flex items-center justify-between px-4 py-4">
-                <div className="flex items-center gap-4">
-                  <span className="text-muted-foreground text-sm">
-                    Showing {page * pageSize + 1}-{Math.min((page + 1) * pageSize, total)} of{" "}
-                    {total}
+              // Below lg: the range on its own line, then page size, Previous and Next at 44px.
+              <div className="max-lg:border-border/60 flex items-center justify-between px-4 py-4 max-lg:flex-wrap max-lg:gap-x-2 max-lg:gap-y-3 max-lg:border-t">
+                <div className="flex items-center gap-4 max-lg:contents">
+                  <span className="text-muted-foreground text-sm max-lg:basis-full">
+                    {t("web.admin.users.list.pageRange", {
+                      from: page * pageSize + 1,
+                      to: Math.min((page + 1) * pageSize, total),
+                      total: total,
+                    })}
                   </span>
                   <Select
                     value={String(pageSize)}
@@ -431,13 +631,15 @@ function AdminUsersPage() {
                       setPage(0);
                     }}
                   >
-                    <SelectTrigger className="h-8 w-[100px]">
+                    <SelectTrigger
+                      className={cn("h-8 min-w-[100px] max-lg:me-auto", TOUCH_CONTROL_CLASS)}
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {PAGE_SIZE_OPTIONS.map((size) => (
                         <SelectItem key={size} value={size}>
-                          {size} rows
+                          {t("web.admin.users.list.pageSizeOption", { count: Number(size) })}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -447,18 +649,20 @@ function AdminUsersPage() {
                   <Button
                     variant="outline"
                     size="sm"
+                    className="max-lg:h-11"
                     onClick={() => setPage((p) => p - 1)}
                     disabled={page === 0}
                   >
-                    Previous
+                    {t("web.admin.users.list.previousPage")}
                   </Button>
                   <Button
                     variant="outline"
                     size="sm"
+                    className="max-lg:h-11"
                     onClick={() => setPage((p) => p + 1)}
                     disabled={(page + 1) * pageSize >= total}
                   >
-                    Next
+                    {t("web.admin.users.list.nextPage")}
                   </Button>
                 </div>
               </div>
@@ -510,408 +714,5 @@ function SortableUserHead({
         )}
       </button>
     </TableHead>
-  );
-}
-
-function sortAdminUsers(users: AdminUser[], field: UserSortField, dir: SortDirection) {
-  const direction = dir === "asc" ? 1 : -1;
-
-  return [...users].sort((a, b) => {
-    let result = 0;
-    switch (field) {
-      case "username":
-        result = compareText(a.username, b.username);
-        break;
-      case "email":
-        result = compareText(a.email, b.email);
-        break;
-      case "role":
-        result = compareText(a.role, b.role);
-        break;
-      case "enabled":
-        result = compareText(a.enabled ? "active" : "disabled", b.enabled ? "active" : "disabled");
-        break;
-      case "created_at":
-        result = compareTime(a.created_at, b.created_at, dir);
-        break;
-      case "last_active_at":
-        result = compareTime(a.last_active_at, b.last_active_at, dir);
-        break;
-    }
-
-    if (result !== 0) {
-      return field === "created_at" || field === "last_active_at" ? result : result * direction;
-    }
-
-    return compareText(a.username, b.username) || a.id - b.id;
-  });
-}
-
-function compareText(a?: string | null, b?: string | null) {
-  return (a ?? "").localeCompare(b ?? "", undefined, { numeric: true, sensitivity: "base" });
-}
-
-function compareTime(a?: string | null, b?: string | null, dir: SortDirection = "asc") {
-  const aTime = parseTime(a);
-  const bTime = parseTime(b);
-  if (aTime === null && bTime === null) return 0;
-  if (aTime === null) return 1;
-  if (bTime === null) return -1;
-  return (aTime - bTime) * (dir === "asc" ? 1 : -1);
-}
-
-function parseTime(value?: string | null) {
-  const timestamp = Date.parse(value ?? "");
-  return Number.isNaN(timestamp) ? null : timestamp;
-}
-
-function formatDateTime(value?: string | null, fallback = "-") {
-  const timestamp = parseTime(value);
-  if (timestamp === null) return fallback;
-  return formatDateTimePreferred(timestamp, { dateStyle: "medium", seconds: false });
-}
-
-function formatFullDateTime(value?: string | null) {
-  const timestamp = parseTime(value);
-  if (timestamp === null) return "";
-  return formatDateTimePreferred(timestamp);
-}
-
-function formatRelativeTime(value?: string | null, fallback = "-") {
-  const timestamp = parseTime(value);
-  if (timestamp === null) return fallback;
-
-  const seconds = Math.round((timestamp - Date.now()) / 1000);
-  const ranges: Array<[Intl.RelativeTimeFormatUnit, number]> = [
-    ["year", 60 * 60 * 24 * 365],
-    ["month", 60 * 60 * 24 * 30],
-    ["week", 60 * 60 * 24 * 7],
-    ["day", 60 * 60 * 24],
-    ["hour", 60 * 60],
-    ["minute", 60],
-    ["second", 1],
-  ];
-  const formatter = new Intl.RelativeTimeFormat(undefined, { numeric: "always" });
-
-  for (const [unit, secondsPerUnit] of ranges) {
-    if (Math.abs(seconds) >= secondsPerUnit || unit === "second") {
-      return formatter.format(Math.round(seconds / secondsPerUnit), unit);
-    }
-  }
-
-  return fallback;
-}
-
-function UserForm({
-  initialEditor,
-  onClose,
-  onBusy,
-}: {
-  initialEditor: AdminUserEditor | null;
-  onClose: () => void;
-  onBusy: (busy: boolean) => void;
-}) {
-  const [editor, setEditor] = useState(initialEditor);
-  const user = editor?.user;
-  const [authority] = useState(captureAdminUserAuthority);
-  const busy = useRef(false);
-  const [error, setError] = useState("");
-  const [conflict, setConflict] = useState(false);
-  const [reloading, setReloading] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const capabilities = useAdminUserCapabilities();
-  const [createDefaultProfile, setCreateDefaultProfile] = useState(true);
-  async function reload() {
-    if (!editor || busy.current) return;
-    busy.current = true;
-    setReloading(true);
-    onBusy(true);
-    try {
-      setEditor(await getAdminUser(editor.user.id, editor.profileContext));
-      setConflict(false);
-      setError("");
-      if (saved) onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not reload user.");
-    } finally {
-      busy.current = false;
-      setReloading(false);
-      onBusy(false);
-    }
-  }
-
-  const { data: libraries = [] } = useAdminLibraries();
-  const { data: accessGroups = [] } = useAccessGroups();
-  const [username, setUsername] = useState(user?.username ?? "");
-  const [email, setEmail] = useState(user?.email ?? "");
-  const [password, setPassword] = useState("");
-  const [role, setRole] = useState(user?.role ?? "user");
-  const [enabled, setEnabled] = useState(user?.enabled ?? true);
-  const [permissions, setPermissions] = useState<string[]>(
-    user?.permissions ?? [PERMISSION_MARKER_EDIT],
-  );
-  // Policy fields inherit from the access group unless explicitly overridden.
-  const [policy, setPolicy] = useState(() => policyStateFromUser(user ?? null));
-  const [maxProfiles, setMaxProfiles] = useState<number>(user?.max_profiles ?? 5);
-  const usernameId = useId();
-  const emailId = useId();
-  const passwordId = useId();
-  const roleId = useId();
-  const enabledId = useId();
-  const markerEditId = useId();
-  const metadataCurationId = useId();
-  const maxProfilesId = useId();
-  const createMutation = useCreateUser();
-  const updateMutation = useUpdateUser();
-  const isPending = createMutation.isPending || updateMutation.isPending;
-  // This form has no group picker: editing keeps the account's group, while a
-  // new account lands on the default group — except an admin, which the server
-  // deliberately leaves ungrouped (auth.Repository.CreateUser).
-  const defaultGroupID = accessGroups.find((group) => group.is_default)?.id ?? null;
-  const inheritGroupID = effectiveAccessGroupID(role, user ? user.access_group_id : defaultGroupID);
-  const inheritHints =
-    policyInheritHints(inheritGroupID, accessGroups) ??
-    (role === "admin" ? undefined : user?.effective_policy);
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (
-      busy.current ||
-      conflict ||
-      saved ||
-      !capabilities.data?.available ||
-      (!user && createDefaultProfile && !capabilities.data.default_profile)
-    )
-      return;
-    if (!isValidEmail(email)) {
-      setError(INVALID_EMAIL_MESSAGE);
-      return;
-    }
-    busy.current = true;
-    onBusy(true);
-    setError("");
-    try {
-      if (user && editor) {
-        const body: UpdateUserRequest = {
-          username,
-          email,
-          role,
-          permissions,
-          enabled,
-          max_profiles: maxProfiles,
-          ...policyUpdateFields(policy),
-        };
-        if (role === "admin") {
-          body.access_group_id = effectiveAccessGroupID(role, user.access_group_id);
-        }
-        if (password) body.password = password;
-        await updateMutation.mutateAsync({ editor, body });
-        setSaved(true);
-        await getAdminUser(user.id, editor.profileContext);
-        onClose();
-      } else {
-        const body: CreateUserRequest = {
-          username,
-          email,
-          password,
-          role,
-          permissions,
-          create_default_profile: createDefaultProfile,
-          max_profiles: maxProfiles,
-          ...policyCreateFields(policy),
-        };
-        await createMutation.mutateAsync({ body, profileContext: authority });
-        createMutation.reset();
-        onClose();
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save user.");
-      if (err instanceof V2ProblemError && err.status === 412) setConflict(true);
-    } finally {
-      busy.current = false;
-      onBusy(false);
-    }
-  }
-
-  return (
-    <form onSubmit={handleSubmit} className="flex max-h-[70vh] flex-col">
-      {error && <p role="alert">{error}</p>}
-      {(conflict || saved) && (
-        <div>
-          {saved
-            ? "Saved. Reload the user to confirm the current state."
-            : "Your draft is preserved. Reload before submitting again."}
-          <Button type="button" disabled={reloading} onClick={() => void reload()}>
-            Reload current user
-          </Button>
-        </div>
-      )}
-      {!user && (
-        <label className="mb-3 flex items-center gap-2">
-          <input
-            type="checkbox"
-            checked={createDefaultProfile}
-            onChange={(event) => setCreateDefaultProfile(event.target.checked)}
-          />
-          Create a default profile
-          {!capabilities.data?.default_profile &&
-            " (unavailable; uncheck to create only the account)"}
-        </label>
-      )}
-
-      <Tabs defaultValue="account" className="min-h-0 flex-1">
-        <TabsList variant="line" className="border-border mb-4 w-full justify-start border-b pb-1">
-          <TabsTrigger value="account" className="flex-none px-1">
-            Account
-          </TabsTrigger>
-          <TabsTrigger value="access" className="flex-none px-1">
-            Access
-          </TabsTrigger>
-          <TabsTrigger value="limits" className="flex-none px-1">
-            Limits
-          </TabsTrigger>
-        </TabsList>
-
-        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-          <TabsContent value="account" className="mt-0 space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor={usernameId}>Username</Label>
-                <Input
-                  id={usernameId}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor={emailId}>Email</Label>
-                <Input
-                  id={emailId}
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor={passwordId}>
-                  Password {user && "(leave blank to keep current)"}
-                </Label>
-                <Input
-                  id={passwordId}
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required={!user}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor={roleId}>Role</Label>
-                <Select value={role} onValueChange={setRole}>
-                  <SelectTrigger id={roleId}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="user">User</SelectItem>
-                    <SelectItem value="admin">Admin</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-            {user && (
-              <div className="border-border flex items-center justify-between rounded-md border px-3 py-2">
-                <div>
-                  <div className="text-sm font-medium">Account status</div>
-                  <div className="text-muted-foreground text-xs">
-                    Disable access without deleting the user.
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Label htmlFor={enabledId} className="text-xs">
-                    Enabled
-                  </Label>
-                  <Switch id={enabledId} checked={enabled} onCheckedChange={setEnabled} />
-                </div>
-              </div>
-            )}
-          </TabsContent>
-
-          <TabsContent value="access" className="mt-0 space-y-4">
-            <div className="border-border flex items-center justify-between rounded-md border px-3 py-2">
-              <div>
-                <Label htmlFor={markerEditId}>Marker Editing</Label>
-                <p className="text-muted-foreground text-xs">
-                  Edit intro, recap, credits, and preview markers within assigned libraries.
-                </p>
-              </div>
-              <Switch
-                id={markerEditId}
-                checked={hasAssignedPermission(permissions, PERMISSION_MARKER_EDIT)}
-                onCheckedChange={(checked) =>
-                  setPermissions((current) =>
-                    setAssignedPermission(current, PERMISSION_MARKER_EDIT, checked),
-                  )
-                }
-              />
-            </div>
-            <div className="border-border flex items-center justify-between rounded-md border px-3 py-2">
-              <div>
-                <Label htmlFor={metadataCurationId}>Metadata Curation</Label>
-                <p className="text-muted-foreground text-xs">
-                  Edit, refresh, and rematch metadata within assigned libraries.
-                </p>
-              </div>
-              <Switch
-                id={metadataCurationId}
-                checked={hasAssignedPermission(permissions, PERMISSION_METADATA_CURATION)}
-                onCheckedChange={(checked) =>
-                  setPermissions((current) =>
-                    setAssignedPermission(current, PERMISSION_METADATA_CURATION, checked),
-                  )
-                }
-              />
-            </div>
-            <PolicyAccessFields
-              state={policy}
-              onChange={setPolicy}
-              effective={inheritHints}
-              libraries={libraries}
-            />
-          </TabsContent>
-
-          <TabsContent value="limits" className="mt-0 space-y-4">
-            <PolicyLimitFields state={policy} onChange={setPolicy} effective={inheritHints} />
-            <div className="space-y-1">
-              <Label htmlFor={maxProfilesId}>Max Profiles</Label>
-              <Input
-                id={maxProfilesId}
-                type="number"
-                min={1}
-                value={maxProfiles}
-                onChange={(e) => setMaxProfiles(Number(e.target.value))}
-              />
-            </div>
-          </TabsContent>
-        </div>
-      </Tabs>
-
-      <div className="border-border mt-4 border-t pt-4">
-        <Button
-          type="submit"
-          className="w-full"
-          disabled={
-            isPending ||
-            conflict ||
-            saved ||
-            reloading ||
-            !capabilities.data?.available ||
-            (!user && createDefaultProfile && !capabilities.data.default_profile)
-          }
-        >
-          {isPending ? "Saving..." : "Save"}
-        </Button>
-      </div>
-    </form>
   );
 }

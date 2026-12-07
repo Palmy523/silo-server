@@ -1,12 +1,4 @@
-import {
-  lazy,
-  Suspense,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   createBrowserRouter,
   createRoutesFromElements,
@@ -26,15 +18,24 @@ import { RouterProvider } from "react-router/dom";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { queryClient } from "@/lib/query-client";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
+import { captureProfileRequestContext } from "@/api/client";
+import { notificationScope } from "@/api/v2/notifications";
+import { notificationKeys } from "@/hooks/queries/keys";
+import { syncWebPushSubscription } from "@/lib/webPush";
+import { CHANGE_PASSWORD_PATH } from "@/hooks/usePostSignInNavigation";
 import { useCurrentProfile } from "@/hooks/useCurrentProfile";
 import { useIsActingAdmin } from "@/hooks/useIsActingAdmin";
 import { useNavigationDirection } from "@/hooks/useNavigationDirection";
+import { useScrollRestoration } from "@/hooks/useScrollRestoration";
 import { ThemeProvider } from "@/hooks/useTheme";
 import { DateTimeFormatProvider, useDateTimeFormat } from "@/hooks/useDateTimeFormat";
-import { CustomThemeProvider } from "@/contexts/CustomThemeProvider";
+import { LocaleProvider } from "@/hooks/useAppLocale";
+import { requestAdminMessages, useT } from "@/i18n";
 import { BrandingProvider } from "@/contexts/BrandingProvider";
 import { UICustomizationProvider } from "@/contexts/UICustomizationProvider";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { LocalErrorBoundary } from "@/components/LocalErrorBoundary";
+import { RouteLoading } from "@/components/RouteLoading";
 import ImpersonationBanner from "@/components/ImpersonationBanner";
 import { loadStoredImpersonationAdminSession } from "@/lib/impersonationSession";
 import { Toaster } from "@/components/ui/sonner";
@@ -43,14 +44,14 @@ import { useEventChannel } from "@/components/realtimeEventsContext";
 import { useSettingValuesRealtime } from "@/hooks/queries/settingValues";
 import Layout from "@/components/Layout";
 import Home from "@/pages/Home";
-import Login from "@/pages/Login";
-import Catalog from "@/pages/Catalog";
-import { useFavorites } from "@/hooks/queries/favorites";
 import { useRequestFeatureStatus } from "@/hooks/queries/useRequests";
-import { isTasteSeedDismissed } from "@/lib/tasteSeed";
+import { useIssueStatus } from "@/hooks/queries/issues";
+import { canReportIssues } from "@/api/v2/issues";
+import { Button } from "@/components/ui/button";
+import { loadErrorDescription } from "@/components/loadErrorDescription";
+import { useProfileRequestsAllowed } from "@/hooks/useCanRequest";
 import { OnboardingGate } from "@/components/onboarding/OnboardingGate";
-import { useOnboardingState } from "@/hooks/queries/onboarding";
-import SettingsLayout from "@/pages/SettingsLayout";
+import TasteSeedGate from "@/components/TasteSeedGate";
 import {
   WatchPlaybackBar,
   WatchPlaybackHost,
@@ -63,11 +64,20 @@ import {
   buildQueryCatalogHref,
   buildUserCollectionCatalogHref,
 } from "@/pages/catalogSearchParams";
-import { buildLegacyAutoscanRedirectTarget } from "@/pages/autoscanSearchParams";
+import LegacyAdminActivityRedirect from "@/pages/LegacyAdminActivityRedirect";
+import LegacyAdminHomeRowsRedirect from "@/pages/LegacyAdminHomeRowsRedirect";
+import LegacyRequestDetailRedirect from "@/pages/LegacyRequestDetailRedirect";
 import { buildLegacyWebhookSyncRedirectTarget } from "@/lib/webhookSync";
+import { guardRedirectTarget } from "@/lib/authRedirect";
 import { toast } from "sonner";
-import { prewarmCodecDetection } from "@/player/hooks/useCodecDetection";
-import { prefetchRouteChunks, type RouteChunkImport } from "@/lib/routeChunkPrefetch";
+import {
+  prefetchRouteChunks,
+  scheduleWhenIdle,
+  type RouteChunkImport,
+} from "@/lib/routeChunkPrefetch";
+import { loadImageCapabilities } from "@/lib/artworkWidths";
+import { useCriticalContentLoaded } from "@/lib/startupPriority";
+import { importCatalog } from "@/pages/catalogRoute";
 
 // Hot routes keep their import factory in a named binding so the idle warm-up
 // below can pull the chunk before the user navigates. See HOT_ROUTE_CHUNKS.
@@ -76,48 +86,69 @@ const importItemDetail = () => import("@/pages/ItemDetail/index");
 const importPersonDetail = () => import("@/pages/PersonDetail");
 const importCollections = () => import("@/pages/Collections");
 const importRecommendations = () => import("@/pages/Recommendations");
+const importWatchRoute = () => import("@/pages/WatchRoute");
+const importWatchPage = () => import("@/player/components/WatchPage");
 
 const AdminLayout = lazy(() => import("@/components/AdminLayout"));
+const AdminDownloadPreparationsRefresh = lazy(
+  () => import("@/components/AdminDownloadPreparationsRefresh"),
+);
+const SettingsLayout = lazy(() => import("@/pages/SettingsLayout"));
+const SignedInSessions = lazy(() => import("@/pages/settings/SignedInSessions"));
+const Login = lazy(() => import("@/pages/Login"));
 const OAuthComplete = lazy(() => import("@/pages/OAuthComplete"));
 const ActivateDevice = lazy(() => import("@/pages/ActivateDevice"));
 const SetupWizard = lazy(() => import("@/pages/SetupWizard"));
 const Profiles = lazy(() => import("@/pages/Profiles"));
+const Catalog = lazy(importCatalog);
 const LibraryPage = lazy(importLibraryPage);
 const ItemDetail = lazy(importItemDetail);
 const EbookReader = lazy(() => import("@/pages/EbookReader"));
 const PersonDetail = lazy(importPersonDetail);
+const BoxSetPage = lazy(() => import("@/pages/BoxSetPage"));
 const Collections = lazy(importCollections);
-const CollectionEditor = lazy(() => import("@/pages/CollectionEditor"));
+const CollectionEditorPage = lazy(() => import("@/pages/CollectionEditorPage"));
 const Notifications = lazy(() => import("@/pages/Notifications"));
 const DeviceSettings = lazy(() => import("@/pages/settings/DeviceSettings"));
 const PlaybackSettings = lazy(() => import("@/pages/settings/PlaybackSettings"));
 const NotificationsSettings = lazy(() => import("@/pages/settings/NotificationsSettings"));
+const YourDataSettings = lazy(() => import("@/pages/settings/YourDataSettings"));
 const Requests = lazy(() => import("@/pages/Requests"));
 const RequestBrowse = lazy(() => import("@/pages/RequestBrowse"));
-const RequestDetail = lazy(() => import("@/pages/RequestDetail"));
+const RequestDiscoverSection = lazy(() => import("@/pages/RequestDiscoverSection"));
+const TitleDetail = lazy(() => import("@/pages/TitleDetail"));
 const AdminDashboard = lazy(() => import("@/pages/AdminDashboard"));
-const AdminActivity = lazy(() => import("@/pages/AdminActivity"));
 const AdminLogs = lazy(() => import("@/pages/AdminLogs"));
 const AdminDiagnostics = lazy(() => import("@/pages/AdminDiagnostics"));
 const AdminAccessGroups = lazy(() => import("@/pages/AdminAccessGroups"));
 const AdminUsers = lazy(() => import("@/pages/AdminUsers"));
 const AdminRequests = lazy(() => import("@/pages/AdminRequests"));
+const AdminIssues = lazy(() => import("@/pages/AdminIssues"));
+const Issues = lazy(() => import("@/pages/Issues"));
+const IssueDetail = lazy(() => import("@/pages/IssueDetail"));
 const AdminDevices = lazy(() => import("@/pages/AdminDevices"));
 const AdminLibraries = lazy(() => import("@/pages/AdminLibraries"));
+const AdminAutoscan = lazy(() => import("@/pages/AdminAutoscan"));
+const AdminAutoscanActivity = lazy(() => import("@/pages/AdminAutoscanActivity"));
 const AdminSettingsLayout = lazy(() => import("@/pages/admin-settings/AdminSettingsLayout"));
 const AdminNodes = lazy(() => import("@/pages/AdminNodes"));
-const AdminSections = lazy(() => import("@/pages/AdminSections"));
+const AdminDownloads = lazy(() => import("@/pages/AdminDownloads"));
+const AdminHomeRows = lazy(() => import("@/pages/AdminHomeRows"));
+const AdminRequestDiscover = lazy(() => import("@/pages/AdminRequestDiscover"));
 const AdminCollections = lazy(() => import("@/pages/AdminCollections"));
-const AdminCollectionEditor = lazy(() => import("@/pages/AdminCollectionEditor"));
 const AdminPlaybackHistory = lazy(() => import("@/pages/AdminPlaybackHistory"));
+const AdminInsights = lazy(() => import("@/pages/admin-insights/AdminInsights"));
 const AdminMarkerHistory = lazy(() => import("@/pages/AdminMarkerHistory"));
 const AdminMaintenance = lazy(() => import("@/pages/AdminMaintenance"));
+const AdminBackups = lazy(() => import("@/pages/AdminBackups"));
+const AdminBackupRestore = lazy(() => import("@/pages/AdminBackupRestore"));
 const AdminApiKeys = lazy(() => import("@/pages/AdminApiKeys"));
 const AdminSubtitles = lazy(() => import("@/pages/AdminSubtitles"));
 const AdminUserDetail = lazy(() => import("@/pages/AdminUserDetail"));
 const AdminTasks = lazy(() => import("@/pages/AdminTasks"));
 const AdminTaskDetail = lazy(() => import("@/pages/AdminTaskDetail"));
 const AdminPlugins = lazy(() => import("@/pages/AdminPlugins"));
+const AdminPluginDetail = lazy(() => import("@/pages/AdminPluginDetail"));
 const AdminHistoryImport = lazy(() => import("@/pages/AdminHistoryImport"));
 const AdminRecommendations = lazy(() => import("@/pages/AdminRecommendations"));
 const AdminPolicyLayout = lazy(() => import("@/pages/admin-policy/AdminPolicyLayout"));
@@ -126,12 +157,15 @@ const RecommendationsSection = lazy(() => import("@/pages/RecommendationsSection
 const Calendar = lazy(() => import("@/pages/Calendar"));
 const Signup = lazy(() => import("@/pages/Signup"));
 const InviteClaim = lazy(() => import("@/pages/InviteClaim"));
+const PasswordReset = lazy(() => import("@/pages/PasswordReset"));
+const ForgotPassword = lazy(() => import("@/pages/ForgotPassword"));
+const ChoosePassword = lazy(() => import("@/pages/ChoosePassword"));
 const HouseholdSetup = lazy(() => import("@/pages/HouseholdSetup"));
 const TasteSeed = lazy(() => import("@/pages/TasteSeed"));
-const AppearanceSettings = lazy(() => import("@/pages/settings/AppearanceSettings"));
 const AccessibilitySettings = lazy(() => import("@/pages/settings/AccessibilitySettings"));
 const ProfilesSettings = lazy(() => import("@/pages/settings/ProfilesSettings"));
 const LibrarySettings = lazy(() => import("@/pages/settings/LibrarySettings"));
+const RequestsSettings = lazy(() => import("@/pages/settings/RequestsSettings"));
 const HistoryImportSettings = lazy(() => import("@/pages/settings/HistoryImportSettings"));
 const WebhookSyncSettings = lazy(() => import("@/pages/settings/WebhookSyncSettings"));
 const WatchProvidersSettings = lazy(() => import("@/pages/settings/WatchProvidersSettings"));
@@ -139,56 +173,51 @@ const SubtitleAppearanceSettings = lazy(
   () => import("@/pages/settings/SubtitleAppearanceSettings"),
 );
 const HomeScreenSettings = lazy(() => import("@/pages/settings/HomeScreenSettings"));
-const ThemeEditorSettings = lazy(() => import("@/pages/settings/ThemeEditorSettings"));
-const CardOverlaySettings = lazy(() => import("@/pages/settings/CardOverlaySettings"));
+const TitlePagesSettings = lazy(() => import("@/pages/settings/TitlePagesSettings"));
 const PersonalizeSettings = lazy(() => import("@/pages/settings/PersonalizeSettings"));
 const ConnectAppsSettings = lazy(() => import("@/pages/settings/ConnectAppsSettings"));
+const ApiKeysSettings = lazy(() => import("@/pages/settings/ApiKeysSettings"));
 const InterfaceSettings = lazy(() => import("@/pages/settings/InterfaceSettings"));
 const AccountSettings = lazy(() => import("@/pages/settings/AccountSettings"));
-const WatchTogetherJoin = lazy(() => import("@/pages/WatchTogetherJoin"));
-const WatchTogetherRoomPage = lazy(() => import("@/pages/WatchTogetherRoomPage"));
-const WatchRoute = lazy(() => import("@/pages/WatchRoute"));
-const ProfileCustomizeHome = lazy(() => import("@/pages/ProfileCustomizeHome"));
+const WatchPartyHub = lazy(() => import("@/pages/watchtogether/WatchPartyHub"));
+const WatchPartyInvite = lazy(() => import("@/pages/watchtogether/WatchPartyInvite"));
+const WatchTogetherRoomPage = lazy(() => import("@/pages/watchtogether/WatchTogetherRoomPage"));
+const WatchRoute = lazy(importWatchRoute);
 
 /**
  * Routes a browsing session reaches within the first few interactions. Home
- * links straight into item details, the sidebar into libraries, and item pages
- * into people and recommendations, so paying their chunk cost while the app is
- * idle is cheaper than paying it inside a navigation.
+ * links straight into item details and, through search and "see all", the
+ * catalog; the sidebar leads into libraries, and item pages into people and
+ * recommendations. Paying their chunk cost while the app is idle is cheaper
+ * than paying it inside a navigation.
  */
 const HOT_ROUTE_CHUNKS: readonly RouteChunkImport[] = [
   importItemDetail,
+  importCatalog,
   importLibraryPage,
   importPersonDetail,
   importRecommendations,
   importCollections,
+  importWatchRoute,
+  importWatchPage,
 ];
-
-/**
- * Scrolls to top on pathname change. Kept in place of react-router's
- * `<ScrollRestoration>`, which the data router would now allow: that one
- * restores the previous offset on back/forward, while every page here expects
- * to open at the top.
- */
-function useScrollRestoration() {
-  const { pathname } = useLocation();
-  // Layout effect, not effect: after paint the browser has already shown one
-  // frame of the new route at the old route's scroll offset, which reads as
-  // a jump to the top rather than an arrival at it.
-  useLayoutEffect(() => {
-    window.scrollTo(0, 0);
-  }, [pathname]);
-}
 
 /** Announces route changes to screen readers via an aria-live region. */
 function RouteAnnouncer() {
+  const t = useT();
   const location = useLocation();
   const [announcement, setAnnouncement] = useState("");
+  // Read at announce time, so a language change doesn't announce the page again.
+  const fallbackText = t("web.common.shell.pageLoaded");
+  const fallback = useRef(fallbackText);
+  useEffect(() => {
+    fallback.current = fallbackText;
+  }, [fallbackText]);
 
   useEffect(() => {
     // Small delay so document.title has time to update via useDocumentTitle hooks
     const id = setTimeout(() => {
-      setAnnouncement(document.title || "Page loaded");
+      setAnnouncement(document.title || fallback.current);
     }, 100);
     return () => clearTimeout(id);
   }, [location.pathname]);
@@ -216,49 +245,36 @@ function NavigationDirectionManager() {
   return null;
 }
 
-function RouteLoading() {
-  return (
-    <div className="p-8" role="status" aria-live="polite">
-      <span className="sr-only">Loading page</span>
-      Loading...
-    </div>
-  );
-}
-
-/**
- * Builds a guard redirect target (e.g. "/login") that preserves the current
- * location so the user returns to it after authenticating.
- */
-function guardRedirectTarget(base: string, location: ReturnType<typeof useLocation>): string {
-  const destination = `${location.pathname}${location.search}`;
-  if (destination === "/" || destination === "") {
-    return base;
-  }
-  return `${base}?redirect=${encodeURIComponent(destination)}`;
-}
-
 function RequireAuth({ children }: { children: ReactNode }) {
-  const { user, loading, setupLoading } = useAuth();
+  const t = useT();
+  const { user, pendingPasswordChange, loading, setupLoading } = useAuth();
   const location = useLocation();
-  if (loading || setupLoading) {
+  // Setup status only decides where a signed-out visitor goes; a restored
+  // session does not wait for it.
+  if (loading || (setupLoading && !user)) {
     return (
       <div className="p-8" role="status" aria-live="polite">
-        <span className="sr-only">Loading application</span>
-        Loading...
+        <span className="sr-only">{t("web.common.shell.loadingApplication")}</span>
+        {t("web.ui.loading")}
       </div>
     );
+  }
+  // A temporary password confines the session to choosing a new one.
+  if (pendingPasswordChange) {
+    return <Navigate to={guardRedirectTarget(CHANGE_PASSWORD_PATH, location)} replace />;
   }
   if (!user) return <Navigate to={guardRedirectTarget("/login", location)} replace />;
   return <>{children}</>;
 }
 
 function SetupGate({ children }: { children: ReactNode }) {
+  const t = useT();
   const { user, setupLoading, setupRequired } = useAuth();
-  if (setupLoading) {
+  if (setupLoading && !user) {
     return (
       <div className="p-8" role="status" aria-live="polite">
-        <span className="sr-only">Loading application</span>
-        Loading...
+        <span className="sr-only">{t("web.common.shell.loadingApplication")}</span>
+        {t("web.ui.loading")}
       </div>
     );
   }
@@ -273,9 +289,15 @@ function RequireProfile({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
-function RequireAdmin({ children }: { children: ReactNode }) {
+export function RequireAdmin({ children }: { children: ReactNode }) {
   const actingAdmin = useIsActingAdmin();
+  const { profile } = useAuth();
+  const location = useLocation();
   if (!actingAdmin) return <Navigate to="/" replace />;
+  // The server keeps admin powers for a session with no profile only while no
+  // profile on the account has a PIN or an access limit, so choose the
+  // profile first rather than open the admin area onto refusals.
+  if (!profile) return <Navigate to={guardRedirectTarget("/profiles", location)} replace />;
   return <>{children}</>;
 }
 
@@ -288,70 +310,133 @@ function RequirePrimaryOrAdmin({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
-function RequireRequestsEnabled({ children }: { children: ReactNode }) {
+/**
+ * Guards a request page on the server's requests switch, and on the active
+ * profile not being blocked from requests. `allowBlockedProfile` keeps the
+ * hub open to a blocked profile, which may still list and cancel the
+ * requests it made before the block.
+ */
+function RequireRequestsEnabled({
+  children,
+  allowBlockedProfile = false,
+}: {
+  children: ReactNode;
+  allowBlockedProfile?: boolean;
+}) {
+  const t = useT();
   const status = useRequestFeatureStatus();
+  const profileRequestsAllowed = useProfileRequestsAllowed() || allowBlockedProfile;
   if (status.isLoading) {
     return (
       <div className="p-8" role="status" aria-live="polite">
-        <span className="sr-only">Loading request availability</span>
-        Loading...
+        <span className="sr-only">{t("web.common.shell.loadingRequestAvailability")}</span>
+        {t("web.ui.loading")}
       </div>
     );
   }
-  if (status.data?.requests_enabled !== true) return <Navigate to="/" replace />;
+  if (status.data?.requests_enabled !== true || !profileRequestsAllowed) {
+    return <Navigate to="/" replace />;
+  }
   return <>{children}</>;
 }
 
 /**
- * Redirects new profiles (no favorites yet, no skip flag) to the taste-seed
- * onboarding screen the first time they land on Home. Only checks on Home so
- * deep-links to other pages aren't blocked. Once the user picks any items
- * (or favorites anything by normal use), or explicitly skips, the gate stops
- * redirecting.
+ * Guards the issue pages on reporting being on: turning it off takes the
+ * reporter side away entirely, and the server refuses its reads too. A status
+ * that failed to load is unknown, not off, so it offers a retry instead.
  */
-function TasteSeedGate({ children }: { children: ReactNode }) {
-  const { profile } = useAuth();
-  const { data: favorites, isPending, isError } = useFavorites();
-  const onboarding = useOnboardingState({ enabled: profile !== null });
-
-  if (isPending || isError || !profile) return <>{children}</>;
-
-  // While the feature tour is pending (or its state unknown) the tour owns
-  // the first-run moment — it ends by handing off to /taste-seed itself, so
-  // redirecting now would jump the queue.
-  if (onboarding.data === undefined || !onboarding.data.done) return <>{children}</>;
-
-  const hasFavorites = (favorites?.length ?? 0) > 0;
-  const dismissed = isTasteSeedDismissed(profile.id);
-
-  if (!hasFavorites && !dismissed) {
-    return <Navigate to="/taste-seed" replace />;
+function RequireIssuesEnabled({ children }: { children: ReactNode }) {
+  const t = useT();
+  const status = useIssueStatus();
+  if (status.isLoading) {
+    return (
+      <div className="p-8" role="status" aria-live="polite">
+        {t("web.ui.loading")}
+      </div>
+    );
   }
+  if (status.isError && !status.data) {
+    return (
+      <div className="flex flex-col items-start gap-3 p-8" role="alert">
+        <p className="text-sm">{loadErrorDescription(status.error)}</p>
+        <Button variant="outline" size="sm" onClick={() => void status.refetch()}>
+          {t("common.tryAgain")}
+        </Button>
+      </div>
+    );
+  }
+  if (!canReportIssues(status.data)) return <Navigate to="/" replace />;
   return <>{children}</>;
 }
 
-/** Clears user-scoped query caches on profile switch or logout. */
-function QueryCacheManager() {
+/**
+ * Puts this browser's push subscription on the current login once per sign-in
+ * and profile, after the page's first content. A browser with no subscription
+ * makes no request. Impersonation is skipped: its session is not the account
+ * holder's, and the subscription would stop with it.
+ */
+function WebPushSubscriptionSync() {
+  const { user, profile } = useAuth();
+  const queryClient = useQueryClient();
+  const contentLoaded = useCriticalContentLoaded();
+  const userId = user && !user.impersonation ? user.id : null;
+  const scope = notificationScope();
+  const syncedScope = useRef<string | null>(null);
+  useEffect(() => {
+    if (userId == null || !profile || !contentLoaded) return;
+    if (syncedScope.current === scope) return;
+    syncedScope.current = scope;
+    const authority = captureProfileRequestContext();
+    if (!authority) return;
+    syncWebPushSubscription(userId, authority)
+      .then((registered) => {
+        if (registered)
+          void queryClient.invalidateQueries({
+            queryKey: [...notificationKeys.webPushSubscriptions(), scope],
+            exact: true,
+          });
+      })
+      // Nothing to show: the next page load tries again.
+      .catch(() => undefined);
+  }, [userId, profile, contentLoaded, scope, queryClient]);
+  return null;
+}
+
+/**
+ * Clears user-scoped query caches on profile switch or sign-out. An account
+ * change clears in AuthProvider, before the new account renders.
+ */
+export function QueryCacheManager() {
   const { user, profile } = useAuth();
   const qc = useQueryClient();
+  const hadUser = useRef(false);
   const prevProfileId = useRef(profile?.id);
 
   useEffect(() => {
     if (!user) {
-      qc.clear();
+      // Only a real sign-out drops the cache. Boot starts with no user while
+      // the session restores, and clearing then would discard the reads the
+      // shell already started and send them again.
+      if (hadUser.current) qc.clear();
+      hadUser.current = false;
       prevProfileId.current = undefined;
       return;
     }
+    hadUser.current = true;
     if (prevProfileId.current && prevProfileId.current !== profile?.id) {
       qc.removeQueries({ queryKey: ["favorites"] });
       qc.removeQueries({ queryKey: ["watchlist"] });
+      qc.removeQueries({ queryKey: ["notInterested"] });
       qc.removeQueries({ queryKey: ["history"] });
       qc.removeQueries({ queryKey: ["collections"] });
       qc.removeQueries({ queryKey: ["libraryPlaybackPreferences"] });
       qc.removeQueries({ queryKey: ["progress"] });
       qc.removeQueries({ queryKey: ["sections"] });
+      // Home rows poster peeks (lib/homeRows/peek) show rows as the profile sees them.
+      qc.removeQueries({ queryKey: ["home-row-peek"] });
       qc.removeQueries({ queryKey: ["calendar"] });
       qc.removeQueries({ queryKey: ["requests"] });
+      qc.removeQueries({ queryKey: ["issues"] });
       qc.removeQueries({ queryKey: ["notifications"] });
       // Recommendation rows include per-profile user_state (is_favorite, etc.);
       // the taste-seed picker depends on this for pre-selection.
@@ -364,6 +449,7 @@ function QueryCacheManager() {
 }
 
 function AppChrome() {
+  const t = useT();
   const { user, isImpersonating, endImpersonation } = useAuth();
   const navigate = useNavigate();
 
@@ -375,10 +461,11 @@ function AppChrome() {
     const returnPath = loadStoredImpersonationAdminSession()?.returnPath ?? "/admin/users";
 
     try {
-      await endImpersonation();
-      navigate(returnPath, { replace: true });
+      if (await endImpersonation()) navigate(returnPath, { replace: true });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to end impersonation");
+      toast.error(
+        error instanceof Error ? error.message : t("web.common.shell.endImpersonationFailed"),
+      );
     }
   }
 
@@ -410,16 +497,6 @@ function LegacyBrowseRedirect() {
 function LegacyWebhookSyncRedirect() {
   const { search } = useLocation();
   return <Navigate to={buildLegacyWebhookSyncRedirectTarget(search)} replace />;
-}
-
-/**
- * `/admin/autoscan` → the Autoscan tab on Libraries. The old query has to be
- * translated, not dropped: the panel's own view moved from `tab` to `view`
- * because `tab` now names the Libraries tab hosting it.
- */
-function LegacyAutoscanRedirect() {
-  const { search } = useLocation();
-  return <Navigate to={buildLegacyAutoscanRedirectTarget(search)} replace />;
 }
 
 function LegacyPersonalCatalogRedirect({
@@ -473,7 +550,13 @@ function AppRoutes() {
       <Route path="/activate" element={<ActivateDevice />} />
       <Route path="/setup" element={<SetupWizard />} />
       <Route path="/signup" element={<Signup />} />
-      <Route path="/invite/:token" element={<InviteClaim />} />
+      {/* The link's token is out of the address by now; see lib/linkToken. */}
+      <Route path="/invite" element={<InviteClaim />} />
+      <Route path="/reset-password" element={<PasswordReset />} />
+      <Route path="/forgot-password" element={<ForgotPassword />} />
+      <Route path={CHANGE_PASSWORD_PATH} element={<ChoosePassword />} />
+      {/* Shared Watch Party links: offers the native app on phones, else forwards to /rooms. */}
+      <Route path="/rooms/join" element={<WatchPartyInvite />} />
       <Route path="/household-setup" element={<HouseholdSetup />} />
       <Route
         path="/*"
@@ -506,7 +589,7 @@ function AppRoutes() {
                     </RequireProfile>
                   }
                 />
-                {/* Admin area — own layout, no profile required */}
+                {/* Admin area — own layout; RequireAdmin needs a selected profile */}
                 <Route
                   path="/admin/*"
                   element={
@@ -516,28 +599,44 @@ function AppRoutes() {
                   }
                 >
                   <Route index element={<AdminDashboard />} />
-                  <Route path="activity" element={<AdminActivity />} />
+                  <Route path="activity" element={<LegacyAdminActivityRedirect />} />
                   <Route path="logs" element={<AdminLogs />} />
                   <Route path="diagnostics" element={<AdminDiagnostics />} />
                   <Route path="libraries" element={<AdminLibraries />} />
                   <Route path="maintenance" element={<AdminMaintenance />} />
+                  <Route path="backups" element={<AdminBackups />} />
+                  <Route path="backups/:id/restore" element={<AdminBackupRestore />} />
+                  <Route
+                    path="backups/uploads/:uploadId/restore"
+                    element={<AdminBackupRestore />}
+                  />
                   <Route path="collections" element={<AdminCollections />} />
-                  <Route path="collections/new" element={<AdminCollectionEditor />} />
-                  <Route path="collections/:id/edit" element={<AdminCollectionEditor />} />
+                  {/* One page from /new to /:id/edit, so Create keeps the editor mounted. */}
+                  <Route element={<CollectionEditorPage scope="server" />}>
+                    <Route path="collections/new" />
+                    <Route path="collections/:id/edit" />
+                  </Route>
                   <Route path="requests" element={<AdminRequests />} />
-                  {/* Autoscan is a tab on Libraries now; keep old links working. */}
-                  <Route path="autoscan" element={<LegacyAutoscanRedirect />} />
+                  <Route path="requests/discover" element={<AdminRequestDiscover />} />
+                  <Route path="issues" element={<AdminIssues />} />
+                  <Route path="autoscan" element={<AdminAutoscan />} />
+                  <Route path="autoscan/activity" element={<AdminAutoscanActivity />} />
                   <Route path="history" element={<AdminPlaybackHistory />} />
+                  <Route path="insights" element={<AdminInsights />} />
                   <Route path="marker-history" element={<AdminMarkerHistory />} />
                   <Route path="history-import" element={<AdminHistoryImport />} />
                   <Route path="users" element={<AdminUsers />} />
                   <Route path="users/:id" element={<AdminUserDetail />} />
                   <Route path="access-groups" element={<AdminAccessGroups />} />
+                  <Route path="access-groups/:id" element={<AdminAccessGroups />} />
                   <Route path="devices" element={<AdminDevices />} />
                   <Route path="devices/:userId/:deviceId" element={<AdminDevices />} />
                   <Route path="nodes" element={<AdminNodes />} />
-                  <Route path="sections" element={<AdminSections />} />
+                  <Route path="downloads" element={<AdminDownloads />} />
+                  <Route path="sections" element={<AdminHomeRows />} />
+                  <Route path="home-rows" element={<LegacyAdminHomeRowsRedirect />} />
                   <Route path="plugins" element={<AdminPlugins />} />
+                  <Route path="plugins/:pluginId" element={<AdminPluginDetail />} />
                   <Route path="settings/*" element={<AdminSettingsLayout />} />
                   <Route path="policy" element={<AdminPolicyLayout />} />
                   <Route path="recommendations" element={<AdminRecommendations />} />
@@ -561,6 +660,18 @@ function AppRoutes() {
                 >
                   <Route index element={<AccountSettings />} />
                 </Route>
+                <Route
+                  path="/settings/sessions"
+                  element={
+                    <RequirePrimaryOrAdmin>
+                      <UICustomizedLayout>
+                        <SettingsLayout />
+                      </UICustomizedLayout>
+                    </RequirePrimaryOrAdmin>
+                  }
+                >
+                  <Route index element={<SignedInSessions />} />
+                </Route>
                 {/* Remaining settings use profile-scoped values and require a profile. */}
                 <Route
                   path="/settings/*"
@@ -573,9 +684,17 @@ function AppRoutes() {
                   }
                 >
                   <Route index element={null} />
-                  <Route path="appearance" element={<AppearanceSettings />} />
+                  {/* Theme choice moved to the admin; date and time formats live on
+                      Accessibility. Keep the old paths landing somewhere useful. */}
+                  <Route
+                    path="appearance"
+                    element={<Navigate to="/settings/accessibility" replace />}
+                  />
+                  <Route
+                    path="theme-editor"
+                    element={<Navigate to="/settings/accessibility" replace />}
+                  />
                   <Route path="interface" element={<InterfaceSettings />} />
-                  <Route path="theme-editor" element={<ThemeEditorSettings />} />
                   <Route path="accessibility" element={<AccessibilitySettings />} />
                   <Route path="playback" element={<PlaybackSettings />} />
                   <Route
@@ -589,15 +708,30 @@ function AppRoutes() {
                   <Route path="libraries" element={<LibrarySettings />} />
                   <Route path="history-import" element={<HistoryImportSettings />} />
                   <Route path="plex-webhooks" element={<LegacyWebhookSyncRedirect />} />
-                  <Route path="webhook-sync" element={<WebhookSyncSettings />} />
+                  <Route
+                    path="webhook-sync"
+                    element={
+                      <RequirePrimaryOrAdmin>
+                        <WebhookSyncSettings />
+                      </RequirePrimaryOrAdmin>
+                    }
+                  />
                   <Route path="watch-providers" element={<WatchProvidersSettings />} />
                   <Route path="subtitle-appearance" element={<SubtitleAppearanceSettings />} />
                   <Route path="home-screen" element={<HomeScreenSettings />} />
-                  <Route path="card-overlays" element={<CardOverlaySettings />} />
+                  {/* Card overlays merged into Navigation & Cards. */}
+                  <Route
+                    path="card-overlays"
+                    element={<Navigate to="/settings/interface" replace />}
+                  />
+                  <Route path="title-pages" element={<TitlePagesSettings />} />
                   <Route path="personalize" element={<PersonalizeSettings />} />
+                  <Route path="requests" element={<RequestsSettings />} />
                   <Route path="devices" element={<DeviceSettings />} />
                   <Route path="notifications" element={<NotificationsSettings />} />
+                  <Route path="your-data" element={<YourDataSettings />} />
                   <Route path="connect-apps" element={<ConnectAppsSettings />} />
+                  <Route path="api-keys" element={<ApiKeysSettings />} />
                   <Route path="*" element={<Navigate to="/settings/playback" replace />} />
                 </Route>
                 <Route
@@ -622,8 +756,9 @@ function AppRoutes() {
                           <Route path="/browse" element={<LegacyBrowseRedirect />} />
                           <Route path="/item/:id" element={<ItemDetail />} />
                           <Route path="/person/:id" element={<PersonDetail />} />
+                          <Route path="/box-sets/:id" element={<BoxSetPage />} />
+                          <Route path="/rooms" element={<WatchPartyHub />} />
                           <Route path="/rooms/:roomId" element={<WatchTogetherRoomPage />} />
-                          <Route path="/rooms/join" element={<WatchTogetherJoin />} />
                           <Route
                             path="/favorites"
                             element={<LegacyPersonalCatalogRedirect source="favorites" />}
@@ -637,8 +772,10 @@ function AppRoutes() {
                             element={<LegacyPersonalCatalogRedirect source="history" />}
                           />
                           <Route path="/collections" element={<Collections />} />
-                          <Route path="/collections/new" element={<CollectionEditor />} />
-                          <Route path="/collections/:id/edit" element={<CollectionEditor />} />
+                          <Route element={<CollectionEditorPage scope="personal" />}>
+                            <Route path="/collections/new" />
+                            <Route path="/collections/:id/edit" />
+                          </Route>
                           <Route
                             path="/collections/:id"
                             element={<LegacyUserCollectionRedirect />}
@@ -646,16 +783,28 @@ function AppRoutes() {
                           <Route
                             path="/requests"
                             element={
-                              <RequireRequestsEnabled>
+                              <RequireRequestsEnabled allowBlockedProfile>
                                 <Requests />
                               </RequireRequestsEnabled>
                             }
                           />
                           <Route
                             path="/requests/:mediaType/:tmdbId"
+                            element={<LegacyRequestDetailRedirect />}
+                          />
+                          <Route
+                            path="/title/:mediaType/:tmdbId"
                             element={
                               <RequireRequestsEnabled>
-                                <RequestDetail />
+                                <TitleDetail />
+                              </RequireRequestsEnabled>
+                            }
+                          />
+                          <Route
+                            path="/requests/discover/:section"
+                            element={
+                              <RequireRequestsEnabled>
+                                <RequestDiscoverSection />
                               </RequireRequestsEnabled>
                             }
                           />
@@ -695,8 +844,25 @@ function AppRoutes() {
                           <Route path="/calendar" element={<Calendar />} />
                           <Route path="/notifications" element={<Notifications />} />
                           <Route
+                            path="/issues"
+                            element={
+                              <RequireIssuesEnabled>
+                                <Issues />
+                              </RequireIssuesEnabled>
+                            }
+                          />
+                          <Route
+                            path="/issues/:id"
+                            element={
+                              <RequireIssuesEnabled>
+                                <IssueDetail />
+                              </RequireIssuesEnabled>
+                            }
+                          />
+                          {/* Retired second profile Home editor; keep old links working. */}
+                          <Route
                             path="/profile/customize-home"
-                            element={<ProfileCustomizeHome />}
+                            element={<Navigate to="/settings/home-screen" replace />}
                           />
                           <Route path="*" element={<Navigate to="/" replace />} />
                         </Routes>
@@ -715,6 +881,13 @@ function AppRoutes() {
 
 function RealtimeEventChannels() {
   const actingAdmin = useIsActingAdmin();
+  const { user } = useAuth();
+  // An account with a delegated permission (metadata curation, marker editing)
+  // uses item tools that show admin text, so it needs that catalog chunk too.
+  const delegated = (user?.permissions?.length ?? 0) > 0;
+  useEffect(() => {
+    if (delegated) requestAdminMessages();
+  }, [delegated]);
 
   useEventChannel("catalog");
   useEventChannel("user_state");
@@ -729,18 +902,105 @@ function RealtimeEventChannels() {
 }
 
 function AdminRealtimeEventChannels() {
+  // Admins see admin text outside the admin area too (server activity, item
+  // tools), so fetch its catalog chunk now rather than on first use.
+  useEffect(requestAdminMessages, []);
   useEventChannel("jobs");
   useEventChannel("sessions");
   useEventChannel("tasks");
   useEventChannel("scans");
   useEventChannel("settings");
-  return null;
+  useEventChannel("download_preparations");
+  useEventChannel("downloads");
+  // A background helper on every page: if its chunk fails to load, go without
+  // it rather than take the page down.
+  return (
+    <LocalErrorBoundary>
+      <Suspense fallback={null}>
+        <AdminDownloadPreparationsRefresh />
+      </Suspense>
+    </LocalErrorBoundary>
+  );
 }
 
 function PlaybackCapabilityPrewarmer() {
+  const { user } = useAuth();
+  const isAuthenticated = Boolean(user);
   useEffect(() => {
-    void prewarmCodecDetection();
+    void import("@/player/hooks/useCodecDetection")
+      .then(({ prewarmCodecDetection }) => prewarmCodecDetection())
+      .catch(() => {
+        // The watch page imports the same module and probes on its own, so a
+        // failed warm-up only costs that probe's wait when playback starts.
+      });
   }, []);
+  useEffect(() => {
+    // The browser decoder probe can start a GPU process and compile shaders,
+    // which takes seconds on some drivers. Only a signed-in session can play,
+    // so the login screen never pays for it, and it waits for an idle moment
+    // rather than competing with the first paint.
+    if (!isAuthenticated) return;
+    return scheduleWhenIdle(() => {
+      void Promise.all([import("@/player/engine/settings"), import("@/player/engine/capabilities")])
+        .then(([{ isBrowserDecodingEnabled }, { probeEngineCapabilities }]) => {
+          if (isBrowserDecodingEnabled()) {
+            return probeEngineCapabilities();
+          }
+          return null;
+        })
+        .catch(() => {
+          // The watch page probes on mount if idle warm-up failed.
+        });
+    });
+  }, [isAuthenticated]);
+  return null;
+}
+
+/**
+ * Keeps a connection speed reading for Auto quality, so it can tell a
+ * 4K-capable link from a slow one. Signed-out screens stay quiet; once a
+ * profile is active, the app reads what the server keeps for this connection
+ * and runs the quick test only when no reading proves the link (see
+ * bandwidth-probe.ts). The reads are profile-scoped, and the test's target
+ * follows the profile's libraries, so a profile switch starts over.
+ */
+export function BandwidthProbePrewarmer() {
+  const { user, profile } = useAuth();
+  const profileId = user ? profile?.id : undefined;
+  useEffect(() => {
+    if (!profileId) return;
+    let cancelled = false;
+    let cleanup: (() => void) | undefined;
+    void import("@/player/bandwidth-probe")
+      .then(({ scheduleBandwidthProbe }) => {
+        if (!cancelled) cleanup = scheduleBandwidthProbe();
+      })
+      .catch(() => {
+        // Without a measurement Auto plans from the device and source alone.
+      });
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
+  }, [profileId]);
+  return null;
+}
+
+/**
+ * Reads which artwork widths the server takes once the first screen has its
+ * content, so the read never queues ahead of it. The answer is kept for the
+ * next visit, which sizes its first screen from it at once.
+ */
+function ArtworkCapabilityReader() {
+  const { user } = useAuth();
+  const isAuthenticated = Boolean(user);
+  const contentLoaded = useCriticalContentLoaded();
+  useEffect(() => {
+    if (!isAuthenticated || !contentLoaded) return;
+    const controller = new AbortController();
+    void loadImageCapabilities(controller.signal);
+    return () => controller.abort();
+  }, [isAuthenticated, contentLoaded]);
   return null;
 }
 
@@ -777,13 +1037,16 @@ function AppShell() {
         <ErrorBoundary>
           <BrandingProvider>
             <ThemeProvider>
-              <CustomThemeProvider>
+              <LocaleProvider>
                 <DateTimeFormatProvider>
                   <WatchPlaybackProvider>
                     <AudiobookPlaybackProvider>
                       <RealtimeEventsProvider>
                         <PlaybackCapabilityPrewarmer />
                         <RouteChunkPrewarmer />
+                        <BandwidthProbePrewarmer />
+                        <ArtworkCapabilityReader />
+                        <WebPushSubscriptionSync />
                         <RealtimeEventChannels />
                         <ScrollRestorationManager />
                         <NavigationDirectionManager />
@@ -800,7 +1063,7 @@ function AppShell() {
                     </AudiobookPlaybackProvider>
                   </WatchPlaybackProvider>
                 </DateTimeFormatProvider>
-              </CustomThemeProvider>
+              </LocaleProvider>
             </ThemeProvider>
           </BrandingProvider>
         </ErrorBoundary>

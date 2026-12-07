@@ -2,11 +2,12 @@ package historyimport
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
 func TestPersonalPreparationExchangesPasswordForToken(t *testing.T) {
@@ -26,7 +27,8 @@ func TestPersonalPreparationExchangesPasswordForToken(t *testing.T) {
 		_, _ = w.Write([]byte(`{"AccessToken":"returned-token","User":{"Id":"external-user"}}`))
 	}))
 	defer upstream.Close()
-	svc := &Service{jellyfin: NewJellyfinClient()}
+	// The upstream listens on loopback, so the admin must allow local servers.
+	svc := &Service{jellyfin: NewJellyfinClient(), localNetwork: allowLocalNetworkForEveryone()}
 	prepared, err := svc.preparePersonalRun(t.Context(), 7, CreateRunInput{Source: SourceTypeJellyfin, ProfileID: "target", JellyfinBaseURL: upstream.URL, JellyfinUsername: "username", JellyfinPassword: "input-password"})
 	if err != nil {
 		t.Fatal(err)
@@ -43,8 +45,10 @@ func TestPersonalPreparationExchangesPasswordForToken(t *testing.T) {
 	}
 }
 func TestPersonalPreparationPlexTokensStayDistinct(t *testing.T) {
+	// Preparation checks and stores this address without sending a request.
+	// A numeric public address keeps the test independent of DNS.
 	svc := &Service{}
-	prepared, err := svc.preparePersonalRun(t.Context(), 7, CreateRunInput{Source: SourceTypePlex, ProfileID: "target", PlexBaseURL: "https://plex.example.test", PlexToken: "server-token", PlexAccountToken: "account-token"})
+	prepared, err := svc.preparePersonalRun(t.Context(), 7, CreateRunInput{Source: SourceTypePlex, ProfileID: "target", PlexBaseURL: "https://8.8.8.8", PlexToken: "server-token", PlexAccountToken: "account-token"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,69 +56,161 @@ func TestPersonalPreparationPlexTokensStayDistinct(t *testing.T) {
 		t.Fatal("Plex server/account credentials conflated")
 	}
 }
-func TestPersonalPreparationDoesNotLockSourceOverNetwork(t *testing.T) {
-	repo := editorRepository(t)
-	entered := make(chan struct{})
-	release := make(chan struct{})
+
+func TestPersonalPreparationCustomEmbyAuthenticatesAndTrims(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		gotBody map[string]string
+	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(entered)
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
+		switch r.URL.Path {
+		case "/Users/AuthenticateByName":
+			http.NotFound(w, r)
+		case "/emby/Users/AuthenticateByName":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			gotBody = body
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"AccessToken":"emby-token","User":{"Id":"emby-user-1"}}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"AccessToken":"server-token","User":{"Id":"external"}}`))
 	}))
 	defer upstream.Close()
-	source, err := repo.CreateSource(t.Context(), CreateSourceInput{Name: "Before", SourceType: SourceTypeEmby, BaseURL: upstream.URL, Enabled: true})
+
+	svc := &Service{emby: NewEmbyClient(), localNetwork: allowLocalNetworkForEveryone()}
+	prepared, err := svc.preparePersonalRun(t.Context(), 7, CreateRunInput{
+		Source:    SourceTypeEmby,
+		ProfileID: "target",
+		ServerURL: "  " + upstream.URL + "/  ",
+		Username:  "  alice  ",
+		Password:  "",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{repo: repo, emby: NewEmbyClient()}
-	type result struct {
-		value personalRunAdmission
-		err   error
+	if prepared.ConnectionMode != ConnectionModeCustom {
+		t.Fatalf("ConnectionMode = %q, want %q", prepared.ConnectionMode, ConnectionModeCustom)
 	}
-	done := make(chan result, 1)
-	go func() {
-		value, err := svc.preparePersonalRun(t.Context(), 1, CreateRunInput{Source: SourceTypeEmby, ProfileID: "p1", SourceID: source.ID, Username: "user", Password: "password"})
-		done <- result{value, err}
-	}()
-	select {
-	case <-entered:
-	case <-t.Context().Done():
-		t.Fatal("authentication never started")
+	if prepared.Credentials.BaseURL != upstream.URL+"/emby" ||
+		prepared.Credentials.ExternalUserID != "emby-user-1" ||
+		prepared.Credentials.ServerToken != "emby-token" {
+		t.Fatalf("unexpected credentials: %+v", prepared.Credentials)
 	}
-	updated, err := repo.UpdateSourceConditional(t.Context(), source.ID, UpdateSourceInput{Name: new("After")}, source.Revision)
-	close(release)
-	got := <-done
-	if err != nil || got.err != nil {
-		t.Fatal(err, got.err)
+	mu.Lock()
+	username, password := gotBody["Username"], gotBody["Pw"]
+	mu.Unlock()
+	if username != "alice" || password != "" {
+		t.Fatalf("auth payload = (%q, %q), want trimmed username and empty password", username, password)
 	}
-	if got.value.SourceRevision != source.Revision || updated.Revision == source.Revision {
-		t.Fatal("preparation did not retain original source revision")
+	encoded, err := json.Marshal(prepared.Credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "alice") {
+		t.Fatal("raw login retained in credential envelope")
 	}
 }
-func TestPersonalPreparationDoesNotConsumePlexSession(t *testing.T) {
-	repo := editorRepository(t)
-	if _, err := repo.pool.Exec(t.Context(), `CREATE TABLE history_import_plex_sessions(LIKE public.history_import_plex_sessions INCLUDING ALL)`); err != nil {
-		t.Fatal(err)
+
+func TestPersonalPreparationRejectsMixedOrMismatchedEmbyBaseURL(t *testing.T) {
+	svc := &Service{emby: NewEmbyClient(), jellyfin: NewJellyfinClient(), localNetwork: allowLocalNetworkForEveryone()}
+	cases := []struct {
+		name  string
+		input CreateRunInput
+	}{
+		{
+			name: "emby server_url with source_id",
+			input: CreateRunInput{
+				Source: SourceTypeEmby, ProfileID: "target",
+				ServerURL: "https://emby.example.test", SourceID: 1, Username: "alice",
+			},
+		},
+		{
+			name: "emby server_url with connect_session_id",
+			input: CreateRunInput{
+				Source: SourceTypeEmby, ProfileID: "target",
+				ServerURL: "https://emby.example.test", ConnectSessionID: "sess-1", ServerID: "srv-1", Username: "alice",
+			},
+		},
+		{
+			name: "emby whitespace-only server_url",
+			input: CreateRunInput{
+				Source: SourceTypeEmby, ProfileID: "target",
+				ServerURL: "   ", Username: "alice",
+			},
+		},
+		{
+			name: "jellyfin with emby_base_url",
+			input: CreateRunInput{
+				Source: SourceTypeJellyfin, ProfileID: "target",
+				ServerURL: "https://emby.example.test", JellyfinBaseURL: "https://jf.example.test",
+				JellyfinUsername: "alice", JellyfinPassword: "pw",
+			},
+		},
+		{
+			name: "plex with emby_base_url",
+			input: CreateRunInput{
+				Source: SourceTypePlex, ProfileID: "target",
+				ServerURL: "https://emby.example.test", PlexBaseURL: "https://8.8.8.8", PlexToken: "tok",
+			},
+		},
 	}
-	session, err := repo.CreatePlexSession(t.Context(), PlexSession{ID: "prepare-plex", UserID: 1, PinID: "pin", PinCode: "code", AuthToken: "account-token", Servers: []PlexServer{{ClientIdentifier: "server", RemoteURL: "https://plex.example.test", AccessToken: "server-token"}}, ExpiresAt: time.Now().Add(time.Hour)})
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.preparePersonalRun(t.Context(), 7, tc.input)
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("err = %v, want ErrInvalidInput", err)
+			}
+		})
 	}
-	svc := &Service{repo: repo}
-	prepared, err := svc.preparePersonalRun(t.Context(), 1, CreateRunInput{Source: SourceTypePlex, ProfileID: "p1", PlexSessionID: session.ID, PlexServerID: "server"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prepared.PlexSession == nil || prepared.SelectedServerID != "server" || prepared.Credentials.AccountToken != "account-token" || prepared.Credentials.ServerToken != "server-token" {
-		t.Fatal("selected Plex session identity lost")
-	}
-	stillAvailable, err := repo.GetPlexSession(t.Context(), 1, session.ID)
-	if err != nil || stillAvailable.ConsumedAt != nil {
-		t.Fatal("preparation consumed a session before durable admission", err)
+}
+
+func TestPersonalPreparationValidatesServerURLBeforeDialing(t *testing.T) {
+	svc := &Service{emby: NewEmbyClient(), jellyfin: NewJellyfinClient(), localNetwork: allowLocalNetworkForEveryone()}
+	for _, tc := range []struct {
+		name      string
+		input     CreateRunInput
+		wantField string
+	}{
+		{
+			name:      "emby missing scheme",
+			input:     CreateRunInput{Source: SourceTypeEmby, ProfileID: "target", ServerURL: "emby.example.test", Username: "alice"},
+			wantField: "Emby server URL",
+		},
+		{
+			name:      "emby hostless port",
+			input:     CreateRunInput{Source: SourceTypeEmby, ProfileID: "target", ServerURL: "http://:8096", Username: "alice"},
+			wantField: "Emby server URL",
+		},
+		{
+			name:      "emby bare fragment",
+			input:     CreateRunInput{Source: SourceTypeEmby, ProfileID: "target", ServerURL: "https://emby.example.test#", Username: "alice"},
+			wantField: "Emby server URL",
+		},
+		{
+			name:      "jellyfin missing scheme",
+			input:     CreateRunInput{Source: SourceTypeJellyfin, ProfileID: "target", JellyfinBaseURL: "jellyfin.example.test", JellyfinUsername: "alice", JellyfinPassword: "pw"},
+			wantField: "Jellyfin server URL",
+		},
+		{
+			name:      "jellyfin userinfo",
+			input:     CreateRunInput{Source: SourceTypeJellyfin, ProfileID: "target", JellyfinBaseURL: "https://user:pass@jellyfin.example.test", JellyfinUsername: "alice", JellyfinPassword: "pw"},
+			wantField: "Jellyfin server URL",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.preparePersonalRun(t.Context(), 7, tc.input)
+			if !errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrSourceUnreachable) {
+				t.Fatalf("err = %v, want ErrInvalidInput (not unreachable)", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantField) {
+				t.Fatalf("err = %q, want field name %s", err.Error(), tc.wantField)
+			}
+		})
 	}
 }

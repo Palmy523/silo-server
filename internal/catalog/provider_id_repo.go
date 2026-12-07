@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Silo-Server/silo-server/internal/bookid"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -234,20 +235,21 @@ func normalizeDurableProviderIDs(providerIDs map[string]string) []models.MediaIt
 		}
 		entries = append(entries, models.MediaItemProviderID{
 			Provider:   provider,
-			ProviderID: providerID,
+			ProviderID: bookid.CanonicalProviderID(provider, providerID),
 		})
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
-		leftRank, leftOK := preferredProviderIDOrder[strings.ToLower(entries[i].Provider)]
-		rightRank, rightOK := preferredProviderIDOrder[strings.ToLower(entries[j].Provider)]
+		left, right := strings.ToLower(entries[i].Provider), strings.ToLower(entries[j].Provider)
+		leftRank, leftOK := preferredProviderIDOrder[left]
+		rightRank, rightOK := preferredProviderIDOrder[right]
 		switch {
 		case leftOK && rightOK && leftRank != rightRank:
 			return leftRank < rightRank
 		case leftOK != rightOK:
 			return leftOK
-		case strings.ToLower(entries[i].Provider) != strings.ToLower(entries[j].Provider):
-			return strings.ToLower(entries[i].Provider) < strings.ToLower(entries[j].Provider)
+		case left != right:
+			return left < right
 		default:
 			return entries[i].ProviderID < entries[j].ProviderID
 		}
@@ -359,6 +361,14 @@ func (r *ProviderIDRepository) GetByContentIDs(ctx context.Context, contentIDs [
 // item, leaving unmanaged providers (excludedProviderIDs, e.g. the scanner's
 // manga_series identity anchor) intact.
 func (r *ProviderIDRepository) ReplaceByContentID(ctx context.Context, contentID string, providerIDs map[string]string) error {
+	return r.inItemLockedTx(ctx, contentID, func(tx pgx.Tx, itemType string) error {
+		return r.ReplaceByContentIDTx(ctx, tx, contentID, itemType, providerIDs)
+	})
+}
+
+// inItemLockedTx runs write in a transaction holding the item's row lock and
+// commits it. write gets the item's type.
+func (r *ProviderIDRepository) inItemLockedTx(ctx context.Context, contentID string, write func(tx pgx.Tx, itemType string) error) error {
 	if strings.TrimSpace(contentID) == "" {
 		return fmt.Errorf("content_id is required")
 	}
@@ -369,15 +379,18 @@ func (r *ProviderIDRepository) ReplaceByContentID(ctx context.Context, contentID
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	// Lock the item before its provider rows, as an admin's ID edit does. A
+	// replace that deleted the rows first would wait on the edit's item lock
+	// for its inserts while the edit waits on the deleted rows: a deadlock.
 	var itemType string
-	if err := tx.QueryRow(ctx, `SELECT type FROM media_items WHERE content_id = $1`, contentID).Scan(&itemType); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT type FROM media_items WHERE content_id = $1 FOR NO KEY UPDATE`, contentID).Scan(&itemType); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("loading item type for %s: content not found", contentID)
 		}
 		return fmt.Errorf("loading item type for %s: %w", contentID, err)
 	}
 
-	if err := r.ReplaceByContentIDTx(ctx, tx, contentID, itemType, providerIDs); err != nil {
+	if err := write(tx, itemType); err != nil {
 		return err
 	}
 
@@ -402,8 +415,26 @@ func (r *ProviderIDRepository) ReplaceByContentIDTx(
 	if itemType == "" {
 		return fmt.Errorf("item_type is required")
 	}
-	entries := normalizeDurableProviderIDs(providerIDs)
+	return replaceDurableProviderIDsTx(ctx, tx, contentID, itemType, durableEditionIDs(itemType, providerIDs))
+}
 
+// durableEditionIDs returns the entries of providerIDs that ReplaceByContentIDTx
+// stores for an item of itemType. A book's work-level keys are claims
+// (media_item_work_ids), never durable IDs; the table's CHECK rejects them.
+func durableEditionIDs(itemType string, providerIDs map[string]string) []models.MediaItemProviderID {
+	editionIDs, _ := bookid.SplitWorkIDs(itemType, providerIDs)
+	return normalizeDurableProviderIDs(editionIDs)
+}
+
+// replaceDurableProviderIDsTx replaces the item's managed provider ID rows with
+// entries.
+func replaceDurableProviderIDsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	contentID string,
+	itemType string,
+	entries []models.MediaItemProviderID,
+) error {
 	// Preserve providers Replace does not manage (see excludedProviderIDs):
 	// query-only inputs and the scanner's manga_series identity anchor.
 	if _, err := tx.Exec(ctx, `

@@ -14,28 +14,40 @@ import (
 
 // The profiles domain: household members of a login account.
 
+// ProfileAvatar is a profile's avatar as every profile projection reports it.
+type ProfileAvatar struct {
+	Avatar       string `json:"avatar" doc:"Avatar reference; empty when none" example:"preset:fox"`
+	AvatarURL    string `json:"avatar_url,omitempty" format:"uri-reference" doc:"Where to fetch the avatar; absent when there is none to fetch" example:"/avatars/presets/fox.png"`
+	AvatarSource string `json:"avatar_source" enum:"none,preset,upload" example:"preset"`
+}
+
+func profileAvatarOf(avatar, url, source string) ProfileAvatar {
+	return ProfileAvatar{Avatar: avatar, AvatarURL: url, AvatarSource: source}
+}
+
 // Profile is one household member.
 type Profile struct {
-	ID                         ID      `json:"id" example:"1"`
-	Name                       string  `json:"name" example:"Alice"`
-	Avatar                     string  `json:"avatar" doc:"Avatar reference; empty when none" example:"preset:fox"`
-	AvatarURL                  string  `json:"avatar_url,omitempty" doc:"Where to fetch the avatar; absent when there is none to fetch" example:"/avatars/presets/fox.png"`
-	AvatarSource               string  `json:"avatar_source" enum:"none,preset,upload" example:"preset"`
+	ID   ID     `json:"id" example:"1"`
+	Name string `json:"name" example:"Alice"`
+	ProfileAvatar
 	HasPIN                     bool    `json:"has_pin" example:"false"`
 	IsChild                    bool    `json:"is_child" example:"false"`
 	IsPrimary                  bool    `json:"is_primary" doc:"The household parent (not the server admin role)" example:"true"`
 	MaxContentRating           string  `json:"max_content_rating" doc:"Content-rating ceiling; empty means none" example:"PG-13"`
-	QualityPreference          string  `json:"quality_preference" doc:"Free-form until the vocabulary is ratified (#135). Canonical values today: auto, original, 720p, 1080p, 2160p, 4k; empty when unset" example:"auto"`
-	Language                   string  `json:"language" doc:"Preferred audio language (ISO 639-1); empty inherits" example:"en"`
-	PreferredMetadataLanguage  string  `json:"preferred_metadata_language" doc:"Metadata language (ISO 639-1); empty inherits the library's" example:"en"`
-	SubtitleLanguage           string  `json:"subtitle_language" doc:"Preferred subtitle language (ISO 639-1); empty inherits" example:"en"`
+	MaxAdvisoryAge             *int    `json:"max_advisory_age" nullable:"true" minimum:"1" maximum:"21" doc:"Advisory-age limit: titles whose advisory age (for example Common Sense Media's 13+) is above it are hidden from the profile. Titles with no advisory age are limited by max_content_rating alone unless require_advisory_age is set; null means no limit" example:"12"`
+	RequireAdvisoryAge         bool    `json:"require_advisory_age" doc:"Hide titles with no advisory age as well, so the profile sees only titles an advisory service rated at or under max_advisory_age. Advisory ages are looked up over time, so on a large library a profile with this set starts with few titles. No effect without max_advisory_age" example:"false"`
+	RequestsAllowed            bool    `json:"requests_allowed" doc:"Whether the profile may make and follow requests and use request discovery. False keeps it out of those even when the account may request; it can still list, read and cancel the requests it made before. The account's own requests switch still applies on top. Set by the household manager" example:"true"`
+	QualityPreference          string  `json:"quality_preference" doc:"Free-form until the vocabulary is ratified (#135). Canonical values today: auto, 720p, 1080p, 2160p, 4k; original is a deprecated alias of auto; empty when unset" example:"auto"`
+	Language                   string  `json:"language" pattern:"^(?:[a-z]{2,3}(?:-[0-9A-Za-z]{1,8})*|x(?:-[0-9A-Za-z]{1,8})+)?$" doc:"Preferred audio language: BCP 47 tag, ISO 639-1 where one exists (en, pt-BR), or x-silo-original for each item's original language; empty inherits" example:"en"`
+	PreferredMetadataLanguage  string  `json:"preferred_metadata_language" pattern:"^(?:[a-z]{2,3}(?:-[0-9A-Za-z]{1,8})*|x(?:-[0-9A-Za-z]{1,8})+)?$" doc:"Metadata language: BCP 47 tag (en, pt-BR), or x-silo-original for each item's original language; empty inherits the library's" example:"en"`
+	SubtitleLanguage           string  `json:"subtitle_language" pattern:"^(?:[a-z]{2,3}(?:-[0-9A-Za-z]{1,8})*|x(?:-[0-9A-Za-z]{1,8})+)?$" doc:"Preferred subtitle language: BCP 47 tag, ISO 639-1 where one exists (en, pt-BR); empty inherits" example:"en"`
 	SubtitleMode               string  `json:"subtitle_mode" doc:"Free-form until the vocabulary is ratified (#135). Canonical values today: auto, always, off, default, forced_only; empty when unset" example:"auto"`
 	AutoSkipIntro              bool    `json:"auto_skip_intro" example:"true"`
 	AutoSkipCredits            bool    `json:"auto_skip_credits" example:"false"`
 	AutoSkipRecap              bool    `json:"auto_skip_recap" example:"false"`
 	AutoPlayNextPreview        bool    `json:"auto_play_next_preview" example:"false"`
 	ShowForcedSubtitles        bool    `json:"show_forced_subtitles" example:"false"`
-	LibraryRestrictionsEnabled bool    `json:"library_restrictions_enabled" example:"false"`
+	LibraryRestrictionsEnabled bool    `json:"library_restrictions_enabled" doc:"Whether the profile is limited to allowed_library_ids within its account's libraries. The primary profile is never limited: it sees every library its account can access and hides libraries through its settings instead" example:"false"`
 	AllowedLibraryIDs          []ID    `json:"allowed_library_ids" doc:"Libraries the profile may see when restrictions are enabled" example:"[\"1\",\"2\"]"`
 	MaxPlaybackQuality         string  `json:"max_playback_quality" doc:"Playback ceiling. Canonical values: 1080p, 2160p; empty means none. Older profiles may carry other stored values" example:"1080p"`
 	CreatedAt                  Instant `json:"created_at" example:"2026-01-02T03:04:05.000Z"`
@@ -50,17 +62,20 @@ type ProfileUpdate struct {
 	PIN                        Patch[string] `json:"pin,omitzero" minLength:"1" maxLength:"72" doc:"New PIN, 1 to 72 bytes; null removes the PIN. An empty string is rejected, not a clear" example:"1234"`
 	IsChild                    *bool         `json:"is_child,omitempty" nullable:"false" example:"false"`
 	MaxContentRating           Patch[string] `json:"max_content_rating,omitzero" doc:"Content-rating ceiling; null removes it" example:"PG-13"`
-	QualityPreference          *string       `json:"quality_preference,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, original, 720p, 1080p, 2160p, 4k" example:"auto"`
-	Language                   Patch[string] `json:"language,omitzero" doc:"Preferred audio language (ISO 639-1); null inherits" example:"en"`
-	PreferredMetadataLanguage  Patch[string] `json:"preferred_metadata_language,omitzero" doc:"Metadata language (ISO 639-1); null inherits the library's" example:"en"`
-	SubtitleLanguage           Patch[string] `json:"subtitle_language,omitzero" doc:"Preferred subtitle language (ISO 639-1); null inherits" example:"en"`
+	MaxAdvisoryAge             Patch[int]    `json:"max_advisory_age,omitzero" minimum:"1" maximum:"21" doc:"Advisory-age limit: titles whose advisory age (for example Common Sense Media's 13+) is above it are hidden from the profile. Titles with no advisory age are limited by max_content_rating alone unless require_advisory_age is set; null removes it" example:"12"`
+	RequireAdvisoryAge         *bool         `json:"require_advisory_age,omitempty" nullable:"false" doc:"Hide titles with no advisory age as well, so the profile sees only titles an advisory service rated at or under max_advisory_age. Advisory ages are looked up over time, so on a large library a profile with this set starts with few titles. No effect without max_advisory_age" example:"true"`
+	RequestsAllowed            *bool         `json:"requests_allowed,omitempty" nullable:"false" doc:"Whether the profile may make and follow requests and use request discovery. False keeps it out of those even when the account may request; it can still list, read and cancel the requests it made before. The account's own requests switch still applies on top. Set by the household manager" example:"false"`
+	QualityPreference          *string       `json:"quality_preference,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, 720p, 1080p, 2160p, 4k; original is a deprecated alias of auto" example:"auto"`
+	Language                   Patch[string] `json:"language,omitzero" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Preferred audio language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; x-silo-original picks each item's original language; null inherits" example:"en"`
+	PreferredMetadataLanguage  Patch[string] `json:"preferred_metadata_language,omitzero" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Metadata language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; x-silo-original picks each item's original language; null inherits the library's" example:"en"`
+	SubtitleLanguage           Patch[string] `json:"subtitle_language,omitzero" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Preferred subtitle language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; null inherits" example:"en"`
 	SubtitleMode               *string       `json:"subtitle_mode,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, always, off, default, forced_only" example:"auto"`
 	AutoSkipIntro              *bool         `json:"auto_skip_intro,omitempty" nullable:"false" example:"true"`
 	AutoSkipCredits            *bool         `json:"auto_skip_credits,omitempty" nullable:"false" example:"false"`
 	AutoSkipRecap              *bool         `json:"auto_skip_recap,omitempty" nullable:"false" example:"false"`
 	AutoPlayNextPreview        *bool         `json:"auto_play_next_preview,omitempty" nullable:"false" example:"false"`
 	ShowForcedSubtitles        *bool         `json:"show_forced_subtitles,omitempty" nullable:"false" example:"false"`
-	LibraryRestrictionsEnabled *bool         `json:"library_restrictions_enabled,omitempty" nullable:"false" example:"false"`
+	LibraryRestrictionsEnabled *bool         `json:"library_restrictions_enabled,omitempty" nullable:"false" doc:"Limits the profile to allowed_library_ids. The primary profile can't be limited: true, or a non-empty allowed_library_ids, fails validation on it" example:"false"`
 	AllowedLibraryIDs          *[]ID         `json:"allowed_library_ids,omitempty" nullable:"false" doc:"Replaces the allowlist with these unique library identifiers; an empty array allows none" example:"[\"1\",\"2\"]"`
 	MaxPlaybackQuality         Patch[string] `json:"max_playback_quality,omitzero" enum:"1080p,2160p" doc:"Playback ceiling; null removes it" example:"1080p"`
 }
@@ -79,13 +94,18 @@ type ProfileUpdateInput struct {
 // fieldMaxPlaybackQuality is the member the v1 handler rejects by name.
 const fieldMaxPlaybackQuality = "max_playback_quality"
 
+// fieldMaxAdvisoryAge is the profile's advisory-age limit member.
+const fieldMaxAdvisoryAge = "max_advisory_age"
+
 // codeProfileManagement is the v1 error code for a household-management
 // check the caller did not pass (an unverified PIN-locked primary profile).
 const codeProfileManagement = "profile_management"
 
-// locationAllowedLibraryIDs is the problem location of the allowlist member.
+// locationAllowedLibraryIDs is the problem location of the profile allowlist
+// member; locationLibraryIDs is the account, access group and invitation one.
 const (
 	locationAllowedLibraryIDs = locationBody + ".allowed_library_ids"
+	locationLibraryIDs        = locationBody + ".library_ids"
 	locationPIN               = locationBody + ".pin"
 )
 
@@ -97,6 +117,8 @@ const memberAvatar = "avatar"
 var profileUpdateNullable = map[string]bool{
 	memberAvatar: true, "pin": true, "max_content_rating": true, "language": true,
 	"preferred_metadata_language": true, "subtitle_language": true, fieldMaxPlaybackQuality: true,
+	// null removes the advisory-age limit, like the other access ceilings.
+	fieldMaxAdvisoryAge: true,
 }
 
 // ProfileOutput is a single-profile response.
@@ -109,6 +131,19 @@ type ProfileOutput struct {
 type ProfileCollection struct {
 	Collection[Profile]
 	AvatarUploadEnabled bool `json:"avatar_upload_enabled" doc:"Whether this server accepts avatar uploads (an avatar store is configured)" example:"true"`
+	// MaxAdvisoryAgeSupported is the feature flag for the advisory-age limit.
+	// updateProfile and createProfile reject unknown members, so a client must
+	// not send max_advisory_age to a server that does not report this.
+	MaxAdvisoryAgeSupported bool `json:"max_advisory_age_supported" doc:"Whether profiles accept max_advisory_age and the server enforces it" example:"true"`
+	// RequireAdvisoryAgeSupported is the same kind of flag for
+	// require_advisory_age, which arrived after max_advisory_age: a server can
+	// report the first and not the second.
+	RequireAdvisoryAgeSupported bool `json:"require_advisory_age_supported" doc:"Whether profiles accept require_advisory_age and the server enforces it" example:"true"`
+	// RequestsAllowedSupported is the same kind of flag for requests_allowed.
+	RequestsAllowedSupported bool `json:"requests_allowed_supported" doc:"Whether profiles accept requests_allowed and the server enforces it" example:"true"`
+	// MaxProfiles is the household limit createProfile enforces, so a client
+	// can stop offering a new profile the server would refuse.
+	MaxProfiles *int `json:"max_profiles,omitempty" nullable:"false" minimum:"1" doc:"How many profiles this account may have, from its effective access policy; createProfile answers 409 once the household holds this many. Omitted on a remote-playback handoff, which lists only its own profile and cannot create one, and when the server could not read the limit; in that second case a client keeps offering new profiles and createProfile stays the check" example:"5"`
 }
 
 // ProfileCollectionOutput is the listProfiles response.
@@ -126,18 +161,21 @@ type ProfileCreate struct {
 	PIN                        *string `json:"pin,omitempty" nullable:"false" minLength:"1" maxLength:"72" doc:"PIN, 1 to 72 bytes" example:"1234"`
 	IsChild                    *bool   `json:"is_child,omitempty" nullable:"false" example:"false"`
 	MaxContentRating           *string `json:"max_content_rating,omitempty" nullable:"false" doc:"Content-rating ceiling" example:"PG-13"`
-	QualityPreference          *string `json:"quality_preference,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, original, 720p, 1080p, 2160p, 4k" example:"auto"`
-	Language                   *string `json:"language,omitempty" nullable:"false" doc:"Preferred audio language (ISO 639-1)" example:"en"`
-	PreferredMetadataLanguage  *string `json:"preferred_metadata_language,omitempty" nullable:"false" doc:"Metadata language (ISO 639-1)" example:"en"`
-	SubtitleLanguage           *string `json:"subtitle_language,omitempty" nullable:"false" doc:"Preferred subtitle language (ISO 639-1)" example:"en"`
+	MaxAdvisoryAge             *int    `json:"max_advisory_age,omitempty" nullable:"false" minimum:"1" maximum:"21" doc:"Advisory-age limit: titles whose advisory age (for example Common Sense Media's 13+) is above it are hidden from the profile. Titles with no advisory age are limited by max_content_rating alone unless require_advisory_age is set" example:"12"`
+	RequireAdvisoryAge         *bool   `json:"require_advisory_age,omitempty" nullable:"false" doc:"Hide titles with no advisory age as well, so the profile sees only titles an advisory service rated at or under max_advisory_age. Advisory ages are looked up over time, so on a large library a profile with this set starts with few titles. No effect without max_advisory_age" example:"true"`
+	RequestsAllowed            *bool   `json:"requests_allowed,omitempty" nullable:"false" doc:"Whether the profile may make and follow requests and use request discovery. False keeps it out of those even when the account may request; it can still list, read and cancel the requests it made before. The account's own requests switch still applies on top. Set by the household manager. Omitted means allowed" example:"false"`
+	QualityPreference          *string `json:"quality_preference,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, 720p, 1080p, 2160p, 4k; original is a deprecated alias of auto" example:"auto"`
+	Language                   *string `json:"language,omitempty" nullable:"false" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Preferred audio language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; x-silo-original picks each item's original language; omitted or empty inherits" example:"en"`
+	PreferredMetadataLanguage  *string `json:"preferred_metadata_language,omitempty" nullable:"false" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Metadata language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; x-silo-original picks each item's original language; omitted or empty inherits the library's" example:"en"`
+	SubtitleLanguage           *string `json:"subtitle_language,omitempty" nullable:"false" pattern:"^[\\s\\v\\x85\\p{Z}]*(?:[A-Za-z]{2,3}(?:[-_][0-9A-Za-z]{1,8})*|[XxIi](?:[-_][0-9A-Za-z]{1,8})+)?[\\s\\v\\x85\\p{Z}]*$" doc:"Preferred subtitle language: BCP 47 tag or ISO 639 code, any case (en, eng, pt-BR), stored in canonical form; omitted or empty inherits" example:"en"`
 	SubtitleMode               *string `json:"subtitle_mode,omitempty" nullable:"false" maxLength:"32" doc:"Free-form until the vocabulary is ratified (#135); v1 never validated it. Canonical values today: auto, always, off, default, forced_only" example:"auto"`
 	AutoSkipIntro              *bool   `json:"auto_skip_intro,omitempty" nullable:"false" example:"true"`
 	AutoSkipCredits            *bool   `json:"auto_skip_credits,omitempty" nullable:"false" example:"false"`
 	AutoSkipRecap              *bool   `json:"auto_skip_recap,omitempty" nullable:"false" example:"false"`
 	AutoPlayNextPreview        *bool   `json:"auto_play_next_preview,omitempty" nullable:"false" example:"false"`
 	ShowForcedSubtitles        *bool   `json:"show_forced_subtitles,omitempty" nullable:"false" doc:"Defaults to true when omitted" example:"true"`
-	LibraryRestrictionsEnabled *bool   `json:"library_restrictions_enabled,omitempty" nullable:"false" example:"false"`
-	AllowedLibraryIDs          *[]ID   `json:"allowed_library_ids,omitempty" nullable:"false" doc:"Unique library identifiers the profile may see when restrictions are enabled" example:"[\"1\",\"2\"]"`
+	LibraryRestrictionsEnabled *bool   `json:"library_restrictions_enabled,omitempty" nullable:"false" doc:"Limits the profile to allowed_library_ids. Must be false or omitted on an account's first profile, which becomes its primary profile" example:"false"`
+	AllowedLibraryIDs          *[]ID   `json:"allowed_library_ids,omitempty" nullable:"false" doc:"Unique library identifiers the profile may see when restrictions are enabled. Must be empty on an account's first profile, which becomes its primary profile, even with restrictions off" example:"[\"1\",\"2\"]"`
 	MaxPlaybackQuality         *string `json:"max_playback_quality,omitempty" nullable:"false" enum:"1080p,2160p" doc:"Playback ceiling" example:"1080p"`
 }
 
@@ -175,8 +213,8 @@ func registerProfiles(reg *Registry) {
 	Register(reg, Operation{
 		Operation: create,
 		// As v1 POST /profiles: the first profile on an account is
-		// bootstrapped by anyone signed in; after that an administrator or
-		// the verified primary profile manages the household.
+		// bootstrapped by anyone signed in; after that the verified primary
+		// profile manages the household, on an admin account too.
 		Class:           ClassProfileScoped,
 		ProfileOptional: true,
 		// Demo restriction is a v2 addition: v1's demo guard does not list
@@ -184,6 +222,7 @@ func registerProfiles(reg *Registry) {
 		DemoRestricted: isMutatingMethod(create.Method),
 		RetrySafety:    RetrySafetyNonRetryable,
 		ServiceBacked:  true,
+		Audited:        true,
 	}, reg.createProfile)
 
 	update := humaOp(http.MethodPatch, Prefix+"/profiles/{id}", "updateProfile", "profiles",
@@ -195,13 +234,14 @@ func registerProfiles(reg *Registry) {
 	Register(reg, Operation{
 		Operation: update,
 		// Profile scoped without a required header, as v1 PUT /profiles/{id}:
-		// an administrator or the verified primary profile manages the
-		// household, and any other caller may change only its own active
+		// the verified primary profile manages the household (on an admin
+		// account too), and any other caller may change only its own active
 		// profile's playback preferences. Non-retryable until the profiles
 		// section guards it: the profile row converges, but v1 bumps the
 		// account-wide access_policy_revision on field presence rather than
-		// an effective change, so an identical retry invalidates tokens
-		// minted in between across sibling profiles (ledger DEFECT note).
+		// an effective change, and a retried PIN advances the profile's PIN
+		// revision again, ending that profile's tokens minted in between
+		// (ledger DEFECT note).
 		Class:           ClassProfileScoped,
 		ProfileOptional: true,
 		// Demo restriction is a v2 addition: v1's demo guard does not list
@@ -209,6 +249,7 @@ func registerProfiles(reg *Registry) {
 		DemoRestricted: isMutatingMethod(update.Method),
 		RetrySafety:    RetrySafetyNonRetryable,
 		ServiceBacked:  true,
+		Audited:        true,
 	}, reg.updateProfile)
 
 	del := humaOp(http.MethodDelete, Prefix+"/profiles/{id}", "deleteProfile", "profiles",
@@ -219,8 +260,8 @@ func registerProfiles(reg *Registry) {
 	del.Errors = []int{http.StatusConflict}
 	Register(reg, Operation{
 		Operation: del,
-		// As v1 DELETE /profiles/{id}: an administrator or the verified
-		// primary profile manages the household. Repeating the delete
+		// As v1 DELETE /profiles/{id}: the verified primary profile manages
+		// the household, on an admin account too. Repeating the delete
 		// answers 404 (already gone).
 		Class:           ClassProfileScoped,
 		ProfileOptional: true,
@@ -229,13 +270,14 @@ func registerProfiles(reg *Registry) {
 		DemoRestricted: isMutatingMethod(del.Method),
 		RetrySafety:    RetrySafetyNonRetryable,
 		ServiceBacked:  true,
+		Audited:        true,
 	}, reg.deleteProfile)
 
 	Register(reg, Operation{
 		Operation: humaOp(http.MethodGet, Prefix+"/profiles/household/sessions", "listHouseholdSessions", "profiles",
 			"List the live playback sessions on the signed-in account, for a household manager."),
-		// As v1 GET /profiles/household/sessions: an administrator or the
-		// verified primary profile; a bounded, unpaginated collection.
+		// As v1 GET /profiles/household/sessions: the verified primary
+		// profile, on an admin account too; a bounded, unpaginated collection.
 		Class:           ClassProfileScoped,
 		ProfileOptional: true,
 		ServiceBacked:   true,
@@ -243,6 +285,7 @@ func registerProfiles(reg *Registry) {
 
 	verify := humaOp(http.MethodPost, Prefix+"/profiles/{id}/verify-pin", "verifyProfilePIN", "profiles",
 		"Check a profile's PIN; a match issues the X-Profile-Token that unlocks the profile for this login session.")
+	verify.Description = "Wrong PINs are counted per profile, Jellyfin password#PIN sign-ins included. Redis shares the count across server nodes; without Redis, each process counts its own attempts. Up to five attempts are allowed; the fifth wrong one locks the profile for five minutes, during which every check, even with the right PIN, is refused with 429 rate_limited and a Retry-After header giving the seconds left. A correct PIN while not locked clears the count, and an unlocked count expires five minutes after its first attempt. Each check affects the count and must not be automatically retried."
 	Register(reg, Operation{
 		Operation: verify,
 		// As v1 POST /profiles/{id}/verify-pin: any signed-in caller on the
@@ -252,7 +295,7 @@ func registerProfiles(reg *Registry) {
 		// credential.
 		Class:           ClassProfileScoped,
 		ProfileOptional: true,
-		RetrySafety:     RetrySafetyNaturalIdempotent,
+		RetrySafety:     RetrySafetyNonRetryable,
 		ServiceBacked:   true,
 	}, reg.verifyProfilePIN)
 
@@ -342,18 +385,17 @@ type PlaybackSession struct {
 	ProfileName              string  `json:"profile_name" doc:"Empty when unknown" example:"Laura"`
 	MediaFileID              ID      `json:"media_file_id" example:"42"`
 	RequestedMediaFileID     ID      `json:"requested_media_file_id" doc:"The file the client asked for before any version substitution" example:"42"`
-	ContentID                string  `json:"content_id" doc:"Catalog content id of the playing item; empty when unknown" example:"tt0111161"`
-	MediaTitle               string  `json:"media_title" example:"The Shawshank Redemption"`
-	MediaType                string  `json:"media_type" doc:"Catalog item type; empty when unknown" example:"movie"`
-	SeriesName               string  `json:"series_name" doc:"Empty unless an episode" example:""`
-	EpisodeName              string  `json:"episode_name" doc:"Empty unless an episode" example:""`
+	MediaItemID              string  `json:"media_item_id" doc:"Catalog content id of what is playing: the episode for an episode; empty when unknown" example:"tt0111161"`
+	MediaTitle               string  `json:"media_title" doc:"Episode or item title; empty when unknown" example:"The Shawshank Redemption"`
+	MediaType                string  `json:"media_type" doc:"episode, or the catalog item type; empty when unknown" example:"movie"`
+	SeriesTitle              string  `json:"series_title" doc:"Series title for an episode; empty otherwise" example:""`
 	SeasonNumber             *int    `json:"season_number" nullable:"true" doc:"null unless an episode" example:"1"`
 	EpisodeNumber            *int    `json:"episode_number" nullable:"true" doc:"null unless an episode" example:"1"`
-	PosterURL                string  `json:"poster_url" doc:"Where to fetch the poster; empty when there is none" example:"https://media.example/poster.jpg"`
+	PosterURL                string  `json:"poster_url" format:"uri-reference" doc:"Card-size poster of the title as a path on this server (a signed getArtwork path for cached art, or a signed getItemPoster link); empty when there is none" example:"/api/v2/item-posters/movie-tmdb-278?exp=1795503600&sig=example"`
 	PlayMethod               string  `json:"play_method" doc:"The negotiated method as the node reported it" example:"direct"`
 	ReportingNode            string  `json:"reporting_node" doc:"Identifier of the node serving the stream" example:"api"`
 	NodeDisplayName          string  `json:"node_display_name" doc:"Empty when the node has no display name" example:""`
-	FileDuration             *int    `json:"file_duration" nullable:"true" doc:"Seconds; null when unknown" example:"8520"`
+	FileDuration             *int    `json:"file_duration" nullable:"true" doc:"Length in seconds of what position_seconds is measured against: the file, or the whole book for a multi-file audiobook; null when unknown" example:"8520"`
 	StartedAt                Instant `json:"started_at" example:"2026-01-02T03:04:05.000Z"`
 	UpdatedAt                Instant `json:"updated_at" example:"2026-01-02T03:04:05.000Z"`
 	PositionSeconds          float64 `json:"position_seconds" example:"1234.5"`
@@ -383,14 +425,14 @@ type PlaybackSession struct {
 	SourceVideoResolution    string  `json:"source_video_resolution" doc:"Empty when unknown" example:"2160p"`
 	SourceAudioCodec         string  `json:"source_audio_codec" doc:"Empty when unknown" example:"truehd"`
 	SourceAudioChannels      *int    `json:"source_audio_channels" nullable:"true" doc:"null when unknown" example:"8"`
-	SourceAudioLanguage      string  `json:"source_audio_language" doc:"Empty when unknown" example:"eng"`
+	SourceAudioLanguage      string  `json:"source_audio_language" doc:"Language of the source audio track as the file tags it (BCP 47; older scans may carry an ISO 639-2 code or the raw tag); empty when unknown" example:"en"`
 	SourceAudioTitle         string  `json:"source_audio_title" doc:"Empty when unknown" example:""`
 	SourceAudioLayout        string  `json:"source_audio_layout" doc:"Empty when unknown" example:"7.1"`
 	RequestedVideoCodec      string  `json:"requested_video_codec" doc:"Empty when the client did not ask for one" example:""`
 	RequestedVideoResolution string  `json:"requested_video_resolution" doc:"Empty when the client did not ask for one" example:""`
 	VideoDecision            string  `json:"video_decision" doc:"Empty when unknown" example:"copy"`
 	AudioDecision            string  `json:"audio_decision" doc:"Empty when unknown" example:"copy"`
-	EffectivePlayMethod      string  `json:"effective_play_method" doc:"Bucketed method: direct, remux, transcode or audio; empty when unknown" example:"direct"`
+	EffectivePlayMethod      string  `json:"effective_play_method" doc:"Bucketed method: direct, remux, direct_stream or transcode; empty when unknown" example:"direct"`
 	IsJellyfinClient         bool    `json:"is_jellyfin_client" example:"false"`
 	RoutingWorkload          string  `json:"routing_workload" doc:"Empty when routing is unresolved" example:""`
 	RoutingExecution         string  `json:"routing_execution" doc:"Empty when routing is unresolved" example:""`
@@ -452,10 +494,10 @@ func playbackSessionOf(v handlers.PlaybackSessionView) PlaybackSession {
 		ID: ID(v.SessionID), UserID: IDFromInt(int64(v.UserID)), Username: v.Username,
 		ProfileID: optionalID(v.ProfileID), ProfileName: v.ProfileName,
 		MediaFileID: IDFromInt(int64(v.MediaFileID)), RequestedMediaFileID: IDFromInt(int64(v.RequestedMediaFileID)),
-		ContentID: v.ContentID, MediaTitle: v.MediaTitle, MediaType: v.MediaType,
-		SeriesName: v.SeriesName, EpisodeName: v.EpisodeName, SeasonNumber: v.SeasonNumber, EpisodeNumber: v.EpisodeNumber,
+		MediaItemID: v.MediaItemID, MediaTitle: v.MediaTitle, MediaType: v.MediaType,
+		SeriesTitle: v.SeriesTitle, SeasonNumber: v.SeasonNumber, EpisodeNumber: v.EpisodeNumber,
 		PosterURL: v.PosterURL, PlayMethod: v.PlayMethod, ReportingNode: v.ReportingNode, NodeDisplayName: v.NodeDisplayName,
-		FileDuration: v.FileDuration, StartedAt: NewInstant(v.StartedAt), UpdatedAt: NewInstant(v.UpdatedAt),
+		FileDuration: v.MeasuredDuration(), StartedAt: NewInstant(v.StartedAt), UpdatedAt: NewInstant(v.UpdatedAt),
 		PositionSeconds: v.PositionSeconds, IsPaused: v.IsPaused, HasPlaybackControl: v.HasPlaybackControl,
 		ClientIP: v.ClientIP, ClientName: v.ClientName, ClientVersion: v.ClientVersion, ClientBuild: v.ClientBuild,
 		ClientChannel: v.ClientChannel, ClientLabel: v.ClientLabel, ClientLabelFull: v.ClientLabelFull, ClientUserAgent: v.ClientUserAgent,
@@ -467,7 +509,7 @@ func playbackSessionOf(v handlers.PlaybackSessionView) PlaybackSession {
 		SourceVideoResolution: v.SourceVideoResolution, SourceAudioCodec: v.SourceAudioCodec, SourceAudioChannels: v.SourceAudioChannels,
 		SourceAudioLanguage: v.SourceAudioLanguage, SourceAudioTitle: v.SourceAudioTitle, SourceAudioLayout: v.SourceAudioLayout,
 		RequestedVideoCodec: v.RequestedVideoCodec, RequestedVideoResolution: v.RequestedVideoResolution,
-		VideoDecision: v.VideoDecision, AudioDecision: v.AudioDecision, EffectivePlayMethod: v.EffectivePlayMethod,
+		VideoDecision: v.VideoDecision, AudioDecision: v.AudioDecision, EffectivePlayMethod: nativeEffectivePlayMethod(v.EffectivePlayMethod),
 		IsJellyfinClient: v.IsJellyfinClient,
 		RoutingWorkload:  v.RoutingWorkload, RoutingExecution: v.RoutingExecution, RoutingExecutionNodeID: idOfIntPtr(v.RoutingExecutionNodeID),
 		RoutingExecutionNodeName: v.RoutingExecutionNodeName, RoutingEgress: v.RoutingEgress, RoutingEgressNodeID: idOfIntPtr(v.RoutingEgressNodeID),
@@ -498,7 +540,7 @@ type ProfilePINCheckInput struct {
 // an error: valid is false and no token is issued.
 type ProfileVerification struct {
 	Valid        bool            `json:"valid" doc:"Whether the PIN matched" example:"true"`
-	ProfileToken string          `json:"profile_token,omitempty" doc:"Send as X-Profile-Token with X-Profile-Id to act as the unlocked profile; bound to this login session. Absent when the PIN did not match" example:"pvt_5f3a9c1e7b2d4e8fa0c6"`
+	ProfileToken string          `json:"profile_token,omitempty" doc:"Send as X-Profile-Token with X-Profile-Id to act as the unlocked profile; bound to this login session and the profile's current PIN, so it stops being accepted when the session ends or the profile's PIN changes. Absent when the PIN did not match" example:"pvt_5f3a9c1e7b2d4e8fa0c6"`
 	ExpiresAt    NullableInstant `json:"expires_at" doc:"When the token stops being accepted; null when no token was issued or it does not expire" example:"2026-01-02T15:04:05.000Z"`
 }
 
@@ -509,7 +551,8 @@ type ProfileVerificationOutput struct {
 
 // verifyProfilePIN runs the same check and mint as v1 POST
 // /profiles/{id}/verify-pin. The token semantics are v1's: bound to the
-// caller's login session and the account's policy revision.
+// caller's login session and the profile's PIN revision (see
+// docs/architecture/profile-verification-tokens.md).
 func (reg *Registry) verifyProfilePIN(ctx context.Context, in *ProfilePINCheckInput) (*ProfileVerificationOutput, error) {
 	if reg.deps.Profiles == nil {
 		return nil, unavailable("profile")
@@ -558,14 +601,20 @@ func (reg *Registry) uploadProfileAvatar(ctx context.Context, in *ProfileAvatarU
 	if claims == nil {
 		return nil, NewProblem(TypeAuthenticationRequired, "Authentication is required.")
 	}
-	form := in.RawBody.Data()
+	return reg.putProfileAvatar(ctx, claims.UserID, string(in.ID), in.RawBody.Data())
+}
+
+// putProfileAvatar stores form's avatar on profileID of account userID and
+// answers the profile; uploadProfileAvatar and uploadAdminUserProfileAvatar
+// share it.
+func (reg *Registry) putProfileAvatar(ctx context.Context, userID int, profileID string, form *ProfileAvatarForm) (*ProfileOutput, error) {
 	if form == nil || !form.Avatar.IsSet || form.Avatar.File == nil {
 		return nil, NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
 			WithErrors(ProblemError{Location: locationAvatarPart, Code: codeRequired, Detail: "The avatar part is required."})
 	}
 	defer func() { _ = form.Avatar.Close() }()
 	view, err := reg.deps.Profiles.UploadAvatar(ctx, handlers.ProfileAvatarUpload{
-		UserID: claims.UserID, ProfileID: string(in.ID), ContentType: form.Avatar.ContentType, File: form.Avatar.File,
+		UserID: userID, ProfileID: profileID, ContentType: form.Avatar.ContentType, File: form.Avatar.File,
 	})
 	if err != nil {
 		return nil, avatarProblem(err)
@@ -632,15 +681,33 @@ func (reg *Registry) listProfiles(ctx context.Context, _ *struct{}) (*ProfileCol
 	}
 	items := make([]Profile, 0, len(view.Profiles))
 	for _, v := range view.Profiles {
+		// A remote-playback handoff sees only the profile it is bound to.
+		if claims.IsRemotePlayback() && v.ID != claims.ProfileID {
+			continue
+		}
+		// So does a profile-bound API key.
+		if claims.APIKeyProfileID != "" && v.ID != claims.APIKeyProfileID {
+			continue
+		}
 		profile, p := profileOf(v)
 		if p != nil {
 			return nil, p
 		}
 		items = append(items, profile)
 	}
+	var maxProfiles *int
+	// The handoff list is filtered to one profile, so its length says nothing
+	// about room left in the household.
+	if view.MaxProfiles >= 1 && !claims.IsRemotePlayback() && claims.APIKeyProfileID == "" {
+		maxProfiles = &view.MaxProfiles
+	}
 	return &ProfileCollectionOutput{Body: ProfileCollection{
-		Collection:          NewCollection(items),
-		AvatarUploadEnabled: view.AvatarUploadEnabled,
+		Collection:                  NewCollection(items),
+		AvatarUploadEnabled:         view.AvatarUploadEnabled,
+		MaxAdvisoryAgeSupported:     true,
+		RequireAdvisoryAgeSupported: true,
+		RequestsAllowedSupported:    true,
+		MaxProfiles:                 maxProfiles,
 	}}, nil
 }
 
@@ -655,17 +722,9 @@ func (reg *Registry) createProfile(ctx context.Context, in *ProfileCreateInput) 
 	if claims == nil {
 		return nil, NewProblem(TypeAuthenticationRequired, "Authentication is required.")
 	}
-	if p := rejectNonNullableNulls(in.RawBody, nil); p != nil {
-		return nil, p
-	}
-	req, p := in.Body.toRequest()
+	req, p := reg.profileCreateRequest(ctx, in.RawBody, in.Body)
 	if p != nil {
 		return nil, p
-	}
-	if len(req.AllowedLibraryIDs) > 0 {
-		if p := reg.rejectUnknownLibraries(ctx, &req.AllowedLibraryIDs); p != nil {
-			return nil, p
-		}
 	}
 	view, err := reg.deps.Profiles.CreateProfile(ctx, handlers.ProfileCreateCommand{
 		UserID:          claims.UserID,
@@ -683,6 +742,24 @@ func (reg *Registry) createProfile(ctx context.Context, in *ProfileCreateInput) 
 	return &ProfileCreatedOutput{Location: Prefix + "/profiles/" + string(profile.ID), Body: profile}, nil
 }
 
+// profileCreateRequest validates a createProfile body and lowers it onto the
+// service request; createProfile and createAdminUserProfile share it.
+func (reg *Registry) profileCreateRequest(ctx context.Context, raw []byte, body ProfileCreate) (handlers.ProfileCreateRequest, *Problem) {
+	if p := rejectNonNullableNulls(raw, nil); p != nil {
+		return handlers.ProfileCreateRequest{}, p
+	}
+	req, p := body.toRequest()
+	if p != nil {
+		return req, p
+	}
+	if len(req.AllowedLibraryIDs) > 0 {
+		if p := reg.rejectUnknownLibraries(ctx, &req.AllowedLibraryIDs, locationAllowedLibraryIDs); p != nil {
+			return req, p
+		}
+	}
+	return req, nil
+}
+
 // toRequest lowers the create body onto the v1 request, where an omitted
 // member is the zero value v1 decodes for an absent one.
 func (c ProfileCreate) toRequest() (handlers.ProfileCreateRequest, *Problem) {
@@ -698,12 +775,21 @@ func (c ProfileCreate) toRequest() (handlers.ProfileCreateRequest, *Problem) {
 		return *p
 	}
 	flag := func(p *bool) bool { return p != nil && *p }
+	number := func(p *int) int {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
 	req := handlers.ProfileCreateRequest{
 		Name:                       c.Name,
 		Avatar:                     str(c.Avatar),
 		PIN:                        str(c.PIN),
 		IsChild:                    flag(c.IsChild),
 		MaxContentRating:           str(c.MaxContentRating),
+		MaxAdvisoryAge:             number(c.MaxAdvisoryAge),
+		RequireAdvisoryAge:         flag(c.RequireAdvisoryAge),
+		RequestsBlocked:            c.RequestsAllowed != nil && !*c.RequestsAllowed,
 		QualityPreference:          str(c.QualityPreference),
 		Language:                   str(c.Language),
 		PreferredMetadataLanguage:  str(c.PreferredMetadataLanguage),
@@ -737,14 +823,8 @@ func (reg *Registry) updateProfile(ctx context.Context, in *ProfileUpdateInput) 
 	if claims == nil {
 		return nil, NewProblem(TypeAuthenticationRequired, "Authentication is required.")
 	}
-	if p := rejectNonNullableNulls(in.RawBody, profileUpdateNullable); p != nil {
-		return nil, p
-	}
-	req, p := in.Body.toRequest()
+	req, p := reg.profileUpdateRequest(ctx, in.RawBody, in.Body)
 	if p != nil {
-		return nil, p
-	}
-	if p := reg.rejectUnknownLibraries(ctx, req.AllowedLibraryIDs); p != nil {
 		return nil, p
 	}
 	view, err := reg.deps.Profiles.UpdateProfile(ctx, handlers.ProfileUpdateCommand{
@@ -764,11 +844,29 @@ func (reg *Registry) updateProfile(ctx context.Context, in *ProfileUpdateInput) 
 	return &ProfileOutput{Body: profile}, nil
 }
 
-// rejectUnknownLibraries refuses an allowlist naming a library that does not
-// exist. The store's row-by-row insert would otherwise hit the library
-// foreign key (a 500) on Postgres, and persist a dangling id where no key
-// is enforced. A nil or empty allowlist has nothing to check.
-func (reg *Registry) rejectUnknownLibraries(ctx context.Context, ids *[]int) *Problem {
+// profileUpdateRequest validates an updateProfile body and lowers it onto the
+// service request; updateProfile and updateAdminUserProfile share it.
+func (reg *Registry) profileUpdateRequest(ctx context.Context, raw []byte, body ProfileUpdate) (handlers.ProfileUpdateRequest, *Problem) {
+	if p := rejectNonNullableNulls(raw, profileUpdateNullable); p != nil {
+		return handlers.ProfileUpdateRequest{}, p
+	}
+	req, p := body.toRequest()
+	if p != nil {
+		return req, p
+	}
+	if p := reg.rejectUnknownLibraries(ctx, req.AllowedLibraryIDs, locationAllowedLibraryIDs); p != nil {
+		return req, p
+	}
+	return req, nil
+}
+
+// rejectUnknownLibraries refuses a library list naming a library that does not
+// exist, reporting it at location. A profile allowlist's row-by-row insert
+// would otherwise hit the library foreign key (a 500) on Postgres; the
+// database silently drops an unknown id from account, access group and
+// invitation lists, so the client hears about it here. A nil or empty list
+// has nothing to check.
+func (reg *Registry) rejectUnknownLibraries(ctx context.Context, ids *[]int, location string) *Problem {
 	if ids == nil || len(*ids) == 0 {
 		return nil
 	}
@@ -786,7 +884,7 @@ func (reg *Registry) rejectUnknownLibraries(ctx context.Context, ids *[]int) *Pr
 	for _, id := range *ids {
 		if !known[id] {
 			return NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
-				WithErrors(ProblemError{Location: locationAllowedLibraryIDs, Code: codeInvalid, Detail: "unknown library identifier: " + strconv.Itoa(id)})
+				WithErrors(ProblemError{Location: location, Code: codeInvalid, Detail: "unknown library identifier: " + strconv.Itoa(id)})
 		}
 	}
 	return nil
@@ -858,6 +956,9 @@ func (u ProfileUpdate) toRequest() (handlers.ProfileUpdateRequest, *Problem) {
 		PIN:                        clear(u.PIN),
 		IsChild:                    u.IsChild,
 		MaxContentRating:           clear(u.MaxContentRating),
+		MaxAdvisoryAge:             advisoryAgePatch(u.MaxAdvisoryAge),
+		RequireAdvisoryAge:         u.RequireAdvisoryAge,
+		RequestsBlocked:            negate(u.RequestsAllowed),
 		QualityPreference:          u.QualityPreference,
 		Language:                   clear(u.Language),
 		PreferredMetadataLanguage:  clear(u.PreferredMetadataLanguage),
@@ -879,6 +980,33 @@ func (u ProfileUpdate) toRequest() (handlers.ProfileUpdateRequest, *Problem) {
 		req.AllowedLibraryIDs = &ids
 	}
 	return req, nil
+}
+
+// negate lowers requests_allowed onto the stored block: nil stays nil (leave
+// it untouched), and a value flips.
+func negate(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := !*b
+	return &v
+}
+
+// advisoryAgePatch lowers the advisory-age member onto the v1 request, where
+// nil leaves the limit unchanged and 0 clears it.
+func advisoryAgePatch(p Patch[int]) *int {
+	if !p.Present {
+		return nil
+	}
+	return ptr(p.Value) // Null leaves 0: the clearing form
+}
+
+// advisoryAgeOf renders a stored advisory-age limit, 0 meaning none.
+func advisoryAgeOf(age int) *int {
+	if age <= 0 {
+		return nil
+	}
+	return &age
 }
 
 // libraryIDsOf lowers an allowlist onto store identifiers. The store
@@ -915,13 +1043,14 @@ func profileOf(v handlers.ProfileView) (Profile, *Problem) {
 	return Profile{
 		ID:                         ID(v.ID),
 		Name:                       v.Name,
-		Avatar:                     v.Avatar,
-		AvatarURL:                  v.AvatarURL,
-		AvatarSource:               v.AvatarSource,
+		ProfileAvatar:              profileAvatarOf(v.Avatar, v.AvatarURL, v.AvatarSource),
 		HasPIN:                     v.HasPIN,
 		IsChild:                    v.IsChild,
 		IsPrimary:                  v.IsPrimary,
 		MaxContentRating:           v.MaxContentRating,
+		MaxAdvisoryAge:             advisoryAgeOf(v.MaxAdvisoryAge),
+		RequireAdvisoryAge:         v.RequireAdvisoryAge,
+		RequestsAllowed:            !v.RequestsBlocked,
 		QualityPreference:          v.QualityPreference,
 		Language:                   v.Language,
 		PreferredMetadataLanguage:  v.PreferredMetadataLanguage,

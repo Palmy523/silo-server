@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Silo-Server/silo-server/internal/catalog"
 )
@@ -26,13 +27,25 @@ type itemsQuery struct {
 	specificCollectionIDs  []string
 	itemTypes              []string
 	genreName              string
+	genres                 []string
+	years                  []int
+	recursive              bool
+	disableImages          bool
+	disableUserData        bool
+	enableImageTypes       map[string]bool
+	seasonNumber           *int
+	totalOverride          *int
 	isFavorite             bool
 	isResumable            bool
-	hasItemTypeFilter      bool // true when IncludeItemTypes or ExcludeItemTypes was present in the request
-	wantsBoxSets           bool // true when IncludeItemTypes contains BoxSet
-	wantsViews             bool // true when IncludeItemTypes contains CollectionFolder
-	sortExplicit           bool // true when SortBy was present in the request
-	needsDetailFields      bool // true when requested Fields include detail-level data (e.g. MediaSources)
+	isNotFolder            bool   // Filters=IsNotFolder or IsFolder=false: leaf items only
+	includesOnlyLeafTypes  bool   // IncludeItemTypes names Episode and no Series or Season
+	includesEpisode        bool   // IncludeItemTypes names Episode
+	hasItemTypeFilter      bool   // true when IncludeItemTypes or ExcludeItemTypes was present in the request
+	wantsBoxSets           bool   // true when IncludeItemTypes contains BoxSet
+	wantsViews             bool   // true when IncludeItemTypes contains CollectionFolder
+	sortExplicit           bool   // true when SortBy was present in the request
+	sortByKey              string // the SortBy key parseSort selects, lowercased; "" when no key maps
+	needsDetailFields      bool   // true when requested Fields include detail-level data (e.g. MediaSources)
 	itemType               string
 	sort                   string
 	order                  string
@@ -40,6 +53,11 @@ type itemsQuery struct {
 	isPlayed               *bool // nil = not specified
 	imageTypeLimit         *int  // nil = not specified
 	requireBackdrop        bool  // true when ImageTypes includes Backdrop (filter, not just a hint)
+	audioLanguages         []string
+	subtitleLanguages      []string
+	hasRootFilter          bool // a Jellyfin 12 HasFilters parameter was sent; see jellyfinRootFilterParams
+	unmatchedIDFilter      bool // GenreIds, PersonIds, or StudioIds was sent but no value names a genre, person, or studio
+	unmatchedItemIDs       bool // Ids was sent but no value names an item, collection, season, library view, or the Collections view
 	mediaTypes             []string
 	mediaTypesSet          map[string]bool
 	mediaTypesExplicit     bool
@@ -47,8 +65,24 @@ type itemsQuery struct {
 	fieldsExplicit         bool            // true when Fields was in the request
 	startItemID            string          // raw encoded ID from StartItemId param
 	adjacentTo             string          // raw encoded ID from AdjacentTo param
+	// Jellyfin browse filters served by catalog compat predicates.
+	nameLessThan            string
+	nameStartsWithOrGreater string
+	excludeIDs              []string // decoded content IDs from ExcludeItemIds
+	studios                 []string // decoded studio names from StudioIds
+	officialRatings         []string
+	minCommunityRating      float64
+	minCriticRating         float64 // minimum rt_critic score; set only while that source is shown
+	minPremiereDate         string  // YYYY-MM-DD
+	maxPremiereDate         string  // YYYY-MM-DD
+	countOnly               bool    // Limit=0 was sent: only TotalRecordCount is wanted
+	limitDefaulted          bool    // Limit was absent, so limit holds the default page size
 }
 
+// parseItemsQuery parses a request with the Rotten Tomatoes critic score
+// hidden: CriticRating sorts as an unknown key and MinCriticRating is ignored.
+// Handlers that serve items use ItemsHandler.parseItemsQuery, which adds them
+// back while the administrator shows that score.
 func parseItemsQuery(r *http.Request, codec *ResourceIDCodec) itemsQuery {
 	q := newCaseInsensitiveQuery(r.URL.Query())
 	result := itemsQuery{
@@ -58,10 +92,32 @@ func parseItemsQuery(r *http.Request, codec *ResourceIDCodec) itemsQuery {
 		searchTerm:             strings.TrimSpace(q.Get("SearchTerm")),
 		namePrefix:             strings.TrimSpace(firstNonEmpty(q.Get("NameStartsWith"), q.Get("StartsWith"))),
 		maxOfficialRating:      strings.TrimSpace(q.Get("MaxOfficialRating")),
-		sort:                   mapSortBy(q.Get("SortBy")),
-		order:                  mapSortOrder(q.Get("SortOrder")),
-	}
 
+		recursive:       parseBool(q.Get("Recursive"), false),
+		disableImages:   !parseBool(q.Get("EnableImages"), true),
+		disableUserData: !parseBool(q.Get("EnableUserData"), true),
+	}
+	result.sort, result.order = parseSort(q.Get("SortBy"), q.Get("SortOrder"), false)
+
+	result.genres = splitNonemptyGenres(q.Get("Genres"))
+	for year := range strings.SplitSeq(q.Get("Years"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(year)); err == nil && n > 0 {
+			result.years = append(result.years, n)
+		}
+	}
+	if raw := q.Get("Season"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			result.seasonNumber = new(n)
+		}
+	}
+	// Jellyfin Web repeats the parameter once per type, so every value counts.
+	// A list with no types means every type, as in Jellyfin.
+	if kinds := splitCommaValues(q.Values("EnableImageTypes")); len(kinds) > 0 {
+		result.enableImageTypes = map[string]bool{}
+		for _, kind := range kinds {
+			result.enableImageTypes[strings.ToLower(kind)] = true
+		}
+	}
 	if parentID := strings.TrimSpace(q.Get("ParentId")); parentID != "" {
 		if libraryID, err := codec.DecodeIntID(EncodedIDLibrary, parentID); err == nil {
 			result.parentLibraryID = int(libraryID)
@@ -77,25 +133,40 @@ func parseItemsQuery(r *http.Request, codec *ResourceIDCodec) itemsQuery {
 		}
 	}
 
-	if ids := strings.TrimSpace(q.Get("Ids")); ids != "" {
-		parts := strings.SplitSeq(ids, ",")
-		for part := range parts {
-			raw := strings.TrimSpace(part)
+	// Every repeated Ids value counts, as in idsRequestCollectionsView.
+	if ids := splitCommaValues(q.Values("Ids")); len(ids) > 0 {
+		keepsRouting := false
+		for _, raw := range ids {
 			if decoded, err := decodeItemID(codec, raw); err == nil && decoded != "" {
 				result.specificIDs = append(result.specificIDs, decoded)
 			} else if collectionID, collErr := codec.DecodeStringID(EncodedIDCollection, raw); collErr == nil && collectionID != "" {
 				result.specificCollectionIDs = append(result.specificCollectionIDs, collectionID)
+			} else if _, libErr := codec.DecodeIntID(EncodedIDLibrary, raw); libErr == nil || isCollectionsViewID(raw) {
+				// A library or Collections view ID is routed as it was
+				// before unmatched Ids returned empty.
+				keepsRouting = true
+			} else if seasonID, seasonErr := codec.DecodeStringID(EncodedIDSeason, raw); seasonErr == nil && seasonID != "" {
+				// The Ids filter does not serve season IDs, so a request
+				// that names a season keeps its earlier routing too (a
+				// series ParentId still lists its seasons).
+				keepsRouting = true
 			}
 		}
+		// A repeated ID would otherwise come back twice.
+		result.specificIDs = normalizeContentIDs(result.specificIDs)
+		result.specificCollectionIDs = normalizeContentIDs(result.specificCollectionIDs)
+		result.unmatchedItemIDs = len(result.specificIDs) == 0 && len(result.specificCollectionIDs) == 0 && !keepsRouting
 	}
 	if genreIDs := strings.TrimSpace(firstNonEmpty(q.Get("GenreIds"), q.Get("GenreItems"))); genreIDs != "" {
+		matched := false
 		for part := range strings.SplitSeq(genreIDs, ",") {
 			decoded, err := codec.DecodeStringID(EncodedIDGenre, strings.TrimSpace(part))
 			if err == nil && decoded != "" {
-				result.genreName = decoded
-				break
+				result.genres = append(result.genres, decoded)
+				matched = true
 			}
 		}
+		result.unmatchedIDFilter = !matched
 	}
 
 	if personIDs := strings.TrimSpace(q.Get("PersonIds")); personIDs != "" {
@@ -109,7 +180,36 @@ func parseItemsQuery(r *http.Request, codec *ResourceIDCodec) itemsQuery {
 				break
 			}
 		}
+		if result.personID == 0 {
+			result.unmatchedIDFilter = true
+		}
 	}
+
+	result.countOnly = strings.TrimSpace(q.Get("Limit")) == "0"
+	result.limitDefaulted = strings.TrimSpace(q.Get("Limit")) == ""
+	result.nameLessThan = strings.TrimSpace(q.Get("NameLessThan"))
+	result.nameStartsWithOrGreater = strings.TrimSpace(q.Get("NameStartsWithOrGreater"))
+	for _, raw := range splitCommaValues(q.Values("ExcludeItemIds")) {
+		if decoded, err := decodeItemID(codec, raw); err == nil && decoded != "" {
+			result.excludeIDs = append(result.excludeIDs, decoded)
+		}
+	}
+	if studioIDs := splitPipeOrCommaValues(q.Values("StudioIds")); len(studioIDs) > 0 {
+		for _, raw := range studioIDs {
+			if decoded, err := codec.DecodeStringID(EncodedIDStudio, raw); err == nil && decoded != "" {
+				result.studios = append(result.studios, decoded)
+			}
+		}
+		if len(result.studios) == 0 {
+			result.unmatchedIDFilter = true
+		}
+	}
+	result.officialRatings = splitPipeOrCommaValues(q.Values("OfficialRatings"))
+	if rating, err := strconv.ParseFloat(strings.TrimSpace(q.Get("MinCommunityRating")), 64); err == nil && rating > 0 {
+		result.minCommunityRating = rating
+	}
+	result.minPremiereDate = parsePremiereDateBound(q.Get("MinPremiereDate"), true)
+	result.maxPremiereDate = parsePremiereDateBound(q.Get("MaxPremiereDate"), false)
 
 	rawItemTypes := q.Values("IncludeItemTypes")
 	rawExcludedItemTypes := q.Values("ExcludeItemTypes")
@@ -117,16 +217,35 @@ func parseItemsQuery(r *http.Request, codec *ResourceIDCodec) itemsQuery {
 	result.itemTypes = effectiveItemTypes(rawItemTypes, rawExcludedItemTypes)
 	result.wantsBoxSets = includeItemTypesContain(rawItemTypes, "boxset")
 	result.wantsViews = includeItemTypesContain(rawItemTypes, "collectionfolder")
+	includedTypes := mapIncludeItemTypes(rawItemTypes)
+	result.includesEpisode = itemTypesContain(includedTypes, "episode")
+	result.includesOnlyLeafTypes = result.includesEpisode &&
+		!itemTypesContain(includedTypes, "series") && !itemTypesContain(includedTypes, "season")
 	result.sortExplicit = strings.TrimSpace(q.Get("SortBy")) != ""
+	result.sortByKey = selectedSortKey(q.Get("SortBy"), false)
 	if result.sort == "latest_episode_added" && !itemTypesOnlySeries(result.itemTypes) {
 		result.sort = "created_at"
 	}
 	if len(result.itemTypes) > 0 {
 		result.itemType = result.itemTypes[0]
 	}
+	// Jellyfin 12 language filters. As upstream, HasSubtitles=false asks for
+	// items without subtitles, which makes a subtitle-language list moot.
+	result.audioLanguages = splitCommaValues(q.Values("AudioLanguages"))
+	if !strings.EqualFold(strings.TrimSpace(q.Get("HasSubtitles")), "false") {
+		result.subtitleLanguages = splitCommaValues(q.Values("SubtitleLanguages"))
+	}
+	result.hasRootFilter = hasAnyNonEmptyParam(q, jellyfinRootFilterParams)
 	result.isFavorite = hasFilter(q.Get("Filters"), "IsFavorite") || parseBool(q.Get("IsFavorite"), false)
 	result.isResumable = hasFilter(q.Get("Filters"), "IsResumable")
+	result.isNotFolder = hasFilter(q.Get("Filters"), "IsNotFolder") || strings.EqualFold(strings.TrimSpace(q.Get("IsFolder")), "false")
 
+	if hasFilter(q.Get("Filters"), "IsPlayed") {
+		result.isPlayed = new(true)
+	}
+	if hasFilter(q.Get("Filters"), "IsUnplayed") {
+		result.isPlayed = new(false)
+	}
 	// IsPlayed filter.
 	if isPlayedRaw := q.Get("IsPlayed"); isPlayedRaw != "" {
 		val := strings.EqualFold(isPlayedRaw, "true") || isPlayedRaw == "1"
@@ -222,11 +341,33 @@ func buildLatestBrowseParams(query itemsQuery) url.Values {
 	// vs "created_at" which forces a full-library top-N heapsort.
 	params.Set("sort", "recently_added")
 	params.Set("order", "desc")
+	// Latest returns a bare array, so a total would be discarded. Counting it
+	// with an unplayed filter scanned the whole library: 27–42 s on a large one.
+	params.Set("include_total", "false")
 	return params
 }
 
 func buildBrowseParams(query itemsQuery) url.Values {
 	params := url.Values{}
+	if query.isPlayed != nil || query.isFavorite || query.isResumable {
+		params.Set("compose_state", "true")
+	}
+	if len(query.genres) > 0 {
+		params.Set("genres", strings.Join(query.genres, "|"))
+	}
+	if len(query.years) > 0 {
+		values := make([]string, len(query.years))
+		for i, year := range query.years {
+			values[i] = strconv.Itoa(year)
+		}
+		params.Set("years", strings.Join(values, ","))
+	}
+	if query.searchTerm != "" {
+		params.Set("search_term", query.searchTerm)
+	}
+	if len(query.specificIDs) > 0 {
+		params.Set("content_ids", strings.Join(query.specificIDs, ","))
+	}
 	params.Set("limit", strconv.Itoa(query.limit))
 	params.Set("offset", strconv.Itoa(query.startIndex))
 	if len(query.itemTypes) > 0 {
@@ -241,6 +382,33 @@ func buildBrowseParams(query itemsQuery) url.Values {
 	if query.namePrefix != "" {
 		params.Set("name_prefix", query.namePrefix)
 	}
+	if query.nameLessThan != "" {
+		params.Set("name_less_than", query.nameLessThan)
+	}
+	if query.nameStartsWithOrGreater != "" {
+		params.Set("name_at_least", query.nameStartsWithOrGreater)
+	}
+	if len(query.excludeIDs) > 0 {
+		params.Set("exclude_content_ids", strings.Join(query.excludeIDs, ","))
+	}
+	if len(query.studios) > 0 {
+		params.Set("studios", strings.Join(query.studios, "|"))
+	}
+	if len(query.officialRatings) > 0 {
+		params.Set("official_ratings", strings.Join(query.officialRatings, "|"))
+	}
+	if query.minCommunityRating > 0 {
+		params.Set("min_community_rating", strconv.FormatFloat(query.minCommunityRating, 'f', -1, 64))
+	}
+	if query.minCriticRating > 0 {
+		params.Set("min_critic_rating", strconv.FormatFloat(query.minCriticRating, 'f', -1, 64))
+	}
+	if query.minPremiereDate != "" {
+		params.Set("min_premiere_date", query.minPremiereDate)
+	}
+	if query.maxPremiereDate != "" {
+		params.Set("max_premiere_date", query.maxPremiereDate)
+	}
 	if query.sort != "" {
 		params.Set("sort", query.sort)
 	}
@@ -248,6 +416,15 @@ func buildBrowseParams(query itemsQuery) url.Values {
 		params.Set("order", query.order)
 	}
 	params.Set("include_total", strconv.FormatBool(query.enableTotalRecordCount))
+	if query.countOnly {
+		params.Set("count_only", "true")
+	}
+	if query.isFavorite {
+		params.Set("is_favorite", "true")
+	}
+	if query.isResumable {
+		params.Set("is_resumable", "true")
+	}
 	if query.personID > 0 {
 		params.Set("person_id", strconv.FormatInt(query.personID, 10))
 	}
@@ -264,7 +441,73 @@ func buildBrowseParams(query itemsQuery) url.Values {
 	if query.requireBackdrop {
 		params.Set("require_backdrop", "true")
 	}
+	if len(query.audioLanguages) > 0 {
+		params.Set("audio_languages", strings.Join(query.audioLanguages, ","))
+	}
+	if len(query.subtitleLanguages) > 0 {
+		params.Set("subtitle_languages", strings.Join(query.subtitleLanguages, ","))
+	}
 	return params
+}
+
+// jellyfinRootFilterParams are the GET /Items parameters that set a field of
+// Jellyfin 12's InternalItemsQuery.HasFilters. From 12.0 a user-root request
+// carrying any of them searches the libraries recursively instead of listing
+// them, even when Recursive is absent, so Silo must not fall back to the
+// library views even for filters it cannot apply. LocationTypes and
+// ExcludeLocationTypes are deliberately left out: Silo has no virtual items,
+// and older clients send ExcludeLocationTypes=Virtual on their library-list
+// request.
+//
+//nolint:goconst // Jellyfin GET /Items parameter names, listed verbatim.
+var jellyfinRootFilterParams = []string{
+	"IncludeItemTypes", "ExcludeItemTypes", "MediaTypes", "VideoTypes", "ImageTypes",
+	"Genres", "GenreIds", "Years", "Tags", "OfficialRatings", "Studios", "StudioIds",
+	"Artists", "ArtistIds", "AlbumArtistIds", "ContributingArtistIds", "ExcludeArtistIds",
+	"Albums", "AlbumIds", "Person", "PersonIds", "PersonTypes", "SeriesStatus",
+	"ExcludeItemIds", "AudioLanguages", "SubtitleLanguages", "Filters",
+	"IsFavorite", "IsPlayed", "IsMissing", "IsUnaired", "Is3D", "IsHd", "Is4K", "IsLocked",
+	"IsPlaceHolder", "IsMovie", "IsSports", "IsKids", "IsNews", "IsSeries",
+	"HasImdbId", "HasTmdbId", "HasTvdbId", "HasOverview", "HasOfficialRating",
+	"HasParentalRating", "HasThemeSong", "HasThemeVideo", "HasSubtitles",
+	"HasSpecialFeature", "HasTrailer", "MinCriticRating", "MinCommunityRating",
+	"MinOfficialRating", "IndexNumber", "ParentIndexNumber", "MinWidth", "MinHeight",
+	"MaxWidth", "MaxHeight", "MinPremiereDate", "MaxPremiereDate", "MinDateLastSaved",
+	"MinDateLastSavedForUser", "AdjacentTo", "NameStartsWith", "NameStartsWithOrGreater",
+	"NameLessThan", "SearchTerm",
+}
+
+func hasAnyNonEmptyParam(q caseInsensitiveQuery, keys []string) bool {
+	for _, key := range keys {
+		if hasNonEmptyValues(q.Values(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitCommaValues flattens repeated and comma-delimited query values into
+// trimmed, non-empty entries.
+func splitCommaValues(values []string) []string {
+	var out []string
+	for _, raw := range values {
+		for part := range strings.SplitSeq(raw, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+// splitPipeOrCommaValues flattens repeated values delimited by either '|'
+// (Jellyfin's binder for StudioIds and OfficialRatings) or ','.
+func splitPipeOrCommaValues(values []string) []string {
+	var out []string
+	for _, raw := range values {
+		out = append(out, splitCommaValues(strings.Split(raw, "|"))...)
+	}
+	return out
 }
 
 func favoriteItemsNeedBrowseFilters(query itemsQuery) bool {
@@ -427,36 +670,77 @@ func parseMediaTypes(rawValues []string) []string {
 	return result
 }
 
-func mapSortBy(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(strings.Split(raw, ",")[0])) {
+// parseSort maps Jellyfin's parallel SortBy/SortOrder lists to one browse sort
+// and order. The catalog sorts by one key, so the first key Silo maps wins and
+// takes the SortOrder entry at the same position. Jellyfin sorts ascending
+// when that entry is absent; without SortBy, Silo keeps its newest-first rail
+// default. Unmapped keys alone fall back to created_at. CriticRating maps only
+// while criticShown.
+func parseSort(sortBy, sortOrder string, criticShown bool) (sort, order string) {
+	keys := strings.Split(sortBy, ",")
+	orders := strings.Split(sortOrder, ",")
+	position := 0
+	sort = catalog.BrowseSortCreatedAt
+	for i, key := range keys {
+		if mapped, ok := requestSortKey(key, criticShown); ok {
+			sort, position = mapped, i
+			break
+		}
+	}
+	orderRaw := ""
+	if position < len(orders) {
+		orderRaw = orders[position]
+	}
+	return sort, mapSortOrder(orderRaw, strings.TrimSpace(sortBy) != "")
+}
+
+// sortKey maps one Jellyfin SortBy key. Episode-order keys map to "" — the
+// natural season/episode order episode browses already use — rather than to
+// created_at.
+func sortKey(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "sortname", "name":
-		return "sort_title"
+		return catalog.BrowseSortTitle, true
 	case "datecreated":
-		return "created_at"
+		return catalog.BrowseSortCreatedAt, true
 	case "premiered", "premieredate":
-		return "release_date"
+		return catalog.BrowseSortReleaseDate, true
 	case "productionyear":
-		return "year"
+		return catalog.BrowseSortYear, true
 	case "communityrating":
-		return "rating_imdb"
+		return catalog.BrowseSortRatingIMDB, true
+	case sortKeyCriticRating:
+		return catalog.BrowseSortRatingRTCritic, true
 	case "random":
-		return "random"
+		return "random", true
 	case "dateplayed":
-		return "created_at"
+		return catalog.BrowseSortCreatedAt, true
 	case "datelastcontentadded":
 		// Jellyfin's standard "Latest" sort for TV libraries: shows ordered
 		// by their most recently added episode (issue #202).
-		return "latest_episode_added"
+		return "latest_episode_added", true
+	case "indexnumber", "parentindexnumber", "airedepisodeorder":
+		return "", true
 	default:
-		return "created_at"
+		return "", false
 	}
 }
 
-func mapSortOrder(raw string) string {
-	if strings.EqualFold(raw, "Ascending") {
+// mapSortOrder maps one Jellyfin SortOrder entry to a browse order. Jellyfin
+// sorts an explicit SortBy ascending when SortOrder is absent (Wholphin relies
+// on this for episode lists); requests without SortBy keep Silo's
+// newest-first rail default.
+func mapSortOrder(raw string, explicitSort bool) string {
+	switch raw = strings.TrimSpace(raw); {
+	case strings.EqualFold(raw, "Ascending"):
 		return "asc"
+	case strings.EqualFold(raw, "Descending"):
+		return catalog.BrowseOrderDescending
+	case explicitSort:
+		return "asc"
+	default:
+		return catalog.BrowseOrderDescending
 	}
-	return "desc"
 }
 
 func parseRequestedFields(raw string) map[string]bool {
@@ -486,15 +770,18 @@ func parseRequestedFields(raw string) map[string]bool {
 // mediasources is listed because BrowseRepository does not yet project
 // per-file media metadata. When the LATERAL JOIN against media_files lands
 // (catalog SQL performance overhaul plan §3.2 part b), it can be removed.
-var fieldsRequiringDetail = map[string]struct{}{
-	"people":       {},
-	"chapters":     {},
-	"mediastreams": {},
-	"mediasources": {},
-}
+var fieldsRequiringDetail = parseRequestedFields("RemoteTrailers,ProviderIds,People,Chapters,MediaStreams,MediaSources")
+
+// Lowercased Fields keys for the list path's file-backed video size.
+const (
+	fieldWidth  = "width"
+	fieldHeight = "height"
+	fieldIsHD   = "ishd"
+)
 
 // fieldsServedByList enumerates Fields values that mapping.go's itemFromList
-// can populate — gated by `if allFields || fields[X]` blocks. Anything outside
+// can populate — gated by `if allFields || fields[X]` blocks — plus the
+// file-backed ones applyListFileFields fills in afterwards. Anything outside
 // this set AND outside fieldsRequiringDetail is silently dropped from
 // list-path responses (no detail fetch is triggered to fill it).
 //
@@ -511,6 +798,9 @@ var fieldsServedByList = map[string]struct{}{
 	"productionlocations": {},
 	"criticrating":        {},
 	"mediasourcecount":    {},
+	fieldWidth:            {},
+	fieldHeight:           {},
+	fieldIsHD:             {},
 	"providerids":         {},
 }
 
@@ -613,4 +903,76 @@ func (q caseInsensitiveQuery) Values(key string) []string {
 		return q.raw[orig]
 	}
 	return nil
+}
+
+// hasCompatBrowseFilters reports Jellyfin filters that only the catalog browse
+// path applies.
+func (q itemsQuery) hasCompatBrowseFilters() bool {
+	return q.nameLessThan != "" || q.nameStartsWithOrGreater != "" || len(q.excludeIDs) > 0 || len(q.studios) > 0 ||
+		len(q.officialRatings) > 0 || q.minCommunityRating > 0 || q.minCriticRating > 0 || q.minPremiereDate != "" || q.maxPremiereDate != ""
+}
+
+// parsePremiereDateBound converts a Jellyfin Min/MaxPremiereDate instant to
+// the inclusive YYYY-MM-DD bound the catalog compares. Jellyfin compares the
+// instant with premiere dates at midnight UTC, so a minimum with a time of day
+// starts the next UTC day and a maximum ends on its own UTC day.
+func parsePremiereDateBound(raw string, isMin bool) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if t, err := parseJellyfinDate(raw); err == nil {
+		t = t.UTC()
+		day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		if isMin && t.After(day) {
+			day = day.AddDate(0, 0, 1)
+		}
+		return day.Format("2006-01-02")
+	}
+	if len(raw) >= 10 {
+		if _, err := time.Parse("2006-01-02", raw[:10]); err == nil {
+			return raw[:10]
+		}
+	}
+	return ""
+}
+
+// hasIntersectingFilters selects catalog predicate composition before specialized
+// rails can discard filters. Unfiltered rails keep their episode-aware semantics.
+func (q itemsQuery) hasIntersectingFilters() bool {
+	return len(q.genres) > 0 || len(q.years) > 0 || q.hasCompatBrowseFilters() || q.genreName != "" || q.personID > 0 || q.requireBackdrop || len(q.audioLanguages) > 0 || len(q.subtitleLanguages) > 0 || q.maxOfficialRating != "" || q.namePrefix != "" || (q.searchTerm != "" && (q.isFavorite || q.isPlayed != nil || q.isResumable || q.sortExplicit)) || (q.isFavorite && (q.isPlayed != nil || q.isResumable)) || (q.isResumable && q.isPlayed != nil)
+}
+
+// matchesNothing reports whether an ID filter names nothing, so the request
+// returns an empty page rather than an unfiltered browse. An unresolvable Ids
+// with no other filter still lists the library views, as Jellyfin does for an
+// Ids value that is not a GUID.
+func (q itemsQuery) matchesNothing() bool {
+	return q.unmatchedIDFilter || (q.unmatchedItemIDs && !q.listsUserRootViews())
+}
+
+// listsUserRootViews reports whether a /Items request with no parent, type,
+// user-state, search, or Jellyfin 12 HasFilters parameter lists the user's
+// library views rather than searching the catalog.
+func (q itemsQuery) listsUserRootViews() bool {
+	return q.parentLibraryID == 0 && q.parentCollectionID == "" && q.parentSeasonID == "" && q.parentItemID == "" &&
+		!q.hasItemTypeFilter && len(q.itemTypes) == 0 && !q.recursive && !q.hasRootFilter &&
+		!q.hasMemberFilters()
+}
+
+// hasMemberFilters reports whether the request narrows results by catalog
+// fields, search, or user state.
+func (q itemsQuery) hasMemberFilters() bool {
+	return q.hasIntersectingFilters() || q.searchTerm != "" || q.isFavorite || q.isPlayed != nil || q.isResumable
+}
+
+// allowsItemType reports whether the IncludeItemTypes/ExcludeItemTypes filter,
+// if any, admits the native item type.
+func (q itemsQuery) allowsItemType(itemType string) bool {
+	return !q.hasItemTypeFilter || itemTypesContain(q.itemTypes, itemType)
+}
+
+// allowsVideo reports whether the MediaTypes filter, if any, admits video.
+func (q itemsQuery) allowsVideo() bool {
+	return !q.mediaTypesExplicit || q.mediaTypesSet["video"]
 }

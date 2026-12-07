@@ -2,144 +2,203 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { stubRadixDom } from "@/pages/adminPage.test-support";
+
 import { FeaturesStep } from "./FeaturesStep";
 
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-globalThis.ResizeObserver ??= ResizeObserverStub as unknown as typeof ResizeObserver;
+stubRadixDom();
 
-const useSettingsFormMock = vi.fn();
-const useWizardContextMock = vi.fn();
-
-vi.mock("@/hooks/useSettingsForm", () => ({
-  useSettingsForm: (...args: unknown[]) => useSettingsFormMock(...args),
-}));
-
-vi.mock("../WizardContext", () => ({
-  useWizardContext: (...args: unknown[]) => useWizardContextMock(...args),
+const { settings, saved } = vi.hoisted(() => ({
+  settings: { current: {} as Record<string, string> },
+  saved: { current: undefined as Record<string, string> | undefined },
 }));
 
 vi.mock("@/hooks/queries/admin/settings", () => ({
-  useCheckAdminSettingsConnection: () => ({ isPending: false, mutateAsync: vi.fn() }),
-}));
-vi.mock("@/hooks/queries/admin/system", () => ({}));
-
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-
-const defaultValues: Record<string, string> = {
-  "notifications.apple_push_delivery_enabled": "true",
-  "notifications.android_push_delivery_enabled": "true",
-  "download.enabled": "false",
-  "recommendations.enabled": "false",
-};
-
-function mockStep(values: Record<string, string> = {}, dirtyCount = 0, loadState = {}) {
-  const formValues = { ...defaultValues, ...values };
-  const markDone = vi.fn();
-  const setSummary = vi.fn();
-  const save = vi.fn().mockResolvedValue(undefined);
-  const setValue = vi.fn((key: string, value: string) => {
-    formValues[key] = value;
-  });
-  useWizardContextMock.mockReturnValue({ markDone, setSummary });
-  useSettingsFormMock.mockReturnValue({
-    isLoading: false,
+  useAdminServerSettings: () => ({ data: settings.current, isLoading: false }),
+  useAdminSensitiveStatus: () => ({ data: { configured: [], managed_by_env: [] }, isError: false }),
+  useUpdateServerSettings: () => ({
+    mutateAsync: async (values: Record<string, string>) => {
+      saved.current = values;
+      return { values };
+    },
     isPending: false,
-    loadError: false,
-    loaded: true,
-    ...loadState,
-    getValue: (key: string) => formValues[key] ?? "",
-    setValue,
-    isDirty: () => false,
-    dirtyCount,
-    dirtyKeys: [],
-    save,
-    discard: vi.fn(),
-    isSaving: false,
-    sensitiveConfigured: [],
-    buildConnectionCheckRequest: (keys: string[]) => ({
-      values: Object.fromEntries(keys.map((key) => [key, formValues[key] ?? ""])),
-      dirty_keys: [],
-    }),
-  });
-  return { markDone, save, setValue, setSummary };
+  }),
+  useCheckAdminSettingsConnection: () => ({ mutateAsync: vi.fn(), isPending: false }),
+}));
+vi.mock("@/hooks/queries/admin/aiProviders", () => ({
+  useAIProviders: () => ({
+    data: {
+      providers: [{ id: "p1", name: "Embedder", type: "openai", capabilities: ["embeddings"] }],
+      types: [],
+    },
+    isLoading: false,
+  }),
+  useAIProviderModels: () => ({ data: { models: [] } }),
+  useAIProviderCreatePending: () => false,
+}));
+vi.mock("../WizardContext", () => ({
+  useWizardContext: () => ({ markDone: vi.fn(), setSummary: vi.fn() }),
+}));
+
+async function continueStep() {
+  await userEvent.click(screen.getByRole("button", { name: "Continue" }));
 }
 
-describe("FeaturesStep", () => {
+describe("FeaturesStep keeps unsaved edits in view", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    saved.current = undefined;
+    settings.current = {
+      "download.enabled": "false",
+      "download.server_bandwidth_mbps": "0",
+      "download.user_bandwidth_mbps": "0",
+      "markers.mode": "off",
+      "markers.lazy_playback": "true",
+      "markers.online_storage": "stored",
+      "markers.share_by_default": "true",
+      "recommendations.enabled": "false",
+      "notifications.apple_push_delivery_enabled": "true",
+      "notifications.android_push_delivery_enabled": "true",
+    };
   });
 
-  it("shows push on by default and reveals the relay disclosure on request", async () => {
-    mockStep();
+  it("shows a bandwidth edit after Downloads is turned off", async () => {
     render(<FeaturesStep />);
+    const downloads = screen.getByRole("switch", { name: "Downloads" });
+    await userEvent.click(downloads);
+    const bandwidth = screen.getByRole("spinbutton", { name: "Total download bandwidth" });
+    await userEvent.clear(bandwidth);
+    await userEvent.type(bandwidth, "50");
+    await userEvent.click(downloads);
 
-    expect(screen.getByRole("switch", { name: "Mobile push notifications" })).toBeChecked();
-    expect(screen.queryByText("Privacy disclosure")).not.toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "Total download bandwidth" })).toHaveValue(50);
+    expect(
+      screen.queryByRole("spinbutton", { name: "Per-person download bandwidth" }),
+    ).not.toBeInTheDocument();
+  });
 
-    await userEvent.click(screen.getByRole("button", { name: "What does the relay see?" }));
+  it("shows a recommendation provider edit after Recommendations is turned off", async () => {
+    render(<FeaturesStep />);
+    const recommendations = screen.getByRole("switch", { name: "Recommendations" });
+    await userEvent.click(recommendations);
+    await userEvent.click(screen.getByRole("combobox", { name: "Embedding provider" }));
+    await userEvent.click(screen.getByRole("option", { name: "Embedder" }));
+    await userEvent.click(recommendations);
 
-    expect(screen.getByText("Privacy disclosure")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "fully open source" })).toHaveAttribute(
-      "href",
-      expect.stringContaining("github.com"),
+    expect(screen.getByRole("combobox", { name: "Embedding provider" })).toHaveTextContent(
+      "Embedder",
     );
+    expect(screen.queryByRole("textbox", { name: "Model" })).not.toBeInTheDocument();
   });
 
-  it("writes both platform toggles when the admin turns push off", async () => {
-    const { setValue } = mockStep();
+  it("saves nothing after online markers are turned on and off again", async () => {
     render(<FeaturesStep />);
+    const online = screen.getByRole("switch", { name: "Skip markers from TheIntroDB and Silo" });
+    await userEvent.click(online);
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fetch when needed" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Save to library" }));
+    await userEvent.click(online);
+    await continueStep();
 
-    await userEvent.click(screen.getByRole("switch", { name: "Mobile push notifications" }));
-
-    expect(setValue).toHaveBeenCalledWith("notifications.apple_push_delivery_enabled", "false");
-    expect(setValue).toHaveBeenCalledWith("notifications.android_push_delivery_enabled", "false");
+    expect(saved.current).toBeUndefined();
   });
 
-  it("reveals bandwidth limits only while downloads are on", () => {
-    mockStep({ "download.enabled": "true" });
+  it("keeps the online storage edit in view after online markers are turned off", async () => {
+    // Lazy playback saved off: the storage choice left in view doesn't turn
+    // it on while every source is off.
+    settings.current["markers.lazy_playback"] = "false";
     render(<FeaturesStep />);
+    const online = screen.getByRole("switch", { name: "Skip markers from TheIntroDB and Silo" });
+    await userEvent.click(online);
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fetch when needed" }));
+    await userEvent.click(online);
 
-    expect(screen.getByLabelText("Total download bandwidth")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Save online markers" })).toHaveTextContent(
+      "Fetch when needed",
+    );
+    await continueStep();
+    expect(saved.current).toEqual({ "markers.online_storage": "on_demand" });
   });
 
-  it("offers provider presets and a connection check once recommendations are on", () => {
-    mockStep({ "recommendations.enabled": "true" });
+  it("stages lazy playback from the standing edits, not from the order they were made", async () => {
+    settings.current["markers.mode"] = "local";
     render(<FeaturesStep />);
+    const online = screen.getByRole("switch", { name: "Skip markers from TheIntroDB and Silo" });
+    const local = screen.getByRole("switch", { name: "Detect markers on this server" });
+    await userEvent.click(online);
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fetch when needed" }));
+    await userEvent.click(local);
+    await userEvent.click(online);
+    await userEvent.click(local);
+    await continueStep();
 
-    expect(screen.getByRole("radio", { name: /Gemini/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Check connection" })).toBeInTheDocument();
+    expect(saved.current).toEqual({ "markers.online_storage": "on_demand" });
   });
 
-  it("blocks completion when settings failed to load", () => {
-    const { markDone } = mockStep({}, 0, { loadError: true, loaded: false, isPending: false });
+  it("saves on-demand storage without turning lazy playback on", async () => {
+    settings.current = {
+      ...settings.current,
+      "markers.mode": "both",
+      "markers.lazy_playback": "false",
+    };
     render(<FeaturesStep />);
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fetch when needed" }));
+    await continueStep();
 
-    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
-    expect(markDone).not.toHaveBeenCalled();
+    expect(saved.current).toEqual({ "markers.online_storage": "on_demand" });
   });
 
-  it("continues without saving when nothing changed", async () => {
-    const { markDone, save } = mockStep();
+  it("turns online markers on with Fetch when needed without turning lazy playback on", async () => {
+    // Under server detection, lazy playback would start local detection at
+    // playback; on-demand online lookups run there without it.
+    settings.current = {
+      ...settings.current,
+      "markers.mode": "local",
+      "markers.lazy_playback": "false",
+      "markers.online_storage": "on_demand",
+    };
     render(<FeaturesStep />);
+    await userEvent.click(
+      screen.getByRole("switch", { name: "Skip markers from TheIntroDB and Silo" }),
+    );
+    await continueStep();
 
-    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
-
-    expect(save).not.toHaveBeenCalled();
-    expect(markDone).toHaveBeenCalledWith("features");
+    expect(saved.current).toEqual({ "markers.mode": "both" });
   });
 
-  it("saves and marks the step done when something changed", async () => {
-    const { markDone, save } = mockStep({ "download.enabled": "true" }, 1);
+  it("takes lazy playback back when the storage choice changes to Fetch when needed", async () => {
+    settings.current = {
+      ...settings.current,
+      "markers.mode": "local",
+      "markers.lazy_playback": "false",
+    };
     render(<FeaturesStep />);
+    await userEvent.click(
+      screen.getByRole("switch", { name: "Skip markers from TheIntroDB and Silo" }),
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Save online markers" }));
+    await userEvent.click(screen.getByRole("option", { name: "Fetch when needed" }));
+    await continueStep();
 
-    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(saved.current).toEqual({
+      "markers.mode": "both",
+      "markers.online_storage": "on_demand",
+    });
+  });
 
-    expect(save).toHaveBeenCalledTimes(1);
-    expect(markDone).toHaveBeenCalledWith("features");
+  it("saves nothing after push is turned off and on again", async () => {
+    // Only one platform delivers; the switch reads on.
+    settings.current["notifications.android_push_delivery_enabled"] = "false";
+    render(<FeaturesStep />);
+    const push = screen.getByRole("switch", { name: "Mobile push notifications" });
+    await userEvent.click(push);
+    await userEvent.click(push);
+    await continueStep();
+
+    expect(saved.current).toBeUndefined();
   });
 });

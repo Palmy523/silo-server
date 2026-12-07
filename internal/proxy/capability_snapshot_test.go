@@ -8,11 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/Silo-Server/silo-server/internal/config"
-	"github.com/Silo-Server/silo-server/internal/nodeconfig"
+	"github.com/Silo-Server/silo-server/internal/nodeauth/nodeauthtest"
 	"github.com/Silo-Server/silo-server/internal/playback"
 )
 
@@ -55,40 +54,6 @@ func TestProxyHealthPublishesCapabilityHashOnlyAfterSnapshot(t *testing.T) {
 	}
 }
 
-// The endpoint and the background snapshot share one assembly, so a served
-// report carries the same hash health publishes.
-func TestProxyCapabilitiesPublishCapabilityHash(t *testing.T) {
-	const secret = "capability-secret"
-	server := newCapabilityProxyServer(t, secret)
-
-	request := httptest.NewRequest(http.MethodGet, "/hw-capabilities", nil)
-	request.Header.Set("Authorization", "Bearer "+secret)
-	recorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(recorder, request)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-	var info playback.HWAccelInfo
-	if err := json.Unmarshal(recorder.Body.Bytes(), &info); err != nil {
-		t.Fatalf("decode capabilities: %v", err)
-	}
-	if info.CapabilityHash == "" {
-		t.Fatal("served capability report carries no capability_hash")
-	}
-	if !slices.Contains(info.TransportFeatures, playback.TransportFeatureProgressiveRemuxRelayV1) {
-		t.Fatalf("transport features = %v, want progressive remux relay", info.TransportFeatures)
-	}
-	served := info
-	served.CapabilityHash = ""
-	if want := playback.ComputeCapabilityHash(served); want != info.CapabilityHash {
-		t.Fatalf("capability_hash = %s, want %s for the served payload", info.CapabilityHash, want)
-	}
-	if got := decodeProxyHealth(t, server).CapabilitiesHash; got != info.CapabilityHash {
-		t.Fatalf("health capabilities_hash = %q, want the just-served %q", got, info.CapabilityHash)
-	}
-}
-
 // A probe that did not finish hashes differently from the same ffmpeg probed
 // successfully, so publishing it would announce a capability change that never
 // happened — and cost the API a full capability refetch plus a planning-cache
@@ -105,7 +70,7 @@ func TestProxyCapabilitiesRejectsIncompleteProbeWithoutPublishing(t *testing.T) 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	request := httptest.NewRequest(http.MethodGet, "/hw-capabilities", nil).WithContext(canceled)
-	request.Header.Set("Authorization", "Bearer "+secret)
+	nodeauthtest.Sign(t, request, secret)
 	recorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, request)
 
@@ -114,25 +79,6 @@ func TestProxyCapabilitiesRejectsIncompleteProbeWithoutPublishing(t *testing.T) 
 	}
 	if got := decodeProxyHealth(t, server).CapabilitiesHash; got != published {
 		t.Fatalf("health capabilities_hash = %q after an unfinished probe, want the previous %q", got, published)
-	}
-}
-
-// The background snapshot has the same duty: a probe it could not finish is not
-// evidence the proxy's ffmpeg lost anything.
-func TestProxySnapshotKeepsPreviousHashWhenProbeCannotFinish(t *testing.T) {
-	server := newCapabilityProxyServer(t, "capability-secret")
-	server.refreshCapabilitySnapshot(context.Background())
-	published := decodeProxyHealth(t, server).CapabilitiesHash
-	if published == "" {
-		t.Fatal("no capability hash was published by the first snapshot")
-	}
-
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	server.refreshCapabilitySnapshot(canceled)
-
-	if got := decodeProxyHealth(t, server).CapabilitiesHash; got != published {
-		t.Fatalf("health capabilities_hash = %q after an unfinished snapshot, want the previous %q", got, published)
 	}
 }
 
@@ -177,21 +123,15 @@ func newCapabilityProxyServerRecordingFFmpeg(t *testing.T, secret string, aacAva
 	if err := os.WriteFile(ffmpegPath, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake ffmpeg: %v", err)
 	}
-	w := nodeconfig.NewWatcher(nil, nil, nil, nodeconfig.BootstrapOverrides{})
-	cfg := &config.Config{}
-	cfg.Auth.JWTSecret = secret
-	cfg.Playback.FFmpegPath = ffmpegPath
-	w.SetConfigForTest(cfg)
+	w := testWatcher(secret)
+	w.Config().Playback.FFmpegPath = ffmpegPath
 	return NewServer(w, nil), invocations
 }
 
 // fetchProxyCapabilities reads the served capability report.
 func fetchProxyCapabilities(t *testing.T, server *Server, secret string) playback.HWAccelInfo {
 	t.Helper()
-	request := httptest.NewRequest(http.MethodGet, "/hw-capabilities", nil)
-	request.Header.Set("Authorization", "Bearer "+secret)
-	recorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(recorder, request)
+	recorder := serveProxy(t, server, http.MethodGet, "/hw-capabilities", secret)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -200,59 +140,6 @@ func fetchProxyCapabilities(t *testing.T, server *Server, secret string) playbac
 		t.Fatalf("decode capabilities: %v", err)
 	}
 	return info
-}
-
-// A proxy relays streams and runs identity/remux recipes; it never executes a
-// hardware transcode, and nothing on the API side reads its acceleration
-// fields. So it must not run the detection walk at all — the report carries no
-// backends, no devices and no host identity, and the only ffmpeg it execs is the
-// transformation registry's own listings.
-func TestProxyCapabilitiesReportNoHardware(t *testing.T) {
-	const secret = "capability-secret"
-	server, invocations := newCapabilityProxyServerRecordingFFmpeg(t, secret, true)
-
-	info := fetchProxyCapabilities(t, server, secret)
-
-	if info.Resolved != playback.HWAccelNone {
-		t.Fatalf("resolved = %q, want %q on a proxy", info.Resolved, playback.HWAccelNone)
-	}
-	if len(info.DetectedBackends) != 0 {
-		t.Fatalf("detected_backends = %#v, want none on a proxy", info.DetectedBackends)
-	}
-	if len(info.RenderDevices) != 0 || len(info.RenderDeviceDetails) != 0 {
-		t.Fatalf("render devices = %v / %#v, want none on a proxy", info.RenderDevices, info.RenderDeviceDetails)
-	}
-	if len(info.NVIDIAGPUUUIDs) != 0 {
-		t.Fatalf("nvidia_gpu_uuids = %v, want none on a proxy", info.NVIDIAGPUUUIDs)
-	}
-	if info.IntelDetected {
-		t.Fatal("intel_detected is set on a proxy that probed no hardware")
-	}
-	// No boot id is the reboot half of the contract: everything a reboot can
-	// move is out of the report, so the hash tracks only what this proxy can do.
-	// A hash that moved on reboot cost the API a refetch and a planning-cache
-	// drop for a proxy whose abilities were identical.
-	if info.BootID != "" {
-		t.Fatalf("boot_id = %q, want none: a reboot must not move a proxy's hash", info.BootID)
-	}
-	if len(info.Transformations) == 0 {
-		t.Fatal("no transformations advertised; the report has nothing the planner can use")
-	}
-
-	// The walk's smoke encodes are what this change exists to stop paying for,
-	// on every proxy, every fifteen minutes.
-	recorded, err := os.ReadFile(invocations)
-	if err != nil {
-		t.Fatalf("read ffmpeg invocations: %v", err)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(recorded)), "\n") {
-		if line == "" {
-			continue
-		}
-		if strings.Contains(line, "-init_hw_device") || strings.Contains(line, "-hwaccel") {
-			t.Fatalf("proxy ran a hardware probe: ffmpeg %s", line)
-		}
-	}
 }
 
 // The hash still has to move for the one thing it now tracks, or a proxy whose
@@ -276,30 +163,52 @@ func TestProxyCapabilityHashTracksTransformations(t *testing.T) {
 	}
 }
 
-// A proxy's capability read is cheap now, but the budget still has to be
-// advertised: a caller that guesses cancels the read, and the proxy's stored
-// report falls as far behind as it would after a failure.
-func TestProxyCapabilitiesAdvertiseTheProbeBudget(t *testing.T) {
+// A proxy sends a connection receipt only when it can name itself, so it
+// advertises connection_receipt_v1 only then: the API never picks an unnamed
+// proxy for an enrolled device's probe.
+func TestProxyAdvertisesReceiptsOnlyWhenItKnowsItsNodeID(t *testing.T) {
 	const secret = "capability-secret"
 	server := newCapabilityProxyServer(t, secret)
-
-	info := fetchProxyCapabilities(t, server, secret)
-	// Sized for a registry-only probe. A proxy that advertised the cluster's
-	// acceleration budget would hold a caller's connection open for minutes of
-	// hardware work it no longer does — and one that sized the budget from the
-	// host's device set would put that count inside its capability hash.
-	want := playback.RegistryCapabilityRequestTimeout().Milliseconds()
-	if info.ProbeRequestTimeoutMillis != want {
-		t.Fatalf("probe_request_timeout_ms = %d, want the proxy's own %d",
-			info.ProbeRequestTimeoutMillis, want)
+	for _, tc := range []struct {
+		name   string
+		nodeID func() (int, bool)
+		want   bool
+	}{
+		{"node ID unknown", func() (int, bool) { return 0, false }, false},
+		{"node ID known", func() (int, bool) { return 11, true }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server.nodeRowID = tc.nodeID
+			info := fetchProxyCapabilities(t, server, secret)
+			if got := slices.Contains(info.TransportFeatures, playback.TransportFeatureConnectionReceiptV1); got != tc.want {
+				t.Fatalf("connection_receipt_v1 advertised = %v, want %v (features %v)", got, tc.want, info.TransportFeatures)
+			}
+			if !slices.Contains(info.TransportFeatures, playback.TransportFeatureBandwidthProbeV1) {
+				t.Fatalf("features %v lost bandwidth_probe_v1", info.TransportFeatures)
+			}
+		})
 	}
+}
 
-	// It is inside the hash, so a build that needs longer reaches the sweep
-	// rather than sitting behind an unchanged identity.
-	served := info
-	served.ProbeRequestTimeoutMillis = want + 1_000
-	served.CapabilityHash = ""
-	if playback.ComputeCapabilityHash(served) == info.CapabilityHash {
-		t.Fatal("the advertised budget does not move the capability hash")
+// A build that reads the node identity before it is registered describes the
+// proxy without it. Caching that report under the identity registered while
+// the build ran would serve it as current until the next scheduled refresh.
+func TestProxyCapabilitiesNotCachedUnderIdentityLearnedMidBuild(t *testing.T) {
+	const secret = "capability-secret"
+	server := newCapabilityProxyServer(t, secret)
+	var reads atomic.Int32
+	server.nodeRowID = func() (int, bool) {
+		// The pre-build key and the build itself see no row; registration
+		// lands before the build finishes.
+		if reads.Add(1) <= 2 {
+			return 0, false
+		}
+		return 11, true
+	}
+	fetchProxyCapabilities(t, server, secret)
+	second := fetchProxyCapabilities(t, server, secret)
+	if !slices.Contains(second.TransportFeatures, playback.TransportFeatureConnectionReceiptV1) {
+		t.Fatalf("node row 11 is registered but the served report still lacks %s: %v",
+			playback.TransportFeatureConnectionReceiptV1, second.TransportFeatures)
 	}
 }

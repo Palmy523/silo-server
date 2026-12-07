@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/catalog"
@@ -13,13 +14,17 @@ import (
 
 // directUserDataService implements UserDataService using the user store directly.
 type directUserDataService struct {
-	storeProvider           userstore.UserStoreProvider
-	itemRepo                *catalog.ItemRepository
-	detailSvc               *catalog.DetailService
-	watchState              *watchstate.Service
-	resumeFilter            *catalog.ContinueWatchingProgressFilter
-	profileStaler           profileStaler
-	profileRefreshRequester profileRefreshRequester
+	storeProvider   userstore.UserStoreProvider
+	itemRepo        *catalog.ItemRepository
+	detailSvc       *catalog.DetailService
+	watchState      *watchstate.Service
+	resumeFilter    *catalog.ContinueWatchingProgressFilter
+	signalsNotifier signalsChangedNotifier
+	// events announces watched-state changes to other surfaces and replicas.
+	events UserStateEvents
+	// episodes expands a series or season unplayed mark to its episodes,
+	// including watched ones that no longer have a file.
+	episodes watchstate.EpisodePartitioner
 }
 
 func newDirectUserDataService(
@@ -29,21 +34,23 @@ func newDirectUserDataService(
 	providerIDRepo *catalog.ProviderIDRepository,
 	detailSvc *catalog.DetailService,
 	resumeFilter *catalog.ContinueWatchingProgressFilter,
-	staler profileStaler,
-	requester profileRefreshRequester,
+	signalsNotifier signalsChangedNotifier,
 	completionObserver watchstate.CompletionObserver,
 ) *directUserDataService {
-	return &directUserDataService{
+	svc := &directUserDataService{
 		storeProvider: storeProvider,
 		itemRepo:      itemRepo,
 		detailSvc:     detailSvc,
 		watchState: watchstate.NewService(storeProvider).
 			WithStableIdentityResolver(watchstate.NewStableIdentityResolver(itemRepo, episodeRepo, providerIDRepo)).
 			WithCompletionObserver(completionObserver),
-		resumeFilter:            resumeFilter,
-		profileStaler:           staler,
-		profileRefreshRequester: requester,
+		resumeFilter:    resumeFilter,
+		signalsNotifier: signalsNotifier,
 	}
+	if episodeRepo != nil {
+		svc.episodes = episodeRepo
+	}
+	return svc
 }
 
 func (s *directUserDataService) ListFavorites(ctx context.Context, session *Session, limit, offset int) ([]upstreamListItem, error) {
@@ -106,6 +113,20 @@ func (s *directUserDataService) ListFavorites(ctx context.Context, session *Sess
 	return result, nil
 }
 
+// ListNotInterestedByMediaItems reports which of mediaItemIDs the session's
+// profile marked Not interested.
+func (s *directUserDataService) ListNotInterestedByMediaItems(ctx context.Context, session *Session, mediaItemIDs []string) (map[string]bool, error) {
+	store, err := s.storeProvider.ForUser(ctx, session.StreamAppUserID)
+	if err != nil {
+		return nil, fmt.Errorf("open user store: %w", err)
+	}
+	result, err := store.ListNotInterestedByMediaItems(ctx, session.ProfileID, mediaItemIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list not interested by media items: %w", err)
+	}
+	return result, nil
+}
+
 func (s *directUserDataService) ListFavoritesByMediaItems(ctx context.Context, session *Session, mediaItemIDs []string) (map[string]bool, error) {
 	store, err := s.storeProvider.ForUser(ctx, session.StreamAppUserID)
 	if err != nil {
@@ -140,10 +161,10 @@ func (s *directUserDataService) AddFavorite(ctx context.Context, session *Sessio
 	if err != nil {
 		return fmt.Errorf("open user store: %w", err)
 	}
-	if err := store.AddFavorite(ctx, session.ProfileID, contentID); err != nil {
+	if _, err := store.AddFavorite(ctx, session.ProfileID, contentID); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
 	return nil
 }
 
@@ -152,10 +173,10 @@ func (s *directUserDataService) RemoveFavorite(ctx context.Context, session *Ses
 	if err != nil {
 		return fmt.Errorf("open user store: %w", err)
 	}
-	if err := store.RemoveFavorite(ctx, session.ProfileID, contentID); err != nil {
+	if _, err := store.RemoveFavorite(ctx, session.ProfileID, contentID); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
 	return nil
 }
 
@@ -169,12 +190,7 @@ func (s *directUserDataService) ListProgress(ctx context.Context, session *Sessi
 	if err != nil {
 		return nil, fmt.Errorf("list progress: %w", err)
 	}
-
-	result := make([]upstreamProgress, 0, len(entries))
-	for _, entry := range entries {
-		result = append(result, toUpstreamProgress(entry))
-	}
-	return result, nil
+	return completedProgressWithPlayDates(ctx, store, session.ProfileID, status, entries)
 }
 
 func (s *directUserDataService) ListProgressFiltered(ctx context.Context, session *Session, status string, types []string, libraryID *int, limit, offset int) ([]upstreamProgress, error) {
@@ -187,17 +203,54 @@ func (s *directUserDataService) ListProgressFiltered(ctx context.Context, sessio
 	if err != nil {
 		return nil, fmt.Errorf("list filtered progress: %w", err)
 	}
+	return completedProgressWithPlayDates(ctx, store, session.ProfileID, status, entries)
+}
 
+// ListPlayedProgressByDate pages completed progress in play-date order, the
+// order SortBy=DatePlayed asks for, reporting each row's play date. It returns
+// userstore.ErrJellycompatPlayedByDateUnsupported when the store cannot.
+func (s *directUserDataService) ListPlayedProgressByDate(ctx context.Context, session *Session, types []string, libraryID *int, ascending bool, limit, offset int) ([]upstreamProgress, error) {
+	store, err := s.storeProvider.ForUser(ctx, session.StreamAppUserID)
+	if err != nil {
+		return nil, fmt.Errorf("open user store: %w", err)
+	}
+	entries, err := userstore.ListJellycompatPlayedByDate(ctx, store, session.ProfileID, types, libraryID, ascending, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("list played progress by date: %w", err)
+	}
+	return completedProgressWithPlayDates(ctx, store, session.ProfileID, progressStatusCompleted, entries)
+}
+
+// completedProgressWithPlayDates converts a progress page and, for completed
+// pages, reports each row's play date instead of its write time, matching
+// GetProgress and ListProgressByMediaItems. In-progress pages keep the write
+// time: FilterResumeProgress matches dismissals against it.
+func completedProgressWithPlayDates(ctx context.Context, store userstore.UserStore, profileID, status string, entries []userstore.WatchProgress) ([]upstreamProgress, error) {
+	var dates map[string]string
+	if status == "completed" && len(entries) > 0 {
+		ids := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			ids = append(ids, entry.MediaItemID)
+		}
+		var err error
+		if dates, err = jellycompatProgressDates(ctx, store, profileID, ids); err != nil {
+			return nil, err
+		}
+	}
 	result := make([]upstreamProgress, 0, len(entries))
 	for _, entry := range entries {
-		result = append(result, toUpstreamProgress(entry))
+		progress := toUpstreamProgress(entry)
+		if date := dates[entry.MediaItemID]; date != "" {
+			progress.UpdatedAt = date
+		}
+		result = append(result, progress)
 	}
 	return result, nil
 }
 
 // FilterResumeProgress applies the same hiding rules as the first-party
-// Continue Watching fetcher: dismissed entries and episodes superseded by a
-// later-completed episode in the same series.
+// Continue Watching fetcher: dismissed entries, episodes of dropped series,
+// and episodes superseded by a later-completed episode in the same series.
 func (s *directUserDataService) FilterResumeProgress(ctx context.Context, session *Session, entries []upstreamProgress) ([]upstreamProgress, error) {
 	if len(entries) == 0 {
 		return entries, nil
@@ -219,6 +272,11 @@ func (s *directUserDataService) FilterResumeProgress(ctx context.Context, sessio
 	} else {
 		progress = catalog.NewHomeDismissalIndex(dismissals).FilterProgress(progress)
 	}
+	if filtered, err := s.resumeFilter.FilterDroppedProgress(ctx, session.StreamAppUserID, session.ProfileID, progress); err != nil {
+		slog.ErrorContext(ctx, "filtering dropped series from resume", "component", "jellycompat", "profile_id", session.ProfileID, "error", err)
+	} else {
+		progress = filtered
+	}
 
 	superseded, err := s.resumeFilter.SupersededEpisodeProgressIDs(ctx, store, session.ProfileID, progress)
 	if err != nil {
@@ -229,6 +287,44 @@ func (s *directUserDataService) FilterResumeProgress(ctx context.Context, sessio
 	result := make([]upstreamProgress, 0, len(progress))
 	for _, entry := range progress {
 		result = append(result, toUpstreamProgress(entry))
+	}
+	return result, nil
+}
+
+func (s *directUserDataService) ListResumableProgress(ctx context.Context, session *Session, mediaItemIDs []string) ([]upstreamProgress, error) {
+	mediaItemIDs = normalizeContentIDs(mediaItemIDs)
+	if len(mediaItemIDs) == 0 {
+		return nil, nil
+	}
+	store, err := s.storeProvider.ForUser(ctx, session.StreamAppUserID)
+	if err != nil {
+		return nil, fmt.Errorf("open user store: %w", err)
+	}
+	// Chunked like chunkedProgressByMediaItems: a long series expands to
+	// thousands of episode ids.
+	const chunkSize = 500
+	var rows []userstore.WatchProgress
+	for start := 0; start < len(mediaItemIDs); start += chunkSize {
+		chunk, err := store.ListProgressByMediaItems(ctx, session.ProfileID, mediaItemIDs[start:min(start+chunkSize, len(mediaItemIDs))])
+		if err != nil {
+			return nil, fmt.Errorf("list progress by media items: %w", err)
+		}
+		for _, row := range chunk {
+			// The in_progress predicate of ListProgress.
+			if row.PositionSeconds > 0 {
+				rows = append(rows, row)
+			}
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].UpdatedAt != rows[j].UpdatedAt {
+			return rows[i].UpdatedAt > rows[j].UpdatedAt
+		}
+		return rows[i].MediaItemID > rows[j].MediaItemID
+	})
+	result := make([]upstreamProgress, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, toUpstreamProgress(row))
 	}
 	return result, nil
 }
@@ -245,9 +341,16 @@ func (s *directUserDataService) ListProgressByMediaItems(ctx context.Context, se
 		return nil, fmt.Errorf("list progress by media items: %w", err)
 	}
 
+	dates, err := jellycompatProgressDates(ctx, store, session.ProfileID, mediaItemIDs)
+	if err != nil {
+		return nil, err
+	}
 	result := make(map[string]*upstreamProgress, len(progressMap))
 	for contentID, progress := range progressMap {
 		entry := toUpstreamProgress(progress)
+		if date := dates[contentID]; date != "" {
+			entry.UpdatedAt = date
+		}
 		result[contentID] = &entry
 	}
 	return result, nil
@@ -268,6 +371,13 @@ func (s *directUserDataService) GetProgress(ctx context.Context, session *Sessio
 	}
 
 	entry := toUpstreamProgress(*progress)
+	dates, err := jellycompatProgressDates(ctx, store, session.ProfileID, []string{contentID})
+	if err != nil {
+		return nil, err
+	}
+	if date := dates[contentID]; date != "" {
+		entry.UpdatedAt = date
+	}
 	return &entry, nil
 }
 
@@ -278,21 +388,23 @@ func (s *directUserDataService) MarkPlayed(ctx context.Context, session *Session
 	if err := s.watchState.RecordJellycompatMarkPlayed(ctx, session.StreamAppUserID, session.ProfileID, contentID, time.Now().UTC()); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	publishWatchedChange(ctx, s.events, session, []string{contentID}, true)
 	return nil
 }
 
-func (s *directUserDataService) MarkPlayedBatch(ctx context.Context, session *Session, contentIDs []string) error {
+func (s *directUserDataService) MarkPlayedBatch(ctx context.Context, session *Session, contentIDs []string, recordRewatch bool) error {
 	if s.watchState == nil {
 		return fmt.Errorf("watch state service is not configured")
 	}
 	if len(contentIDs) == 0 {
 		return nil
 	}
-	if err := s.watchState.RecordJellycompatMarkPlayedBatch(ctx, session.StreamAppUserID, session.ProfileID, contentIDs, time.Now().UTC()); err != nil {
+	if err := s.watchState.RecordJellycompatMarkPlayedBatch(ctx, session.StreamAppUserID, session.ProfileID, contentIDs, time.Now().UTC(), recordRewatch); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	publishWatchedChange(ctx, s.events, session, contentIDs, true)
 	return nil
 }
 
@@ -303,8 +415,19 @@ func (s *directUserDataService) MarkUnplayed(ctx context.Context, session *Sessi
 	if err := s.watchState.RecordJellycompatMarkUnplayed(ctx, session.StreamAppUserID, session.ProfileID, contentID); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	publishWatchedChange(ctx, s.events, session, []string{contentID}, false)
 	return nil
+}
+
+// ParentUnplayedTargets returns the episodes a series or season unplayed mark
+// must clear, including watched episodes whose file is gone; see
+// watchstate.Service.ParentUnwatchTargets.
+func (s *directUserDataService) ParentUnplayedTargets(ctx context.Context, session *Session, parentKind, parentID string) ([]string, error) {
+	if s.watchState == nil || s.episodes == nil {
+		return nil, nil
+	}
+	return s.watchState.ParentUnwatchTargets(ctx, session.StreamAppUserID, session.ProfileID, s.episodes, parentKind, parentID)
 }
 
 func (s *directUserDataService) MarkUnplayedBatch(ctx context.Context, session *Session, contentIDs []string) error {
@@ -317,7 +440,8 @@ func (s *directUserDataService) MarkUnplayedBatch(ctx context.Context, session *
 	if err := s.watchState.RecordJellycompatMarkUnplayedBatch(ctx, session.StreamAppUserID, session.ProfileID, contentIDs); err != nil {
 		return err
 	}
-	triggerProfileRefresh(ctx, s.profileStaler, s.profileRefreshRequester, session.StreamAppUserID, session.ProfileID)
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	publishWatchedChange(ctx, s.events, session, contentIDs, false)
 	return nil
 }
 
@@ -339,4 +463,98 @@ func fromUpstreamProgress(entry upstreamProgress) userstore.WatchProgress {
 		Completed:       entry.Completed,
 		UpdatedAt:       entry.UpdatedAt,
 	}
+}
+
+func (s *directUserDataService) MarkPlayedBatchAt(ctx context.Context, session *Session, ids []string, date time.Time, recordRewatch bool) error {
+	if s.watchState == nil {
+		return fmt.Errorf("watch state service unavailable")
+	}
+	if err := s.watchState.RecordJellycompatMarkPlayedBatch(ctx, session.StreamAppUserID, session.ProfileID, ids, date, recordRewatch); err != nil {
+		return err
+	}
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	publishWatchedChange(ctx, s.events, session, ids, true)
+	return nil
+}
+
+func (s *directUserDataService) UpdateUserData(ctx context.Context, session *Session, contentID string, duration float64, req updateUserDataRequest) error {
+	store, err := s.storeProvider.ForUser(ctx, session.StreamAppUserID)
+	if err != nil {
+		return err
+	}
+	if req.PlayCount != nil && req.Played == nil {
+		req.Played = new(*req.PlayCount > 0)
+	}
+	if req.Played != nil || req.PlaybackPositionTicks != nil || req.PlayedPercentage != nil || req.LastPlayedDate != nil {
+		existing, err := s.GetProgress(ctx, session, contentID)
+		if err != nil {
+			return err
+		}
+		position, played := float64(0), false
+		if existing != nil {
+			position, played = existing.PositionSeconds, existing.Completed
+			if existing.DurationSeconds > 0 {
+				duration = existing.DurationSeconds
+			}
+		}
+		if req.PlayedPercentage != nil {
+			if duration <= 0 {
+				return &HTTPError{StatusCode: 400, Message: "Cannot set percentage without item duration"}
+			}
+			position = duration * *req.PlayedPercentage / 100
+		}
+		if req.PlaybackPositionTicks != nil {
+			position = float64(*req.PlaybackPositionTicks) / 10000000
+		}
+		date := time.Now().UTC()
+		if req.LastPlayedDate != nil {
+			date = time.Time(*req.LastPlayedDate)
+		}
+
+		if req.Played != nil {
+			played = *req.Played
+			if req.PlaybackPositionTicks == nil && req.PlayedPercentage == nil {
+				position = 0
+			}
+		}
+		if s.watchState == nil {
+			return fmt.Errorf("watch state service unavailable")
+		}
+		edit := userstore.JellycompatProgressEdit{MediaItemID: contentID, PositionSeconds: position, DurationSeconds: duration, Completed: played, EventAt: date, IsFavorite: req.IsFavorite}
+		if err := s.watchState.RecordJellycompatProgress(ctx, session.StreamAppUserID, session.ProfileID, edit, req.Played); err != nil {
+			return err
+		}
+	} else if req.IsFavorite != nil {
+		if *req.IsFavorite {
+			_, err = store.AddFavorite(ctx, session.ProfileID, contentID)
+		} else {
+			_, err = store.RemoveFavorite(ctx, session.ProfileID, contentID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	return nil
+}
+
+func jellycompatProgressDates(ctx context.Context, store userstore.UserStore, profile string, ids []string) (map[string]string, error) {
+	reader, ok := store.(interface {
+		ListJellycompatProgressDates(context.Context, string, []string) (map[string]string, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return reader.ListJellycompatProgressDates(ctx, profile, ids)
+}
+
+func (s *directUserDataService) UpdateParentUserData(ctx context.Context, session *Session, parentID string, targets []string, played, favorite bool) error {
+	if s.watchState == nil {
+		return fmt.Errorf("watch state service unavailable")
+	}
+	if err := s.watchState.RecordJellycompatParent(ctx, session.StreamAppUserID, session.ProfileID, parentID, targets, played, favorite); err != nil {
+		return err
+	}
+	notifySignalsChanged(ctx, s.signalsNotifier, session.StreamAppUserID, session.ProfileID)
+	return nil
 }

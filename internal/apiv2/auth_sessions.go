@@ -2,14 +2,21 @@ package apiv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
+
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
+	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
 )
 
 // The rest of the auth domain: provider discovery, token refresh, the
@@ -19,18 +26,31 @@ import (
 
 // AuthProvider is one way to sign in.
 type AuthProvider struct {
-	ID             string `json:"id" doc:"Provider id; the value login takes as provider" example:"local"`
-	DisplayName    string `json:"display_name" doc:"Label for the sign-in button" example:"Silo account"`
-	Mode           string `json:"mode" doc:"How the provider authenticates: credentials (login) or oauth (the OAuth handshake)" example:"credentials"`
-	Default        bool   `json:"default" doc:"Whether this is the provider login uses when none is named" example:"true"`
-	IconURL        string `json:"icon_url,omitempty" doc:"Icon shown next to the button; absent when the provider ships none" example:"https://plugins.example.test/icon.svg"`
-	InstallationID ID     `json:"installation_id,omitempty" doc:"Plugin installation backing the provider; absent for the built-in provider" example:"3"`
+	ID                string `json:"id" doc:"Provider id; the value login takes as provider" example:"local"`
+	DisplayName       string `json:"display_name" doc:"Label for the sign-in button" example:"Silo account"`
+	Mode              string `json:"mode" doc:"How the provider authenticates: credentials (login), oauth (the OAuth handshake) or network (signInWithNetworkIdentity: the provider's network says who owns the device; listed only to a request that arrived through that network, and never to a browser request from a page on another origin). Clients ignore modes they do not know" example:"credentials"`
+	Default           bool   `json:"default" doc:"Whether this is the provider login uses when none is named" example:"true"`
+	IconURL           string `json:"icon_url,omitempty" format:"uri-reference" doc:"Icon shown next to the button; absent when the provider ships none" example:"https://plugins.example.test/icon.svg"`
+	InstallationID    ID     `json:"installation_id,omitempty" doc:"Plugin installation backing the provider; absent for the built-in provider" example:"3"`
+	NativeStartPath   string `json:"native_start_path,omitempty" doc:"Path of startNativeOAuthLogin below the server base, for an oauth provider while OAuth sign-in is served (a public URL is configured); absent for credentials providers. An app appends it to its saved server base URL, which keeps a reverse proxy's path prefix, adds the PKCE and state parameters, and opens the result in the system browser. An oauth provider without it offers no native sign-in" example:"/api/v2/auth/oauth/3/native/start"`
+	NetworkSignInPath string `json:"network_sign_in_path,omitempty" doc:"Path of signInWithNetworkIdentity below the server base, for a network provider; absent for other modes. An app appends it to its saved server base URL and POSTs {} to sign in, with no password and no browser" example:"/api/v2/auth/network/5/sign-in"`
+	// NetworkIdentity is who the network provider says owns the requesting
+	// device, for a "Continue as" label.
+	NetworkIdentity *AuthProviderNetworkIdentity `json:"network_identity,omitempty" doc:"Who the network provider says owns the device that sent this request, for a Continue as label; present only for a network provider. It authorizes nothing: signInWithNetworkIdentity asks the provider again"`
+}
+
+// AuthProviderNetworkIdentity is the owner of the requesting device as a
+// network provider names them.
+type AuthProviderNetworkIdentity struct {
+	DisplayName string `json:"display_name" doc:"Name at the provider; may be empty" example:"Alice Example"`
+	Username    string `json:"username" doc:"Login name at the provider; may be empty" example:"alice@example.test"`
 }
 
 // AuthProviderCollection is the listAuthProviders response: the bounded list
 // of configured providers, not paginated.
 type AuthProviderCollection struct {
 	Collection[AuthProvider]
+	PasswordLogin bool `json:"password_login" doc:"Whether any listed provider takes a username and password. False on a server whose only sign-in is an OAuth provider with local password sign-in turned off: apps and TVs then hide the password form" example:"true"`
 }
 
 // AuthProviderCollectionOutput is the listAuthProviders response.
@@ -60,11 +80,15 @@ type RefreshSessionOutput struct {
 
 // LoginSession is one live login session of the caller's account.
 type LoginSession struct {
-	ID         ID      `json:"id" doc:"Session identifier; the value deleteSession takes" example:"6f1c2a1e-8d3b-4f0e-9a7c-2b5d8e1f3a4c"`
-	DeviceName string  `json:"device_name" doc:"User-Agent recorded at login; empty when none was sent" example:"Silo/1.0 (tvOS)"`
-	IPAddress  string  `json:"ip_address" doc:"Client address recorded at login; empty when unknown" example:"203.0.113.7"`
-	CreatedAt  Instant `json:"created_at" example:"2026-01-02T03:04:05.678Z"`
-	ExpiresAt  Instant `json:"expires_at" example:"2026-02-01T03:04:05.678Z"`
+	ID             ID              `json:"id" doc:"Session identifier; the value deleteSession takes. A session opened by device sign-in, and a demo visitor (see listSessions), sees every session's id, and of another session nothing else but current" example:"6f1c2a1e-8d3b-4f0e-9a7c-2b5d8e1f3a4c"`
+	DeviceName     string          `json:"device_name" doc:"Device name the client sent in X-Silo-Device-Name when it signed in, else its User-Agent; empty when it sent neither. A device-code sign-in falls back to the name the device started with, then its User-Agent, then This device. Empty on another session's item for a session opened by device sign-in or a demo visitor" example:"Living Room Apple TV"`
+	IPAddress      string          `json:"ip_address" doc:"Client address recorded at login; empty when unknown, and on another session's item for a session opened by device sign-in or a demo visitor" example:"203.0.113.7"`
+	CreatedAt      Instant         `json:"created_at" doc:"When the session was opened. On another session's item, a session opened by device sign-in or a demo visitor sees its own created_at" example:"2026-01-02T03:04:05.678Z"`
+	ExpiresAt      Instant         `json:"expires_at" doc:"When the session expires unless refreshed. On another session's item, a session opened by device sign-in or a demo visitor sees its own expires_at" example:"2026-02-01T03:04:05.678Z"`
+	DeviceID       string          `json:"device_id,omitempty" doc:"Device identifier the client sent in X-Silo-Device-Id when it signed in; absent when it sent none. Client-reported: it identifies the device for display and audit and authorizes nothing. Absent on another session's item for a session opened by device sign-in or a demo visitor" example:"8d2f6a4e-3c1b-4e5f-9a7d-0b1c2d3e4f50"`
+	DevicePlatform string          `json:"device_platform,omitempty" doc:"Platform the client sent in X-Silo-Device-Platform when it signed in; absent when it sent none, and on another session's item for a session opened by device sign-in or a demo visitor" example:"tvOS"`
+	LastSeenAt     NullableInstant `json:"last_seen_at" doc:"Most recent authenticated request, coalesced to at most one update per minute; null until recorded, and on another session's item for a session opened by device sign-in or a demo visitor" example:"2026-01-02T03:04:05.678Z"`
+	Current        bool            `json:"current" doc:"Whether this is the login session making this request"`
 }
 
 // LoginSessionListInput is the listSessions query.
@@ -86,6 +110,19 @@ type loginSessionPosition struct {
 // account's live sessions, newest first.
 type LoginSessionCollection struct {
 	Collection[LoginSession]
+	CurrentSession NullableLoginSession `json:"current_session" doc:"The caller's live session, even when it falls outside this page; null for API-key callers or another account's admin listing"`
+}
+
+// NullableLoginSession inlines the object so Huma can describe explicit null.
+type NullableLoginSession struct{ Value *LoginSession }
+
+func (n NullableLoginSession) MarshalJSON() ([]byte, error)  { return json.Marshal(n.Value) }
+func (n *NullableLoginSession) UnmarshalJSON(b []byte) error { return json.Unmarshal(b, &n.Value) }
+func (NullableLoginSession) Schema(r huma.Registry) *huma.Schema {
+	s := r.Schema(reflect.TypeFor[LoginSession](), false, "")
+	out := *s
+	out.Nullable = true
+	return &out
 }
 
 // LoginSessionCollectionOutput is the listSessions response.
@@ -102,11 +139,12 @@ const setupDomain = "setup"
 
 // SetupServerInput creates the first administrator.
 type SetupServerInput struct {
+	SignInDeviceHeaders
 	RawBody []byte
 	Body    struct {
 		Username             string `json:"username" minLength:"1" maxLength:"254" doc:"Login name of the administrator" example:"admin"`
 		Email                string `json:"email" minLength:"1" maxLength:"254" doc:"Contact email of the administrator" example:"admin@example.test"`
-		Password             string `json:"password" minLength:"8" maxLength:"72" doc:"Account password; at least 8 characters and at most 72 UTF-8 bytes" example:"correct horse battery staple"`
+		Password             string `json:"password" minLength:"8" maxLength:"72" doc:"Account password; at least 8 characters and at most 72 UTF-8 bytes. The server's password policy can require more; getPasswordPolicy describes it" example:"correct horse battery staple"`
 		CreateDefaultProfile bool   `json:"create_default_profile,omitempty" doc:"Also create the household's first profile" example:"true"`
 		DefaultProfileName   string `json:"default_profile_name,omitempty" maxLength:"128" doc:"Name of that profile; the username when empty" example:"Alice"`
 	}
@@ -117,6 +155,21 @@ type SignupStatus struct {
 	Enabled bool `json:"enabled" doc:"True when signup accepts invite codes" example:"false"`
 }
 
+// PasswordPolicy is the rule set a new local password must meet. It applies
+// to setupServer, signup, changePassword, a password reset and an
+// administrator setting a password; passwords already stored keep working.
+type PasswordPolicy struct {
+	MinimumLength    int  `json:"minimum_length" doc:"Fewest characters a new password may have; never fewer than 8" example:"8"`
+	MaximumBytes     int  `json:"maximum_bytes" doc:"Most UTF-8 bytes a new password may have" example:"72"`
+	RequireUppercase bool `json:"require_uppercase" doc:"Whether a new password needs a capital letter (Unicode category Lu)" example:"false"`
+	RequireSpecial   bool `json:"require_special" doc:"Whether a new password needs a punctuation mark or symbol (Unicode categories P and S); letters, digits and spaces do not count" example:"false"`
+}
+
+// PasswordPolicyOutput is the getPasswordPolicy response.
+type PasswordPolicyOutput struct {
+	Body PasswordPolicy
+}
+
 // SignupStatusOutput is the getSignupStatus response.
 type SignupStatusOutput struct {
 	Body SignupStatus
@@ -124,11 +177,12 @@ type SignupStatusOutput struct {
 
 // SignupInput creates an account from an invite code.
 type SignupInput struct {
+	SignInDeviceHeaders
 	RawBody []byte
 	Body    struct {
 		Username             string `json:"username" minLength:"1" maxLength:"254" doc:"Login name" example:"alice"`
 		Email                string `json:"email" minLength:"1" maxLength:"254" doc:"Contact email" example:"alice@example.test"`
-		Password             string `json:"password" minLength:"8" maxLength:"72" doc:"Account password; at least 8 characters and at most 72 UTF-8 bytes" example:"correct horse battery staple"`
+		Password             string `json:"password" minLength:"8" maxLength:"72" doc:"Account password; at least 8 characters and at most 72 UTF-8 bytes. The server's password policy can require more; getPasswordPolicy describes it" example:"correct horse battery staple"`
 		InviteCode           string `json:"invite_code" minLength:"1" maxLength:"128" doc:"An active invite code" example:"WELCOME-2026"`
 		CreateDefaultProfile bool   `json:"create_default_profile,omitempty" doc:"Also create the household's first profile" example:"true"`
 		DefaultProfileName   string `json:"default_profile_name,omitempty" maxLength:"128" doc:"Name of that profile; the username when empty" example:"Alice"`
@@ -147,6 +201,8 @@ const opSignup = "signup"
 const opListSessions = "listSessions"
 
 func registerAuthSessions(reg *Registry) {
+	registerLoginSessionCapabilities(reg)
+	registerAdminLoginSessions(reg)
 	cursors := NewCursors(reg.deps.CursorSecret)
 	Register(reg, Operation{
 		Operation: humaOp(http.MethodGet, Prefix+"/auth/providers", "listAuthProviders", "auth",
@@ -156,31 +212,47 @@ func registerAuthSessions(reg *Registry) {
 	refresh := humaOp(http.MethodPost, Prefix+"/auth/refresh", "refreshSession", "auth",
 		"Exchange a refresh token for a new token pair.")
 	// A revoked session is 401 session_expired; any other refusal is 401
-	// invalid_token.
-	refresh.Errors = []int{http.StatusUnauthorized}
+	// invalid_token. A session opened through an external sign-in provider
+	// whose due re-check could not reach the provider, under the fail_closed
+	// outage policy, is 503 provider_unavailable: the session stays valid
+	// and the client retries later. A refresh that could not read the
+	// session or account from the store is 503 dependency_unavailable with
+	// Retry-After; the token was not judged and the client keeps it.
+	refresh.Errors = []int{http.StatusUnauthorized, http.StatusServiceUnavailable}
 	Register(reg, Operation{Operation: refresh, RetrySafety: RetrySafetyDomainIdentity, Class: ClassPublic, ServiceBacked: true}, reg.refreshSession)
+	list := humaOp(http.MethodGet, Prefix+"/auth/sessions", opListSessions, "auth",
+		"List the caller's live login sessions, newest first.")
+	list.Description = sessionReachListDescription + " " + sessionReachDemoListDescription
 	Register(reg, Operation{
-		Operation: humaOp(http.MethodGet, Prefix+"/auth/sessions", opListSessions, "auth",
-			"List the caller's live login sessions, newest first."),
-		Class: ClassAuthenticated, ServiceBacked: true,
+		Operation: list,
+		Class:     ClassAuthenticated, ServiceBacked: true,
 	}, func(ctx context.Context, in *LoginSessionListInput) (*LoginSessionCollectionOutput, error) {
 		return reg.listSessions(ctx, cursors, in)
 	})
 	del := humaOp(http.MethodDelete, Prefix+"/auth/sessions/{id}", "deleteSession", "auth",
 		"Revoke one of the caller's login sessions.")
-	del.Errors = []int{http.StatusNotFound}
-	Register(reg, Operation{Operation: del, RetrySafety: RetrySafetyNaturalIdempotent, Class: ClassAuthenticated, ServiceBacked: true}, reg.deleteSession)
+	del.Description = "In demo mode a caller that is not an administrator may revoke only the session making the request; any other session of the account is 403 permission_denied, while an unknown session or one of another account is 404 as for every caller. getLoginSessionCapabilities reports this as revoke_other_sessions. " +
+		sessionReachDeleteDescription
+	// 403: another session, refused in demo mode or to a session limited to itself.
+	del.Errors = []int{http.StatusNotFound, http.StatusForbidden}
+	Register(reg, Operation{Operation: del, RetrySafety: RetrySafetyNaturalIdempotent, Class: ClassAuthenticated, ServiceBacked: true, Audited: true}, reg.deleteSession)
 	setup := humaOp(http.MethodPost, Prefix+"/auth/setup", "setupServer", "system",
 		"Create the first administrator account and open its session.")
 	setup.DefaultStatus = http.StatusCreated
+	setup.Description = "Its preflight is not granted and its answers carry no CORS headers, so a page on another origin can neither send it JSON nor read the answer. A request whose Sec-Fetch-Site names another site is refused with 403 permission_denied before anything else is judged, and a body whose media type is not JSON is refused with 415: a page someone visits cannot claim a server that has no administrator yet."
 	// Setup already completed is 409 conflict (v1: 401 setup_complete).
 	setup.Errors = []int{http.StatusConflict}
-	Register(reg, Operation{Operation: setup, RetrySafety: RetrySafetyNonRetryable, Class: ClassPublic, ServiceBacked: true, RateLimitBucket: setupDomain}, reg.setupServer)
+	Register(reg, Operation{Operation: setup, RetrySafety: RetrySafetyNonRetryable, Class: ClassPublic, ServiceBacked: true, RateLimitBucket: setupDomain, SameOrigin: true}, reg.setupServer)
 	Register(reg, Operation{
 		Operation: humaOp(http.MethodGet, Prefix+"/auth/signup", "getSignupStatus", "auth",
 			"Report whether public invited signup is enabled."),
 		Class: ClassPublic, ServiceBacked: true,
 	}, reg.getSignupStatus)
+	Register(reg, Operation{
+		Operation: humaOp(http.MethodGet, Prefix+"/auth/password-policy", "getPasswordPolicy", "auth",
+			"Describe the rules a new password must meet."),
+		Class: ClassPublic, ServiceBacked: true,
+	}, reg.getPasswordPolicy)
 	signup := humaOp(http.MethodPost, Prefix+"/auth/signup", opSignup, "auth",
 		"Create an account from an invite code and open its session.")
 	signup.DefaultStatus = http.StatusCreated
@@ -195,16 +267,36 @@ func (reg *Registry) listAuthProviders(ctx context.Context, _ *struct{}) (*AuthP
 	if reg.deps.Sessions == nil {
 		return nil, unavailable(loginDomain)
 	}
-	providers := reg.deps.Sessions.ListProviders()
-	items := make([]AuthProvider, 0, len(providers))
-	for _, p := range providers {
+	if r := requestFrom(ctx); r != nil && crossSiteBrowserRequest(r) {
+		// A page on another origin learns nothing about the device that sent
+		// the request: no network provider, no owner's name, and no peer
+		// lookup to time. Its sign-in would be refused anyway (SameOrigin).
+		ctx = netaccess.WithPath(ctx, netaccess.Path{})
+	}
+	discovery, err := reg.deps.Sessions.DiscoverProviders(ctx)
+	if err != nil {
+		return nil, serviceProblem(err)
+	}
+	items := make([]AuthProvider, 0, len(discovery.Providers))
+	for _, p := range discovery.Providers {
 		item := AuthProvider{ID: p.ID, DisplayName: p.DisplayName, Mode: p.Mode, Default: p.Default, IconURL: reg.authProviderIcon(ctx, p)}
 		if p.InstallationID != 0 {
 			item.InstallationID = IDFromInt(int64(p.InstallationID))
+			if p.Mode == auth.ProviderModeOAuth && reg.deps.OAuth != nil {
+				if reg.deps.OAuth.NativeSignInAvailable() {
+					item.NativeStartPath = auth.NativeStartPath(Prefix, p.InstallationID)
+				}
+			}
+			if p.Mode == auth.ProviderModeNetwork {
+				item.NetworkSignInPath = networkSignInPath(p.InstallationID)
+				if p.NetworkIdentity != nil {
+					item.NetworkIdentity = &AuthProviderNetworkIdentity{DisplayName: p.NetworkIdentity.DisplayName, Username: p.NetworkIdentity.Username}
+				}
+			}
 		}
 		items = append(items, item)
 	}
-	return &AuthProviderCollectionOutput{Body: AuthProviderCollection{NewCollection(items)}}, nil
+	return &AuthProviderCollectionOutput{Body: AuthProviderCollection{Collection: NewCollection(items), PasswordLogin: discovery.PasswordLogin}}, nil
 }
 
 func (reg *Registry) refreshSession(ctx context.Context, in *RefreshSessionInput) (*RefreshSessionOutput, error) {
@@ -213,6 +305,13 @@ func (reg *Registry) refreshSession(ctx context.Context, in *RefreshSessionInput
 	}
 	pair, err := reg.deps.Sessions.Refresh(ctx, in.Body.RefreshToken)
 	if err != nil {
+		if errors.Is(err, auth.ErrProviderUnavailable) {
+			return nil, NewProblem(TypeProviderUnavailable, "The sign-in provider could not confirm the account. Try again later; the session stays valid.")
+		}
+		if errors.Is(err, auth.ErrSessionCheckUnavailable) {
+			return nil, NewProblem(TypeDependencyUnavailable, "The session could not be checked right now. Retry after the Retry-After delay; the session stays valid.").
+				WithRetryAfter(apimw.CredentialCheckRetryAfterSeconds)
+		}
 		var apiErr *handlers.APIError
 		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
 			if apiErr.Code == "session_revoked" {
@@ -245,35 +344,80 @@ func (reg *Registry) listSessions(ctx context.Context, cursors *Cursors, in *Log
 		Sort:        loginSessionCursorSort,
 		Tiebreaker:  "id",
 	}
-	var after *auth.SessionKey
-	if in.Cursor != "" {
-		var pos loginSessionPosition
-		if p := cursors.Decode(scope, in.Cursor, &pos); p != nil {
+	limited, err := reg.deps.Sessions.SessionLimitedToItself(ctx, claims.SessionID)
+	if err != nil {
+		return nil, serviceProblem(err)
+	}
+	if !limited {
+		var p *Problem
+		if limited, p = demoVisitorListing(ctx, reg.deps.DemoSettings, claims); p != nil {
 			return nil, p
 		}
-		createdAt, err := time.Parse(time.RFC3339Nano, pos.CreatedAt)
-		if err != nil {
-			return nil, NewProblem(TypeInvalidCursor, "The cursor is malformed, tampered with, or belongs to a different query.")
-		}
-		after = &auth.SessionKey{CreatedAt: createdAt, ID: pos.ID}
+	}
+	if limited {
+		return reg.limitedLoginSessionPage(ctx, cursors, claims, in)
+	}
+	after, p := decodeLoginSessionCursor(cursors, scope, in.Cursor)
+	if p != nil {
+		return nil, p
 	}
 	sessions, hasMore, err := reg.deps.Sessions.ListSessionsPage(ctx, claims.UserID, after, in.Limit)
 	if err != nil {
 		return nil, serviceProblem(err)
 	}
+	return reg.loginSessionPage(ctx, cursors, scope, sessions, hasMore, claims.UserID)
+}
+
+func decodeLoginSessionCursor(cursors *Cursors, scope CursorScope, cursor string) (*auth.SessionKey, *Problem) {
+	if cursor == "" {
+		return nil, nil
+	}
+	var pos loginSessionPosition
+	if p := cursors.Decode(scope, cursor, &pos); p != nil {
+		return nil, p
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, pos.CreatedAt)
+	if err != nil {
+		return nil, NewProblem(TypeInvalidCursor, "The cursor is malformed, tampered with, or belongs to a different query.")
+	}
+	return &auth.SessionKey{CreatedAt: createdAt, ID: pos.ID}, nil
+}
+
+func loginSessionView(s *models.AuthSession, currentID string) LoginSession {
+	out := LoginSession{ID: ID(s.ID), DeviceName: s.DeviceName, IPAddress: s.IPAddress, CreatedAt: NewInstant(s.CreatedAt), ExpiresAt: NewInstant(s.ExpiresAt), DeviceID: s.DeviceID, DevicePlatform: s.DevicePlatform, Current: s.ID == currentID}
+	if s.LastSeenAt != nil {
+		out.LastSeenAt = NullableInstant{Valid: true, Time: NewInstant(*s.LastSeenAt)}
+	}
+	return out
+}
+
+func (reg *Registry) loginSessionPage(ctx context.Context, cursors *Cursors, scope CursorScope, sessions []*models.AuthSession, hasMore bool, userID int) (*LoginSessionCollectionOutput, error) {
 	next := ""
 	if hasMore && len(sessions) > 0 {
 		last := sessions[len(sessions)-1]
+		var err error
 		next, err = cursors.Encode(scope, loginSessionPosition{CreatedAt: last.CreatedAt.UTC().Format(time.RFC3339Nano), ID: last.ID})
 		if err != nil {
 			return nil, NewProblem(TypeInternalError, "An unexpected error occurred.")
 		}
 	}
+	claims := claimsFrom(ctx)
 	items := make([]LoginSession, 0, len(sessions))
 	for _, s := range sessions {
-		items = append(items, LoginSession{ID: ID(s.ID), DeviceName: s.DeviceName, IPAddress: s.IPAddress, CreatedAt: NewInstant(s.CreatedAt), ExpiresAt: NewInstant(s.ExpiresAt)})
+		items = append(items, loginSessionView(s, claims.SessionID))
 	}
-	return &LoginSessionCollectionOutput{Body: LoginSessionCollection{Collection: Paginated(items, next)}}, nil
+	out := &LoginSessionCollectionOutput{Body: LoginSessionCollection{Collection: Paginated(items, next)}}
+	if claims.UserID == userID && claims.SessionID != "" && reg.deps.Sessions != nil {
+		current, err := reg.deps.Sessions.CurrentLoginSession(ctx, userID, claims.SessionID)
+		if err != nil {
+			return nil, serviceProblem(err)
+		}
+		if current != nil {
+			view := loginSessionView(current, claims.SessionID)
+			out.Body.CurrentSession.Value = &view
+		}
+	}
+	return out, nil
 }
 
 func (reg *Registry) deleteSession(ctx context.Context, in *DeleteSessionInput) (*struct{}, error) {
@@ -284,7 +428,33 @@ func (reg *Registry) deleteSession(ctx context.Context, in *DeleteSessionInput) 
 	if claims == nil {
 		return nil, NewProblem(TypeAuthenticationRequired, "Authentication is required.")
 	}
-	if err := reg.deps.Sessions.RevokeSession(ctx, string(in.ID), claims.UserID); err != nil {
+	// Read before the revocation's transaction, so no setting read waits
+	// under its row lock.
+	restricted, demoErr := demoRestricted(ctx, reg.deps.DemoSettings)
+	// The check runs after the ownership check, in the revocation's
+	// transaction, so an unknown session or another account's is 404 as
+	// without demo mode.
+	var refused *Problem
+	check := func(session *models.AuthSession) error {
+		// Demo visitors share one account, so its other sessions are other
+		// visitors': they may sign themselves out, not each other.
+		if session.ID != claims.SessionID {
+			if demoErr != nil {
+				refused = serviceProblem(demoErr)
+			} else if restricted {
+				refused = demoRestrictedProblem()
+			}
+		}
+		if refused != nil {
+			return refused
+		}
+		return nil
+	}
+	err := reg.deps.Sessions.RevokeSessionChecked(ctx, string(in.ID), claims.UserID, check)
+	if refused != nil {
+		return nil, refused
+	}
+	if err != nil {
 		return nil, serviceProblem(err)
 	}
 	return nil, nil
@@ -313,7 +483,7 @@ func (reg *Registry) setupServer(ctx context.Context, in *SetupServerInput) (*To
 	if p := invalidEmailProblem(in.Body.Email); p != nil {
 		return nil, p
 	}
-	view, err := reg.deps.Sessions.SetupInitialUser(ctx, reg.registration(ctx, in.Body.Username, in.Body.Email, in.Body.Password, "", in.Body.CreateDefaultProfile, in.Body.DefaultProfileName))
+	view, err := reg.deps.Sessions.SetupInitialUser(withClientDevice(ctx), reg.registration(ctx, in.Body.Username, in.Body.Email, in.Body.Password, "", in.Body.CreateDefaultProfile, in.Body.DefaultProfileName))
 	if err != nil {
 		var apiErr *handlers.APIError
 		if errors.As(err, &apiErr) && apiErr.Code == "setup_complete" {
@@ -335,6 +505,22 @@ func (reg *Registry) getSignupStatus(ctx context.Context, _ *struct{}) (*SignupS
 	return &SignupStatusOutput{Body: SignupStatus{Enabled: enabled}}, nil
 }
 
+func (reg *Registry) getPasswordPolicy(ctx context.Context, _ *struct{}) (*PasswordPolicyOutput, error) {
+	if reg.deps.Sessions == nil {
+		return nil, unavailable("account")
+	}
+	policy, err := reg.deps.Sessions.PasswordPolicy(ctx)
+	if err != nil {
+		return nil, serviceProblem(err)
+	}
+	return &PasswordPolicyOutput{Body: PasswordPolicy{
+		MinimumLength:    policy.MinimumLength,
+		MaximumBytes:     auth.MaximumPasswordBytes,
+		RequireUppercase: policy.RequireUppercase,
+		RequireSpecial:   policy.RequireSpecial,
+	}}, nil
+}
+
 func (reg *Registry) signup(ctx context.Context, in *SignupInput) (*TokenPairOutput, error) {
 	if p := rejectNonNullableNulls(in.RawBody, nil); p != nil {
 		return nil, p
@@ -346,7 +532,7 @@ func (reg *Registry) signup(ctx context.Context, in *SignupInput) (*TokenPairOut
 	if p := invalidEmailProblem(in.Body.Email); p != nil {
 		return nil, p
 	}
-	view, err := reg.deps.Sessions.Signup(ctx, reg.registration(ctx, in.Body.Username, in.Body.Email, in.Body.Password, in.Body.InviteCode, in.Body.CreateDefaultProfile, in.Body.DefaultProfileName))
+	view, err := reg.deps.Sessions.Signup(withClientDevice(ctx), reg.registration(ctx, in.Body.Username, in.Body.Email, in.Body.Password, in.Body.InviteCode, in.Body.CreateDefaultProfile, in.Body.DefaultProfileName))
 	if err != nil {
 		var apiErr *handlers.APIError
 		if errors.As(err, &apiErr) && apiErr.Code == "duplicate" {
@@ -372,6 +558,10 @@ func invalidEmailProblem(email string) *Problem {
 // (an invite code the store refused) is a validation problem at that member;
 // everything else follows the v1 status.
 func registrationProblem(err error) *Problem {
+	// A password the policy refused reads as on every other password path.
+	if p, ok := passwordRuleProblem(err, "password"); ok {
+		return p
+	}
 	var apiErr *handlers.APIError
 	if errors.As(err, &apiErr) && apiErr.Field != "" {
 		return NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").

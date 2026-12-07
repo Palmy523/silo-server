@@ -7,19 +7,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
+	"github.com/Silo-Server/silo-server/internal/nodeauth/nodeauthtest"
+	"github.com/Silo-Server/silo-server/internal/nodepool/nodepooltest"
+
 	"github.com/Silo-Server/silo-server/internal/config"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/playback"
-	"github.com/Silo-Server/silo-server/internal/streamtoken"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
 	"github.com/Silo-Server/silo-server/internal/transcodenode"
 )
@@ -31,8 +32,6 @@ type stubRecipeNodeStore struct {
 	mu         sync.Mutex
 	cards      map[string]playback.RecipeCard
 	putErr     error
-	restoreErr error
-	deleted    bool
 	operations []string
 }
 
@@ -42,9 +41,6 @@ func (s *stubRecipeNodeStore) Put(_ context.Context, sessionID string, card play
 	s.operations = append(s.operations, "put:"+sessionID)
 	if s.putErr != nil {
 		return s.putErr
-	}
-	if s.deleted && s.restoreErr != nil {
-		return s.restoreErr
 	}
 	if s.cards == nil {
 		s.cards = make(map[string]playback.RecipeCard)
@@ -69,69 +65,6 @@ func TestStartRemoteTranscodeRequiresDurableNodeRecipe(t *testing.T) {
 	}
 	if stored.TranscodeStarted || stored.Recipe != nil {
 		t.Fatalf("failed durable commit published transcode state: %+v", stored)
-	}
-}
-
-func TestStartRemoteTranscodeCarriesThrottlePolicyIntoReconstructionRecipe(t *testing.T) {
-	var received transcodenode.TranscodeStartRequest
-	recipeStore := &stubRecipeNodeStore{}
-	node := fakeTranscodeNode(t, &received)
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-	handler.SettingsRepo = stubSettingsReader{values: map[string]string{
-		"enable_transcode_throttle":  "true",
-		"transcode_throttle_seconds": "180",
-	}}
-	playbackStore.Put(PlaybackSession{ID: "play-1", UpstreamSessionID: "upstream-1"})
-
-	if err := handler.startRemoteTranscode(context.Background(), "play-1", "upstream-1", testRemoteTranscodeSource(), &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL); err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
-	}
-	if received.ThrottleSeconds != 180 {
-		t.Fatalf("remote throttle seconds = %d, want 180", received.ThrottleSeconds)
-	}
-	card, ok := recipeStore.Get("upstream-1")
-	if !ok {
-		t.Fatal("remote reconstruction recipe was not stored")
-	}
-	if card.ThrottleSeconds != 180 {
-		t.Fatalf("stored throttle seconds = %d, want 180", card.ThrottleSeconds)
-	}
-}
-
-func TestStartRemoteCopyTranscodeDoesNotAdoptUnversionedRecipe(t *testing.T) {
-	var received transcodenode.TranscodeStartRequest
-	node := fakeTranscodeNode(t, &received)
-	recipeStore := &stubRecipeNodeStore{}
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-	source := testRemoteTranscodeSource()
-	source.HLSRemux = true
-	legacy := &playback.RecipeCard{
-		SessionID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: source.FileID,
-		TranscodeNodeURL: node.URL, PlayMethod: playback.PlayTranscode,
-		InputPath: "/media/movie.mkv", TargetCodecVideo: "copy", TargetCodecAudio: "copy",
-		SegmentDuration: compatSegmentDuration,
-		AudioTrackIndex: compatAudioTrackIndexOrDefault(source),
-	}
-	playbackStore.Put(PlaybackSession{
-		ID: "play-1", UpstreamSessionID: "upstream-1", TranscodeStarted: true, Recipe: legacy,
-	})
-
-	err := handler.startRemoteTranscode(
-		context.Background(), "play-1", "upstream-1", source,
-		&models.MediaFile{ID: 42, FilePath: "/media/movie.mkv", CodecVideo: "h264"}, 0, node.URL,
-	)
-	if err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
-	}
-	if received.CopyFMP4RecipeVersion != playback.CopyFMP4RecipeVersion {
-		t.Fatalf("replacement request version = %q, want %q", received.CopyFMP4RecipeVersion, playback.CopyFMP4RecipeVersion)
-	}
-	stored, ok := playbackStore.Get("play-1")
-	if !ok || stored.Recipe == nil {
-		t.Fatal("replacement recipe was not stored")
-	}
-	if err := playback.ValidateCopyFMP4RecipeCard(*stored.Recipe); err != nil {
-		t.Fatalf("replacement stored an invalid copy recipe: %v", err)
 	}
 }
 
@@ -161,7 +94,6 @@ func (s *stubRecipeNodeStore) Delete(_ context.Context, sessionID string) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.cards, sessionID)
-	s.deleted = true
 	s.operations = append(s.operations, "delete:"+sessionID)
 	return nil
 }
@@ -188,14 +120,15 @@ func (s failLocalRecipeStore) Update(id string, fn func(*PlaybackSession) error)
 	})
 }
 
-func TestEnsureLocalTranscodeDeletesRemoteRecipeAndRestoresItWhenCentralUpdateFails(t *testing.T) {
-	previousTimeout := compatManifestStartupTimeout
-	compatManifestStartupTimeout = time.Second
-	t.Cleanup(func() { compatManifestStartupTimeout = previousTimeout })
-
+func TestPersistLocalTranscodeStopsReplacedRemoteAfterCommit(t *testing.T) {
+	baseStore := NewPlaybackSessionStore(time.Hour, nil)
+	var recipeAtStop atomic.Pointer[playback.RecipeCard]
 	remoteStopped := make(chan struct{}, 1)
 	remoteNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete && r.URL.Path == "/transcode/upstream-1" {
+			if stored, ok := baseStore.Get("play-1"); ok {
+				recipeAtStop.Store(stored.Recipe)
+			}
 			remoteStopped <- struct{}{}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -204,125 +137,39 @@ func TestEnsureLocalTranscodeDeletesRemoteRecipeAndRestoresItWhenCentralUpdateFa
 	}))
 	t.Cleanup(remoteNode.Close)
 
-	handler, _, sessionMgr, baseStore, source := newManifestToneMapFailoverHandler(t, remoteNode.URL, true)
-	software := tonemap.Capability{
-		Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390,
-		SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-	}
-	handler.compatToneMapProbe = func(context.Context, string, string, string) (tonemap.Capabilities, error) {
-		return tonemap.Capabilities{software}, nil
-	}
-	handler.HWAccel = playback.HWAccelNone
-	handler.TranscodeDir = t.TempDir()
-	handler.FFmpegPath = filepath.Join(t.TempDir(), "ffmpeg")
-	ffmpegScript := "#!/bin/sh\n" +
-		"out=\"\"\n" +
-		"for arg in \"$@\"; do case \"$arg\" in *.m3u8) out=\"$(dirname \"$arg\")\";; esac; done\n" +
-		"mkdir -p \"$out\"\n" +
-		"for name in seg_00000.m4s seg_00001.m4s seg_00002.m4s; do printf segment > \"$out/$name\"; done\n" +
-		"printf '#EXTM3U\\n#EXT-X-TARGETDURATION:2\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:2,\\nseg_00000.m4s\\n#EXTINF:2,\\nseg_00001.m4s\\n#EXTINF:2,\\nseg_00002.m4s\\n' > \"$out/stream.m3u8\"\n" +
-		"sleep 30\n"
-	if err := os.WriteFile(handler.FFmpegPath, []byte(ffmpegScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeMatchingToneMapFFprobe(t, handler.FFmpegPath, source.Version.VideoTracks[0])
-
 	oldRecipe := playback.NewRecipeCard(7, "profile-1", 42, remoteNode.URL, playback.TranscodeOpts{
 		SessionID: "upstream-1", InputPath: "/media/movie.mkv", TargetCodecVideo: "h264", TargetCodecAudio: "aac",
-		SegmentDuration: 2, ToneMapMode: tonemap.ModeHardware,
-	})
-	if err := baseStore.Update("play-1", func(session *PlaybackSession) error {
-		session.TranscodeStarted = true
-		session.Recipe = &oldRecipe
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	recipeStore := &stubRecipeNodeStore{cards: map[string]playback.RecipeCard{"upstream-1": oldRecipe}}
-	handler.RecipeNodeStore = recipeStore
-	handler.playbackStore = failLocalRecipeStore{CompatPlaybackStore: baseStore}
-	if err := sessionMgr.SetTranscodeNodeURL("upstream-1", ""); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := handler.ensureTranscodeSessionWithToneMapMode(
-		context.Background(), "play-1", "upstream-1", source, tonemap.ModeSoftware,
-	)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ensure local transcode error = %v, want central update failure", err)
-	}
-	select {
-	case <-remoteStopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("remote runtime was not stopped during local replacement")
-	}
-	if got := recipeStore.Operations(); len(got) != 2 || got[0] != "delete:upstream-1" || got[1] != "put:upstream-1" {
-		t.Fatalf("node recipe operations = %v, want delete followed by rollback put", got)
-	}
-	restored, ok := recipeStore.Get("upstream-1")
-	if !ok || restored.TranscodeNodeURL != remoteNode.URL || restored.ToneMapMode != tonemap.ModeHardware {
-		t.Fatalf("restored node recipe = %+v, found=%v, want prior remote recipe", restored, ok)
-	}
-	stored, ok := baseStore.Get("play-1")
-	if !ok || stored.Recipe == nil || stored.Recipe.TranscodeNodeURL != remoteNode.URL {
-		t.Fatalf("central recipe = %+v, found=%v, want prior remote recipe", stored.Recipe, ok)
-	}
-}
-
-func TestPersistLocalTranscodeReportsFailedRemoteRecipeRestore(t *testing.T) {
-	restoreErr := errors.New("restore node recipe failed")
-	remoteNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete && r.URL.Path == "/transcode/upstream-1" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(remoteNode.Close)
-
-	baseStore := NewPlaybackSessionStore(time.Hour, nil)
-	oldRecipe := playback.NewRecipeCard(7, "profile-1", 42, remoteNode.URL, playback.TranscodeOpts{
-		SessionID: "upstream-1", InputPath: "/media/movie.mkv", TargetCodecVideo: "h264", TargetCodecAudio: "aac",
-		SegmentDuration: 2, ToneMapMode: tonemap.ModeHardware,
+		SegmentDuration: 2,
 	})
 	baseStore.Put(PlaybackSession{
 		ID: "play-1", UpstreamSessionID: "upstream-1", TranscodeStarted: true, Recipe: &oldRecipe,
 	})
-	recipeStore := &stubRecipeNodeStore{
-		cards:      map[string]playback.RecipeCard{"upstream-1": oldRecipe},
-		restoreErr: restoreErr,
-	}
-	sessionMgr := &lockedCompatSessionManager{session: playback.Session{
-		ID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: 42,
-		PlayMethod: playback.PlayTranscode, BasePlayMethod: playback.PlayTranscode,
-	}}
+	recipeStore := &stubRecipeNodeStore{cards: map[string]playback.RecipeCard{"upstream-1": oldRecipe}}
 	handler := &PlaybackHandler{
-		playbackStore:   failLocalRecipeStore{CompatPlaybackStore: baseStore},
-		sessionMgr:      sessionMgr,
-		tm:              playback.NewTranscodeManager(),
+		playbackStore: baseStore,
+		sessionMgr: &lockedCompatSessionManager{session: playback.Session{
+			ID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: 42,
+			PlayMethod: playback.PlayTranscode, BasePlayMethod: playback.PlayTranscode,
+		}},
+		tm:              keyedTranscodeManager(),
 		JWTSecret:       "test-secret",
+		NodeKeys:        nodeauthtest.SameKey("test-secret"),
 		RecipeNodeStore: recipeStore,
 	}
 
-	err := handler.persistTranscodeRecipe(context.Background(), "play-1", "upstream-1", playback.TranscodeOpts{
+	if err := handler.persistTranscodeRecipe(context.Background(), "play-1", "upstream-1", playback.TranscodeOpts{
 		SessionID: "upstream-1", InputPath: "/media/movie.mkv", TargetCodecVideo: "h264", TargetCodecAudio: "aac",
-		SegmentDuration: 2, ToneMapMode: tonemap.ModeSoftware, HWAccel: playback.HWAccelNone,
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("persist error = %v, want central update failure", err)
+		SegmentDuration: 2, HWAccel: playback.HWAccelNone,
+	}); err != nil {
+		t.Fatalf("persist local recipe: %v", err)
 	}
-	if !errors.Is(err, restoreErr) {
-		t.Fatalf("persist error = %v, want observable restore failure", err)
+	select {
+	case <-remoteStopped:
+	default:
+		t.Fatal("replaced remote runtime was not stopped after the local recipe committed")
 	}
-	if got := recipeStore.Operations(); len(got) != 2 || got[0] != "delete:upstream-1" || got[1] != "put:upstream-1" {
-		t.Fatalf("node recipe operations = %v, want delete followed by attempted rollback put", got)
-	}
-	if _, ok := recipeStore.Get("upstream-1"); ok {
-		t.Fatal("node recipe unexpectedly present after injected restore failure")
-	}
-	stored, ok := baseStore.Get("play-1")
-	if !ok || stored.Recipe == nil || stored.Recipe.TranscodeNodeURL != remoteNode.URL {
-		t.Fatalf("central recipe = %+v, found=%v, want retryable prior remote state", stored.Recipe, ok)
+	if got := recipeAtStop.Load(); got == nil || got.TranscodeNodeURL != "" {
+		t.Fatalf("central recipe when the remote stop arrived = %+v, want the committed local recipe", got)
 	}
 }
 
@@ -362,6 +209,8 @@ func (m *lockedCompatSessionManager) SetTranscodeStreamDetails(
 	transcodeAudio bool,
 	hwAccel string,
 	mode tonemap.Mode,
+	targetResolution string,
+	targetBitrateKbps int,
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -370,120 +219,9 @@ func (m *lockedCompatSessionManager) SetTranscodeStreamDetails(
 	m.session.TranscodeAudio = transcodeAudio
 	m.session.TranscodeHWAccel = hwAccel
 	m.session.ToneMapMode = mode
+	m.session.TargetResolution = targetResolution
+	m.session.TargetBitrateKbps = targetBitrateKbps
 	return nil
-}
-
-func TestStartRemoteToneMapDelayedSuccessCannotOverwriteLocalSoftwareWinner(t *testing.T) {
-	previousTimeout := compatManifestStartupTimeout
-	compatManifestStartupTimeout = time.Second
-	t.Cleanup(func() { compatManifestStartupTimeout = previousTimeout })
-
-	hardware := tonemap.Capability{
-		Mode: tonemap.ModeHardware, Backend: tonemap.BackendQSV, Filter: tonemap.HardwareFilterOpenCL,
-		SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-	}
-	software := tonemap.Capability{
-		Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterBT2390,
-		SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ},
-	}
-	remoteStartArrived := make(chan struct{})
-	releaseRemoteStart := make(chan struct{})
-	var releaseOnce sync.Once
-	var arrivedOnce sync.Once
-	remoteDeleted := make(chan struct{}, 1)
-	remoteNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/hw-capabilities":
-			writeJSON(w, http.StatusOK, playback.HWAccelInfo{ToneMapCapabilities: tonemap.Capabilities{hardware}})
-		case r.Method == http.MethodPost && r.URL.Path == "/transcode/start":
-			arrivedOnce.Do(func() { close(remoteStartArrived) })
-			<-releaseRemoteStart
-			writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{
-				HWAccel: tonemap.BackendQSV, ToneMapMode: tonemap.ModeHardware,
-			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/transcode/upstream-1":
-			remoteDeleted <- struct{}{}
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(remoteNode.Close)
-	// Registered after server cleanup so LIFO cleanup releases a blocked handler
-	// before httptest waits for that handler to exit.
-	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseRemoteStart) }) })
-
-	handler, planner, _, _, source := newManifestToneMapFailoverHandler(t, remoteNode.URL, true)
-	handler.compatToneMapProbe = func(context.Context, string, string, string) (tonemap.Capabilities, error) {
-		return tonemap.Capabilities{software}, nil
-	}
-	handler.HWAccel = playback.HWAccelNone
-	handler.TranscodeDir = t.TempDir()
-	handler.FFmpegPath = filepath.Join(t.TempDir(), "ffmpeg")
-	ffmpegScript := "#!/bin/sh\n" +
-		"out=\"\"\n" +
-		"for arg in \"$@\"; do case \"$arg\" in *.m3u8) out=\"$(dirname \"$arg\")\";; esac; done\n" +
-		"mkdir -p \"$out\"\n" +
-		"for name in seg_00000.m4s seg_00001.m4s seg_00002.m4s; do printf segment > \"$out/$name\"; done\n" +
-		"printf '#EXTM3U\\n#EXT-X-TARGETDURATION:2\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:2,\\nseg_00000.m4s\\n#EXTINF:2,\\nseg_00001.m4s\\n#EXTINF:2,\\nseg_00002.m4s\\n' > \"$out/stream.m3u8\"\n" +
-		"sleep 30\n"
-	if err := os.WriteFile(handler.FFmpegPath, []byte(ffmpegScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeMatchingToneMapFFprobe(t, handler.FFmpegPath, source.Version.VideoTracks[0])
-	sessionMgr := &lockedCompatSessionManager{session: playback.Session{
-		ID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: 42,
-		PlayMethod: playback.PlayTranscode, BasePlayMethod: playback.PlayTranscode, TranscodeNodeURL: remoteNode.URL,
-	}}
-	handler.sessionMgr = sessionMgr
-	request := httptest.NewRequest(http.MethodGet, "/Videos/item/master.m3u8?PlaySessionId=play-1&MediaSourceId="+source.ID, nil)
-	request = request.WithContext(context.WithValue(request.Context(), compatSessionKey, &Session{Token: "compat-token", StreamAppUserID: 7, ProfileID: "profile-1"}))
-	recorder := httptest.NewRecorder()
-	remoteResult := make(chan struct{}, 1)
-	go func() {
-		handler.HandleMasterManifest(recorder, request)
-		remoteResult <- struct{}{}
-	}()
-	select {
-	case <-remoteStartArrived:
-	case <-time.After(3 * time.Second):
-		t.Fatal("remote hardware start did not reach the node")
-	}
-	if err := sessionMgr.SetTranscodeNodeURL("upstream-1", ""); err != nil {
-		t.Fatal(err)
-	}
-	localWinner, err := handler.ensureTranscodeSessionWithToneMapMode(
-		context.Background(), "play-1", "upstream-1", source, tonemap.ModeSoftware,
-	)
-	if err != nil {
-		t.Fatalf("start local software winner: %v", err)
-	}
-	t.Cleanup(func() { handler.tm.CloseTranscodeSessionIf("upstream-1", localWinner, "") })
-
-	releaseOnce.Do(func() { close(releaseRemoteStart) })
-	select {
-	case <-remoteResult:
-	case <-time.After(5 * time.Second):
-		t.Fatal("master manifest did not adopt the local winner")
-	}
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "seg_00000") {
-		t.Fatalf("manifest response = %d %q, want adopted local manifest", recorder.Code, recorder.Body.String())
-	}
-	select {
-	case <-remoteDeleted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stale remote runtime was not cleaned up")
-	}
-	if live := handler.tm.GetTranscodeSession("upstream-1"); live != localWinner || !localWinner.IsRunning() {
-		t.Fatalf("live runtime = %#v running=%v, want local software winner %#v", live, localWinner.IsRunning(), localWinner)
-	}
-	if probe := planner.PlanSession("reservation-probe", "", true, source.Version.Bitrate); probe.TranscodeNode == nil {
-		t.Fatal("remote reservation was not released after adopting the local winner")
-	}
-	stored, ok := handler.playbackStore.Get("play-1")
-	if !ok || stored.Recipe == nil || stored.Recipe.ToneMapMode != tonemap.ModeSoftware || stored.Recipe.TranscodeNodeURL != "" {
-		t.Fatalf("stored recipe = %+v, found=%v, want local software winner", stored.Recipe, ok)
-	}
 }
 
 func TestConcurrentRemoteStartsPublishOneTrackedRoute(t *testing.T) {
@@ -501,7 +239,7 @@ func TestConcurrentRemoteStartsPublishOneTrackedRoute(t *testing.T) {
 			close(firstArrived)
 			<-releaseFirst
 		}
-		writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{HWAccel: tonemap.BackendQSV})
+		writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{HWAccel: tonemap.BackendQSV, RequireAudioTrack: true})
 	}))
 	t.Cleanup(node.Close)
 
@@ -536,62 +274,17 @@ func TestConcurrentRemoteStartsPublishOneTrackedRoute(t *testing.T) {
 	}
 }
 
-func TestStartRemoteTranscodeDoesNotAdoptMismatchedAudioRecipe(t *testing.T) {
-	tests := []struct {
-		name               string
-		oldMediaFileID     int
-		oldAudioTrackIndex int
-		oldSourceChannels  int
-	}{
-		{name: "media file changed with same audio facts", oldMediaFileID: 41, oldAudioTrackIndex: 1, oldSourceChannels: 0},
-		{name: "selected track changed channel layout", oldMediaFileID: 42, oldAudioTrackIndex: 1, oldSourceChannels: 6},
-		{name: "selected track changed at same channel layout", oldMediaFileID: 42, oldAudioTrackIndex: 0, oldSourceChannels: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var received transcodenode.TranscodeStartRequest
-			node := fakeTranscodeNode(t, &received)
-			handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, &stubRecipeNodeStore{})
-			oldRecipe := playback.NewRecipeCard(7, "profile-1", tt.oldMediaFileID, node.URL, playback.TranscodeOpts{
-				SessionID:           "upstream-1",
-				InputPath:           "/media/movie.mkv",
-				TargetCodecVideo:    compatTargetVideoCodec,
-				TargetCodecAudio:    compatTargetAudioCodec,
-				SegmentDuration:     compatSegmentDuration,
-				AudioTrackIndex:     tt.oldAudioTrackIndex,
-				SourceAudioChannels: tt.oldSourceChannels,
-			})
-			playbackStore.Put(PlaybackSession{
-				ID: "play-1", UpstreamSessionID: "upstream-1", TranscodeStarted: true, Recipe: &oldRecipe,
-			})
-
-			err := handler.startRemoteTranscode(
-				context.Background(), "play-1", "upstream-1", testRemoteTranscodeSource(),
-				&models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL,
-			)
-			if err != nil {
-				t.Fatalf("startRemoteTranscode: %v", err)
-			}
-			if received.AudioTrackIndex != 1 || received.SourceAudioChannels != 0 {
-				t.Fatalf("replacement request = track %d, channels %d; want track 1, channels 0", received.AudioTrackIndex, received.SourceAudioChannels)
-			}
-			stored, ok := playbackStore.Get("play-1")
-			if !ok || stored.Recipe == nil || stored.Recipe.AudioTrackIndex != 1 || stored.Recipe.SourceAudioChannels != 0 {
-				t.Fatalf("replacement recipe = %+v, found=%v; want track 1, channels 0", stored.Recipe, ok)
-			}
-		})
-	}
-}
-
 // TestMasterManifestGatesUnhealthyRemoteAdoption verifies the adoption redirect
 // only fires while the winner's node is still healthy: a recipe another API
 // server published is re-checked against the local pool before the client is
 // sent to it.
 func TestMasterManifestGatesUnhealthyRemoteAdoption(t *testing.T) {
-	const adoptedURL = "http://adopted.invalid"
+	adoptedNode := httptest.NewServer(http.NotFoundHandler())
+	defer adoptedNode.Close()
+	adoptedURL := adoptedNode.URL
 	const healthyURL = "http://healthy.invalid"
 	newPool := func(adoptedHealthy bool) *nodepool.Planner {
-		transcodes := nodepool.NewTranscodePool()
+		transcodes := nodepooltest.NewTranscodePool()
 		transcodes.SetNodes([]*nodepool.Node{
 			{URL: adoptedURL, Enabled: true, Healthy: adoptedHealthy},
 			{URL: healthyURL, Enabled: true, Healthy: true},
@@ -625,6 +318,7 @@ func TestMasterManifestGatesUnhealthyRemoteAdoption(t *testing.T) {
 					TranscodeNodeURL:    adoptedURL,
 					MediaFileID:         source.FileID,
 					AudioTrackIndex:     compatAudioTrackIndexOrDefault(source),
+					RequireAudioTrack:   true,
 					SourceAudioChannels: compatSourceAudioChannels(source),
 				},
 			})
@@ -645,176 +339,6 @@ func TestMasterManifestGatesUnhealthyRemoteAdoption(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMasterManifestReplansRouteAroundDifferentAdoptedRemote(t *testing.T) {
-	const (
-		plannedURL      = "http://planned.invalid"
-		adoptedURL      = "http://adopted.invalid"
-		plannedProxyURL = "https://proxy-a.example"
-		adoptedProxyURL = "https://proxy-b.example"
-	)
-	groupA, groupB := "group-a", "group-b"
-	plannedLimit, adoptedLimit := 1, 3
-	proxyLimit := 1
-	transcodes := nodepool.NewTranscodePool()
-	transcodes.SetNodes([]*nodepool.Node{
-		{ID: 1, URL: plannedURL, Group: &groupA, Enabled: true, Healthy: true, MaxJobs: &plannedLimit},
-		{ID: 2, URL: adoptedURL, Group: &groupB, Enabled: true, Healthy: true, ActiveJobs: 2, MaxJobs: &adoptedLimit},
-	})
-	proxies := nodepool.NewProxyPool()
-	proxies.SetNodes([]*nodepool.Node{
-		{ID: 11, URL: plannedProxyURL, Group: &groupA, Enabled: true, Healthy: true, MaxJobs: &proxyLimit},
-		{ID: 12, URL: adoptedProxyURL, Group: &groupB, Enabled: true, Healthy: true, MaxJobs: &proxyLimit},
-	})
-	planner := nodepool.NewPlanner(proxies, transcodes)
-
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, adoptedURL, &stubRecipeNodeStore{})
-	handler.NodePlanner = planner
-	handler.PlaybackConfig = func() config.PlaybackConfig {
-		cfg := config.PlaybackConfig{Routing: config.DefaultPlaybackRoutingPolicy()}
-		cfg.Routing.VideoTranscodeExecution = config.PlaybackExecutionWorkerOnly
-		cfg.Routing.VideoTranscodeEgress = config.PlaybackEgressProxyOnly
-		return cfg
-	}
-	source := testRemoteTranscodeSource()
-	playbackStore.Put(PlaybackSession{
-		ID: "play-1", CompatToken: "compat-token", RouteItemID: "item",
-		MediaSources:      []PlaybackMediaSource{source},
-		UpstreamSessionID: "upstream-1", UpstreamPlayMethod: "transcode",
-		TranscodeStarted: true,
-		Recipe: &playback.RecipeCard{
-			TranscodeNodeURL:    adoptedURL + "/",
-			MediaFileID:         source.FileID,
-			AudioTrackIndex:     compatAudioTrackIndexOrDefault(source),
-			SourceAudioChannels: compatSourceAudioChannels(source),
-		},
-	})
-	request := httptest.NewRequest(http.MethodGet, "/Videos/item/master.m3u8?PlaySessionId=play-1&MediaSourceId="+source.ID, nil)
-	request = request.WithContext(context.WithValue(request.Context(), compatSessionKey, &Session{
-		Token: "compat-token", StreamAppUserID: 7, ProfileID: "profile-1",
-	}))
-	recorder := httptest.NewRecorder()
-
-	handler.HandleMasterManifest(recorder, request)
-
-	if recorder.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("status = %d, want 307; body = %s", recorder.Code, recorder.Body.String())
-	}
-	location := recorder.Header().Get("Location")
-	if !strings.HasPrefix(location, adoptedProxyURL+"/stream/transcode/") {
-		t.Fatalf("redirect = %q, want adopted node's proxy %q", location, adoptedProxyURL)
-	}
-	claims, err := streamtoken.Verify(proxyTokenFromRedirect(t, location, string(playback.PlayTranscode)), handler.JWTSecret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if claims.TranscodeNode != adoptedURL {
-		t.Fatalf("redirect transcode node = %q, want canonical adopted URL %q", claims.TranscodeNode, adoptedURL)
-	}
-	stored, ok := playbackStore.Get("play-1")
-	if !ok || stored.RoutingAssignment == nil {
-		t.Fatalf("stored session = %+v, found=%v, want routing assignment", stored, ok)
-	}
-	assignment := stored.RoutingAssignment
-	if assignment.ExecutionNodeURL != adoptedURL || assignment.ExecutionNodeID != 2 ||
-		assignment.EgressNodeURL != adoptedProxyURL || assignment.EgressNodeID != 12 {
-		t.Fatalf("routing assignment = %+v, want adopted executor and same-group proxy", assignment)
-	}
-
-	availablePlanned := planner.PlanRoute(nodepool.RouteRequest{
-		SessionID: "planned-probe", NeedsTranscode: true,
-		TranscodeEligible: func(node *nodepool.Node) bool { return node != nil && node.URL == plannedURL },
-	})
-	if availablePlanned.TranscodeNode == nil {
-		t.Fatal("planned executor retained the adopted session reservation")
-	}
-	fullAdopted := planner.PlanRoute(nodepool.RouteRequest{
-		SessionID: "adopted-probe", NeedsTranscode: true,
-		TranscodeEligible: func(node *nodepool.Node) bool { return node != nil && node.URL == adoptedURL },
-	})
-	if fullAdopted.TranscodeNode != nil {
-		t.Fatalf("adopted executor bypassed its restored reservation: %+v", fullAdopted)
-	}
-	fullAdoptedProxy := planner.PlanRoute(nodepool.RouteRequest{
-		SessionID: "adopted-proxy-probe", NeedsProxy: true,
-		ProxyEligible: func(node *nodepool.Node) bool { return node != nil && node.URL == adoptedProxyURL },
-	})
-	if fullAdoptedProxy.ProxyNode != nil {
-		t.Fatalf("adopted proxy bypassed its restored reservation: %+v", fullAdoptedProxy)
-	}
-}
-
-func TestMasterManifestWrapsRemoteCopyMediaPlaylistAsVariant(t *testing.T) {
-	const adoptedURL = "http://adopted.invalid"
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, adoptedURL, &stubRecipeNodeStore{})
-	transcodes := nodepool.NewTranscodePool()
-	transcodes.SetNodes([]*nodepool.Node{{URL: adoptedURL, Enabled: true, Healthy: true}})
-	proxies := nodepool.NewProxyPool()
-	proxies.SetNodes([]*nodepool.Node{{URL: "https://proxy.example", Enabled: true, Healthy: true}})
-	handler.NodePlanner = nodepool.NewPlanner(proxies, transcodes)
-
-	source := testRemoteTranscodeSource()
-	source.HLSRemux = true
-	card := playback.NewRecipeCard(7, "profile-1", source.FileID, adoptedURL, playback.TranscodeOpts{
-		SessionID: "upstream-1", InputPath: "/media/movie.mkv",
-		TargetCodecVideo: "copy", TargetCodecAudio: "copy",
-		SegmentDuration: compatSegmentDuration,
-		AudioTrackIndex: compatAudioTrackIndexOrDefault(source),
-	})
-	playbackStore.Put(PlaybackSession{
-		ID: "play-1", CompatToken: "compat-token", RouteItemID: "item",
-		MediaSources: []PlaybackMediaSource{source}, UpstreamSessionID: "upstream-1",
-		UpstreamPlayMethod: "transcode", TranscodeStarted: true, Recipe: &card,
-	})
-	request := httptest.NewRequest(http.MethodGet, "/Videos/item/remux-v1/master.m3u8?PlaySessionId=play-1&MediaSourceId="+source.ID, nil)
-	request = withCompatRemuxV1Route(request)
-	request = request.WithContext(context.WithValue(request.Context(), compatSessionKey, &Session{
-		Token: "compat-token", StreamAppUserID: 7, ProfileID: "profile-1",
-	}))
-	recorder := httptest.NewRecorder()
-
-	handler.HandleMasterManifest(recorder, request)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body = %s", recorder.Code, recorder.Body.String())
-	}
-	if location := recorder.Header().Get("Location"); location != "" {
-		t.Fatalf("copy master unexpectedly redirected to %q", location)
-	}
-	body := recorder.Body.String()
-	if !strings.Contains(body, "#EXT-X-STREAM-INF:") || !strings.Contains(body, "https://proxy.example/stream/transcode/") {
-		t.Fatalf("copy master does not wrap the signed remote media playlist:\n%s", body)
-	}
-}
-
-// localSessionRegistry is a GetSession + RegisterReconstructed double for
-// exercising TranscodeManager reconstruction from the jellycompat package
-// (the playback package's own fake is not exported across packages).
-type localSessionRegistry struct {
-	sessions map[string]*playback.Session
-}
-
-func (r *localSessionRegistry) GetSession(id string) (*playback.Session, error) {
-	if s, ok := r.sessions[id]; ok {
-		return s, nil
-	}
-	return nil, playback.ErrSessionNotFound
-}
-
-func (r *localSessionRegistry) RegisterReconstructed(s *playback.Session) *playback.Session {
-	if r.sessions == nil {
-		r.sessions = map[string]*playback.Session{}
-	}
-	if existing, ok := r.sessions[s.ID]; ok {
-		return existing
-	}
-	r.sessions[s.ID] = s
-	return s
-}
-
-func (r *localSessionRegistry) RegisterReconstructedWithLimits(_ context.Context, s *playback.Session) (*playback.Session, error) {
-	return r.RegisterReconstructed(s), nil
 }
 
 // newRemoteTranscodeHandler builds a handler wired for the remote (offloaded)
@@ -842,8 +366,9 @@ func newRemoteTranscodeHandler(t *testing.T, nodeURL string, recipeStore *stubRe
 		playbackStore:   playbackStore,
 		sessionMgr:      sessionMgr,
 		fileResolver:    testCompatFileResolver{file: &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}},
-		tm:              playback.NewTranscodeManager(),
+		tm:              keyedTranscodeManager(),
 		JWTSecret:       "test-secret",
+		NodeKeys:        nodeauthtest.SameKey("test-secret"),
 		RecipeNodeStore: recipeStore,
 	}
 	return handler, sessionMgr, playbackStore
@@ -868,8 +393,10 @@ func fakeTranscodeNode(t *testing.T, received *transcodenode.TranscodeStartReque
 		writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{
 			SessionID: request.SessionID, Status: "started",
 			AudioRecipeVersion:    request.AudioRecipeVersion,
+			RequireAudioTrack:     request.RequireAudioTrack,
 			CopyFMP4RecipeVersion: request.CopyFMP4RecipeVersion,
 			ThrottleSeconds:       request.ThrottleSeconds,
+			CopyAudioCodec:        request.CopyAudioCodec,
 		})
 	}))
 	t.Cleanup(srv.Close)
@@ -881,57 +408,6 @@ func testRemoteTranscodeSource() PlaybackMediaSource {
 	version := testCompatVersion()
 	source := testCompatSource(codec, version)
 	return source
-}
-
-// TestStartRemoteTranscodeReportsConfirmedExecutor verifies remote execution facts are recorded.
-func TestStartRemoteTranscodeReportsConfirmedExecutor(t *testing.T) {
-	recipeStore := &stubRecipeNodeStore{}
-	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/transcode/start" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(transcodenode.TranscodeStartResponse{HWAccel: "qsv"})
-	}))
-	t.Cleanup(node.Close)
-	handler, sessionMgr, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-	playbackStore.Put(PlaybackSession{ID: "play-1", UpstreamSessionID: "upstream-1"})
-
-	if err := handler.startRemoteTranscode(context.Background(), "play-1", "upstream-1", testRemoteTranscodeSource(), &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL); err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
-	}
-
-	session := sessionMgr.sessions["upstream-1"]
-	if session.TargetVideoCodec != compatTargetVideoCodec || session.TargetAudioCodec != compatTargetAudioCodec || session.TranscodeHWAccel != "qsv" || session.ToneMapMode != "" {
-		t.Fatalf("reported remote execution facts are incomplete: %+v", session)
-	}
-	card, ok := recipeStore.Get("upstream-1")
-	if !ok || card.HWAccel != "qsv" {
-		t.Fatalf("persisted remote recipe executor = %q, found=%v", card.HWAccel, ok)
-	}
-}
-
-func TestStartRemoteTranscodeRecordsUnknownExecutorForLegacyEmptyResponse(t *testing.T) {
-	recipeStore := &stubRecipeNodeStore{}
-	node := fakeTranscodeNode(t, nil)
-	handler, sessionMgr, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-	handler.HWAccel = tonemap.BackendQSV
-	playbackStore.Put(PlaybackSession{ID: "play-1", UpstreamSessionID: "upstream-1"})
-
-	if err := handler.startRemoteTranscode(context.Background(), "play-1", "upstream-1", testRemoteTranscodeSource(), &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL); err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
-	}
-
-	session := sessionMgr.sessions["upstream-1"]
-	if session.TranscodeHWAccel != "" {
-		t.Fatalf("reported executor = %q, want unknown", session.TranscodeHWAccel)
-	}
-	card, ok := recipeStore.Get("upstream-1")
-	if !ok || card.HWAccel != "" {
-		t.Fatalf("persisted executor = %q, found=%v", card.HWAccel, ok)
-	}
 }
 
 // TestStartRemoteToneMapReportsConfirmedExecutorAndFallback verifies remote fallback facts remain accurate.
@@ -980,7 +456,7 @@ func TestStartRemoteToneMapReportsConfirmedExecutorAndFallback(t *testing.T) {
 					}
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusAccepted)
-					_ = json.NewEncoder(w).Encode(transcodenode.TranscodeStartResponse{HWAccel: request.HWAccel, ToneMapMode: request.ToneMapMode})
+					_ = json.NewEncoder(w).Encode(transcodenode.TranscodeStartResponse{RequireAudioTrack: request.RequireAudioTrack, HWAccel: request.HWAccel, ToneMapMode: request.ToneMapMode, ThrottleSeconds: request.ThrottleSeconds})
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}
@@ -1027,69 +503,6 @@ func TestStartRemoteToneMapReportsConfirmedExecutorAndFallback(t *testing.T) {
 	}
 }
 
-func TestStartRemoteVideoToolboxToneMapUsesResolutionAwareBitrate(t *testing.T) {
-	var requests []transcodenode.TranscodeStartRequest
-	capabilities := tonemap.Capabilities{
-		{Mode: tonemap.ModeHardware, Backend: tonemap.BackendVideoToolbox, Filter: tonemap.HardwareFilterVideoToolbox, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-		{Mode: tonemap.ModeSoftware, Backend: tonemap.BackendSoftware, Filter: tonemap.SoftwareFilterHable, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
-	}
-	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/hw-capabilities":
-			writeJSON(w, http.StatusOK, playback.HWAccelInfo{ToneMapCapabilities: capabilities})
-		case "/transcode/start":
-			var request transcodenode.TranscodeStartRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Errorf("decode start request: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			requests = append(requests, request)
-			if request.ToneMapMode == tonemap.ModeHardware {
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				return
-			}
-			writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{HWAccel: request.HWAccel, ToneMapMode: request.ToneMapMode})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(node.Close)
-
-	recipeStore := &stubRecipeNodeStore{}
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-	handler.SettingsRepo = stubSettingsReader{values: map[string]string{
-		config.Allow4KTranscodeSettingKey:                 "true",
-		config.PlaybackTranscodeHardwareToneMapSettingKey: "true",
-		config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
-	}}
-	playbackStore.Put(PlaybackSession{ID: "play-1", UpstreamSessionID: "upstream-1"})
-	source := testRemoteTranscodeSource()
-	source.Version.Resolution = "2160p"
-	source.Version.VideoTracks[0].Height = 2160
-	file := &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv", HDR: true, VideoTracks: []models.VideoTrack{{Codec: "hevc", VideoRangeType: "HDR10", ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc", BitDepth: 10}}}
-
-	if err := handler.startRemoteTranscode(t.Context(), "play-1", "upstream-1", source, file, 0, node.URL); err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
-	}
-	if len(requests) != 2 {
-		t.Fatalf("start requests = %d, want hardware attempt plus software fallback", len(requests))
-	}
-	if got := requests[0].TargetBitrateKbps; got != 20_000 {
-		t.Fatalf("hardware target bitrate = %d, want 20000", got)
-	}
-	if requests[0].TargetResolution != "" {
-		t.Fatalf("hardware target resolution = %q, want source dimensions preserved", requests[0].TargetResolution)
-	}
-	if got := requests[1].TargetBitrateKbps; got != 0 {
-		t.Fatalf("software fallback target bitrate = %d, want unconstrained CRF", got)
-	}
-	card, ok := recipeStore.Get("upstream-1")
-	if !ok || card.TargetBitrateKbps != 0 || card.ToneMapMode != tonemap.ModeSoftware {
-		t.Fatalf("persisted fallback recipe = found %t bitrate %d mode %q", ok, card.TargetBitrateKbps, card.ToneMapMode)
-	}
-}
-
 func TestStartRemoteToneMapTimeoutFallsBackToSoftwareAfterCleanup(t *testing.T) {
 	previousTimeout := compatRemoteTranscodeStartTimeout
 	compatRemoteTranscodeStartTimeout = 200 * time.Millisecond
@@ -1122,7 +535,7 @@ func TestStartRemoteToneMapTimeoutFallsBackToSoftwareAfterCleanup(t *testing.T) 
 			if !cleaned.Load() {
 				t.Error("software retry started before the indeterminate hardware session was cleaned up")
 			}
-			writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{HWAccel: request.HWAccel, ToneMapMode: request.ToneMapMode})
+			writeJSON(w, http.StatusAccepted, transcodenode.TranscodeStartResponse{RequireAudioTrack: request.RequireAudioTrack, HWAccel: request.HWAccel, ToneMapMode: request.ToneMapMode, ThrottleSeconds: request.ThrottleSeconds})
 		case r.Method == http.MethodDelete && r.URL.Path == "/transcode/upstream-1":
 			cleaned.Store(true)
 			w.WriteHeader(http.StatusNoContent)
@@ -1217,15 +630,6 @@ func TestStartRemoteTranscodeIndeterminateAcceptedResponseRollsBackNode(t *testi
 				_, _ = w.Write([]byte(`{"status":`))
 			},
 		},
-		{
-			name: "timeout after accepted headers",
-			body: func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusAccepted)
-				w.(http.Flusher).Flush()
-				<-r.Context().Done()
-			},
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			previousTimeout := compatRemoteTranscodeStartTimeout
@@ -1264,39 +668,51 @@ func TestStartRemoteTranscodeIndeterminateAcceptedResponseRollsBackNode(t *testi
 	}
 }
 
-func TestRemoteTranscodeStartTimeoutCoversColdProbePreflightAndReadiness(t *testing.T) {
-	handler := &PlaybackHandler{HWAccel: tonemap.BackendQSV}
-	request := transcodenode.TranscodeStartRequest{
-		ToneMapMode:              tonemap.ModeHardware,
-		ToneMapPreflightRequired: true,
-		TotalDuration:            100,
-		RequireReady:             true,
+// TestStartRemoteTranscode_UpdateFailureRollsBackNode asserts the local-path
+// rollback is mirrored: a compat-store Update failure closes the already-started
+// node ffmpeg (DELETE /transcode/{id}) so it isn't leaked.
+func TestStartRemoteTranscode_UpdateFailureRollsBackNode(t *testing.T) {
+	recipeStore := &stubRecipeNodeStore{}
+	deleted := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/transcode/start":
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodDelete:
+			deleted <- r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	handler, _, _ := newRemoteTranscodeHandler(t, srv.URL, recipeStore)
+	// No play session put → Update("missing") fails, triggering rollback.
+	source := testRemoteTranscodeSource()
+	err := handler.startRemoteTranscode(context.Background(), "missing", "upstream-1", source, &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, srv.URL)
+	if err == nil {
+		t.Fatal("expected error when compat Update fails")
 	}
-	want := 137*time.Second + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
-	if got := handler.remoteTranscodeStartTimeout(request, (137 * time.Second).Milliseconds()); got != want {
-		t.Fatalf("remote transcode start timeout = %v, want %v", got, want)
-	}
-	// Still bounded — the advertisement comes off the wire from a worker — but
-	// at the ceiling the probe formula produces, not a round number a real
-	// nine-device node already exceeds.
-	maxWant := playback.MaxCapabilityRequestTimeout() + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
-	if got := handler.remoteTranscodeStartTimeout(request, (24 * time.Hour).Milliseconds()); got != maxWant {
-		t.Fatalf("bounded remote transcode start timeout = %v, want %v", got, maxWant)
-	}
-	// Without an advertisement, the local hardware policy can price a cold
-	// probe above the fixed fallback, which is a floor rather than a ceiling.
-	coldProbeBudget := playback.ColdCapabilityRequestTimeout(nil, handler.HWAccel, "", compatRemoteNodeProbeFallbackTimeout)
-	fallbackWant := coldProbeBudget + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
-	if got := handler.remoteTranscodeStartTimeout(request, 0); got != fallbackWant {
-		t.Fatalf("missing-budget remote transcode start timeout = %v, want %v", got, fallbackWant)
+
+	select {
+	case path := <-deleted:
+		if path != "/transcode/upstream-1" {
+			t.Fatalf("rollback DELETE path = %q, want /transcode/upstream-1", path)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected rollback DELETE to the node after Update failure")
 	}
 }
 
-// TestStartRemoteTranscode_NodeRestartReconstruct covers the node-restart leg:
-// central persists the recipe to the control-plane store at start, the node
-// loses all in-memory state, and a reconstruct fetch via the store's Get
-// rebuilds the same recipe the node would re-spawn ffmpeg from (rather than a
-// Redis miss → 404).
+// keyedTranscodeManager is a transcode manager that signs its DELETEs to
+// nodes, as the handler's constructor wires it.
+func keyedTranscodeManager() *playback.TranscodeManager {
+	tm := playback.NewTranscodeManager()
+	tm.NodeKeysFn = func() nodeauth.Keyring { return nodeauthtest.SameKey("test-secret") }
+	return tm
+}
+
 func TestStartRemoteTranscode_NodeRestartReconstruct(t *testing.T) {
 	recipeStore := &stubRecipeNodeStore{}
 	node := fakeTranscodeNode(t, nil)
@@ -1349,100 +765,80 @@ func TestStartRemoteTranscode_NodeRestartReconstruct(t *testing.T) {
 	}
 }
 
-// TestStartRemoteTranscode_CentralRestartReconstruct covers the central-restart
-// leg: the recipe lives in the compat store (PlaybackSession.Recipe), the
-// in-memory native session is gone, and LoadOrReconstructSession rebuilds the
-// session from the stored recipe rather than returning SessionMissing (which a
-// remote segment serve renders as a 404).
-func TestStartRemoteTranscode_CentralRestartReconstruct(t *testing.T) {
-	recipeStore := &stubRecipeNodeStore{}
-	node := fakeTranscodeNode(t, nil)
-	handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, recipeStore)
-
-	playbackStore.Put(PlaybackSession{
-		ID:                 "play-1",
-		CompatToken:        "token-1",
-		UpstreamSessionID:  "upstream-1",
-		UpstreamPlayMethod: "transcode",
-		MediaSources:       []PlaybackMediaSource{testRemoteTranscodeSource()},
-	})
-
-	source := testRemoteTranscodeSource()
-	if err := handler.startRemoteTranscode(context.Background(), "play-1", "upstream-1", source, &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL); err != nil {
-		t.Fatalf("startRemoteTranscode: %v", err)
+func TestRemoteTranscodeStartTimeoutCoversColdProbePreflightAndReadiness(t *testing.T) {
+	handler := &PlaybackHandler{HWAccel: tonemap.BackendQSV}
+	request := transcodenode.TranscodeStartRequest{
+		ToneMapMode:              tonemap.ModeHardware,
+		ToneMapPreflightRequired: true,
+		TotalDuration:            100,
+		RequireReady:             true,
 	}
-
-	// The compat store must now carry the recipe so central can reconstruct.
-	stored, ok := playbackStore.Get("play-1")
-	if !ok {
-		t.Fatal("expected compat session")
+	want := 137*time.Second + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
+	if got := handler.remoteTranscodeStartTimeout(request, (137 * time.Second).Milliseconds()); got != want {
+		t.Fatalf("remote transcode start timeout = %v, want %v", got, want)
 	}
-	if !stored.TranscodeStarted {
-		t.Fatal("expected TranscodeStarted=true after remote start")
+	// Still bounded — the advertisement comes off the wire from a worker — but
+	// at the ceiling the probe formula produces, not a round number a real
+	// nine-device node already exceeds.
+	maxWant := playback.MaxCapabilityRequestTimeout() + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
+	if got := handler.remoteTranscodeStartTimeout(request, (24 * time.Hour).Milliseconds()); got != maxWant {
+		t.Fatalf("bounded remote transcode start timeout = %v, want %v", got, maxWant)
 	}
-	if stored.Recipe == nil {
-		t.Fatal("expected PlaybackSession.Recipe persisted after remote start")
-	}
-
-	// Simulate a central restart: the in-memory native session map is empty, so
-	// GetSession misses. The recipe from the compat store must let
-	// LoadOrReconstructSession rebuild the session rather than 404.
-	reg := &localSessionRegistry{}
-	tm := playback.NewTranscodeManager()
-	tm.Sessions = reg
-	tm.JWTSecretFn = func() string { return "test-secret" }
-
-	session, status := tm.LoadOrReconstructSession(
-		context.Background(),
-		reg.GetSession,
-		"upstream-1",
-		stored.Recipe.UserID,
-		stored.Recipe,
-	)
-	if status != playback.SessionLoaded || session == nil {
-		t.Fatalf("LoadOrReconstructSession status=%v session=%v, want reconstructed", status, session)
-	}
-	if session.ID != "upstream-1" || session.UserID != 7 || session.MediaFileID != 42 {
-		t.Fatalf("reconstructed session wrong: %+v", session)
-	}
-	if session.TranscodeNodeURL != node.URL {
-		t.Fatalf("reconstructed TranscodeNodeURL = %q, want %q", session.TranscodeNodeURL, node.URL)
+	// Without an advertisement, the local hardware policy can price a cold
+	// probe above the fixed fallback, which is a floor rather than a ceiling.
+	coldProbeBudget := playback.ColdCapabilityRequestTimeout(nil, handler.HWAccel, "", compatRemoteNodeProbeFallbackTimeout)
+	fallbackWant := coldProbeBudget + playback.ManifestStartupTimeout + tonemap.SourcePreflightTimeout(100) + transcodenode.TranscodeStartReadinessTimeout
+	if got := handler.remoteTranscodeStartTimeout(request, 0); got != fallbackWant {
+		t.Fatalf("missing-budget remote transcode start timeout = %v, want %v", got, fallbackWant)
 	}
 }
 
-// TestStartRemoteTranscode_UpdateFailureRollsBackNode asserts the local-path
-// rollback is mirrored: a compat-store Update failure closes the already-started
-// node ffmpeg (DELETE /transcode/{id}) so it isn't leaked.
-func TestStartRemoteTranscode_UpdateFailureRollsBackNode(t *testing.T) {
-	recipeStore := &stubRecipeNodeStore{}
-	deleted := make(chan string, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/transcode/start":
-			w.WriteHeader(http.StatusAccepted)
-		case r.Method == http.MethodDelete:
-			deleted <- r.URL.Path
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	handler, _, _ := newRemoteTranscodeHandler(t, srv.URL, recipeStore)
-	// No play session put → Update("missing") fails, triggering rollback.
-	source := testRemoteTranscodeSource()
-	err := handler.startRemoteTranscode(context.Background(), "missing", "upstream-1", source, &models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, srv.URL)
-	if err == nil {
-		t.Fatal("expected error when compat Update fails")
+func TestStartRemoteTranscodeDoesNotAdoptMismatchedAudioRecipe(t *testing.T) {
+	tests := []struct {
+		name               string
+		oldMediaFileID     int
+		oldAudioTrackIndex int
+		oldSourceChannels  int
+		oldOptionalAudio   bool
+	}{
+		{name: "media file changed with same audio facts", oldMediaFileID: 41, oldAudioTrackIndex: 1, oldSourceChannels: 0},
+		{name: "selected track changed channel layout", oldMediaFileID: 42, oldAudioTrackIndex: 1, oldSourceChannels: 6},
+		{name: "selected track changed at same channel layout", oldMediaFileID: 42, oldAudioTrackIndex: 0, oldSourceChannels: 0},
+		{name: "legacy optional audio recipe", oldMediaFileID: 42, oldAudioTrackIndex: 1, oldOptionalAudio: true},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var received transcodenode.TranscodeStartRequest
+			node := fakeTranscodeNode(t, &received)
+			handler, _, playbackStore := newRemoteTranscodeHandler(t, node.URL, &stubRecipeNodeStore{})
+			oldRecipe := playback.NewRecipeCard(7, "profile-1", tt.oldMediaFileID, node.URL, playback.TranscodeOpts{
+				SessionID:           "upstream-1",
+				InputPath:           "/media/movie.mkv",
+				TargetCodecVideo:    compatTargetVideoCodec,
+				TargetCodecAudio:    compatTargetAudioCodec,
+				SegmentDuration:     compatSegmentDuration,
+				AudioTrackIndex:     tt.oldAudioTrackIndex,
+				RequireAudioTrack:   !tt.oldOptionalAudio,
+				SourceAudioChannels: tt.oldSourceChannels,
+			})
+			playbackStore.Put(PlaybackSession{
+				ID: "play-1", UpstreamSessionID: "upstream-1", TranscodeStarted: true, Recipe: &oldRecipe,
+			})
 
-	select {
-	case path := <-deleted:
-		if path != "/transcode/upstream-1" {
-			t.Fatalf("rollback DELETE path = %q, want /transcode/upstream-1", path)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected rollback DELETE to the node after Update failure")
+			err := handler.startRemoteTranscode(
+				context.Background(), "play-1", "upstream-1", testRemoteTranscodeSource(),
+				&models.MediaFile{ID: 42, FilePath: "/media/movie.mkv"}, 0, node.URL,
+			)
+			if err != nil {
+				t.Fatalf("startRemoteTranscode: %v", err)
+			}
+			if received.AudioTrackIndex != 1 || received.SourceAudioChannels != 0 || !received.RequireAudioTrack {
+				t.Fatalf("replacement request = track %d, channels %d; want track 1, channels 0", received.AudioTrackIndex, received.SourceAudioChannels)
+			}
+			stored, ok := playbackStore.Get("play-1")
+			if !ok || stored.Recipe == nil || stored.Recipe.AudioTrackIndex != 1 || stored.Recipe.SourceAudioChannels != 0 || !stored.Recipe.RequireAudioTrack {
+				t.Fatalf("replacement recipe = %+v, found=%v; want track 1, channels 0", stored.Recipe, ok)
+			}
+		})
 	}
 }

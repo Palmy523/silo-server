@@ -33,17 +33,21 @@ func MergeMetadata(source, target *MetadataResult, locked []MetadataField, mode 
 	if !isLocked(FieldContentRating) {
 		mergeScalar(&target.ContentRating, source.ContentRating, mode)
 	}
+	mergeAdvisory(target, source, mode)
 	if !isLocked(FieldRating) {
 		mergeFloat(&target.Ratings.IMDB, source.Ratings.IMDB, mode)
 		mergeFloat(&target.Ratings.TMDB, source.Ratings.TMDB, mode)
 		mergeFloat(&target.Ratings.RTCritic, source.Ratings.RTCritic, mode)
 		mergeFloat(&target.Ratings.RTAudience, source.Ratings.RTAudience, mode)
+		mergeRatingSources(&target.RatingSources, source.RatingSources, mode)
 	}
 
 	// Year and release/air dates lock together under FieldReleaseDates.
 	if !isLocked(FieldReleaseDates) {
 		mergeInt(&target.Year, source.Year, mode)
 		mergeScalar(&target.ReleaseDate, source.ReleaseDate, mode)
+		mergeScalar(&target.DigitalReleaseDate, source.DigitalReleaseDate, mode)
+		mergeScalar(&target.PhysicalReleaseDate, source.PhysicalReleaseDate, mode)
 		mergeScalar(&target.FirstAirDate, source.FirstAirDate, mode)
 		mergeScalar(&target.LastAirDate, source.LastAirDate, mode)
 	}
@@ -52,6 +56,7 @@ func MergeMetadata(source, target *MetadataResult, locked []MetadataField, mode 
 	// Series fields (not lockable — structural)
 	mergeInt(&target.SeasonCount, source.SeasonCount, mode)
 	mergeScalar(&target.ShowStatus, source.ShowStatus, mode)
+	mergeScalar(&target.EpisodeLabels, source.EpisodeLabels, mode)
 	if !isLocked(FieldAirSchedule) {
 		mergeScalar(&target.AirTime, source.AirTime, mode)
 		mergeScalar(&target.AirTimezone, source.AirTimezone, mode)
@@ -72,17 +77,19 @@ func MergeMetadata(source, target *MetadataResult, locked []MetadataField, mode 
 		mergeStringSlice(&target.Keywords, source.Keywords, mode)
 	}
 
-	// Smart merge people (unified cast/crew)
-	if !isLocked(FieldCast) || !isLocked(FieldCrew) {
-		mergePeople(&target.People, source.People, mode)
-	}
+	// Smart merge people (unified cast/crew); each role group has its own lock.
+	mergePeopleUnlocked(&target.People, source.People, mode, isLocked(FieldCast), isLocked(FieldCrew))
 
-	// Images
-	if !isLocked(FieldImages) {
+	// Images: FieldImages locks every slot, each slot lock its own.
+	if !isLocked(FieldImages) && !isLocked(FieldPoster) {
 		mergeScalar(&target.PosterPath, source.PosterPath, mode)
 		mergeScalar(&target.PosterThumbhash, source.PosterThumbhash, mode)
+	}
+	if !isLocked(FieldImages) && !isLocked(FieldBackdrop) {
 		mergeScalar(&target.BackdropPath, source.BackdropPath, mode)
 		mergeScalar(&target.BackdropThumbhash, source.BackdropThumbhash, mode)
+	}
+	if !isLocked(FieldImages) && !isLocked(FieldLogo) {
 		mergeScalar(&target.LogoPath, source.LogoPath, mode)
 	}
 
@@ -94,6 +101,7 @@ func MergeMetadata(source, target *MetadataResult, locked []MetadataField, mode 
 
 	// Provider IDs always accumulate, never overwrite
 	mergeProviderIDs(target, source)
+	target.WorkClaims = append(target.WorkClaims, source.WorkClaims...)
 }
 
 // MergeGlobalMetadata merges only provider-invariant fields, preserving any
@@ -112,16 +120,20 @@ func MergeGlobalMetadata(source, target *MetadataResult, locked []MetadataField,
 	if !isLocked(FieldContentRating) {
 		mergeScalar(&target.ContentRating, source.ContentRating, mode)
 	}
+	mergeAdvisory(target, source, mode)
 	if !isLocked(FieldRating) {
 		mergeFloat(&target.Ratings.IMDB, source.Ratings.IMDB, mode)
 		mergeFloat(&target.Ratings.TMDB, source.Ratings.TMDB, mode)
 		mergeFloat(&target.Ratings.RTCritic, source.Ratings.RTCritic, mode)
 		mergeFloat(&target.Ratings.RTAudience, source.Ratings.RTAudience, mode)
+		mergeRatingSources(&target.RatingSources, source.RatingSources, mode)
 	}
 
 	if !isLocked(FieldReleaseDates) {
 		mergeInt(&target.Year, source.Year, mode)
 		mergeScalar(&target.ReleaseDate, source.ReleaseDate, mode)
+		mergeScalar(&target.DigitalReleaseDate, source.DigitalReleaseDate, mode)
+		mergeScalar(&target.PhysicalReleaseDate, source.PhysicalReleaseDate, mode)
 		mergeScalar(&target.FirstAirDate, source.FirstAirDate, mode)
 		mergeScalar(&target.LastAirDate, source.LastAirDate, mode)
 	}
@@ -129,6 +141,7 @@ func MergeGlobalMetadata(source, target *MetadataResult, locked []MetadataField,
 	mergeScalar(&target.OriginalLanguage, source.OriginalLanguage, mode)
 	mergeInt(&target.SeasonCount, source.SeasonCount, mode)
 	mergeScalar(&target.ShowStatus, source.ShowStatus, mode)
+	mergeScalar(&target.EpisodeLabels, source.EpisodeLabels, mode)
 	if !isLocked(FieldAirSchedule) {
 		mergeScalar(&target.AirTime, source.AirTime, mode)
 		mergeScalar(&target.AirTimezone, source.AirTimezone, mode)
@@ -145,14 +158,13 @@ func MergeGlobalMetadata(source, target *MetadataResult, locked []MetadataField,
 		mergeStringSlice(&target.Countries, source.Countries, mode)
 		mergeStringSlice(&target.Keywords, source.Keywords, mode)
 	}
-	if !isLocked(FieldCast) || !isLocked(FieldCrew) {
-		mergePeople(&target.People, source.People, mode)
-	}
+	mergePeopleUnlocked(&target.People, source.People, mode, isLocked(FieldCast), isLocked(FieldCrew))
 	if !isLocked(FieldVideos) {
 		mergeVideos(&target.Videos, source.Videos)
 	}
 
 	mergeProviderIDs(target, source)
+	target.WorkClaims = append(target.WorkClaims, source.WorkClaims...)
 }
 
 // mergeVideos accumulates source videos into target, skipping entries the
@@ -195,6 +207,7 @@ func MergeSeasonResult(source, target *SeasonResult, mode MergeMode) {
 	mergeScalar(&target.AirDate, source.AirDate, mode)
 	mergeScalar(&target.PosterPath, source.PosterPath, mode)
 	mergeScalar(&target.PosterThumbhash, source.PosterThumbhash, mode)
+	mergeScalar(&target.BackdropPath, source.BackdropPath, mode)
 }
 
 // MergeEpisodeResult merges source into target using the standard metadata
@@ -275,6 +288,114 @@ func mergeProviderIDMap(target *map[string]string, source map[string]string) {
 	}
 }
 
+// mergeRatingSources merges per-source ratings one source at a time, with the
+// scalar rating rules: fill-empty keeps a source the target already has, and
+// replace-unlocked takes the incoming score for every source the source
+// reports. Neither mode removes a source the incoming result lacks.
+func mergeRatingSources(target *map[string]RatingSource, source map[string]RatingSource, mode MergeMode) {
+	if len(source) == 0 {
+		return
+	}
+	if *target == nil {
+		*target = make(map[string]RatingSource, len(source))
+	}
+	for name, rating := range source {
+		if _, exists := (*target)[name]; exists && mode != MergeReplaceUnlocked {
+			continue
+		}
+		(*target)[name] = rating
+	}
+}
+
+// mergeAdvisory merges the advisory age and its source as one unit.
+//
+// Merging them as separate scalars would let a new age land beside the
+// previous provider's source and misattribute the recommendation. They move
+// together or not at all.
+//
+// The advisory is deliberately not gated on FieldContentRating: that lock
+// protects a manual certification correction, and the advisory is a different
+// number from a different body that no one can edit by hand. It has no lock of
+// its own for the same reason.
+func mergeAdvisory(target, source *MetadataResult, mode MergeMode) {
+	if source.AdvisoryAge <= 0 || source.AdvisorySource == "" {
+		return
+	}
+	if mode == MergeReplaceUnlocked || target.AdvisoryAge <= 0 {
+		target.AdvisoryAge = source.AdvisoryAge
+		target.AdvisorySource = source.AdvisorySource
+	}
+}
+
+// clearPreviousMatch empties the stored fields a metadata provider supplies,
+// before a correction of the item's match merges the new match's values. The
+// stored values describe a different title, so one the new match lacks must not
+// stay behind, even when a provider failed to answer. Locked fields keep the
+// admin's value. A refresh never does this: it can't tell a value the provider
+// lacks from one it failed to send.
+//
+// The title stays, since an item always has one, and artwork stays, since local
+// artwork and cached copies have their own rules in the artwork pass.
+func clearPreviousMatch(stored *MetadataResult, locked []MetadataField) {
+	if !isFieldLocked(locked, FieldName) {
+		stored.SortTitle, stored.OriginalTitle = "", ""
+	}
+	if !isFieldLocked(locked, FieldOverview) {
+		stored.Overview, stored.Tagline = "", ""
+	}
+	if !isFieldLocked(locked, FieldRuntime) {
+		stored.Runtime = 0
+	}
+	if !isFieldLocked(locked, FieldContentRating) {
+		stored.ContentRating = ""
+	}
+	stored.AdvisoryAge, stored.AdvisorySource = 0, ""
+	if !isFieldLocked(locked, FieldRating) {
+		stored.Ratings = Ratings{}
+	}
+	if !isFieldLocked(locked, FieldReleaseDates) {
+		stored.Year = 0
+		stored.ReleaseDate, stored.DigitalReleaseDate, stored.PhysicalReleaseDate = "", "", ""
+		stored.FirstAirDate, stored.LastAirDate = "", ""
+	}
+	stored.OriginalLanguage, stored.ShowStatus, stored.SeasonCount = "", "", 0
+	stored.EpisodeLabels = ""
+	if !isFieldLocked(locked, FieldAirSchedule) {
+		stored.AirTime, stored.AirTimezone = "", ""
+	}
+	if !isFieldLocked(locked, FieldGenres) {
+		stored.Genres = []string{}
+	}
+	if !isFieldLocked(locked, FieldStudios) {
+		stored.Studios, stored.Networks = []string{}, []string{}
+	}
+	if !isFieldLocked(locked, FieldTags) {
+		stored.Countries, stored.Keywords = []string{}, []string{}
+	}
+	cast, crew := splitPeopleByRole(stored.People)
+	stored.People = nil
+	if isFieldLocked(locked, FieldCast) {
+		stored.People = append(stored.People, cast...)
+	}
+	if isFieldLocked(locked, FieldCrew) {
+		stored.People = append(stored.People, crew...)
+	}
+}
+
+// refreshHomeReleaseDates gives a stored item the provider chain's current
+// home release dates, whatever the refresh's merge mode. Providers announce
+// them late and revise them, they alone place a movie on the calendar, and only
+// a provider supplies them, so a stored date is never a manual correction a
+// fill-empty refresh must keep. The FieldReleaseDates lock still holds them. A
+// date the provider stops sending stays.
+func refreshHomeReleaseDates(stored, fresh *MetadataResult, locked []MetadataField) {
+	if isFieldLocked(locked, FieldReleaseDates) {
+		return
+	}
+	mergeScalar(&stored.DigitalReleaseDate, fresh.DigitalReleaseDate, MergeReplaceUnlocked)
+	mergeScalar(&stored.PhysicalReleaseDate, fresh.PhysicalReleaseDate, MergeReplaceUnlocked)
+}
+
 func mergeScalar(target *string, source string, mode MergeMode) {
 	if source == "" {
 		return
@@ -336,6 +457,46 @@ func mergePrioritizedStringSlice(target *[]string, source []string, mode MergeMo
 	}
 }
 
+// isCastKind reports whether a credit belongs to the cast (FieldCast) rather
+// than the crew (FieldCrew).
+func isCastKind(kind models.PersonKind) bool {
+	return kind == models.PersonKindActor || kind == models.PersonKindGuestStar
+}
+
+// splitPeopleByRole splits credits into cast and crew, keeping their order.
+func splitPeopleByRole(people []models.ItemPerson) (cast, crew []models.ItemPerson) {
+	for _, p := range people {
+		if isCastKind(p.Kind) {
+			cast = append(cast, p)
+		} else {
+			crew = append(crew, p)
+		}
+	}
+	return cast, crew
+}
+
+// mergePeopleUnlocked merges source credits into target, leaving the target's
+// cast alone under a Cast lock and its crew alone under a Crew lock. With one
+// group locked, the other merges on its own and the result lists cast before
+// crew.
+func mergePeopleUnlocked(target *[]models.ItemPerson, source []models.ItemPerson, mode MergeMode, castLocked, crewLocked bool) {
+	switch {
+	case castLocked && crewLocked:
+		return
+	case !castLocked && !crewLocked:
+		mergePeople(target, source, mode)
+		return
+	}
+	targetCast, targetCrew := splitPeopleByRole(*target)
+	sourceCast, sourceCrew := splitPeopleByRole(source)
+	if castLocked {
+		mergePeople(&targetCrew, sourceCrew, mode)
+	} else {
+		mergePeople(&targetCast, sourceCast, mode)
+	}
+	*target = append(targetCast, targetCrew...)
+}
+
 func mergePeople(target *[]models.ItemPerson, source []models.ItemPerson, mode MergeMode) {
 	if len(source) == 0 {
 		return
@@ -348,20 +509,54 @@ func mergePeople(target *[]models.ItemPerson, source []models.ItemPerson, mode M
 		*target = source
 		return
 	}
-	byTmdbID := indexPeopleBy(*target, func(p models.ItemPerson) string { return p.TmdbID })
-	byTvdbID := indexPeopleBy(*target, func(p models.ItemPerson) string { return p.TvdbID })
-	byImdbID := indexPeopleBy(*target, func(p models.ItemPerson) string { return p.ImdbID })
-	byPlexGUID := indexPeopleBy(*target, func(p models.ItemPerson) string { return p.PlexGUID })
-	byNameKind := indexPeopleBy(*target, func(p models.ItemPerson) string {
-		return strings.ToLower(p.Name) + "|" + strconv.Itoa(int(p.Kind))
-	})
-
+	indexes := personMatchIndexes(*target)
 	for _, sp := range source {
-		if idx, ok := findPersonMatch(sp, byTmdbID, byTvdbID, byImdbID, byPlexGUID, byNameKind); ok {
+		if idx, ok := findPersonMatch(sp, indexes...); ok {
 			mergePersonFields(&(*target)[idx], sp)
 		} else {
 			*target = append(*target, sp)
 		}
+	}
+}
+
+// enrichPeople fills IDs, photos and roles on the target's cast (cast true)
+// or crew from the source credits that match them by provider ID or by name
+// in the same role group (findPersonMatch). Matching stays within cast or
+// crew, so one person credited as both actor and director is enriched once
+// per credit. Unlike mergePeople it never adds a credit: the target list is
+// authoritative.
+func enrichPeople(target []models.ItemPerson, source []models.ItemPerson, cast bool) {
+	if len(target) == 0 || len(source) == 0 {
+		return
+	}
+	var positions []int
+	var group []models.ItemPerson
+	for i, p := range target {
+		if isCastKind(p.Kind) == cast {
+			positions = append(positions, i)
+			group = append(group, p)
+		}
+	}
+	indexes := personMatchIndexes(group)
+	for _, sp := range source {
+		if idx, ok := findPersonMatch(sp, indexes...); ok {
+			mergePersonFields(&target[positions[idx]], sp)
+		}
+	}
+}
+
+// personMatchIndexes indexes credits by each key findPersonMatch tries, in
+// its order: TMDB, TVDB and IMDb IDs, Plex GUID, then name, each within the
+// credit's role group.
+func personMatchIndexes(people []models.ItemPerson) []map[string]int {
+	return []map[string]int{
+		indexPeopleBy(people, func(p models.ItemPerson) string { return creditKey(p.TmdbID, creditGroup(p.Kind)) }),
+		indexPeopleBy(people, func(p models.ItemPerson) string { return creditKey(p.TvdbID, creditGroup(p.Kind)) }),
+		indexPeopleBy(people, func(p models.ItemPerson) string { return creditKey(p.ImdbID, creditGroup(p.Kind)) }),
+		indexPeopleBy(people, func(p models.ItemPerson) string { return creditKey(p.PlexGUID, creditGroup(p.Kind)) }),
+		indexPeopleBy(people, func(p models.ItemPerson) string {
+			return creditKey(strings.ToLower(p.Name), creditGroup(p.Kind))
+		}),
 	}
 }
 
@@ -375,9 +570,17 @@ func indexPeopleBy(people []models.ItemPerson, keyFn func(models.ItemPerson) str
 	return m
 }
 
+// findPersonMatch finds sp's credit among the indexed target credits: the same
+// person by provider ID, else by name, in the same role group. One person
+// credited as both actor and director has two credits, so a match must not
+// fold a director credit into the actor's; an actor one provider lists as a
+// guest star is still one cast credit.
 func findPersonMatch(sp models.ItemPerson, maps ...map[string]int) (int, bool) {
-	keys := []string{sp.TmdbID, sp.TvdbID, sp.ImdbID, sp.PlexGUID,
-		strings.ToLower(sp.Name) + "|" + strconv.Itoa(int(sp.Kind))}
+	group := creditGroup(sp.Kind)
+	keys := []string{
+		creditKey(sp.TmdbID, group), creditKey(sp.TvdbID, group), creditKey(sp.ImdbID, group),
+		creditKey(sp.PlexGUID, group), creditKey(strings.ToLower(sp.Name), group),
+	}
 	for i, m := range maps {
 		if i < len(keys) {
 			if idx, ok := m[keys[i]]; ok && keys[i] != "" {
@@ -386,6 +589,24 @@ func findPersonMatch(sp models.ItemPerson, maps ...map[string]int) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// creditGroup is the role group a credit match stays within: the cast
+// (actors and guest stars) as one, each crew kind on its own.
+func creditGroup(kind models.PersonKind) models.PersonKind {
+	if kind == models.PersonKindGuestStar {
+		return models.PersonKindActor
+	}
+	return kind
+}
+
+// creditKey keys a credit by a person identifier and its kind, or "" when the
+// identifier is empty.
+func creditKey(identifier string, kind models.PersonKind) string {
+	if identifier == "" {
+		return ""
+	}
+	return identifier + "|" + strconv.Itoa(int(kind))
 }
 
 func mergePersonFields(dst *models.ItemPerson, src models.ItemPerson) {
@@ -409,6 +630,9 @@ func mergePersonFields(dst *models.ItemPerson, src models.ItemPerson) {
 	}
 	if dst.PhotoThumbhash == "" {
 		dst.PhotoThumbhash = src.PhotoThumbhash
+	}
+	if dst.LocalPhotoSource == "" {
+		dst.LocalPhotoSource = src.LocalPhotoSource
 	}
 	if dst.Character == "" {
 		dst.Character = src.Character

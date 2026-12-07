@@ -29,10 +29,15 @@ func TestLegacyArtworkKeysRemainSupported(t *testing.T) {
 	}
 }
 
-func TestVariantOnlyRewritesOriginalFilename(t *testing.T) {
-	original := "tmdb/movies/original.segment/550/poster/original.abc123.webp"
-	want := "tmdb/movies/original.segment/550/poster/w500.abc123.webp"
-	if got := Variant(original, "w500"); got != want {
-		t.Fatalf("Variant() = %q, want %q", got, want)
+func TestOriginalOfNamesTheRevisionsOriginal(t *testing.T) {
+	for key, want := range map[string]string{
+		"tmdb/movies/550/poster/w500.abc123.webp":     "tmdb/movies/550/poster/original.abc123.webp",
+		"tmdb/movies/550/poster/original.abc123.webp": "tmdb/movies/550/poster/original.abc123.webp",
+		"tmdb/movies/550/poster/w500.webp":            "tmdb/movies/550/poster/w500.webp",
+		"w500.abc123.webp":                            "w500.abc123.webp",
+	} {
+		if got := OriginalOf(key); got != want {
+			t.Errorf("OriginalOf(%q) = %q, want %q", key, got, want)
+		}
 	}
 }

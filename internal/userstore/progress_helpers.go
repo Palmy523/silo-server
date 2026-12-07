@@ -2,13 +2,71 @@ package userstore
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
 
+// SequencedPlaybackProgressWriter orders a heartbeat against the same attempt's
+// final stop. A skipped sample reports written=false and has no side effects.
+type SequencedPlaybackProgressWriter interface {
+	WriteSequencedPlaybackProgress(ctx context.Context, sessionID string, sequence int64, profileID, mediaItemID string,
+		position, duration float64, thresholds ProgressThresholds, hints VersionHints) (written, completed bool, err error)
+}
+
+// WritePlaybackProgress prefers the attempt fence. Stores without a shared
+// attempt table use their ordinary progress write.
+func WritePlaybackProgress(ctx context.Context, store UserStore, sessionID string, sequence int64, profileID, mediaItemID string,
+	position, duration float64, thresholds ProgressThresholds, hints VersionHints) (written, completed bool, err error) {
+	if writer, ok := store.(SequencedPlaybackProgressWriter); ok {
+		return writer.WriteSequencedPlaybackProgress(ctx, sessionID, sequence, profileID, mediaItemID, position, duration, thresholds, hints)
+	}
+	if _, _, skip := ResolveProgressState(position, duration, thresholds); skip {
+		return false, false, nil
+	}
+	completed, err = UpdateProgressReportingCompletion(ctx, store, profileID, mediaItemID, position, duration, thresholds)
+	if err != nil {
+		return false, false, err
+	}
+	return true, completed, store.UpdateProgressHints(ctx, profileID, mediaItemID, hints)
+}
+
+// PlaybackStopWrite is the final progress, version hints, and history for one
+// stop, including episodes covered by the same file. Entry.ID identifies the
+// stop. Keep its commit marker until ReplayUntil, after retries can no longer
+// reach the writer.
+type PlaybackStopWrite struct {
+	Entry           WatchHistoryEntry
+	ReplayUntil     time.Time
+	PositionSeconds float64
+	Thresholds      ProgressThresholds
+	Hints           VersionHints
+	SpannedTargets  []MarkWatchedTarget
+	SpannedHistory  []WatchHistoryEntry
+}
+
+type PlaybackStopWriter interface {
+	CommitPlaybackStop(context.Context, PlaybackStopWrite) (spanned []WatchHistoryEntry, alreadyRecorded bool, err error)
+}
+
+func CommitPlaybackStop(ctx context.Context, store UserStore, stop PlaybackStopWrite) ([]WatchHistoryEntry, bool, error) {
+	writer, ok := store.(PlaybackStopWriter)
+	if !ok {
+		return nil, false, errors.New("user store must commit playback stops atomically")
+	}
+	return writer.CommitPlaybackStop(ctx, stop)
+}
+
 type HistoryVisibilityStore interface {
 	VisibleHistoryTimestamps(ctx context.Context, profileID string, mediaItemIDs []string, at time.Time) (map[string]string, error)
 }
+
+// ErrHistoryEntryExists reports that a history entry with the given ID is
+// already stored. Random IDs never collide; a caller that derives the ID from
+// a play uses it to record that play once. A completed entry repeating an ID
+// stored incomplete is not refused: it marks the stored entry completed.
+var ErrHistoryEntryExists = errors.New("watch history entry already exists")
 
 type VisibleHistoryAdder interface {
 	AddVisibleHistory(ctx context.Context, entry WatchHistoryEntry) (WatchHistoryEntry, error)
@@ -31,11 +89,34 @@ func AddVisibleHistory(ctx context.Context, store UserStore, entry WatchHistoryE
 	return entry, nil
 }
 
+// UpdateProgressReportingCompletion writes one playback sample through
+// UpdateProgress and reports whether that write marked the item watched.
+// Only a sample past the watched threshold can, so the prior row is read for
+// those samples alone. A failed read does not block the write; it reports
+// completion, so the caller errs toward treating the sample as a change.
+func UpdateProgressReportingCompletion(ctx context.Context, store UserStore, profileID, mediaItemID string, position, duration float64, thresholds ProgressThresholds) (completed bool, err error) {
+	if _, pastThreshold, skip := ResolveProgressState(position, duration, thresholds); skip || !pastThreshold {
+		return false, store.UpdateProgress(ctx, profileID, mediaItemID, position, duration, thresholds)
+	}
+	prior, priorErr := store.GetProgress(ctx, profileID, mediaItemID)
+	wasCompleted := priorErr == nil && prior != nil && prior.Completed
+	if err := store.UpdateProgress(ctx, profileID, mediaItemID, position, duration, thresholds); err != nil {
+		return false, err
+	}
+	return !wasCompleted, nil
+}
+
 // MarkWatchedTarget is one leaf item to mark watched, carrying the duration
 // that belongs on its progress row.
 type MarkWatchedTarget struct {
 	MediaItemID     string
 	DurationSeconds float64
+	// EventAt preserves an explicitly supplied progress date while the write
+	// timestamp advances independently. Nil retains normal manual-mark timing.
+	EventAt *time.Time
+	// RecordRewatch marks a completed target that has a resume position again,
+	// recording its play; otherwise a completed target is left as it is.
+	RecordRewatch bool
 }
 
 // WatchedBatchWriter is an optional store capability: mark every target
@@ -64,6 +145,11 @@ func MarkWatchedBatch(ctx context.Context, store UserStore, profileID string, ta
 	}
 	if writer, ok := store.(WatchedBatchWriter); ok {
 		return writer.MarkWatchedBatch(ctx, profileID, targets, entries)
+	}
+	for _, target := range targets {
+		if target.EventAt != nil {
+			return nil, fmt.Errorf("explicit dated marks require transactional batch support")
+		}
 	}
 	written := make([]WatchHistoryEntry, 0, len(entries))
 	for i, target := range targets {
@@ -112,8 +198,8 @@ func parseHistoryTimestamp(value string) time.Time {
 	return parsed
 }
 
-// SeriesWatchCounts is the aggregate episode watch state for one series, as
-// computed by SeriesEpisodeRollupStore.
+// SeriesWatchCounts is the aggregate episode watch state for one series or
+// season, as computed by SeriesEpisodeRollupStore.
 type SeriesWatchCounts struct {
 	TotalEpisodes   int
 	WatchedCount    int
@@ -121,18 +207,37 @@ type SeriesWatchCounts struct {
 }
 
 // SeriesEpisodeRollupStore is an optional store capability: compute the
-// per-series episode watch-state rollup (total / watched / in-progress
-// episode counts) in SQL instead of materializing every episode of every
-// series and batching per-episode progress lookups through
+// per-series or per-season episode watch-state rollup (total / watched /
+// in-progress episode counts) in SQL instead of materializing every episode
+// and batching per-episode progress lookups through
 // ListProgressWithCompletedHistory. Implemented by the Postgres store, where
 // episodes and progress live in the same database; SQLite-backed stores fall
 // back to the chunked in-memory path. Semantics must match
 // ListProgressWithCompletedHistory + catalog.EpisodeRollupUserData: an episode
-// is watched when its visible progress row is completed or a visible completed
-// history row exists, and in-progress when it is not watched and its visible
-// progress row has position_seconds > 0.
+// counts when it is available (has library membership), is watched when its
+// visible progress row is completed or a visible completed history row
+// exists, and is in-progress when it is not watched and its visible progress
+// row has position_seconds > 0. Parents without available episodes are
+// absent from the result.
 type SeriesEpisodeRollupStore interface {
 	SeriesEpisodeWatchCounts(ctx context.Context, profileID string, seriesIDs []string) (map[string]SeriesWatchCounts, error)
+	// SeriesSeasonWatchCounts groups one series' episodes by season number.
+	SeriesSeasonWatchCounts(ctx context.Context, profileID, seriesID string) (map[int]SeriesWatchCounts, error)
+	// SeasonEpisodeWatchCounts groups episodes by their season row ID.
+	SeasonEpisodeWatchCounts(ctx context.Context, profileID string, seasonIDs []string) (map[string]SeriesWatchCounts, error)
+	// SeriesLatestViewedAt returns when the profile last finished an episode
+	// of each series (RFC 3339, UTC): its latest visible completed history
+	// row or completed progress row, the plays the catalog's date viewed sort
+	// counts. Series without one are absent.
+	SeriesLatestViewedAt(ctx context.Context, profileID string, seriesIDs []string) (map[string]string, error)
+}
+
+// HomeDismissalItemReader reads a profile's dismissals of specific items on
+// one Home surface, so a caller that needs a series' episodes does not list
+// every dismissal of the surface. Implemented by the Postgres store; callers
+// fall back to ListHomeDismissals and filter.
+type HomeDismissalItemReader interface {
+	ListHomeDismissalsForItems(ctx context.Context, profileID, surface string, mediaItemIDs []string) ([]HomeItemDismissal, error)
 }
 
 // EpisodeParentCompletionStore determines whether every available episode of a
@@ -188,8 +293,16 @@ func GetProgressWithCompletedHistory(ctx context.Context, store UserStore, profi
 		ProfileID:    profileID,
 		MediaItemIDs: []string{mediaItemID},
 	})[mediaItemID]
-	if completed.MediaItemID == "" {
-		return progress, nil
+	return WithCompletedHistory(progress, completed, profileID, mediaItemID), nil
+}
+
+// WithCompletedHistory overlays one item's latest completed history entry on
+// its progress row the way GetProgressWithCompletedHistory presents it. A
+// completed row is returned as it is, and a zero entry (no completed watch)
+// leaves progress unchanged.
+func WithCompletedHistory(progress *WatchProgress, completed CompletedHistoryItem, profileID, mediaItemID string) *WatchProgress {
+	if (progress != nil && progress.Completed) || completed.MediaItemID == "" {
+		return progress
 	}
 	if progress == nil {
 		return &WatchProgress{
@@ -197,13 +310,13 @@ func GetProgressWithCompletedHistory(ctx context.Context, store UserStore, profi
 			MediaItemID: mediaItemID,
 			Completed:   true,
 			UpdatedAt:   completed.WatchedAt,
-		}, nil
+		}
 	}
 	progress.Completed = true
 	if timestampAfter(completed.WatchedAt, progress.UpdatedAt) {
 		progress.UpdatedAt = completed.WatchedAt
 	}
-	return progress, nil
+	return progress
 }
 
 // ListProgressWithCompletedHistory returns progress for mediaItemIDs with

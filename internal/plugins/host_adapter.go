@@ -32,3 +32,7 @@ func (h *hostAdapter) Stop(installationID int) error {
 func (h *hostAdapter) Shutdown(ctx context.Context) error {
 	return h.host.Shutdown(ctx)
 }
+
+func (h *hostAdapter) Running(installationID int) bool {
+	return h.host.Running(installationID)
+}

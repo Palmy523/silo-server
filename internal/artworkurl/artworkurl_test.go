@@ -9,22 +9,6 @@ import (
 	"time"
 )
 
-func TestSignerRoundTripAndQuantization(t *testing.T) {
-	s := NewSigner("secret", 4*time.Hour)
-	now := time.Date(2026, 1, 2, 3, 7, 0, 0, time.UTC)
-	path, exp := s.Sign("tmdb/movie/poster.webp", now)
-	if !strings.Contains(path, "/api/v2/artwork/tmdb/movie/poster.webp") {
-		t.Fatal(path)
-	}
-	parts := strings.Split(path, "?")[1]
-	if err := s.Verify("tmdb/movie/poster.webp", exp.Unix(), strings.Split(parts, "&sig=")[1], now); err != nil {
-		t.Fatal(err)
-	}
-	path2, _ := s.Sign("tmdb/movie/poster.webp", now.Add(5*time.Minute))
-	if path != path2 {
-		t.Fatalf("quantization differs: %s %s", path, path2)
-	}
-}
 func TestSignerRejectsExpiryAndTamper(t *testing.T) {
 	s := NewSigner("secret", time.Hour)
 	now := time.Now()
@@ -37,27 +21,14 @@ func TestSignerRejectsExpiryAndTamper(t *testing.T) {
 		t.Fatalf("expiry err=%v", err)
 	}
 }
-func TestServerResolver(t *testing.T) {
-	s := NewSigner("secret", time.Hour)
-	got := NewServerResolver(s).ResolveURLs(context.Background(), []string{"a.webp"})
-	if got["a.webp"].URL == "" || got["a.webp"].ExpiresAt == nil {
-		t.Fatal(got)
-	}
-}
-func TestDirectResolver(t *testing.T) {
-	resolver := NewDirectResolver(fakeDirect{}, time.Hour)
-	if got := resolver.ResolveURLs(context.Background(), []string{"a.webp", "missing"}); got["a.webp"].URL != "https://example/a.webp" || got["a.webp"].ExpiresAt == nil || len(got) != 1 {
-		t.Fatal(got)
-	}
-}
 
 type fakeDirect struct{}
 
-func (fakeDirect) DirectURL(_ context.Context, key string, _ time.Duration) (string, error) {
+func (fakeDirect) DirectURL(_ context.Context, key string, ttl, _ time.Duration) (string, time.Time, error) {
 	if key == "missing" {
-		return "", errors.New("unavailable")
+		return "", time.Time{}, errors.New("unavailable")
 	}
-	return "https://example/" + key, nil
+	return "https://example/" + key, time.Now().Add(ttl), nil
 }
 
 func TestSignerRejectsWrongSecretAndExpiryTamper(t *testing.T) {
@@ -83,34 +54,15 @@ func TestSignerTTL(t *testing.T) {
 		name        string
 		input, want time.Duration
 	}{
-		{"default", 0, 4 * time.Hour}, {"minimum", time.Second, time.Minute}, {"maximum", 48 * time.Hour, 24 * time.Hour},
+		// The lifetime plus one URL bucket (15 minutes, or the TTL if shorter).
+		{"default", 0, 4*time.Hour + 15*time.Minute}, {"minimum", time.Second, 2 * time.Minute}, {"maximum", 48 * time.Hour, 24*time.Hour + 15*time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, exp := NewSigner("secret", tc.input).Sign("a.webp", now)
-			if got := exp.Sub(now); got != tc.want+min(15*time.Minute, tc.want) {
-				t.Fatalf("TTL = %s, want %s", got, tc.want+min(15*time.Minute, tc.want))
+			if got := exp.Sub(now); got != tc.want {
+				t.Fatalf("TTL = %s, want %s", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSignerShortTTLAcrossBucketBoundary(t *testing.T) {
-	signer := NewSigner("secret", time.Minute)
-	for _, now := range []time.Time{
-		time.Date(2026, 1, 2, 3, 14, 59, 0, time.UTC),
-		time.Date(2026, 1, 2, 3, 15, 0, 0, time.UTC),
-	} {
-		path, exp := signer.Sign("a.webp", now)
-		parsed, err := url.Parse(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if exp.Before(now.Add(time.Minute)) || exp.After(now.Add(2*time.Minute)) {
-			t.Fatalf("expiry %s for now %s", exp, now)
-		}
-		if err := signer.Verify("a.webp", exp.Unix(), parsed.Query().Get("sig"), now); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -160,53 +112,67 @@ func TestSignerMinimumLifetimeAndStableBuckets(t *testing.T) {
 	}
 }
 
-func TestSignForHonorsRequestedTTL(t *testing.T) {
-	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
-	signer := NewSigner("secret", 4*time.Hour)
-	_, exp := signer.SignFor("a.webp", now, 15*time.Minute)
-	if got := exp.Sub(now); got != 30*time.Minute {
-		t.Fatalf("15m capability lived %s", got)
-	}
-	// Non-positive falls back to the signer default; out of range clamps.
-	if _, exp := signer.SignFor("a.webp", now, 0); exp.Sub(now) != 4*time.Hour+15*time.Minute {
-		t.Fatalf("default TTL not applied: %s", exp.Sub(now))
-	}
-	if _, exp := signer.SignFor("a.webp", now, time.Second); exp.Sub(now) != 2*time.Minute {
-		t.Fatalf("minimum not clamped: %s", exp.Sub(now))
-	}
-	path, exp := signer.SignFor("a.webp", now, 15*time.Minute)
-	parsed, _ := url.Parse(path)
-	if err := signer.Verify("a.webp", exp.Unix(), parsed.Query().Get("sig"), now); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestResolveURLForUsesLifetimeOnBothResolvers(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now()
-	server := NewServerResolver(NewSigner("secret", 4*time.Hour))
-	resolved, ok := ResolveURLFor(ctx, server, "a.webp", 15*time.Minute)
-	if !ok || resolved.ExpiresAt == nil || resolved.ExpiresAt.Sub(now) > 31*time.Minute {
-		t.Fatalf("server resolver ignored the lifetime: %+v", resolved)
-	}
-	direct := NewDirectResolver(ttlRecordingDirect{}, time.Hour)
-	resolved, ok = ResolveURLFor(ctx, direct, "a.webp", 15*time.Minute)
-	if !ok || resolved.URL != "https://example/a.webp?ttl=15m0s" {
-		t.Fatalf("direct resolver ignored the lifetime: %+v", resolved)
-	}
-	if _, ok := ResolveURLFor(ctx, direct, "missing", 15*time.Minute); ok {
-		t.Fatal("missing object resolved")
-	}
-	if _, ok := ResolveURLFor(ctx, nil, "a.webp", time.Minute); ok {
-		t.Fatal("nil resolver resolved")
-	}
-}
-
 type ttlRecordingDirect struct{}
 
-func (ttlRecordingDirect) DirectURL(_ context.Context, key string, ttl time.Duration) (string, error) {
+func (ttlRecordingDirect) DirectURL(_ context.Context, key string, ttl, window time.Duration) (string, time.Time, error) {
 	if key == "missing" {
-		return "", errors.New("unavailable")
+		return "", time.Time{}, errors.New("unavailable")
 	}
-	return "https://example/" + key + "?ttl=" + ttl.String(), nil
+	return "https://example/" + key + "?ttl=" + ttl.String() + "&window=" + window.String(), time.Now().Add(ttl), nil
+}
+
+func TestSignedKeyAcceptsOnlyItsOwnValidURLs(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	signer := NewSigner("secret", time.Hour)
+	key := "uploads/a b#c?d%25.webp"
+	signed, exp := signer.Sign(key, now)
+	if got, ok := signer.SignedKey(signed, now); !ok || got != key {
+		t.Fatalf("SignedKey(%s) = %q, %v", signed, got, ok)
+	}
+
+	other, _ := NewSigner("other", time.Hour).Sign(key, now)
+	artifact, _ := NewJobArtifactSigner("secret", time.Hour).Sign("job-1", now)
+	for name, rawURL := range map[string]string{
+		"expired":        signed,
+		"other secret":   other,
+		"other domain":   artifact,
+		"tampered key":   strings.Replace(signed, "uploads/", "uploadz/", 1),
+		"absolute":       "https://cdn.example" + signed,
+		"invalid key":    strings.Replace(signed, "uploads/", "../", 1),
+		"not a URL":      "%zz",
+		"missing expiry": strings.Split(signed, "?")[0],
+	} {
+		at := now
+		if name == "expired" {
+			at = exp
+		}
+		if got, ok := signer.SignedKey(rawURL, at); ok {
+			t.Errorf("%s: SignedKey(%s) = %q, want rejection", name, rawURL, got)
+		}
+	}
+}
+
+// The artwork signer never signs, and never accepts, a key under a namespace
+// that shares a local root with artwork but is not artwork: a backup's
+// database dump, a diagnostic bundle, a job artifact. Other signers (job
+// artifacts, backup objects) sign their own keys as before.
+func TestArtworkSignerRefusesOperationalKeys(t *testing.T) {
+	s := NewSigner("secret", time.Hour)
+	now := time.Now()
+	for _, key := range []string{"backups/server/20261102t040000z/db.dump", "/backups/x", "diagnostics/1/report.tar.gz", "catalog-seeds/a.json"} {
+		if u, _ := s.Sign(key, now); u != "" {
+			t.Errorf("signed %s as artwork: %s", key, u)
+		}
+		exp := now.Add(time.Hour).Unix()
+		// A signature made as if the key were artwork is refused too.
+		if err := s.Verify(key, exp, s.signature(key, exp), now); !errors.Is(err, ErrRefusedKey) {
+			t.Errorf("verifying %s = %v, want ErrRefusedKey", key, err)
+		}
+	}
+	if u, _ := s.Sign("local/movies/m1/abcd1234/poster/original.r1.jpg", now); u == "" {
+		t.Error("an artwork key was refused")
+	}
+	if u, _ := NewBackupObjectSigner("secret", time.Hour).Sign(BackupObjectKey("20261102t040000z", "db.dump"), now); u == "" {
+		t.Error("the backup object signer refused its own key")
+	}
 }

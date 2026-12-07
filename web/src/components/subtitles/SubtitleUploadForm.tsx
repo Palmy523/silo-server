@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Upload } from "lucide-react";
 
 import type { SubtitleLanguageDetection } from "@/api/types";
+import { readableErrorText } from "@/api/v2/request";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import {
@@ -12,8 +13,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { LANGUAGES, getLanguageName } from "@/player/utils/languageNames";
+import { languageOptions, getLanguageName } from "@/player/utils/languageNames";
 
 function isCanceledSubtitleRequest(err: unknown): boolean {
   return (
@@ -52,21 +54,6 @@ function isAcceptedSubtitleFile(file: File): boolean {
   );
 }
 
-function detectionSourceLabel(source: SubtitleLanguageDetection["source"]): string {
-  switch (source) {
-    case "filename":
-      return "filename";
-    case "metadata":
-      return "file metadata";
-    case "content":
-      return "subtitle text";
-    case "manual":
-      return "manual selection";
-    default:
-      return "detection";
-  }
-}
-
 export function SubtitleUploadForm({
   mediaFileId,
   upload,
@@ -76,6 +63,7 @@ export function SubtitleUploadForm({
   variant = "default",
   defaultLanguage = "en",
 }: SubtitleUploadFormProps) {
+  const t = useT();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const detectRequestRef = useRef(0);
@@ -139,30 +127,49 @@ export function SubtitleUploadForm({
           return;
         }
         setDetectionSource(null);
-        reportError(err instanceof Error ? err.message : "Failed to detect subtitle language");
+        reportError(readableErrorText(err, t("web.subtitles.upload.detectFailed")));
       } finally {
         if (requestId === detectRequestRef.current) {
           setDetectingLanguage(false);
         }
       }
     },
-    [detectLanguage, reportError],
+    [detectLanguage, reportError, t],
   );
 
   const selectFile = useCallback(
     (file: File | null | undefined) => {
-      if (!file) {
+      // The running upload sends the file chosen before it started, so a new
+      // choice now would name a file that never reaches the server.
+      if (!file || uploading) {
         return;
       }
       if (!isAcceptedSubtitleFile(file)) {
-        reportError("Unsupported file type. Use SRT, VTT, ASS, SSA, or SUB.");
+        // Drop the earlier choice so Upload cannot send a file other than the
+        // one the error names, along with its detected language and any
+        // detection still running for it. Clearing the input lets the
+        // picker fire again when the same accepted file is chosen next.
+        detectRequestRef.current++;
+        setDetectingLanguage(false);
+        setSelectedFile(null);
+        // Only a language detection found goes back to the default. The
+        // detector reports a fallback as "manual", which may be the user's own
+        // choice, so that one stays.
+        if (detectionSource && detectionSource !== "manual") {
+          setLanguage(defaultLanguage);
+        }
+        setDetectionSource(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
+        reportError(t("web.subtitles.upload.unsupportedType"));
         return;
       }
       setSelectedFile(file);
       setError(null);
       void runLanguageDetection(file, language);
     },
-    [language, reportError, runLanguageDetection],
+    [defaultLanguage, detectionSource, language, reportError, runLanguageDetection, t, uploading],
   );
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -170,6 +177,7 @@ export function SubtitleUploadForm({
   };
 
   const handleBrowseClick = () => {
+    if (uploading) return;
     fileInputRef.current?.click();
   };
 
@@ -177,13 +185,13 @@ export function SubtitleUploadForm({
     event.preventDefault();
     event.stopPropagation();
     dragDepthRef.current += 1;
-    setIsDragging(true);
+    if (!uploading) setIsDragging(true);
   };
 
   const handleDragOver = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.stopPropagation();
-    event.dataTransfer.dropEffect = "copy";
+    event.dataTransfer.dropEffect = uploading ? "none" : "copy";
   };
 
   const handleDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
@@ -213,7 +221,7 @@ export function SubtitleUploadForm({
 
   const handleUpload = async () => {
     if (!selectedFile) {
-      reportError("Choose a subtitle file to upload");
+      reportError(t("web.subtitles.upload.chooseFile"));
       return;
     }
 
@@ -239,7 +247,7 @@ export function SubtitleUploadForm({
       onSuccess();
     } catch (err) {
       if (requestId !== uploadRequestRef.current || isCanceledSubtitleRequest(err)) return;
-      reportError(err instanceof Error ? err.message : "Upload failed");
+      reportError(readableErrorText(err, t("web.subtitles.upload.uploadFailed")));
     } finally {
       if (requestId === uploadRequestRef.current) setUploading(false);
     }
@@ -254,11 +262,10 @@ export function SubtitleUploadForm({
     >
       <div className="space-y-1">
         <p className={cn("text-sm font-medium", isPlayer ? "text-white" : "text-foreground")}>
-          Upload subtitle
+          {t("web.subtitles.upload.heading")}
         </p>
         <p className={cn("text-xs", isPlayer ? "text-white/50" : "text-muted-foreground")}>
-          Drag and drop or browse for SRT, VTT, ASS, SSA, or SUB files up to 5 MB. Language is
-          detected automatically when possible.
+          {t("web.subtitles.upload.help", { megabytes: 5 })}
         </p>
       </div>
 
@@ -268,12 +275,14 @@ export function SubtitleUploadForm({
         accept={ACCEPTED_SUBTITLE_EXTENSIONS}
         className="sr-only"
         onChange={handleFileChange}
+        disabled={uploading}
       />
 
       <div
         role="button"
-        tabIndex={0}
-        aria-label="Drop subtitle file here or browse"
+        tabIndex={uploading ? -1 : 0}
+        aria-disabled={uploading || undefined}
+        aria-label={t("web.subtitles.upload.dropZoneLabel")}
         onClick={handleBrowseClick}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
@@ -286,7 +295,7 @@ export function SubtitleUploadForm({
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={cn(
-          "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-6 text-center transition-colors",
+          "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-6 text-center transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-50",
           isPlayer
             ? isDragging
               ? "border-white/50 bg-white/10"
@@ -302,10 +311,10 @@ export function SubtitleUploadForm({
         />
         <div className="space-y-1">
           <p className={cn("text-sm font-medium", isPlayer ? "text-white" : "text-foreground")}>
-            {isDragging ? "Drop subtitle file" : "Drag and drop a subtitle file"}
+            {isDragging ? t("web.subtitles.upload.dropFile") : t("web.subtitles.upload.dragFile")}
           </p>
           <p className={cn("text-xs", isPlayer ? "text-white/50" : "text-muted-foreground")}>
-            or click to browse
+            {t("web.subtitles.upload.orBrowse")}
           </p>
         </div>
       </div>
@@ -314,13 +323,13 @@ export function SubtitleUploadForm({
         <div className={cn("space-y-1", !isPlayer && "w-full sm:w-[220px]")}>
           {isPlayer ? (
             <select
-              aria-label="Upload language"
+              aria-label={t("web.subtitles.upload.languageLabel")}
               className="w-full rounded bg-neutral-800 px-2 py-1.5 text-sm text-white focus-visible:ring-2 focus-visible:ring-white/70 focus-visible:outline-none"
               value={language}
               onChange={(event) => handleLanguageChange(event.target.value)}
               disabled={detectingLanguage}
             >
-              {LANGUAGES.map((lang) => (
+              {languageOptions().map((lang) => (
                 <option key={lang.code} value={lang.code}>
                   {lang.label}
                 </option>
@@ -333,10 +342,10 @@ export function SubtitleUploadForm({
               disabled={detectingLanguage}
             >
               <SelectTrigger>
-                <SelectValue placeholder="Language" />
+                <SelectValue placeholder={t("web.subtitles.upload.languagePlaceholder")} />
               </SelectTrigger>
               <SelectContent>
-                {LANGUAGES.map((lang) => (
+                {languageOptions().map((lang) => (
                   <SelectItem key={lang.code} value={lang.code}>
                     {lang.label}
                   </SelectItem>
@@ -346,11 +355,14 @@ export function SubtitleUploadForm({
           )}
           {detectingLanguage ? (
             <p className={cn("text-xs", isPlayer ? "text-white/50" : "text-muted-foreground")}>
-              Detecting language…
+              {t("web.subtitles.upload.detecting")}
             </p>
           ) : detectionSource && detectionSource !== "manual" ? (
             <p className={cn("text-xs", isPlayer ? "text-white/50" : "text-muted-foreground")}>
-              Detected {getLanguageName(language)} from {detectionSourceLabel(detectionSource)}
+              {t("web.subtitles.upload.detected", {
+                language: getLanguageName(language),
+                source: detectionSource,
+              })}
             </p>
           ) : null}
         </div>
@@ -363,7 +375,7 @@ export function SubtitleUploadForm({
               onChange={(event) => setHearingImpaired(event.target.checked)}
               className="rounded border-white/20 bg-neutral-800"
             />
-            Hearing impaired (HI)
+            {t("web.subtitles.upload.hearingImpaired")}
           </label>
         ) : (
           <div className="flex items-center gap-2">
@@ -373,7 +385,7 @@ export function SubtitleUploadForm({
               onCheckedChange={setHearingImpaired}
             />
             <Label htmlFor={`subtitle-upload-hi-${mediaFileId}`} className="text-sm font-normal">
-              Hearing impaired (HI)
+              {t("web.subtitles.upload.hearingImpaired")}
             </Label>
           </div>
         )}
@@ -390,27 +402,27 @@ export function SubtitleUploadForm({
             ) : (
               <Upload className="size-4" />
             )}
-            {uploading ? "Uploading…" : "Upload"}
+            {uploading ? t("web.subtitles.upload.uploading") : t("web.subtitles.upload.upload")}
           </button>
         ) : (
           <Button
             onClick={handleUpload}
             disabled={uploading || detectingLanguage || !selectedFile}
-            className="sm:ml-auto"
+            className="sm:ms-auto"
           >
             {uploading ? (
               <Loader2 className="size-4 animate-spin" />
             ) : (
               <Upload className="size-4" />
             )}
-            {uploading ? "Uploading…" : "Upload"}
+            {uploading ? t("web.subtitles.upload.uploading") : t("web.subtitles.upload.upload")}
           </Button>
         )}
       </div>
 
       {selectedFile && (
         <p className={cn("truncate text-xs", isPlayer ? "text-white/60" : "text-muted-foreground")}>
-          Selected: {selectedFile.name}
+          {t("web.subtitles.upload.selected", { name: selectedFile.name })}
         </p>
       )}
 

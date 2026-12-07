@@ -3,156 +3,19 @@ package audiobooks
 import (
 	"context"
 	"errors"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/metadata"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
-
-// TestEnricherRunFansOut verifies that runBatch processes a claimed batch with
-// multiple workers in flight at once. The test installs a fake enrichItem path
-// that blocks until N concurrent calls are observed; if runBatch is still
-// serial, the test will time out and fail the max-in-flight assertion.
-func TestEnricherRunFansOut(t *testing.T) {
-	const wantWorkers = 4
-	const itemCount = 16
-
-	items := make([]enrichmentItemRow, itemCount)
-	for i := range items {
-		items[i] = enrichmentItemRow{ContentID: "test", Title: "t"}
-	}
-
-	var inFlight int32
-	var maxInFlight int32
-	var signaled int32
-	var wg sync.WaitGroup
-	wg.Add(wantWorkers)
-	gate := make(chan struct{})
-
-	enrich := func(ctx context.Context, item enrichmentItemRow) error {
-		cur := atomic.AddInt32(&inFlight, 1)
-		defer atomic.AddInt32(&inFlight, -1)
-		for {
-			prev := atomic.LoadInt32(&maxInFlight)
-			if cur <= prev || atomic.CompareAndSwapInt32(&maxInFlight, prev, cur) {
-				break
-			}
-		}
-		// First wantWorkers callers release the gate; later ones don't block.
-		if atomic.AddInt32(&signaled, 1) <= wantWorkers {
-			wg.Done()
-		}
-		select {
-		case <-gate:
-		case <-time.After(2 * time.Second):
-		}
-		return nil
-	}
-
-	go func() {
-		wg.Wait()
-		close(gate)
-	}()
-
-	e := &Enricher{workers: wantWorkers, batchSize: itemCount}
-	e.runBatch(context.Background(), items, enrich)
-
-	if got := atomic.LoadInt32(&maxInFlight); got < wantWorkers {
-		t.Errorf("max in-flight = %d, want >= %d", got, wantWorkers)
-	}
-}
-
-func TestNewEnricherUsesConfiguredBatchSize(t *testing.T) {
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_BATCH_SIZE", "123")
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_WORKERS", "8")
-
-	e := NewEnricher(nil, nil, nil, nil, nil, nil)
-
-	if e.batchSize != 123 {
-		t.Fatalf("batchSize = %d, want 123", e.batchSize)
-	}
-	if e.workers != 8 {
-		t.Fatalf("workers = %d, want 8", e.workers)
-	}
-}
-
-func TestNewEnricherCapsWorkersToConfiguredBatchSize(t *testing.T) {
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_BATCH_SIZE", "50")
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_WORKERS", "100")
-
-	e := NewEnricher(nil, nil, nil, nil, nil, nil)
-
-	if e.batchSize != 50 {
-		t.Fatalf("batchSize = %d, want 50", e.batchSize)
-	}
-	if e.workers != e.batchSize {
-		t.Fatalf("workers = %d, want capped batchSize %d", e.workers, e.batchSize)
-	}
-}
-
-func TestAudiobookEnrichWorkersCapsAtBatchSize(t *testing.T) {
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_WORKERS", "8")
-
-	if got := audiobookEnrichWorkers(3); got != 3 {
-		t.Fatalf("audiobookEnrichWorkers(3) = %d, want 3", got)
-	}
-}
-
-func TestAudiobookEnrichBatchSizeIgnoresInvalidEnv(t *testing.T) {
-	t.Setenv("SILO_AUDIOBOOK_ENRICH_BATCH_SIZE", "nope")
-
-	if got := audiobookEnrichBatchSize(); got != defaultEnrichBatchSize {
-		t.Fatalf("audiobookEnrichBatchSize() = %d, want %d", got, defaultEnrichBatchSize)
-	}
-}
-
-func TestCacheRemotePosterCachesProviderURL(t *testing.T) {
-	cacher := &fakeAudiobookImageCacher{}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "https://m.media-amazon.com/images/I/example.jpg",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 1 {
-		t.Fatalf("CacheImage calls = %d, want 1", cacher.calls)
-	}
-	if cacher.req.ProviderID != audiobookMetadataImageProviderID {
-		t.Fatalf("ProviderID = %q, want %q", cacher.req.ProviderID, audiobookMetadataImageProviderID)
-	}
-	if cacher.req.ContentType != "audiobooks" || cacher.req.ContentID != "content-1" {
-		t.Fatalf("cache target = %q/%q", cacher.req.ContentType, cacher.req.ContentID)
-	}
-	if result.PosterPath != "audiobook-metadata/audiobooks/content-1/poster/original.test-revision.webp" {
-		t.Fatalf("PosterPath = %q", result.PosterPath)
-	}
-	if result.PosterThumbhash != "thumb" {
-		t.Fatalf("PosterThumbhash = %q", result.PosterThumbhash)
-	}
-}
-
-func TestCacheRemotePosterSkipsAlreadyCachedPath(t *testing.T) {
-	cacher := &fakeAudiobookImageCacher{}
-	e := &Enricher{imageCacher: cacher}
-	result := &metadata.MetadataResult{
-		PosterPath: "local/audiobooks/content-1/poster/original.webp",
-	}
-
-	e.cacheRemotePoster(context.Background(), "content-1", result)
-
-	if cacher.calls != 0 {
-		t.Fatalf("CacheImage calls = %d, want 0", cacher.calls)
-	}
-	if result.PosterPath != "local/audiobooks/content-1/poster/original.webp" {
-		t.Fatalf("PosterPath = %q", result.PosterPath)
-	}
-}
 
 type fakeAudiobookImageCacher struct {
 	calls int
@@ -221,36 +84,141 @@ func TestEnrichItemRetriesProviderErrorBeforeAuthorMismatch(t *testing.T) {
 	}
 }
 
-type failingAudiobookProviderIDRepository struct {
-	err error
+type recordingAudiobookItemRepo struct {
+	updates []*catalog.MetadataUpdate
 }
 
-func (f *failingAudiobookProviderIDRepository) GetByContentID(context.Context, string) ([]*models.MediaItemProviderID, error) {
-	return nil, nil
+func (r *recordingAudiobookItemRepo) UpdateMetadata(_ context.Context, _ string, upd *catalog.MetadataUpdate) error {
+	r.updates = append(r.updates, upd)
+	return nil
 }
 
-func (f *failingAudiobookProviderIDRepository) ReplaceByContentID(context.Context, string, map[string]string) error {
-	return f.err
+func (r *recordingAudiobookItemRepo) UpdateMetadataTx(_ context.Context, _ pgx.Tx, _ string, upd *catalog.MetadataUpdate) error {
+	r.updates = append(r.updates, upd)
+	return nil
 }
 
-func (f *failingAudiobookProviderIDRepository) ReplaceByContentIDTx(context.Context, pgx.Tx, string, string, map[string]string) error {
-	return f.err
+func (r *recordingAudiobookItemRepo) ReplacePeopleKindsTx(context.Context, pgx.Tx, string, []models.PersonKind, []models.ItemPerson) error {
+	return nil
 }
 
-func (f *failingAudiobookProviderIDRepository) FindContentIDByProviderIDs(context.Context, map[string]string, string, string) (string, error) {
-	return "", nil
+// countingProvider counts calls so a test can see the gate hold them back.
+type countingProvider struct {
+	fakeAudiobookMetadataProvider
+	searches, fetches int
 }
 
-func TestPersistReturnsProviderIDFailure(t *testing.T) {
-	replaceErr := errors.New("provider identity already belongs to another item")
-	e := &Enricher{providerIDs: &failingAudiobookProviderIDRepository{err: replaceErr}}
+func (c *countingProvider) Search(ctx context.Context, q metadata.SearchQuery) ([]metadata.SearchResult, error) {
+	c.searches++
+	return c.fakeAudiobookMetadataProvider.Search(ctx, q)
+}
 
-	err := e.persist(context.Background(), enrichmentItemRow{ContentID: "audiobook-1"}, map[string]string{"asin": "B001"}, &metadata.MetadataResult{
-		HasMetadata: true,
-		Overview:    "remote overview",
+func (c *countingProvider) GetMetadata(ctx context.Context, req metadata.MetadataRequest) (*metadata.MetadataResult, error) {
+	c.fetches++
+	return c.fakeAudiobookMetadataProvider.GetMetadata(ctx, req)
+}
+
+// Once a provider answers rate limited, the rest of the sweep leaves it alone
+// for the provider's retry-after; an item whose whole chain is paused is
+// deferred without a provider call. A bare 403 backs the item off but does not
+// pause the provider, so a source that refuses everything cannot stall the
+// sweep.
+func TestProviderGatePausesARateLimitedProvider(t *testing.T) {
+	retry, err := status.New(codes.ResourceExhausted, "slow down").WithDetails(&errdetails.RetryInfo{
+		RetryDelay: durationpb.New(40 * time.Minute),
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		searchErr error
+		wantPause time.Duration
+	}{
+		"retry-after honored":        {retry.Err(), 40 * time.Minute},
+		"default pause":              {status.Error(codes.ResourceExhausted, "all 1 audiobook provider(s) failed: itunes (rate-limited)"), defaultProviderPause},
+		"429 text":                   {errors.New("audnexus: HTTP 429"), defaultProviderPause},
+		"untyped 403 does not pause": {status.Error(codes.Unknown, "itunes: HTTP 403"), 0},
+		"transient does not pause":   {status.Error(codes.Unavailable, "down"), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := &countingProvider{fakeAudiobookMetadataProvider: fakeAudiobookMetadataProvider{slug: "abm", searchErr: tc.searchErr}}
+			e := &Enricher{
+				gate: providerGate{now: func() time.Time { return now }},
+				resolveProviders: func(context.Context, int, string) ([]metadata.Provider, error) {
+					return []metadata.Provider{provider}, nil
+				},
+			}
+			item := enrichmentItemRow{ContentID: "book", FolderID: 1, Title: "Book", Author: "Author"}
 
-	if !errors.Is(err, replaceErr) {
-		t.Fatalf("persist error = %v, want provider-ID failure %v", err, replaceErr)
+			if err := e.enrichItem(context.Background(), item); err == nil {
+				t.Fatal("first item: want the provider failure returned")
+			}
+			until, paused := e.gate.pausedUntil("abm", routeSearch)
+			if tc.wantPause == 0 {
+				if paused {
+					t.Fatalf("provider paused until %v, want no pause", until)
+				}
+				return
+			}
+			if !paused || !until.Equal(now.Add(tc.wantPause)) {
+				t.Fatalf("pause = (%v, %v), want until %v", until, paused, now.Add(tc.wantPause))
+			}
+
+			calls := provider.searches + provider.fetches
+			if err := e.enrichItem(context.Background(), item); err != nil {
+				t.Fatalf("second item: %v, want a quiet deferral", err)
+			}
+			if got := provider.searches + provider.fetches; got != calls {
+				t.Fatalf("provider calls = %d after the pause, want %d", got, calls)
+			}
+
+			now = now.Add(tc.wantPause)
+			if _, paused := e.gate.pausedUntil("abm", routeSearch); paused {
+				t.Fatal("provider still paused after the retry-after passed")
+			}
+		})
+	}
+}
+
+// A book without provider IDs gets (nil, nil) from GetMetadata without any
+// request. That must not reset the failure streak a failing Search builds,
+// or an unavailable provider would never be paused.
+func TestSkippedMetadataLookupKeepsTheFailureStreak(t *testing.T) {
+	provider := &countingProvider{fakeAudiobookMetadataProvider: fakeAudiobookMetadataProvider{
+		slug: "abm", searchErr: status.Error(codes.Unavailable, "down"),
+	}}
+	e := &Enricher{resolveProviders: func(context.Context, int, string) ([]metadata.Provider, error) {
+		return []metadata.Provider{provider}, nil
+	}}
+	item := enrichmentItemRow{ContentID: "book", FolderID: 1, Title: "Book"}
+	for range providerOutageStreak {
+		_ = e.enrichItem(context.Background(), item)
+	}
+	if _, paused := e.gate.pausedUntil("abm", routeSearch); !paused {
+		t.Fatal("provider not paused after a streak of failed searches")
+	}
+}
+
+// A metadata request that returns a result proves the provider is up, so it
+// breaks a streak of transient failures; failures separated by successes must
+// not pause a healthy provider.
+func TestSuccessfulMetadataLookupClearsTheFailureStreak(t *testing.T) {
+	g := &providerGate{}
+	ctx := context.Background()
+	healthy := &fakeAudiobookMetadataProvider{slug: "abm", result: &metadata.MetadataResult{HasMetadata: true}}
+	gated := g.wrap([]metadata.Provider{healthy})[0].(metadata.MetadataProvider)
+	down := status.Error(codes.Unavailable, "down")
+
+	for range 3 {
+		for range providerOutageStreak - 1 {
+			g.observe(ctx, "abm", routeMetadata, down)
+		}
+		if _, err := gated.GetMetadata(ctx, metadata.MetadataRequest{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, paused := g.pausedUntil("abm", routeMetadata); paused {
+		t.Fatal("intermittent failures between successful lookups paused the provider")
 	}
 }

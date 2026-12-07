@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/Silo-Server/silo-server/internal/mediasample"
 	"github.com/Silo-Server/silo-server/internal/playback"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
 )
@@ -80,8 +81,11 @@ func (s *Server) handleReprobeCapabilities(w http.ResponseWriter, r *http.Reques
 	s.capabilityBuildMu.Lock()
 	defer s.capabilityBuildMu.Unlock()
 
+	s.cachedCapability.Store(nil)
+	key := s.currentCapabilityKey()
 	playback.InvalidateHWProbeCache()
 	tonemap.InvalidateProbeCache()
+	mediasample.InvalidateCapabilities()
 	// The resource sampler retires nvidia-smi after repeated failure, and a
 	// driver that was broken at start is exactly what a re-probe is called for.
 	// Without this the node re-verifies its encoders here and still reports no
@@ -90,7 +94,7 @@ func (s *Server) handleReprobeCapabilities(w http.ResponseWriter, r *http.Reques
 
 	// buildCapabilitySnapshotLocked owns the probe deadline, so a re-probe can
 	// never cost more than a cold capability fetch already may.
-	info, err := s.buildCapabilitySnapshotLocked(r.Context())
+	info, toneMapDevice, err := s.buildCapabilitySnapshotLocked(r.Context())
 	if err != nil {
 		slog.WarnContext(r.Context(), "transcode node capability re-probe incomplete",
 			"component", "transcodenode", "error", err)
@@ -100,7 +104,10 @@ func (s *Server) handleReprobeCapabilities(w http.ResponseWriter, r *http.Reques
 	previous := s.storedCapabilityHash()
 	// A re-probed report is as authoritative as a scheduled snapshot, so health
 	// starts advertising this hash immediately rather than at the next tick.
-	s.storeCapabilityHash(info.CapabilityHash)
+	if !s.storeCapabilitySnapshotLocked(key, info, toneMapDevice) {
+		http.Error(w, "capability probe unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	slog.InfoContext(r.Context(), "transcode node capabilities re-probed", "component", "transcodenode",
 		"previous_hash", previous, "hash", info.CapabilityHash, "resolved", info.Resolved)
 	w.Header().Set("Content-Type", "application/json")

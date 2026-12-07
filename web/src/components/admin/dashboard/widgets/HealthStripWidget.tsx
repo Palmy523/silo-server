@@ -11,6 +11,11 @@ import { useBuildInfo } from "@/hooks/queries/admin/system";
 import { cn } from "@/lib/utils";
 import { SectionError } from "../feedback";
 import { formatLatency, formatUptime } from "../format";
+import { formatLocale } from "@/lib/appLocale";
+import { useT } from "@/i18n";
+
+const POSTGRES = "Postgres";
+const REDIS = "Redis";
 
 /**
  * One-line deployment health.
@@ -21,6 +26,7 @@ import { formatLatency, formatUptime } from "../format";
  * dashboard two answers that can disagree.
  */
 export function HealthStripWidget() {
+  const t = useT();
   const statusQuery = useAdminServerStatus();
   const buildQuery = useBuildInfo();
   const nodesQuery = useAdminNodes();
@@ -28,7 +34,8 @@ export function HealthStripWidget() {
   const status = statusQuery.data;
   const health = status?.health;
   const buildNumber = buildQuery.data?.build_number ?? 0;
-  const versionDisplay = buildQuery.data?.display || "unknown";
+  const versionDisplay =
+    buildQuery.data?.display || t("web.admin.dashboard.widgets.healthStrip.versionUnknown");
   // Only a successful response may claim "none": while the node list is
   // loading or failed, node status is unknown, and "this server transcodes"
   // would be an invented answer.
@@ -41,14 +48,18 @@ export function HealthStripWidget() {
   const healthyNodes = enabledNodes.filter((node) => node.healthy).length;
 
   if (statusQuery.isLoading) {
-    return <Skeleton className="h-full min-h-[92px] rounded-2xl" />;
+    // Content-sized rows (narrow screens) need a minimum height. It is in rem
+    // and below the grid's fixed row (--admin-row-h in app.css), so it fits one
+    // row at any browser font size; a px minimum overflows the row when a small
+    // default font shrinks it.
+    return <Skeleton className="h-full min-h-23 rounded-2xl" />;
   }
 
   if (statusQuery.error || !status) {
     return (
       <Card className="h-full justify-center py-3">
         <CardContent>
-          <SectionError message="Failed to load server health." />
+          <SectionError message={t("web.admin.dashboard.widgets.healthStrip.loadFailed")} />
         </CardContent>
       </Card>
     );
@@ -56,50 +67,77 @@ export function HealthStripWidget() {
 
   return (
     // One row tall by default, so the card's own padding is the compact one the
-    // loading skeleton has always promised rather than the Card default.
-    <Card className="h-full py-3">
-      <CardContent className="grid min-h-0 flex-1 grid-cols-2 content-center gap-3 sm:grid-cols-3 lg:grid-cols-6">
+    // loading skeleton has always promised rather than the Card default. Six
+    // columns need the 12-column layout's lg-and-1024px pair (see app.css) and
+    // a card at least 42rem wide: the window alone ignores a strip resized to
+    // half the row. 42rem still gives a full-width strip six at a 1024px
+    // window, and rem keeps the cells' room for their rem-sized text the same
+    // at any browser font size. Three columns wrap to a second line of cells,
+    // which a one-row strip scrolls to rather than spilling into the widget
+    // below; safe centering keeps the first line reachable. The scroller takes
+    // over the card's vertical padding, since a line of cells is a little
+    // taller than the row leaves inside it and would otherwise lose its bottom
+    // edge. Because that second line can be out of view, a cell with a warning
+    // or error moves ahead of the healthy ones there (see HealthCell), so the
+    // visible line never looks healthy while a cell out of view has a warning or error.
+    <Card className="@container/health h-full py-3">
+      <CardContent className="grid min-h-0 flex-1 grid-cols-2 content-center gap-3 sm:grid-cols-3 @max-2xl/health:-my-3 @max-2xl/health:content-center-safe @max-2xl/health:overflow-y-auto @max-2xl/health:py-3 lg:min-[1024px]:@2xl/health:grid-cols-6">
         <HealthCell
           icon={Tag}
-          label="Version"
+          label={t("web.admin.dashboard.widgets.healthStrip.version")}
           value={buildNumber > 0 ? `${buildNumber} · ${versionDisplay}` : versionDisplay}
-          detail={buildQuery.data?.dirty ? "dirty build" : undefined}
+          detail={
+            buildQuery.data?.dirty
+              ? t("web.admin.dashboard.widgets.healthStrip.dirtyBuild")
+              : undefined
+          }
         />
         <HealthCell
           icon={Clock}
-          label="Uptime"
+          label={t("web.admin.dashboard.widgets.healthStrip.uptime")}
           value={formatUptime(status.started_at)}
-          detail={status.restart_required ? "restart required" : undefined}
+          detail={
+            status.restart_required
+              ? t("web.admin.dashboard.widgets.healthStrip.restartRequired")
+              : undefined
+          }
           tone={status.restart_required ? "warn" : undefined}
         />
-        <DependencyCell icon={Database} label="Postgres" component={health?.postgres} />
-        <DependencyCell icon={Zap} label="Redis" component={health?.redis} />
+        <DependencyCell icon={Database} label={POSTGRES} component={health?.postgres} />
+        <DependencyCell icon={Zap} label={REDIS} component={health?.redis} />
         <HealthCell
           icon={Server}
-          label="Nodes"
+          label={t("web.admin.dashboard.widgets.healthStrip.nodes")}
           value={
             !nodesReady
               ? "—"
               : enabledNodes.length === 0
-                ? "none"
+                ? t("web.admin.dashboard.widgets.healthStrip.nodesNone")
                 : `${healthyNodes}/${enabledNodes.length}`
           }
           detail={
             !nodesReady
               ? nodesQuery.isError
-                ? "unavailable"
+                ? t("web.admin.dashboard.widgets.healthStrip.nodesUnavailable")
                 : undefined
               : enabledNodes.length === 0
-                ? "this server transcodes"
-                : "healthy"
+                ? t("web.admin.dashboard.widgets.healthStrip.nodesLocal")
+                : t("web.admin.dashboard.widgets.healthStrip.nodesHealthy")
           }
           tone={nodesReady && healthyNodes < enabledNodes.length ? "warn" : undefined}
         />
         <HealthCell
           icon={AlertTriangle}
-          label="Errors · 24h"
-          value={health ? health.errors_24h.toLocaleString() : "—"}
-          detail={health ? `${health.warnings_24h.toLocaleString()} warnings` : undefined}
+          label={t("web.admin.dashboard.widgets.healthStrip.errors24h")}
+          value={health ? health.errors_24h.toLocaleString(formatLocale()) : "—"}
+          detail={
+            health
+              ? t("web.admin.dashboard.widgets.healthStrip.warnings", {
+                  count: health.warnings_24h,
+                  count_text: health.warnings_24h.toLocaleString(formatLocale()),
+                })
+              : undefined
+          }
           tone={health && health.errors_24h > 0 ? "error" : undefined}
           to="/admin/logs"
         />
@@ -122,20 +160,35 @@ function DependencyCell({
   label: string;
   component: AdminHealthComponent | undefined;
 }) {
+  const t = useT();
   if (!component) {
     return <HealthCell icon={icon} label={label} value="—" />;
   }
   if (!component.configured) {
-    return <HealthCell icon={icon} label={label} value="Not configured" detail="optional" />;
+    return (
+      <HealthCell
+        icon={icon}
+        label={label}
+        value={t("web.admin.dashboard.widgets.healthStrip.notConfigured")}
+        detail={t("web.admin.dashboard.widgets.healthStrip.optional")}
+      />
+    );
   }
   if (!component.ok) {
-    return <HealthCell icon={icon} label={label} value="Unreachable" tone="error" />;
+    return (
+      <HealthCell
+        icon={icon}
+        label={label}
+        value={t("web.admin.dashboard.widgets.healthStrip.unreachable")}
+        tone="error"
+      />
+    );
   }
   return (
     <HealthCell
       icon={icon}
       label={label}
-      value="OK"
+      value={t("web.admin.dashboard.widgets.healthStrip.ok")}
       detail={component.latency_ms === undefined ? undefined : formatLatency(component.latency_ms)}
     />
   );
@@ -156,33 +209,62 @@ function HealthCell({
   tone?: "warn" | "error";
   to?: string;
 }) {
+  // Text sizes are rem, like the dashboard row and the cell padding: a smaller
+  // browser font shrinks those, and px text would then outgrow the row. A long
+  // label truncates like the value rather than wrapping, which would make the
+  // cell taller than the one-row card, and the icon keeps its size.
   const body = (
     <>
-      <div className="text-muted-foreground flex items-center gap-1.5 text-[11px] font-medium">
-        <Icon className="h-3.5 w-3.5" />
-        {label}
+      <div className="text-muted-foreground flex items-center gap-1.5 text-[0.6875rem] font-medium">
+        <Icon className="h-3.5 w-3.5 shrink-0" />
+        <span className="truncate" title={label}>
+          {label}
+        </span>
       </div>
       <div
         className={cn(
-          "mt-1 truncate text-[15px] leading-none font-bold tabular-nums",
-          tone === "error" && "text-destructive",
-          tone === "warn" && "text-amber-500",
+          "mt-1 truncate text-[0.9375rem] leading-tight font-bold tabular-nums",
+          tone === "error" && "text-destructive-label",
+          tone === "warn" && "text-warning-label",
         )}
         title={value}
       >
         {value}
       </div>
       {detail ? (
-        <div className="text-muted-foreground mt-1 truncate text-[10px]">{detail}</div>
+        <div className="text-muted-foreground mt-1 truncate text-[0.625rem]">{detail}</div>
       ) : null}
     </>
   );
 
-  return <CellShell to={to}>{body}</CellShell>;
+  // Only in the narrow strip of the fixed-row layout, where the cells wrap to
+  // a line that can be scrolled out of view: errors first, then warnings, each
+  // in their usual order. The six-column strip shows every cell, and below the
+  // lg-and-1024px pair rows are content-sized, so both keep the fixed order. A
+  // two-row narrow strip has room for both lines but still reorders: the cell
+  // can't see the widget's row count.
+  const order = cn(
+    tone === "error" && "lg:min-[1024px]:@max-2xl/health:-order-2",
+    tone === "warn" && "lg:min-[1024px]:@max-2xl/health:-order-1",
+  );
+
+  return (
+    <CellShell to={to} className={order}>
+      {body}
+    </CellShell>
+  );
 }
 
-function CellShell({ to, children }: { to?: string; children: ReactNode }) {
-  const className = "bg-surface border-border min-w-0 rounded-lg border p-2.5";
+function CellShell({
+  to,
+  className: extra,
+  children,
+}: {
+  to?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const className = cn("bg-surface border-border min-w-0 rounded-lg border p-2.5", extra);
   if (to) {
     return (
       <Link to={to} className={cn(className, "hover:bg-surface-hover transition-colors")}>

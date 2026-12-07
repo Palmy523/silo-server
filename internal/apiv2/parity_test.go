@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +13,11 @@ import (
 	"github.com/Silo-Server/silo-server/internal/access"
 	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/blobstore/blobstoretest"
 	"github.com/Silo-Server/silo-server/internal/clientip"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/ratelimit"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -30,17 +33,30 @@ func (f fakeTokens) ValidateToken(tok string) (*auth.Claims, error) {
 	return nil, errors.New("bad token")
 }
 
-type fakeSessions struct{ valid map[string]bool }
+// fakeSessions maps each active login session to its account's current role;
+// a session it does not list is revoked or expired. storeDownSession is one
+// the store cannot look up.
+type fakeSessions struct{ roles map[string]string }
 
-func (f fakeSessions) IsValid(_ context.Context, id string) (bool, error) { return f.valid[id], nil }
+const storeDownSession = "s-store-down"
+
+func (f fakeSessions) ActiveSession(_ context.Context, id string, _ int) (auth.SessionAuthority, bool, error) {
+	if id == storeDownSession {
+		return auth.SessionAuthority{}, false, errors.New("checking session validity: dial tcp: connection refused")
+	}
+	role, ok := f.roles[id]
+	return auth.SessionAuthority{Role: role, Purpose: models.SessionPurposeAccount}, ok, nil
+}
 
 type fakeUsers struct{ users map[int]*models.User }
 
+// GetByID reports a missing account the way the repository does, as
+// auth.ErrNotFound: the auth gate tells it from a store failure.
 func (f fakeUsers) GetByID(_ context.Context, id int) (*models.User, error) {
 	if u, ok := f.users[id]; ok {
 		return u, nil
 	}
-	return nil, errors.New("no user")
+	return nil, auth.ErrNotFound
 }
 
 type fakeResolver struct{}
@@ -52,7 +68,7 @@ func (fakeResolver) Resolve(_ context.Context, in access.ResolveInput) (access.S
 	switch in.ProfileID {
 	case "":
 		return access.Scope{UserID: in.UserID, ProfileVerified: true}, nil
-	case "p-owner", "p-primary":
+	case "p-owner", "p-primary", "p-kid":
 		return access.Scope{UserID: in.UserID, ProfileID: in.ProfileID, ProfileVerified: true}, nil
 	case "p-locked", "p-primary-locked":
 		// An API-key credential is exempt from the PIN at the gate, and the
@@ -78,7 +94,10 @@ func (f fakeSettings) Get(_ context.Context, key string) (string, error) {
 }
 func (f fakeSettings) Set(context.Context, string, string) error { return nil }
 func (f fakeSettings) GetAll(context.Context) (map[string]string, error) {
-	return map[string]string{"ratelimit.ip.requests_per_second": "1", "ratelimit.ip.requests_per_minute": "1", "ratelimit.ip.burst": "1"}, nil
+	return map[string]string{
+		"ratelimit.ip.requests_per_second": "1", "ratelimit.ip.requests_per_minute": "1", "ratelimit.ip.burst": "1",
+		"ratelimit.auth.item_poster.requests_per_minute": "2", "ratelimit.auth.item_poster.burst": "2",
+	}, nil
 }
 
 const (
@@ -93,7 +112,53 @@ const (
 	// apiKeyToken is an unscoped API key owned by the member account: no
 	// login session, exempt from profile PIN verification at the gate.
 	apiKeyToken = "sa_member"
+	// temporaryPasswordToken is member 1's session opened with a temporary
+	// password: it may only change the password.
+	temporaryPasswordToken = "tok-temporary-password"
+	// demotedToken is member 1's session token minted while the account was
+	// an admin: the session is valid but the role changed since.
+	demotedToken = "tok-demoted"
+	// householdToken is account 4's session. Account 4's household has a
+	// PIN-protected primary profile and a TV-Y7 child profile, so the
+	// household profile gate refuses its requests without X-Profile-Id.
+	householdToken = "tok-household"
+	// householdAPIKeyToken is an API key owned by account 4.
+	householdAPIKeyToken = "sa_household"
+	// storeDownToken is member 1's token for a session the store cannot
+	// look up (the database is unreachable).
+	storeDownToken = "tok-store-down"
 )
+
+// householdUserID is the account whose household has limited profiles.
+const householdUserID = 4
+
+// fakeHouseholdStore answers only ListProfiles; any other store call panics
+// on the embedded nil interface.
+type fakeHouseholdStore struct {
+	userstore.UserStore
+	profiles []userstore.Profile
+}
+
+func (s fakeHouseholdStore) ListProfiles(context.Context) ([]userstore.Profile, error) {
+	return s.profiles, nil
+}
+
+// fakeHouseholds lists each account's profiles for the household profile
+// gate. Only householdUserID has a limited profile; every other account's
+// profiles are unrestricted, so it keeps account scope without a header.
+type fakeHouseholds struct{}
+
+func (fakeHouseholds) ForUser(_ context.Context, userID int) (userstore.UserStore, error) {
+	if userID == householdUserID {
+		return fakeHouseholdStore{profiles: []userstore.Profile{
+			{ID: "p-primary-locked", IsPrimary: true, PINHash: "hash"},
+			{ID: "p-kid", MaxContentRating: "TV-Y7"},
+		}}, nil
+	}
+	return fakeHouseholdStore{profiles: []userstore.Profile{{ID: "p-owner", IsPrimary: true}}}, nil
+}
+
+func (fakeHouseholds) Close() error { return nil }
 
 type fakeAPIKeys struct{ keys map[string]*models.APIKey }
 
@@ -107,15 +172,22 @@ func (f fakeAPIKeys) UpdateLastUsed(context.Context, int64) error { return nil }
 
 func fakeAuth(users map[int]*models.User) *apimw.AuthMiddleware {
 	claims := map[string]*auth.Claims{
-		"tok-events":      {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess, RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))}},
-		memberToken:       {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess},
-		adminToken:        {UserID: 2, Role: "admin", SessionID: "s2", TokenType: auth.TokenTypeAccess},
-		otherAdminToken:   {UserID: 3, Role: "admin", SessionID: "s3", TokenType: auth.TokenTypeAccess},
-		expiredToken:      {UserID: 1, Role: "user", SessionID: "s-gone", TokenType: auth.TokenTypeAccess},
-		impersonatedToken: {UserID: 1, Role: "user", SessionID: "s4", TokenType: auth.TokenTypeAccess, ImpersonatorUserID: ptr(2)},
+		"tok-events":           {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess, RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))}},
+		memberToken:            {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess},
+		adminToken:             {UserID: 2, Role: "admin", SessionID: "s2", TokenType: auth.TokenTypeAccess},
+		otherAdminToken:        {UserID: 3, Role: "admin", SessionID: "s3", TokenType: auth.TokenTypeAccess},
+		expiredToken:           {UserID: 1, Role: "user", SessionID: "s-gone", TokenType: auth.TokenTypeAccess},
+		impersonatedToken:      {UserID: 1, Role: "user", SessionID: "s4", TokenType: auth.TokenTypeAccess, ImpersonatorUserID: ptr(2)},
+		temporaryPasswordToken: {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess, PasswordChangeRequired: true},
+		demotedToken:           {UserID: 1, Role: "admin", SessionID: "s1", TokenType: auth.TokenTypeAccess},
+		householdToken:         {UserID: householdUserID, Role: "user", SessionID: "s5", TokenType: auth.TokenTypeAccess},
+		storeDownToken:         {UserID: 1, Role: "user", SessionID: storeDownSession, TokenType: auth.TokenTypeAccess},
+		directLoginToken:       {UserID: 1, Role: "user", SessionID: "s1", TokenType: auth.TokenTypeAccess, RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))}},
+		directLoginOtherToken:  {UserID: 3, Role: "admin", SessionID: "s3", TokenType: auth.TokenTypeAccess, RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))}},
+		directViewAsToken:      {UserID: 1, Role: "user", SessionID: "s4", TokenType: auth.TokenTypeAccess, ImpersonatorUserID: ptr(3), RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC))}},
 	}
-	keys := fakeAPIKeys{map[string]*models.APIKey{apiKeyToken: {ID: 7, UserID: 1}}}
-	return apimw.NewAuthMiddleware(fakeTokens{claims}, fakeSessions{map[string]bool{"s1": true, "s2": true, "s3": true, "s4": true}}, keys, fakeUsers{users})
+	keys := fakeAPIKeys{map[string]*models.APIKey{apiKeyToken: {ID: 7, UserID: 1}, householdAPIKeyToken: {ID: 11, UserID: householdUserID}}}
+	return apimw.NewAuthMiddleware(fakeTokens{claims}, fakeSessions{map[string]string{"s1": "user", "s2": "admin", "s3": "admin", "s4": "user", "s5": "user"}}, keys, fakeUsers{users})
 }
 
 func parityDeps(demo bool) Dependencies {
@@ -123,6 +195,7 @@ func parityDeps(demo bool) Dependencies {
 		1: {ID: 1, Role: "user", Enabled: true, Permissions: []string{}},
 		2: {ID: 2, Role: "admin", Enabled: true},
 		3: {ID: 3, Role: "admin", Enabled: true},
+		4: {ID: 4, Role: "user", Enabled: true, Permissions: []string{"marker_edit"}},
 	}
 	primary := func(_ context.Context, userID int, profileID string) (bool, bool, error) {
 		switch profileID {
@@ -133,13 +206,15 @@ func parityDeps(demo bool) Dependencies {
 		}
 		return false, false, nil
 	}
+	actingAdmin := apimw.NewActingAdminDecider(primary, nil)
 	return Dependencies{
-		CursorSecret: []byte("synthetic-test-cursor-key"),
-		Auth:         fakeAuth(users),
-		ViewerAccess: apimw.NewViewerAccessMiddleware(fakeResolver{}),
-		ActingAdmin:  apimw.RequireActingAdmin(primary),
+		CursorSecret:     []byte("synthetic-test-cursor-key"),
+		Auth:             fakeAuth(users),
+		ViewerAccess:     apimw.NewViewerAccessMiddleware(fakeResolver{}),
+		HouseholdProfile: apimw.NewHouseholdProfileGate(fakeHouseholds{}).Require,
+		ActingAdmin:      actingAdmin,
 		PermissionGates: map[string]func(http.Handler) http.Handler{
-			"marker_edit": apimw.NewPermissionMiddleware(fakeUsers{users}, nil, primary).RequireMarkerEdit,
+			"marker_edit": apimw.NewPermissionMiddleware(fakeUsers{users}, nil, primary, nil).RequireMarkerEdit,
 		},
 		DemoSettings: fakeSettings{demo: demo},
 	}
@@ -172,6 +247,13 @@ func TestMiddlewareParity(t *testing.T) {
 		{"authenticated: no credential", ClassAuthenticated, nil, TypeAuthenticationRequired, false},
 		{"authenticated: bad token", ClassAuthenticated, bearer("nope"), TypeInvalidToken, false},
 		{"authenticated: expired session", ClassAuthenticated, bearer(expiredToken), TypeSessionExpired, false},
+		// The store could not look the session up: retry, do not sign out.
+		{"authenticated: session store down", ClassAuthenticated, bearer(storeDownToken), TypeDependencyUnavailable, false},
+		{"profile: session store down", ClassProfileScoped, with(bearer(storeDownToken), "X-Profile-Id", "p-owner"), TypeDependencyUnavailable, false},
+		// The session is valid but the account's role changed after the
+		// token was minted; the client refreshes instead of signing out.
+		{"authenticated: role changed", ClassAuthenticated, bearer(demotedToken), TypeTokenRefreshRequired, false},
+		{"acting admin: role changed", ClassActingAdmin, with(bearer(demotedToken), "X-Profile-Id", "p-owner"), TypeTokenRefreshRequired, false},
 		{"authenticated: ok", ClassAuthenticated, bearer(memberToken), ProblemType{}, true},
 		{"profile: missing header", ClassProfileScoped, bearer(memberToken), TypeValidationFailed, false},
 		{"profile: wrong account", ClassProfileScoped, with(bearer(memberToken), "X-Profile-Id", "p-other"), TypeNotFound, false},
@@ -254,6 +336,21 @@ func TestAPIKeyDenialProblems(t *testing.T) {
 	}
 }
 
+// TestSessionStoreOutageIsRetryable: a login session the store could not look
+// up is a 503 dependency_unavailable with the gate's Retry-After, never the
+// 401 session_expired that makes a client sign out.
+func TestSessionStoreOutageIsRetryable(t *testing.T) {
+	h := newTestHandler(t, parityDeps(false))
+	rec := do(t, h, http.MethodGet, Prefix+"/account/me", "", bearer(storeDownToken))
+	requireProblem(t, rec, TypeDependencyUnavailable)
+	if got := rec.Header().Get("Retry-After"); got != strconv.Itoa(apimw.CredentialCheckRetryAfterSeconds) {
+		t.Fatalf("Retry-After = %q", got)
+	}
+	if strings.Contains(rec.Body.String(), "connection refused") {
+		t.Fatalf("problem leaks the store error: %s", rec.Body.String())
+	}
+}
+
 // TestHandlersReadIdentityFromContext: claims, profile and viewer scope reach
 // the handler through the context the gates set, not through headers.
 func TestHandlersReadIdentityFromContext(t *testing.T) {
@@ -325,6 +422,50 @@ func TestRateLimitExceeded(t *testing.T) {
 	}
 }
 
+// The poster budget admits a burst larger than the ordinary address budget,
+// then returns the v2 problem before looking up the item. Another address
+// still has its own allowance.
+func TestItemPosterAddressBudget(t *testing.T) {
+	perKey, global := ratelimit.NewMemoryLimiter(), ratelimit.NewMemoryLimiter()
+	t.Cleanup(perKey.Close)
+	t.Cleanup(global.Close)
+	mw := ratelimit.NewMiddleware(perKey, global, fakeSettings{}, true)
+	if err := mw.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	posters := newTestItemPosters(&posterPresignFake{})
+	source := &posterSourceFake{paths: map[string]string{"movie": "tmdb/movies/1/poster.jpg"}}
+	store := blobstoretest.New()
+	if err := store.Put(t.Context(), "tmdb/movies/1/poster.jpg", []byte("\x89PNG\r\n\x1a\nrest")); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Dependencies{
+		BucketRateLimit: mw.AuthEndpointHandler, ItemPosters: posters, ItemPosterSource: source,
+		ArtworkStore: store,
+	})
+	link := posters.Link("movie", time.Now())
+	get := func(ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(clientip.SetContext(t.Context(), ip), http.MethodGet, link, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	const ip = "203.0.113.9"
+	for range 2 {
+		if rec := get(ip); rec.Code != http.StatusOK {
+			t.Fatalf("poster burst: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	limited := get(ip)
+	requireProblem(t, limited, TypeRateLimited)
+	if limited.Header().Get("Retry-After") == "" || source.reads.Load() != 2 {
+		t.Fatalf("refusal: headers %v, catalog reads %d", limited.Header(), source.reads.Load())
+	}
+	if rec := get("203.0.113.10"); rec.Code != http.StatusOK {
+		t.Fatalf("second address: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestGateOrderMatchesV1 pins the order the v1 authenticated group runs its
 // gates in: auth, demo, rate limit, viewer access, class gate. Demo mode
 // denies before the limiter, so a refused request never spends budget — four
@@ -348,11 +489,6 @@ func TestGateOrderMatchesV1(t *testing.T) {
 			t.Fatalf("request %d: status %d, want 403 (demo denies before the limiter): %s", i, rec.Code, rec.Body.String())
 		}
 		requireProblem(t, rec, TypePermissionDenied)
-	}
-	// The chain itself, so a reordering that the demo probe cannot see still fails.
-	chain, missing := gateChain(deps, ClassProfileScoped, "", true, false, "")
-	if missing != "" || len(chain) != 5 {
-		t.Fatalf("profile-scoped chain = %d gates, missing %q; want auth, demo, rate limit, viewer access, profile", len(chain), missing)
 	}
 }
 

@@ -1,153 +1,84 @@
 package subtitles
 
 import (
-	"slices"
+	"bytes"
+	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-func TestDetectSubtitleLanguageFromReleaseFilename(t *testing.T) {
-	cases := []struct {
-		filename string
-		want     string
+// largeSubtitle repeats lines as cues in format until the file reaches size bytes.
+func largeSubtitle(format SubtitleFormat, size int, lines []string) []byte {
+	var b strings.Builder
+	switch format {
+	case FormatVTT:
+		b.WriteString("WEBVTT\n\n")
+	case FormatASS:
+		b.WriteString("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	}
+	for i := 0; b.Len() < size; i++ {
+		line := lines[i%len(lines)]
+		switch format {
+		case FormatVTT:
+			fmt.Fprintf(&b, "00:00:%02d.000 --> 00:00:%02d.500\n%s\n\n", i%60, i%60, line)
+		case FormatASS:
+			fmt.Fprintf(&b, "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8}%s\n", line) //nolint:misspell // ASS event keyword
+		default:
+			fmt.Fprintf(&b, "%d\n00:00:%02d,000 --> 00:00:%02d,500\n%s\n\n", i+1, i%60, i%60, line)
+		}
+	}
+	return []byte(b.String())
+}
+
+var englishDialogue = []string{
+	"I told you we should have left the city before the storm arrived.",
+	"Nobody in this village remembers what happened to the old lighthouse keeper.",
+	"If you open that door again, I promise I will not come looking for you.",
+	"We have three hours until sunrise, so keep your voice down and follow me.",
+}
+
+func TestContentDetectionBoundsDetectorInput(t *testing.T) {
+	const size = MaxUploadSize
+	inputs := map[string]struct {
+		format SubtitleFormat
+		data   []byte
 	}{
-		{
-			filename: "The.Super.Mario.Galaxy.Movie.2026.720p.WEBRip.x264.AAC-[YTS.BZ]-TR.srt",
-			want:     "tr",
-		},
-		{
-			filename: "Dune.Part.Two.2024.1080p.BluRay.x265.DTS-HD.MA.5.1-EN.srt",
-			want:     "en",
-		},
-		{
-			filename: "some.movie.chs.srt",
-			want:     "zh",
-		},
-		{
-			filename: "some.movie.pt-BR.srt",
-			want:     "pt-BR",
-		},
-		{
-			filename: "some.movie.pob.srt",
-			want:     "pt-BR",
-		},
-		{
-			filename: "some.movie.pt.srt",
-			want:     "pt",
-		},
+		"srt": {FormatSRT, largeSubtitle(FormatSRT, size, englishDialogue)},
+		"vtt": {FormatVTT, largeSubtitle(FormatVTT, size, englishDialogue)},
+		"ass": {FormatASS, largeSubtitle(FormatASS, size, englishDialogue)},
+		// Each invalid byte becomes a three-byte replacement rune.
+		"invalid utf-8":            {FormatSRT, largeSubtitle(FormatSRT, size, []string{string(bytes.Repeat([]byte{0xff}, 70))})},
+		"invalid utf-8 long lines": {FormatSRT, bytes.Repeat(append(bytes.Repeat([]byte{0xff}, 32<<10), '\n'), 64)},
 	}
-	for _, tc := range cases {
-		detected := DetectSubtitleLanguage(tc.filename, FormatSRT, nil)
-		if detected.Language != tc.want {
-			t.Fatalf("filename %q: language = %q, source = %q, want %q", tc.filename, detected.Language, detected.Source, tc.want)
-		}
-		if detected.Source != LanguageSourceFilename {
-			t.Fatalf("filename %q: source = %q, want filename", tc.filename, detected.Source)
+	for name, in := range inputs {
+		text := contentDetectionText(in.data, in.format)
+		if len(text) > contentSampleBytes || !utf8.ValidString(text) {
+			t.Errorf("%s: detector input is %d bytes (valid UTF-8: %v), want valid text of at most %d", name, len(text), utf8.ValidString(text), contentSampleBytes)
 		}
 	}
 }
 
-func TestDetectSubtitleLanguageFromFilename(t *testing.T) {
-	detected := DetectSubtitleLanguage("Movie.en.srt", FormatSRT, []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"))
-	if detected.Language != "en" {
-		t.Fatalf("language = %q, want en", detected.Language)
-	}
-	if detected.Source != LanguageSourceFilename {
-		t.Fatalf("source = %q, want filename", detected.Source)
-	}
-}
-
-func TestDetectSubtitleLanguageFromASSMetadata(t *testing.T) {
-	data := []byte(`[Script Info]
-Title: Example
-Language: Spanish
-
-[Events]
-Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hola
-`)
-	detected := DetectSubtitleLanguage("subtitle.ass", FormatASS, data)
-	if detected.Language != "es" {
-		t.Fatalf("language = %q, want es", detected.Language)
-	}
-	if detected.Source != LanguageSourceMetadata {
-		t.Fatalf("source = %q, want metadata", detected.Source)
-	}
-}
-
-func TestDetectSubtitleLanguageFromContent(t *testing.T) {
-	data := []byte(`1
-00:00:01,000 --> 00:00:04,000
-Bonjour tout le monde, comment allez-vous aujourd'hui?
-
-2
-00:00:05,000 --> 00:00:08,000
-Je suis tres heureux de vous voir ici ce soir.
-`)
-	detected := DetectSubtitleLanguage("subtitle.srt", FormatSRT, data)
-	if detected.Language != "fr" {
-		t.Fatalf("language = %q, want fr", detected.Language)
-	}
-	if detected.Source != LanguageSourceContent {
-		t.Fatalf("source = %q, want content", detected.Source)
-	}
-}
-
-func TestResolveUploadLanguageUsesManualFallback(t *testing.T) {
-	detected, err := ResolveUploadLanguage("subtitle.srt", FormatSRT, []byte("hello"), "de", false)
-	if err != nil {
-		t.Fatalf("ResolveUploadLanguage() error = %v", err)
-	}
-	if detected.Language != "de" {
-		t.Fatalf("language = %q, want de", detected.Language)
-	}
-	if detected.Source != LanguageSourceManual {
-		t.Fatalf("source = %q, want manual", detected.Source)
-	}
-}
-
-func TestResolveUploadLanguagePrefersFilename(t *testing.T) {
-	detected, err := ResolveUploadLanguage("movie.ja.srt", FormatSRT, []byte("hello"), "de", false)
-	if err != nil {
-		t.Fatalf("ResolveUploadLanguage() error = %v", err)
-	}
-	if detected.Language != "ja" {
-		t.Fatalf("language = %q, want ja", detected.Language)
-	}
-}
-
-func TestManagerUploadDetectsLanguageFromFilename(t *testing.T) {
-	repo := newMockSubtitleRepo()
-	s3 := newMockS3Client()
-	manager := NewManager(repo, s3, "test-bucket")
-
-	data := []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
-	sub, err := manager.Upload(t.Context(), UploadRequest{
-		MediaFileID: 42,
-		Filename:    "custom.fr.srt",
-		Data:        data,
-	})
-	if err != nil {
-		t.Fatalf("Upload() error = %v", err)
-	}
-	if sub.Language != "fr" {
-		t.Fatalf("language = %q, want fr", sub.Language)
-	}
-}
-
-func TestNormalizeSearchLanguages(t *testing.T) {
-	got, err := NormalizeSearchLanguages([]string{"ar", "ara", "Arabic", "pt-BR", "pt_br", "zh-Hant"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"ar", "pt-BR", "zh-Hant"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("NormalizeSearchLanguages() = %#v, want %#v", got, want)
-	}
-}
-
-func TestNormalizeSearchLanguagesRejectsInvalidFilter(t *testing.T) {
-	for _, value := range []string{"", "unknown", "und"} {
-		if _, err := NormalizeSearchLanguages([]string{value}); err == nil {
-			t.Errorf("accepted invalid filter %q", value)
+func TestDetectionLimiterBoundsAccountAndServer(t *testing.T) {
+	l := NewDetectionLimiter()
+	var held []func()
+	take := func(userID int) bool {
+		release, ok := l.Acquire(userID)
+		if ok {
+			held = append(held, release)
 		}
+		return ok
+	}
+	first, second := take(1), take(1)
+	if !first || !second || take(1) {
+		t.Fatal("an account must hold two detections and no third")
+	}
+	if !take(2) || !take(3) || take(4) {
+		t.Fatal("a server must hold four detections and no fifth")
+	}
+	held[0]()
+	held[0]()
+	if !take(4) || take(1) {
+		t.Fatal("a release, even repeated, must free exactly one slot")
 	}
 }

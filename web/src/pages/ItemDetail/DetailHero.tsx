@@ -1,7 +1,16 @@
 import { type ReactNode } from "react";
-import { Languages } from "lucide-react";
 import { decodeThumbhash } from "@/lib/thumbhash";
-import { useImageLoaded } from "@/hooks/useImageLoaded";
+import { imageIdentity, useImageLoaded } from "@/hooks/useImageLoaded";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
+import { useTitleLogo } from "@/hooks/useTitleArt";
+import { HeroBackdropArtwork } from "@/components/HeroBackdropArtwork";
+import ViewTransitionLink from "@/components/ViewTransitionLink";
+import { useT } from "@/i18n";
+
+import "./detailLayout.css";
+import DetailOverview from "./components/DetailOverview";
+import DetailTitle from "./DetailTitle";
+import MachineTranslatedLabel from "./components/MachineTranslatedLabel";
 
 interface DetailHeroProps {
   title: string;
@@ -23,17 +32,33 @@ interface DetailHeroProps {
    */
   genreHref?: (genre: string) => string;
   overview?: string;
-  /** Pulses the overview while an on-view AI translation is in flight. */
+  /** Shows the translating status while an on-view AI translation is in flight. */
   overviewTranslating?: boolean;
   /** When set, renders a small "Translate" chip under the overview. */
   onTranslateOverview?: () => void;
+  /** Labels the overview as machine-translated by AI. */
+  overviewMachineTranslated?: boolean;
+  /** Marks the tagline as machine-translated by AI. */
+  taglineMachineTranslated?: boolean;
+  /** Spoiler protection: keep the overview behind a reveal button. */
+  overviewHidden?: boolean;
+  onRevealOverview?: () => void;
   actions?: ReactNode;
   aside?: ReactNode;
   studioLabel?: string;
+  /** Where the studio or network label leads; without it the label is plain text. */
+  studioHref?: string;
   tagline?: string;
   scoreRow?: ReactNode;
   crewLine?: ReactNode;
-  variant?: "full" | "compact";
+  /** Shown where the overview goes, such as the episodes a multi-episode video plays. */
+  parts?: ReactNode;
+  variant?: "full" | "compact" | "episode" | "series" | "season";
+  /**
+   * Shortens the full hero so the first row of the content below it starts
+   * inside the viewport, for pages whose hero leads into a grid of titles.
+   */
+  shortHero?: boolean;
   topNav?: ReactNode;
 }
 
@@ -54,20 +79,39 @@ export default function DetailHero({
   overview,
   overviewTranslating = false,
   onTranslateOverview,
+  overviewMachineTranslated = false,
+  taglineMachineTranslated = false,
+  overviewHidden = false,
+  onRevealOverview,
   actions,
   aside,
   studioLabel,
+  studioHref,
   tagline,
   scoreRow,
   crewLine,
+  parts,
   variant = "full",
+  shortHero = false,
   topNav,
 }: DetailHeroProps) {
-  const { loaded: backdropLoaded, onLoad: onBackdropLoad } = useImageLoaded(backdropUrl);
-  const { loaded: posterLoaded, onLoad: onPosterLoad } = useImageLoaded(posterUrl);
-  const backdropPlaceholder = backdropThumbhash ? decodeThumbhash(backdropThumbhash) : "";
+  const t = useT();
+  const {
+    loaded: posterLoaded,
+    onLoad: onPosterLoad,
+    onError: onPosterError,
+  } = useImageLoaded(posterUrl);
+  const { titleLogoUrl, holdTitle } = useTitleLogo(logoUrl);
+  // A plain-text context is the title's type; it shares one eyebrow line with
+  // the studio or network. Richer context (an episode breadcrumb) keeps its own row.
+  const eyebrowType = typeof context === "string" ? context : undefined;
   const posterPlaceholder = posterThumbhash ? decodeThumbhash(posterThumbhash) : "";
   const isCompact = variant === "compact";
+  const isViewportBounded = variant === "episode" || variant === "series" || variant === "season";
+  // Below lg a viewport-bounded hero hides its poster (detailLayout.css), so
+  // it is not rendered there and its image is never downloaded.
+  const wideViewport = useMediaQuery("(min-width: 64rem)", true);
+  const showPoster = !hidePoster && (!isViewportBounded || wideViewport);
 
   const posterSizeClass = (() => {
     switch (posterOrientation) {
@@ -97,33 +141,20 @@ export default function DetailHero({
   })();
 
   return (
-    <section className="item-detail-hero border-border/10 relative isolate overflow-hidden border-b">
+    <section
+      className="item-detail-hero border-border/10 relative isolate overflow-hidden border-b"
+      data-variant={variant}
+      data-viewport-bounded={isViewportBounded || undefined}
+    >
       {topNav}
-      {(backdropUrl || backdropPlaceholder) && (
-        <div
-          className="hero-backdrop-artwork absolute inset-0 h-full w-full"
-          style={{
-            ...(backdropPlaceholder
-              ? {
-                  backgroundImage: `url(${backdropPlaceholder})`,
-                  backgroundSize: "cover",
-                  backgroundPosition: "center 20%",
-                }
-              : undefined),
-          }}
-        >
-          {backdropUrl && (
-            <img
-              key={backdropUrl}
-              src={backdropUrl}
-              alt=""
-              decoding="async"
-              className={`h-full w-full object-cover object-[center_20%] transition-opacity duration-300 ${backdropLoaded ? "opacity-100" : "opacity-0"}`}
-              onLoad={onBackdropLoad}
-            />
-          )}
-        </div>
-      )}
+      {/* The artwork stops 1px short of the bottom edge, which the fade below
+          covers solidly anyway. At a fractional hero height the edge pixel is
+          only partly covered by the fade, and the artwork bled through as a line. */}
+      <HeroBackdropArtwork
+        backdropUrl={backdropUrl}
+        backdropThumbhash={backdropThumbhash}
+        className="absolute inset-x-0 top-0 bottom-px"
+      />
 
       {/* Keep the detail treatment on three contained paint surfaces while
           preserving its original stacking: tint/left fade, ambient artwork
@@ -134,13 +165,15 @@ export default function DetailHero({
       <div className="detail-hero-scrim detail-hero-scrim-over" />
 
       <div
-        className={`page-shell-wide relative flex flex-col justify-end pb-8 ${
+        className={`detail-hero-layout page-shell-wide relative flex flex-col justify-end pb-8 ${
           isCompact
             ? // min-height (not fixed height) below lg: bottom-justified content
               // taller than the hero would otherwise overflow out the top, under
               // the floating back button.
               "min-h-[max(35vh,300px)] pt-20 lg:min-h-[42vh]"
-            : "min-h-[60dvh] pt-28 lg:min-h-[72dvh]"
+            : shortHero
+              ? "min-h-[50dvh] pt-24 lg:min-h-[54dvh]"
+              : "min-h-[60dvh] pt-28 lg:min-h-[72dvh]"
         }`}
       >
         <div
@@ -149,25 +182,26 @@ export default function DetailHero({
           }`}
         >
           <div
-            className={`detail-hero-primary-content flex flex-col gap-6 ${!hidePoster ? "lg:flex-row lg:items-end" : ""}`}
+            className={`detail-hero-primary-content flex min-w-0 flex-col gap-6 ${!hidePoster ? "lg:flex-row lg:items-end" : ""}`}
           >
             {/* Poster */}
-            {!hidePoster && (
+            {showPoster && (
               <div
                 className={`media-card-image border-border/20 relative border shadow-[var(--shadow-md)] ${posterSizeClass}`}
               >
                 {posterUrl ? (
                   <>
                     <img
-                      key={posterUrl}
+                      key={imageIdentity(posterUrl)}
                       src={posterUrl}
                       alt={title}
                       decoding="async"
                       className={`w-full object-cover ${posterAspect} ${posterLoaded ? "opacity-100" : "opacity-0"}`}
                       onLoad={onPosterLoad}
+                      onError={onPosterError}
                     />
                     <span
-                      key={`placeholder-${posterUrl}`}
+                      key={`placeholder-${imageIdentity(posterUrl)}`}
                       aria-hidden="true"
                       data-testid="detail-hero-poster-placeholder"
                       className={`bg-surface pointer-events-none absolute inset-0 bg-cover bg-center transition-opacity duration-300 ${
@@ -192,108 +226,132 @@ export default function DetailHero({
 
             {/* Info column */}
             <div
+              key={isViewportBounded ? title : undefined}
               className="detail-hero-copy max-w-3xl"
               style={{ textShadow: "var(--hero-text-shadow, 0 1px 3px rgb(0 0 0 / 40%))" }}
             >
-              {context && (
-                <div className="text-muted-foreground mb-4 text-sm font-medium">{context}</div>
-              )}
+              <div
+                className={isViewportBounded ? "detail-hero-information" : "contents"}
+                tabIndex={isViewportBounded ? 0 : undefined}
+                role={isViewportBounded ? "region" : undefined}
+                aria-label={isViewportBounded ? t("web.detail.hero.mediaDetailsRegion") : undefined}
+              >
+                {context && !eyebrowType && (
+                  <div className="detail-hero-context text-muted-foreground mb-4 text-sm font-medium">
+                    {context}
+                  </div>
+                )}
 
-              {studioLabel && (
-                <div className="text-muted-foreground mb-2 text-xs font-semibold tracking-[0.16em] uppercase">
-                  {studioLabel}
-                </div>
-              )}
-
-              {logoUrl ? (
-                <>
-                  <h1 className="sr-only">{title}</h1>
-                  <img
-                    src={logoUrl}
-                    alt=""
-                    decoding="async"
-                    className="mb-4 h-20 w-full max-w-[420px] object-contain object-left lg:h-28 lg:max-w-[480px]"
-                  />
-                </>
-              ) : (
-                <h1
-                  className={`text-foreground mb-3 font-extrabold tracking-tight ${
-                    isCompact
-                      ? "font-display text-3xl leading-[1.1] sm:text-4xl"
-                      : "font-display text-4xl leading-[0.98] tracking-[-0.05em] sm:text-5xl lg:text-7xl"
-                  }`}
-                >
-                  {title}
-                </h1>
-              )}
-
-              {/* Tagline (italic) — falls back to subtitle */}
-              {(tagline || subtitle) && (
-                <div
-                  className={`text-muted-foreground mb-4 text-[13px] ${
-                    tagline
-                      ? "text-foreground/72 italic"
-                      : "text-muted-foreground text-base font-medium not-italic"
-                  }`}
-                >
-                  {tagline || subtitle}
-                </div>
-              )}
-
-              {metadata && <div className="mb-4">{metadata}</div>}
-
-              {scoreRow && <div className="mb-4">{scoreRow}</div>}
-
-              {overview && (
-                <div className="max-w-2xl">
-                  <p
-                    className={`text-muted-foreground leading-7 ${
-                      isCompact ? "text-sm" : "text-foreground/72 text-sm sm:text-[15px]"
-                    } ${overviewTranslating ? "animate-pulse opacity-50" : ""}`}
-                  >
-                    {overview}
+                {(eyebrowType || studioLabel) && (
+                  <p className="detail-hero-context text-muted-foreground mb-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-semibold tracking-[0.16em] uppercase">
+                    {eyebrowType && <span>{eyebrowType}</span>}
+                    {eyebrowType && studioLabel && (
+                      <span aria-hidden="true" className="size-[3px] rounded-full bg-current" />
+                    )}
+                    {studioLabel &&
+                      (studioHref ? (
+                        <ViewTransitionLink
+                          to={studioHref}
+                          className="text-foreground/85 hover:text-foreground transition-colors"
+                        >
+                          {studioLabel}
+                        </ViewTransitionLink>
+                      ) : (
+                        <span className="text-foreground/85">{studioLabel}</span>
+                      ))}
                   </p>
-                  {overviewTranslating && (
-                    <span className="text-muted-foreground/70 mt-1 inline-flex items-center gap-1.5 text-xs">
-                      <Languages className="h-3 w-3 animate-pulse" />
-                      Translating…
-                    </span>
-                  )}
-                  {!overviewTranslating && onTranslateOverview && (
-                    <button
-                      type="button"
-                      onClick={onTranslateOverview}
-                      className="text-muted-foreground hover:text-foreground border-border/60 mt-1.5 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs transition-colors"
-                    >
-                      <Languages className="h-3 w-3" />
-                      Translate
-                    </button>
-                  )}
-                </div>
-              )}
+                )}
 
-              {/* Crew line and genre chips render independently: pages that
-                  fold genres into their crew line simply omit the genres prop. */}
-              {crewLine && <div className="mt-3">{crewLine}</div>}
-              {genres && genres.length > 0 && (
-                <div className="mt-4 flex flex-wrap gap-2">
-                  {genres.map((genre) =>
-                    genreHref ? (
-                      <a
-                        key={genre}
-                        href={genreHref(genre)}
-                        className="metadata-badge hover:bg-foreground/10 transition-colors"
-                      >
-                        {genre}
-                      </a>
-                    ) : (
-                      <span key={genre} className="metadata-badge">
-                        {genre}
-                      </span>
-                    ),
-                  )}
+                {titleLogoUrl ? (
+                  <>
+                    <h1 className="sr-only">{title}</h1>
+                    <img
+                      src={titleLogoUrl}
+                      alt=""
+                      decoding="async"
+                      className="mb-4 h-20 w-full max-w-[420px] object-contain object-left lg:h-28 lg:max-w-[480px]"
+                    />
+                  </>
+                ) : holdTitle ? (
+                  <>
+                    <h1 className="sr-only">{title}</h1>
+                    <div
+                      aria-hidden="true"
+                      data-testid="detail-hero-title-pending"
+                      className="mb-4 h-20 w-full max-w-[420px] lg:h-28 lg:max-w-[480px]"
+                    />
+                  </>
+                ) : (
+                  <DetailTitle
+                    title={title}
+                    bounded={isViewportBounded}
+                    className={`text-foreground mb-3 font-extrabold tracking-tight ${
+                      isCompact
+                        ? "font-display text-3xl leading-[1.1] sm:text-4xl"
+                        : "font-display text-4xl leading-[0.98] tracking-[-0.05em] sm:text-5xl lg:text-7xl"
+                    }`}
+                  />
+                )}
+
+                {/* Tagline (italic) — falls back to subtitle */}
+                {(tagline || subtitle) && (
+                  <div
+                    className={`bidi-text text-muted-foreground mb-4 text-[0.8125rem] ${
+                      tagline
+                        ? "text-foreground/72 italic"
+                        : "text-muted-foreground text-base font-medium not-italic"
+                    }`}
+                  >
+                    {tagline || subtitle}
+                    {tagline && taglineMachineTranslated && (
+                      <MachineTranslatedLabel compact className="ms-1.5 align-middle not-italic" />
+                    )}
+                  </div>
+                )}
+
+                <div className="detail-hero-facts">
+                  {metadata && <div className="mb-4">{metadata}</div>}
+                  {scoreRow && <div className="mb-4">{scoreRow}</div>}
                 </div>
-              )}
+
+                {overview && (
+                  <DetailOverview
+                    overview={overview}
+                    compact={isCompact}
+                    clamp={isViewportBounded}
+                    translating={overviewTranslating}
+                    onTranslate={onTranslateOverview}
+                    machineTranslated={overviewMachineTranslated}
+                    hidden={overviewHidden}
+                    onReveal={onRevealOverview}
+                  />
+                )}
+
+                {parts}
+
+                {/* Crew line and genre chips render independently: pages that
+                  fold genres into their crew line simply omit the genres prop. */}
+                {crewLine && <div className="mt-3">{crewLine}</div>}
+                {genres && genres.length > 0 && (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {genres.map((genre) =>
+                      genreHref ? (
+                        <a
+                          key={genre}
+                          href={genreHref(genre)}
+                          className="metadata-badge hover:bg-foreground/10 transition-colors"
+                        >
+                          {genre}
+                        </a>
+                      ) : (
+                        <span key={genre} className="metadata-badge">
+                          {genre}
+                        </span>
+                      ),
+                    )}
+                  </div>
+                )}
+              </div>
 
               {actions && (
                 <div className="detail-action-bar mt-6" style={{ textShadow: "none" }}>

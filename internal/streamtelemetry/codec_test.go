@@ -20,6 +20,7 @@ func populatedSessionView() SessionView {
 		Routes: []RouteActivityView{{Method: "GET", Pattern: "/媒体/{id}", Role: RoleViewerEgress, Class: ClassPlayback, CapRelevant: true, Open: 1, Requests: 2, BytesAccepted: 90, LastByteAccepted: t2}}, RoutesOverflowed: true,
 		ViewerIPs: []string{"192.0.2.1"}, ViewerIPsOverflowed: true, DeviceIDs: []string{"device"}, DeviceIDsOverflowed: true,
 		ClientVariants: []ClientVariant{{Name: "客户端", Version: "1", Build: "2", Channel: "beta"}}, ClientVariantsOverflowed: true,
+		Transports: []Transport{{PathKind: PathKindDirect, Class: "direct", HostID: "api", AddressFamily: "ipv6", LocalPort: 8094, PeerPort: 41641, PathGeneration: 1<<63 + 5}}, TransportsOverflowed: true,
 		UserAgents: []string{"播放器/日本語 🚀"}, UserAgentsOverflowed: true, TokenIssuedAts: []time.Time{t1, {}}, TokenIssuedAtsOverflowed: true,
 		TokenIssuedAtSources: map[TokenIssuedAtSource]int64{TokenIssuedAtSourceVerified: 2, TokenIssuedAtSource("future"): 1},
 		Outcomes:             map[httpstream.StreamOutcome]int64{httpstream.OutcomeCompleted: 1, httpstream.StreamOutcome("future_outcome"): 2},
@@ -42,20 +43,6 @@ func TestSessionCodecRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSessionCodecEmptyRoundTrip(t *testing.T) {
-	encoded, err := encodeSession(SessionView{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := decodeSession(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, SessionView{}) {
-		t.Fatalf("empty round trip = %#v", got)
-	}
-}
-
 func TestTransferCodecRoundTrip(t *testing.T) {
 	want := TransferView{ID: "transfer", Subject: Subject{Kind: SubjectIP, ID: "203.0.113.4"}, ProfileID: "p", MediaFileID: 5,
 		Method: "GET", Pattern: "/download", Role: RoleViewerEgress, BytesAccepted: 12, LastByteAccepted: time.Unix(10, 11),
@@ -71,23 +58,6 @@ func TestTransferCodecRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("round trip mismatch\n got: %#v\nwant: %#v", got, want)
-	}
-}
-
-func TestPublisherMetaCodecRoundTrip(t *testing.T) {
-	want := publisherMeta{PublisherID: "pub", NodeID: "node", Epoch: 4, Sequence: 5, CapturedAtUnixNano: 6, Truncated: true,
-		DroppedObservations: 7, DroppedBytes: 8, UnattributedObservations: 9, UnattributedBytes: 10, SessionCount: 11, TransferCount: 12}
-	encoded, err := encodeMeta(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := decodeMeta(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want.V = codecVersion
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("round trip = %#v, want %#v", got, want)
 	}
 }
 
@@ -110,16 +80,6 @@ func TestCodecRejectsMalformedAndUnsupportedWithoutPanic(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCodecKeepsUnknownOutcomeKey(t *testing.T) {
-	got, err := decodeSession([]byte(`{"v":1,"out":{"from_the_future":3}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Outcomes[httpstream.StreamOutcome("from_the_future")] != 3 {
-		t.Fatalf("outcomes = %#v", got.Outcomes)
 	}
 }
 

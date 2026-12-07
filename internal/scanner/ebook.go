@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -22,6 +23,9 @@ import (
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/charmap"
 	textunicode "golang.org/x/text/encoding/unicode"
+
+	"github.com/Silo-Server/silo-server/internal/bookid"
+	"github.com/Silo-Server/silo-server/internal/fspath"
 )
 
 const maxEPUBMetadataEntrySize = 8 * 1024 * 1024
@@ -108,7 +112,7 @@ func parseEbookFile(path string) (book parsedEbook, err error) {
 
 func ebookOPFSidecarPath(ebookPath string) string {
 	candidate := filepath.Join(filepath.Dir(ebookPath), ebookTitleFromPath(ebookPath)+".opf")
-	info, err := os.Lstat(candidate)
+	info, err := fspath.Lstat(candidate)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return ""
 	}
@@ -117,14 +121,14 @@ func ebookOPFSidecarPath(ebookPath string) string {
 
 func parseEbookOPFSidecar(sidecarPath string) (parsedEbook, error) {
 	var book parsedEbook
-	leafInfo, err := os.Lstat(sidecarPath)
+	leafInfo, err := fspath.Lstat(sidecarPath)
 	if err != nil {
 		return book, fmt.Errorf("stat ebook OPF sidecar %s: %w", sidecarPath, err)
 	}
 	if !leafInfo.Mode().IsRegular() {
 		return book, fmt.Errorf("ebook OPF sidecar is not a regular file: %s", sidecarPath)
 	}
-	file, err := os.Open(sidecarPath)
+	file, err := fspath.Open(sidecarPath)
 	if err != nil {
 		return book, fmt.Errorf("open ebook OPF sidecar %s: %w", sidecarPath, err)
 	}
@@ -138,7 +142,7 @@ func parseEbookOPFSidecar(sidecarPath string) (parsedEbook, error) {
 	// to a symlink between the Lstat above and this Open would be followed to its
 	// target. Reject unless the opened handle is the exact file Lstat inspected,
 	// so metadata can never be ingested from outside the library root.
-	if !os.SameFile(leafInfo, info) {
+	if !fspath.SameFile(leafInfo, info) {
 		return book, fmt.Errorf("ebook OPF sidecar is not a regular file: %s", sidecarPath)
 	}
 	if info.Size() > maxEPUBMetadataEntrySize {
@@ -202,7 +206,7 @@ func applyEbookSidecarMetadata(book *parsedEbook, sidecar parsedEbook) {
 
 func parseEbookPDF(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: "pdf"}
-	file, err := os.Open(path)
+	file, err := fspath.Open(path)
 	if err != nil {
 		return book, err
 	}
@@ -211,6 +215,15 @@ func parseEbookPDF(path string) (parsedEbook, error) {
 	head, tail, err := readPDFMetadataWindows(file)
 	if err != nil {
 		return book, err
+	}
+	stat, err := file.Stat()
+	if err != nil {
+		return book, err
+	}
+	// Embedded metadata is optional. If the trailer cannot establish that
+	// strings are unencrypted, let the caller use sidecar/path metadata.
+	if encrypted, err := pdfDocumentEncrypted(file, stat.Size()); err != nil || encrypted {
+		return book, nil
 	}
 	info := parsePDFInfoFields(head)
 	// A head match comes from a linearized PDF whose Info dictionary sits at
@@ -283,15 +296,15 @@ func ebookFileFormat(path string) string {
 
 func (b *parsedEbook) sanitize() {
 	b.Format = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(b.Format)), ".")
-	b.Title = strings.TrimSpace(b.Title)
-	b.Description = cleanEbookDescription(b.Description)
-	b.Publisher = strings.TrimSpace(b.Publisher)
-	b.Language = strings.TrimSpace(b.Language)
+	b.Title = scrubEbookMetadataText(b.Title)
+	b.Description = scrubEbookMetadataText(cleanEbookDescription(b.Description))
+	b.Publisher = scrubEbookMetadataText(b.Publisher)
+	b.Language = scrubEbookMetadataText(b.Language)
 	b.ISBN = normalizeEbookISBN(b.ISBN)
-	b.Series = strings.TrimSpace(b.Series)
-	b.SeriesIndex = strings.TrimSpace(b.SeriesIndex)
-	b.Authors = uniqueTrimmedStrings(b.Authors)
-	b.Genres = uniqueTrimmedStrings(b.Genres)
+	b.Series = scrubEbookMetadataText(b.Series)
+	b.SeriesIndex = scrubEbookMetadataText(b.SeriesIndex)
+	b.Authors = uniqueTrimmedStrings(scrubEbookMetadataTexts(b.Authors))
+	b.Genres = uniqueTrimmedStrings(scrubEbookMetadataTexts(b.Genres))
 	if b.PageCount < 0 {
 		b.PageCount = 0
 	}
@@ -341,6 +354,38 @@ func cleanEbookDescription(value string) string {
 	}
 }
 
+// scrubEbookMetadataText removes control characters from extracted metadata.
+// Postgres rejects U+0000 anywhere in a text value and fails the whole
+// statement, and NUL is valid UTF-8, so a UTF-8 validity check does not catch
+// it. Normalize whitespace controls to word separators, then strip the other
+// controls so they cannot reach catalog text fields.
+func scrubEbookMetadataText(value string) string {
+	if !utf8.ValidString(value) {
+		value = strings.ToValidUTF8(value, "")
+	}
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		value = strings.Join(strings.Fields(value), " ")
+		value = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, value)
+	}
+	return strings.TrimSpace(value)
+}
+
+func scrubEbookMetadataTexts(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, scrubEbookMetadataText(value))
+	}
+	return out
+}
+
 func startsWithClosingPunctuation(value string) bool {
 	for _, r := range value {
 		switch r {
@@ -376,80 +421,16 @@ func uniqueTrimmedStrings(values []string) []string {
 	return out
 }
 
+// normalizeEbookISBN returns the ISBN-13 in a metadata field of a file
+// (bookid.ISBNInText), or "" when the field holds none.
 func normalizeEbookISBN(value string) string {
-	value = strings.ToUpper(strings.TrimSpace(value))
-	for _, prefix := range []string{"ISBN-13", "ISBN-10", "ISBN"} {
-		if strings.HasPrefix(value, prefix) {
-			value = strings.TrimSpace(strings.TrimPrefix(value, prefix))
-			value = strings.TrimLeft(value, ": ")
-			break
-		}
-	}
-	var out strings.Builder
-	for _, r := range value {
-		if r >= '0' && r <= '9' {
-			out.WriteRune(r)
-			continue
-		}
-		if r == 'X' {
-			out.WriteRune(r)
-		}
-	}
-	candidate := out.String()
-	switch len(candidate) {
-	case 10:
-		if validISBN10(candidate) {
-			return candidate
-		}
-	case 13:
-		if validISBN13(candidate) {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func validISBN10(candidate string) bool {
-	if len(candidate) != 10 {
-		return false
-	}
-	sum := 0
-	for i, r := range candidate {
-		value := 0
-		switch {
-		case r >= '0' && r <= '9':
-			value = int(r - '0')
-		case r == 'X' && i == 9:
-			value = 10
-		default:
-			return false
-		}
-		sum += value * (10 - i)
-	}
-	return sum%11 == 0
-}
-
-func validISBN13(candidate string) bool {
-	if len(candidate) != 13 {
-		return false
-	}
-	sum := 0
-	for i, r := range candidate {
-		if r < '0' || r > '9' {
-			return false
-		}
-		value := int(r - '0')
-		if i%2 == 1 {
-			value *= 3
-		}
-		sum += value
-	}
-	return sum%10 == 0
+	isbn, _ := bookid.ISBNInText(value)
+	return isbn
 }
 
 func parseEbookEPUB(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: "epub"}
-	reader, err := zip.OpenReader(path)
+	reader, err := zip.OpenReader(fspath.Decode(path))
 	if err != nil {
 		return book, err
 	}
@@ -478,7 +459,7 @@ func parseEbookEPUB(path string) (parsedEbook, error) {
 
 func parseEbookFB2(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: "fb2"}
-	file, err := os.Open(path)
+	file, err := fspath.Open(path)
 	if err != nil {
 		return book, err
 	}
@@ -497,7 +478,7 @@ func parseEbookFB2(path string) (parsedEbook, error) {
 
 func parseEbookFBZ(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: "fbz"}
-	reader, err := zip.OpenReader(path)
+	reader, err := zip.OpenReader(fspath.Decode(path))
 	if err != nil {
 		return book, err
 	}
@@ -514,7 +495,7 @@ func parseEbookFBZ(path string) (parsedEbook, error) {
 		if err != nil {
 			return book, err
 		}
-		defer entry.Close()
+		defer func() { _ = entry.Close() }() //nolint:gocritic,revive // the loop returns after this entry
 		return parseEbookFB2Reader(io.LimitReader(entry, maxEPUBMetadataEntrySize+1), "fbz")
 	}
 	return book, fmt.Errorf("fbz archive has no fb2 entry")
@@ -522,7 +503,7 @@ func parseEbookFBZ(path string) (parsedEbook, error) {
 
 func parseEbookCBZ(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: "cbz"}
-	reader, err := zip.OpenReader(path)
+	reader, err := zip.OpenReader(fspath.Decode(path))
 	if err != nil {
 		return book, err
 	}
@@ -561,7 +542,7 @@ const maxMOBIHeaderScanSize = 256 * 1024
 // formats no longer fall back to the filename with no author or identifier.
 func parseEbookMOBI(path string) (parsedEbook, error) {
 	book := parsedEbook{Format: strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")}
-	file, err := os.Open(path)
+	file, err := fspath.Open(path)
 	if err != nil {
 		return book, err
 	}
@@ -569,7 +550,7 @@ func parseEbookMOBI(path string) (parsedEbook, error) {
 
 	header := make([]byte, maxMOBIHeaderScanSize)
 	n, err := io.ReadFull(file, header)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return book, err
 	}
 	header = header[:n]
@@ -883,6 +864,20 @@ func parsePDFInfoFields(data []byte) map[string]string {
 	return fields
 }
 
+// pdfInfoValueLooksBinary reports whether a decoded Info value carries control
+// characters that real metadata does not. Tab, newline, and carriage return
+// stay allowed because producers do emit them inside descriptions.
+func pdfInfoValueLooksBinary(value string) bool {
+	return strings.ContainsFunc(value, func(r rune) bool {
+		switch r {
+		case '\t', '\n', '\r':
+			return false
+		default:
+			return unicode.IsControl(r)
+		}
+	})
+}
+
 // pdfWhitespace is the PDF whitespace character set (ISO 32000-1, table 1).
 const pdfWhitespace = "\x00\t\n\f\r "
 
@@ -899,10 +894,15 @@ func isPDFTokenDelimiter(b byte) bool {
 }
 
 // findPDFInfoValue scans every occurrence of "/<key>" in the window and
-// returns the first whose token is properly delimited and whose value parses
-// as a PDF string. Raw byte search can match key-shaped noise inside
-// compressed streams, so a failed parse moves on to the next occurrence
-// instead of giving up.
+// returns the first whose token is properly delimited, whose value parses as a
+// PDF string, and whose value does not look like binary. Raw byte search can
+// match key-shaped noise inside compressed streams, so a failed parse moves on
+// to the next occurrence instead of giving up.
+//
+// Parsing is not enough on its own: compressed bytes regularly parse as a
+// well-formed hex string, which then reaches the catalog as a title or
+// description. Rejecting values that carry control characters skips those
+// matches and keeps scanning for the real Info dictionary.
 func findPDFInfoValue(data []byte, key string) (string, bool) {
 	token := []byte("/" + key)
 	for offset := 0; offset < len(data); {
@@ -924,6 +924,9 @@ func findPDFInfoValue(data []byte, key string) (string, bool) {
 			return "", false
 		}
 		if value, ok := readPDFString(trimmed); ok {
+			if pdfInfoValueLooksBinary(value) {
+				continue
+			}
 			return value, true
 		}
 	}
@@ -1135,7 +1138,7 @@ func readEPUBZipEntry(reader *zip.Reader, name string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer entry.Close()
+		defer func() { _ = entry.Close() }() //nolint:gocritic,revive // the loop returns after this entry
 		limited := io.LimitReader(entry, maxEPUBMetadataEntrySize+1)
 		data, err := io.ReadAll(limited)
 		if err != nil {

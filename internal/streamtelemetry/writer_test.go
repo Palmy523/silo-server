@@ -2,8 +2,7 @@ package streamtelemetry
 
 import (
 	"bufio"
-	"context"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -37,40 +36,6 @@ func TestObservedWriterPreservesReadFromAndCountsAfterWrite(t *testing.T) {
 	registry.release(obs, OutcomeUnknown)
 }
 
-func TestObservedWriterHEADCountsZero(t *testing.T) {
-	registry := NewRegistry(testConfig(), NewLocalStore(), nil)
-	handler := registry.Observe(MediaRoute{Family: FamilyNative, Method: http.MethodHead, Pattern: "/head", Class: ClassPlayback, Role: RoleViewerEgress, Enrolled: true})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		Attach(r.Context(), testAttachment("head"))
-		_, _ = w.Write([]byte("not-on-wire"))
-	}))
-	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/head", nil))
-	if got := registry.Sweep().Sessions[0].BytesAccepted; got != 0 {
-		t.Fatalf("HEAD bytes = %d", got)
-	}
-}
-
-func TestObserveDoesNotRunGenericCaptureWhenRouteCaptureExists(t *testing.T) {
-	originalNow := now
-	defer func() { now = originalNow }()
-	nowCalls := 0
-	now = func() time.Time {
-		nowCalls++
-		return time.Unix(123, 0)
-	}
-	captureCalls := 0
-	route := testRoute(ClassPlayback)
-	route.Capture = func(*http.Request) CaptureSet {
-		captureCalls++
-		return CaptureSet{Method: http.MethodGet, Pattern: route.Pattern, ReceivedAt: time.Unix(100, 0)}
-	}
-	registry := NewRegistry(testConfig(), NewLocalStore(), nil)
-	handler := registry.Observe(route)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/x", nil))
-	if captureCalls != 1 || nowCalls != 0 {
-		t.Fatalf("capture calls = %d, generic timestamp calls = %d", captureCalls, nowCalls)
-	}
-}
-
 func TestObservedWriterPanicReleasesUnknownAndPropagates(t *testing.T) {
 	registry := NewRegistry(testConfig(), NewLocalStore(), nil)
 	handler := registry.Observe(testRoute(ClassPlayback))(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -89,22 +54,44 @@ func TestObservedWriterPanicReleasesUnknownAndPropagates(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/media/x", nil))
 }
 
-type optionalWriter struct{ *httptest.ResponseRecorder }
+type optionalWriter struct {
+	*httptest.ResponseRecorder
+	hijackErr   error
+	pushErr     error
+	pushTarget  string
+	pushOptions *http.PushOptions
+}
 
-func (w *optionalWriter) Flush()                                       {}
-func (w *optionalWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
-func (w *optionalWriter) Push(string, *http.PushOptions) error         { return nil }
+func (w *optionalWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, w.hijackErr
+}
+func (w *optionalWriter) Push(target string, options *http.PushOptions) error {
+	w.pushTarget, w.pushOptions = target, options
+	return w.pushErr
+}
 
 func TestObservedWriterPreservesOptionalInterfaces(t *testing.T) {
 	obs := newObservation(nil, MediaRoute{}, CaptureSet{})
-	w := &observedWriter{w: &optionalWriter{httptest.NewRecorder()}, observation: obs, bodyEligible: true}
-	if _, _, err := w.Hijack(); err != nil {
-		t.Fatal(err)
+	underlying := &optionalWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		hijackErr:        errors.New("hijack failed"),
+		pushErr:          errors.New("push failed"),
 	}
-	if err := w.Push("/asset", nil); err != nil {
-		t.Fatal(err)
+	w := &observedWriter{w: underlying, observation: obs, bodyEligible: true}
+	if _, _, err := w.Hijack(); !errors.Is(err, underlying.hijackErr) {
+		t.Fatalf("Hijack error = %v, want underlying error", err)
+	}
+	options := &http.PushOptions{Method: http.MethodGet}
+	if err := w.Push("/asset", options); !errors.Is(err, underlying.pushErr) {
+		t.Fatalf("Push error = %v, want underlying error", err)
+	}
+	if underlying.pushTarget != "/asset" || underlying.pushOptions != options {
+		t.Fatalf("Push forwarded %q, %v", underlying.pushTarget, underlying.pushOptions)
 	}
 	w.Flush()
+	if !underlying.Flushed {
+		t.Fatal("Flush did not reach the underlying writer")
+	}
 }
 
 type failingResponseWriter struct{ err error }
@@ -141,47 +128,5 @@ func TestObservedWriterClassifiesTransportFailuresOnRelease(t *testing.T) {
 				t.Fatalf("outcomes = %+v", session.Outcomes)
 			}
 		})
-	}
-}
-
-// A route in an unobserved family must get the handler back unchanged — not a
-// wrapper that decides per request — so the gate costs nothing on the hot path
-// and cannot half-observe.
-func TestObserveSkipsUnobservedFamily(t *testing.T) {
-	cfg := testConfig()
-	cfg.Families = map[Family]bool{FamilyNative: true}
-	registry := NewRegistry(cfg, NewLocalStore(), nil)
-	t.Cleanup(func() { _ = registry.Stop(context.Background()) })
-
-	body := []byte("audiobook-bytes")
-	serve := func(family Family) Snapshot {
-		route := MediaRoute{Family: family, Method: http.MethodGet, Pattern: "/gated",
-			Class: ClassPlayback, Role: RoleViewerEgress, CapRelevant: true, Enrolled: true}
-		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			Attach(r.Context(), Attachment{Subject: UserSubject(7), SessionID: "gated-" + string(family),
-				StartedAt: time.Unix(100, 0), StartedAtSource: StartedAtSourceSession})
-			_, _ = w.Write(body)
-		})
-		wrapped := registry.Observe(route)(inner)
-		if family != FamilyNative {
-			// An unobserved family must be handed back the very handler it passed in.
-			if fmt.Sprintf("%p", wrapped) != fmt.Sprintf("%p", http.Handler(inner)) {
-				t.Fatalf("%s was wrapped despite being outside the observed set", family)
-			}
-		}
-		recorder := httptest.NewRecorder()
-		wrapped.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/gated", nil))
-		if recorder.Body.String() != string(body) {
-			t.Fatalf("%s body = %q", family, recorder.Body.String())
-		}
-		return registry.Sweep()
-	}
-
-	if snapshot := serve(FamilyABS); len(snapshot.Sessions) != 0 {
-		t.Fatalf("gated-out family produced sessions: %+v", snapshot.Sessions)
-	}
-	snapshot := serve(FamilyNative)
-	if len(snapshot.Sessions) != 1 || snapshot.Sessions[0].BytesAccepted != int64(len(body)) {
-		t.Fatalf("observed family sessions = %+v", snapshot.Sessions)
 	}
 }

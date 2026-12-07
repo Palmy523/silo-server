@@ -18,20 +18,23 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/nodemetrics"
-	"github.com/Silo-Server/silo-server/internal/tonemap"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/Silo-Server/silo-server/internal/nodemetrics"
+	"github.com/Silo-Server/silo-server/internal/procgroup"
+	"github.com/Silo-Server/silo-server/internal/tonemap"
 )
 
 // GOOS names this package and its tests compare runtime.GOOS against.
 const (
-	darwinGOOS  = "darwin"
-	linuxGOOS   = "linux"
-	windowsGOOS = "windows"
+	darwinGOOS = "darwin"
+	linuxGOOS  = "linux"
 )
 
 const (
 	ffmpegFlagHideBanner = "-hide_banner"
+	ffmpegFlagNoStdin    = "-nostdin"
+	pixelFormatYUV420P   = "yuv420p"
 	ffmpegFlagLogLevel   = "-loglevel"
 	ffmpegLogLevelError  = "error"
 	// smokeEncodeSource is the synthetic one-frame input every hardware smoke
@@ -44,6 +47,7 @@ var (
 	defaultDRIDir              = "/dev/dri"
 	defaultNVIDIAControlDevice = "/dev/nvidiactl"
 	defaultNVIDIADeviceGlob    = "/dev/nvidia[0-9]*"
+	defaultDXGDevice           = "/dev/dxg"
 	sysClassDRMDir             = "/sys/class/drm"
 	procBootIDPath             = "/proc/sys/kernel/random/boot_id"
 	currentGOOS                = runtime.GOOS
@@ -357,7 +361,7 @@ func ResolveHWAccelWithFFmpegContext(ctx context.Context, hwAccel, ffmpegPath, h
 
 // hwAccelAuto is the configured hw_accel value that asks this package to pick
 // a backend by probing the host, rather than the operator naming one outright.
-const hwAccelAuto = "auto"
+const hwAccelAuto = HWAccelAuto
 
 // hwAccelPreferenceOrder is the auto-resolution order; the first backend whose
 // probe passes wins.
@@ -834,6 +838,13 @@ func verifyHWAccelBackend(ctx context.Context, backend, ffmpegPath string, candi
 	return entry, complete
 }
 
+// HWProbeGeneration reports how many times InvalidateHWProbeCache has run. A
+// caller that keeps a resolved backend of its own compares it to know when
+// that backend must be resolved again.
+func HWProbeGeneration() uint64 {
+	return hwProbeGeneration()
+}
+
 // hwProbeGeneration reads the current invalidation generation.
 func hwProbeGeneration() uint64 {
 	hwProbeCache.Lock()
@@ -1013,12 +1024,16 @@ func ffmpegSupportsBackend(backend, ffmpegPath, device string) (bool, string) {
 // retried once its short negative TTL expires, so a driver or binary repaired
 // underneath a running server is picked up without a restart.
 func ffmpegSupportsBackendContext(ctx context.Context, backend, ffmpegPath, device string) (bool, string) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	probe, ok := hwBackendProbeFor(backend)
 	if !ok {
 		return false, "unsupported hardware backend " + backend
+	}
+	return cachedHardwareProbeContext(ctx, backend, ffmpegPath, device, probe)
+}
+
+func cachedHardwareProbeContext(ctx context.Context, backend, ffmpegPath, device string, probe hwBackendProbe) (bool, string) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	ffmpegPath = normalizeFFmpegPath(ffmpegPath)
 	// The flight below outlives an abandoned caller, so every test-mutable seam
@@ -1308,15 +1323,24 @@ func videoToolboxProbeCacheKey(execPath string) string {
 
 // StartupRetryHWAccel returns the acceleration for the single retry after a
 // transcode dies before producing its first segment. VideoToolbox has no
-// alternate render device to move to, so an ordinary encode retries on the
-// CPU. A frozen hardware tone-map recipe cannot take that acceleration-only
-// shortcut because its mode and filter would no longer describe the executor;
-// the owner must replan it as a complete software recipe instead. Every other
-// accel keeps its configured value and moves render devices via AvoidHWDevice.
+// alternate render device to move to, and neither has QSV or VAAPI on a host
+// with no configured or detected render device (a container started without
+// /dev/dri), so an ordinary encode retries on the CPU. A frozen hardware
+// tone-map recipe cannot take that acceleration-only shortcut because its mode
+// and filter would no longer describe the executor; the owner must replan it
+// as a complete software recipe instead. Every other accel keeps its
+// configured value and moves render devices via AvoidHWDevice.
 func StartupRetryHWAccel(opts TranscodeOpts) string {
-	if opts.ToneMapMode != tonemap.ModeHardware &&
-		ResolveHWAccelWithFFmpeg(opts.HWAccel, opts.FFmpegPath, opts.HWDevice) == transcodeHWVideoToolbox {
+	if opts.ToneMapMode == tonemap.ModeHardware {
+		return opts.HWAccel
+	}
+	switch ResolveHWAccelWithFFmpeg(opts.HWAccel, opts.FFmpegPath, opts.HWDevice) {
+	case transcodeHWVideoToolbox:
 		return transcodeHWNone
+	case transcodeHWQSV, transcodeHWVAAPI:
+		if PickRenderDevice(opts.HWDevice) == "" {
+			return transcodeHWNone
+		}
 	}
 	return opts.HWAccel
 }
@@ -1383,10 +1407,8 @@ func probeFFmpegVideoToolboxContext(ctx context.Context, ffmpegPath string, comm
 
 	result := hardwareProbeResult{available: true, h264Available: true}
 	if ffmpegOutputHasToken(output, "hevc_videotoolbox") {
-		// Probe the 10-bit session the HEVC transcode path actually creates:
-		// hevc passes the source bit depth through (p010 for HDR10), so an
-		// 8-bit-only encoder must not advertise HEVC availability.
-		hevcOutput, hevcErr := smoke("hevc_videotoolbox", "-vf", "format=p010le")
+		// The negotiated HEVC recipe emits Main 8-bit SDR after conversion.
+		hevcOutput, hevcErr := smoke("hevc_videotoolbox", "-pix_fmt", pixelFormatYUV420P, "-profile:v", hevcMainProfileV3)
 		result.hevcAvailable = hevcErr == nil
 		if hevcErr != nil {
 			result.reason = "hevc_videotoolbox smoke encode failed: " + FormatFFmpegProbeFailure(hevcErr, hevcOutput)
@@ -1433,6 +1455,70 @@ func probeFFmpegNVENCContext(ctx context.Context, ffmpegPath, device string, com
 	}
 
 	return smokeEncodeResult(ctx, ffmpegPath, transcodeHWNVENC, device, commandTimeout)
+}
+
+const (
+	overlayCUDAProbeBackend = "nvenc_overlay_cuda"
+	// overlayCUDAProbeCommandMultiplier widens the single CUDA overlay smoke
+	// command beyond the ordinary 3s probe timeout so cold CUDA driver/PTX
+	// initialization on older cards succeeds while tests overriding
+	// hwProbeCommandTimeout remain fast.
+	overlayCUDAProbeCommandMultiplier = 3
+)
+
+// supportsOverlayCUDA reports whether the configured FFmpeg binary and CUDA
+// device can run Silo's GPU bitmap subtitle composite (scale_cuda to yuv420p,
+// yuva420p hwupload, overlay_cuda, and scale_cuda back to nv12). Positive
+// results are cached for the process lifetime (until InvalidateHWProbeCache);
+// failures expire after hwProbeNegativeTTL so transient driver contention
+// recovers without a restart. A caller whose ctx ends stops waiting; the probe
+// itself finishes and fills the cache.
+func supportsOverlayCUDA(ctx context.Context, ffmpegPath, hwDevice string) bool {
+	device := ParseHWDeviceSet(hwDevice).First()
+	if device != "" && !isCUDADeviceIdentity(device) {
+		return false
+	}
+	probe := hwBackendProbe{
+		commandCount: overlayCUDAProbeCommandMultiplier,
+		run:          probeFFmpegOverlayCUDAContext,
+	}
+	available, _ := cachedHardwareProbeContext(ctx, overlayCUDAProbeBackend, ffmpegPath, device, probe)
+	return available
+}
+
+func probeFFmpegOverlayCUDAContext(ctx context.Context, ffmpegPath, device string, commandTimeout time.Duration) hwProbeResult {
+	timeout := time.Duration(overlayCUDAProbeCommandMultiplier) * commandTimeout
+	output, err := runFFmpegProbe(ctx, timeout, ffmpegPath, overlayCUDASmokeArgs(device)...)
+	if err != nil {
+		reason := "overlay_cuda smoke test failed: " + FormatFFmpegProbeFailure(err, output)
+		slog.WarnContext(ctx, "overlay_cuda verification failed; NVENC bitmap subtitle burn-in will fall back to CPU overlay",
+			"ffmpeg", ffmpegPath, "device", device, "reason", reason)
+		return hwProbeResult{reason: reason}
+	}
+	return hwProbeResult{available: true}
+}
+
+// overlayCUDASmokeArgs builds the single-frame lavfi verification graph for
+// CUDA GPU bitmap subtitle compositing. It exercises the exact CUDA device
+// init, hwupload, yuv420p/yuva420p format negotiation, overlay_cuda kernel launch,
+// and NV12 output conversion without consuming an NVENC encoder session. The
+// main frame is tagged BT.601 on the GPU, as a decoded SD frame is, so the
+// colorspace negotiation FFmpeg 7.1+ runs on the real graph runs here too.
+func overlayCUDASmokeArgs(device string) []string {
+	args := []string{ffmpegFlagHideBanner, ffmpegFlagNoStdin, ffmpegFlagLogLevel, ffmpegLogLevelError}
+	args = append(args, tonemap.CUDAInitDeviceArgs(nvencFilterDeviceAlias, device)...)
+	return append(args,
+		"-filter_hw_device", nvencFilterDeviceAlias,
+		"-f", ffmpegInputFormatLavfiV3, "-i", "color=s=64x64:d=0.04",
+		"-f", ffmpegInputFormatLavfiV3, "-i", "color=c=red@0.5:s=32x32:d=0.04",
+		"-filter_complex",
+		"[0:v]format=nv12,hwupload,setparams=colorspace=smpte170m:range=tv,scale_cuda=format=yuv420p[m];"+
+			"[1:v]"+cudaBitmapSubtitleUploadFilter+"[s];"+
+			"[m][s]overlay_cuda=eof_action=pass,scale_cuda=format=nv12[out]",
+		"-map", "[out]",
+		"-frames:v", "1",
+		"-f", ffmpegNullMuxer, "-",
+	)
 }
 
 // probeFFmpegQSVContext verifies the VAAPI-derived QSV chain against a
@@ -1510,7 +1596,7 @@ func runFFmpegProbe(ctx context.Context, timeout time.Duration, ffmpegPath strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return exec.CommandContext(ctx, ffmpegPath, args...).CombinedOutput()
+	return procgroup.CommandContext(ctx, ffmpegPath, args...).CombinedOutput()
 }
 
 func ffmpegOutputHasToken(output []byte, token string) bool {
@@ -1579,8 +1665,8 @@ func isNVIDIADevice(renderDevPath string) bool {
 }
 
 func hasNVIDIADevice() bool {
-	if file, err := os.Open(defaultNVIDIAControlDevice); err == nil {
-		file.Close()
+	// WSL exposes GPUs through dxg; the FFmpeg probe still verifies NVENC.
+	if deviceOpenable(defaultNVIDIAControlDevice) || deviceOpenable(defaultDXGDevice) {
 		return true
 	}
 	matches, err := filepath.Glob(defaultNVIDIADeviceGlob)
@@ -1588,8 +1674,7 @@ func hasNVIDIADevice() bool {
 		return false
 	}
 	for _, dev := range matches {
-		if file, err := os.Open(dev); err == nil {
-			file.Close()
+		if deviceOpenable(dev) {
 			return true
 		}
 	}
@@ -1625,7 +1710,7 @@ type RenderDeviceInfo struct {
 func describeRenderDevice(renderDevPath string) string {
 	name := filepath.Base(renderDevPath)
 	vendor := readSysfsID(filepath.Join(sysClassDRMDir, name, "device", "vendor"))
-	label := ""
+	var label string
 	switch vendor {
 	case "0x8086":
 		label = "Intel GPU"

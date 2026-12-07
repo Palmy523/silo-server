@@ -11,31 +11,60 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Silo-Server/silo-server/internal/mediaartifact"
+	"github.com/Silo-Server/silo-server/internal/mediasample"
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/scanner"
 )
 
 type Repository struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	artifacts *mediaartifact.Store
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool}
+	return &Repository{pool: pool, artifacts: mediaartifact.NewStore(pool)}
 }
 
-var ErrEpisodeNotFound = errors.New("episode not found")
+// ErrMarkerItemNotFound reports an item that is neither an episode nor a
+// movie, the items local marker analysis works on.
+var ErrMarkerItemNotFound = errors.New("item is not an episode or a movie")
 
-type EpisodeIntroEligibility struct {
-	EpisodeID             string
+// Item kinds local marker analysis works on.
+const (
+	MarkerItemEpisode = "episode"
+	MarkerItemMovie   = "movie"
+)
+
+// MarkerItemEligibility is whether an item's files can be analyzed locally.
+type MarkerItemEligibility struct {
+	ItemID string
+	// Kind is MarkerItemEpisode or MarkerItemMovie. Movies get credits only.
+	Kind                  string
 	HasMediaFiles         bool
 	IntroDetectionEnabled bool
 }
 
-const baseCandidateSelect = `
+const baseCandidateSelect = baseCandidateSelectFrom + baseCandidateWhere
+
+// baseCandidateSelectFrom and baseCandidateWhere are split so a query can add
+// joins between them.
+const baseCandidateSelectFrom = `
 	SELECT mf.id,
 	       mf.episode_id,
-	       e.season_id,
+	       e.season_id,` + candidateFileColumns + baseCandidateFrom
+
+const baseCandidateFrom = `
+	FROM media_files mf
+	JOIN media_folders folders ON folders.id = mf.media_folder_id
+	JOIN episodes e ON e.content_id = mf.episode_id`
+
+// candidateFileColumns are the candidate columns after the file ID, episode
+// ID, and season ID, in scanCandidates order.
+const candidateFileColumns = `
 	       mf.media_folder_id,
 	       mf.file_path,
 	       COALESCE(mf.file_hash, ''),
@@ -52,10 +81,24 @@ const baseCandidateSelect = `
 	       mf.intro_markers_source,
 	       mf.intro_markers_confidence,
 	       mf.intro_markers_algorithm,
-	       mf.markers_source
-	FROM media_files mf
-	JOIN media_folders folders ON folders.id = mf.media_folder_id
-	JOIN episodes e ON e.content_id = mf.episode_id
+	       mf.credits_start,
+	       mf.credits_end,
+	       mf.credits_markers_source,
+	       mf.credits_markers_confidence,
+	       mf.credits_markers_algorithm,
+	       mf.preview_start,
+	       mf.markers_source,
+	       COALESCE(mf.content_id, ''),
+	       COALESCE(mf.extra_id, ''),
+	       COALESCE(mf.season_number, 0),
+	       COALESCE(mf.episode_number, 0),
+	       mf.file_modified_at,
+	       mf.markers_invalidated_at,
+	       COALESCE(mf.codec_video, ''),
+	       COALESCE(mf.codec_audio, ''),
+	       mf.video_tracks->0`
+
+const baseCandidateWhere = `
 	WHERE mf.episode_id IS NOT NULL
 	  AND COALESCE(e.season_id, '') <> ''
 	  AND folders.enabled = true
@@ -67,13 +110,68 @@ const baseCandidateSelect = `
 	  AND COALESCE(mf.multi_episode_end, 0) = 0
 	  AND COALESCE(mf.presentation_part_total, 1) <= 1`
 
-func (r *Repository) ListEligibleCandidates(ctx context.Context) ([]Candidate, error) {
-	rows, err := r.pool.Query(ctx, baseCandidateSelect+`
-		ORDER BY mf.media_folder_id, e.season_id, mf.episode_id, mf.id`)
-	if err != nil {
-		return nil, fmt.Errorf("listing intro marker candidates: %w", err)
+// CountEligibleCandidates counts the episode files the library-wide run
+// checks.
+func (r *Repository) CountEligibleCandidates(ctx context.Context) (int, error) {
+	var count int
+	if err := r.pool.QueryRow(ctx, `SELECT COUNT(*)`+baseCandidateFrom+baseCandidateWhere).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting intro marker candidates: %w", err)
 	}
-	return scanCandidates(rows)
+	return count, nil
+}
+
+// episodeCandidateCursor is the last season a page of
+// ListEligibleCandidatePage covered.
+type episodeCandidateCursor struct {
+	seasonID string
+}
+
+// ListEligibleCandidatePage returns the eligible episode files of the next
+// seasons, up to seasons of them, after the season at after (nil for the first
+// page). A page holds every eligible file of each season it covers, in every
+// library, so a season group and all versions of an episode always land in one
+// page. A season with no eligible file still counts toward seasons. The
+// returned cursor is nil once no seasons remain.
+//
+// The seasons are listed first, from the episodes index, so each page reads
+// only its own seasons' files instead of sorting the whole candidate set.
+func (r *Repository) ListEligibleCandidatePage(ctx context.Context, after *episodeCandidateCursor, seasons int) ([]Candidate, *episodeCandidateCursor, error) {
+	from := ""
+	if after != nil {
+		from = after.seasonID
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT season_id
+		FROM episodes
+		WHERE season_id > $1
+		GROUP BY season_id
+		ORDER BY season_id
+		LIMIT $2`, from, seasons)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing intro marker candidate seasons: %w", err)
+	}
+	seasonIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing intro marker candidate seasons: %w", err)
+	}
+	if len(seasonIDs) == 0 {
+		return nil, nil, nil
+	}
+	rows, err = r.pool.Query(ctx, baseCandidateSelect+`
+		  AND e.season_id = ANY($1::text[])
+		ORDER BY e.season_id, mf.media_folder_id, mf.episode_id, mf.id`, seasonIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing intro marker candidates: %w", err)
+	}
+	candidates, err := scanCandidates(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	var next *episodeCandidateCursor
+	if len(seasonIDs) == seasons {
+		next = &episodeCandidateCursor{seasonID: seasonIDs[len(seasonIDs)-1]}
+	}
+	return candidates, next, nil
 }
 
 func (r *Repository) ListCandidatesForEpisode(ctx context.Context, episodeID string) ([]Candidate, error) {
@@ -107,52 +205,210 @@ func (r *Repository) ListCandidatesForGroup(ctx context.Context, mediaFolderID i
 	return filtered, nil
 }
 
-func (r *Repository) ListChapterSilenceBackfillCandidates(ctx context.Context, limit int) ([]Candidate, error) {
+// ListChapterSilenceBackfillCandidates skips a file while its recorded attempt
+// still matches the file identity, its chapters, the refined marker range, and
+// the silence settings: indefinitely after a clean no-improvement result, and
+// until retry_after after a failure recorded by this server. A failure recorded
+// by another server does not defer this one, since the cause may be local to
+// that server. Files never attempted come first, so retries cannot crowd them
+// out of the per-run budget.
+//
+// The attempt lookup is a LEFT JOIN so it runs as a per-file primary-key probe
+// inside the parallel scan. The planner estimates the candidate filter at a
+// handful of rows; as NOT EXISTS it either chose an anti-join that rescans the
+// attempts table once per candidate or lost the parallel scan.
+func (r *Repository) ListChapterSilenceBackfillCandidates(ctx context.Context, limit int, cfg Config, node string) ([]Candidate, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := r.pool.Query(ctx, baseCandidateSelect+`
+	rows, err := r.pool.Query(ctx, baseCandidateSelectFrom+`
+		LEFT JOIN intro_silence_refinement_attempts attempts ON attempts.media_file_id = mf.id`+
+		baseCandidateWhere+`
 		  AND mf.intro_start IS NOT NULL
 		  AND mf.intro_end IS NOT NULL
 		  AND mf.intro_markers_source = $1
-		  AND mf.intro_markers_algorithm = $2
-		ORDER BY mf.intro_markers_detected_at NULLS FIRST, mf.id
-		LIMIT $3`, models.MarkerSourceScanner, ChapterAlgorithm, limit)
+		  AND mf.intro_markers_algorithm = ANY($2::text[])
+		  AND NOT COALESCE(
+		      attempts.config_hash = $3
+		      AND attempts.file_hash = COALESCE(mf.file_hash, '')
+		      AND attempts.file_size = COALESCE(mf.file_size, 0)
+		      AND attempts.duration_seconds = COALESCE(mf.duration, 0)
+		      AND attempts.chapters_hash = encode(sha256(convert_to(COALESCE(mf.chapters::text, ''), 'UTF8')), 'hex')
+		      AND attempts.intro_start = mf.intro_start
+		      AND attempts.intro_end = mf.intro_end
+		      AND (attempts.status = $4 OR (attempts.retry_after > NOW() AND attempts.recorded_by = $6)),
+		      false)
+		ORDER BY attempts.attempted_at NULLS FIRST,
+		  mf.intro_markers_detected_at NULLS FIRST,
+		  mf.id
+		LIMIT $5`,
+		models.MarkerSourceScanner,
+		[]string{ChapterAlgorithm, legacyChapterSilenceAlgorithm},
+		cfg.SilenceConfigHash(),
+		silenceAttemptNoImprovement,
+		limit,
+		node,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("listing intro marker silence backfill candidates: %w", err)
 	}
 	return scanCandidates(rows)
 }
 
-func (r *Repository) EpisodeIntroEligibility(ctx context.Context, episodeID string) (*EpisodeIntroEligibility, error) {
-	var exists bool
-	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM episodes WHERE content_id = $1)`, episodeID).Scan(&exists); err != nil {
-		return nil, fmt.Errorf("checking episode existence for intro detection: %w", err)
-	}
-	if !exists {
-		return nil, ErrEpisodeNotFound
-	}
-
-	var fileCount, introEnabledCount int
+func (r *Repository) LoadSilenceRefinementAttempt(ctx context.Context, fileID int) (*SilenceRefinementAttempt, error) {
+	var attempt SilenceRefinementAttempt
 	err := r.pool.QueryRow(ctx, `
+		SELECT media_file_id,
+		       config_hash,
+		       file_hash,
+		       file_size,
+		       duration_seconds,
+		       chapters_hash,
+		       intro_start,
+		       intro_end,
+		       status,
+		       recorded_by,
+		       failure_count,
+		       COALESCE(last_error, ''),
+		       attempted_at,
+		       retry_after
+		FROM intro_silence_refinement_attempts
+		WHERE media_file_id = $1`, fileID).Scan(
+		&attempt.MediaFileID,
+		&attempt.ConfigHash,
+		&attempt.FileHash,
+		&attempt.FileSize,
+		&attempt.DurationSeconds,
+		&attempt.ChaptersHash,
+		&attempt.IntroStart,
+		&attempt.IntroEnd,
+		&attempt.Status,
+		&attempt.RecordedBy,
+		&attempt.FailureCount,
+		&attempt.LastError,
+		&attempt.AttemptedAt,
+		&attempt.RetryAfter,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("loading intro silence refinement attempt: %w", err)
+	}
+	return &attempt, nil
+}
+
+func (r *Repository) UpsertSilenceRefinementAttempt(ctx context.Context, attempt SilenceRefinementAttempt) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO intro_silence_refinement_attempts (
+		    media_file_id,
+		    config_hash,
+		    file_hash,
+		    file_size,
+		    duration_seconds,
+		    chapters_hash,
+		    intro_start,
+		    intro_end,
+		    status,
+		    recorded_by,
+		    failure_count,
+		    last_error,
+		    attempted_at,
+		    retry_after
+		) VALUES (
+		    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12, ''), $13, $14
+		)
+		ON CONFLICT (media_file_id) DO UPDATE SET
+		    config_hash = EXCLUDED.config_hash,
+		    file_hash = EXCLUDED.file_hash,
+		    file_size = EXCLUDED.file_size,
+		    duration_seconds = EXCLUDED.duration_seconds,
+		    chapters_hash = EXCLUDED.chapters_hash,
+		    intro_start = EXCLUDED.intro_start,
+		    intro_end = EXCLUDED.intro_end,
+		    status = EXCLUDED.status,
+		    recorded_by = EXCLUDED.recorded_by,
+		    failure_count = EXCLUDED.failure_count,
+		    last_error = EXCLUDED.last_error,
+		    attempted_at = EXCLUDED.attempted_at,
+		    retry_after = EXCLUDED.retry_after`,
+		attempt.MediaFileID,
+		attempt.ConfigHash,
+		attempt.FileHash,
+		attempt.FileSize,
+		attempt.DurationSeconds,
+		attempt.ChaptersHash,
+		attempt.IntroStart,
+		attempt.IntroEnd,
+		attempt.Status,
+		attempt.RecordedBy,
+		attempt.FailureCount,
+		attempt.LastError,
+		attempt.AttemptedAt,
+		attempt.RetryAfter,
+	)
+	if err != nil {
+		return fmt.Errorf("upserting intro silence refinement attempt: %w", err)
+	}
+	return nil
+}
+
+// MarkerItemEligibility reports whether local marker analysis may run for an
+// episode or a movie: the item exists, has files, and at least one of them
+// is in an enabled library of a kind the analysis covers with marker
+// detection on.
+func (r *Repository) MarkerItemEligibility(ctx context.Context, itemID string) (*MarkerItemEligibility, error) {
+	var isEpisode bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM episodes WHERE content_id = $1)`, itemID).Scan(&isEpisode); err != nil {
+		return nil, fmt.Errorf("checking episode existence for marker detection: %w", err)
+	}
+	if isEpisode {
+		return r.itemEligibility(ctx, itemID, MarkerItemEpisode, `
+			SELECT COUNT(*),
+			       COUNT(*) FILTER (
+			           WHERE folders.enabled = true
+			             AND folders.intro_detection_enabled = true
+			             AND folders.type IN ('series', 'mixed')
+			       )
+			FROM media_files mf
+			JOIN media_folders folders ON folders.id = mf.media_folder_id
+			WHERE mf.episode_id = $1
+			  AND mf.missing_since IS NULL`)
+	}
+	var isMovie bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM media_items WHERE content_id = $1 AND type = 'movie')`, itemID).Scan(&isMovie); err != nil {
+		return nil, fmt.Errorf("checking movie existence for marker detection: %w", err)
+	}
+	if !isMovie {
+		return nil, ErrMarkerItemNotFound
+	}
+	return r.itemEligibility(ctx, itemID, MarkerItemMovie, `
 		SELECT COUNT(*),
 		       COUNT(*) FILTER (
 		           WHERE folders.enabled = true
 		             AND folders.intro_detection_enabled = true
-		             AND folders.type IN ('series', 'mixed')
+		             AND folders.type IN ('movies', 'mixed')
 		       )
 		FROM media_files mf
 		JOIN media_folders folders ON folders.id = mf.media_folder_id
-		WHERE mf.episode_id = $1
-		  AND mf.missing_since IS NULL`, episodeID).Scan(&fileCount, &introEnabledCount)
-	if err != nil {
-		return nil, fmt.Errorf("checking episode intro eligibility: %w", err)
-	}
+		WHERE mf.content_id = $1
+		  AND mf.episode_id IS NULL
+		  AND COALESCE(mf.extra_id, '') = ''
+		  AND mf.missing_since IS NULL`)
+}
 
-	return &EpisodeIntroEligibility{
-		EpisodeID:             episodeID,
+// itemEligibility counts an item's files and those in libraries with marker
+// detection on, with query taking the item ID.
+func (r *Repository) itemEligibility(ctx context.Context, itemID, kind, query string) (*MarkerItemEligibility, error) {
+	var fileCount, enabledCount int
+	if err := r.pool.QueryRow(ctx, query, itemID).Scan(&fileCount, &enabledCount); err != nil {
+		return nil, fmt.Errorf("checking %s marker eligibility: %w", kind, err)
+	}
+	return &MarkerItemEligibility{
+		ItemID:                itemID,
+		Kind:                  kind,
 		HasMediaFiles:         fileCount > 0,
-		IntroDetectionEnabled: introEnabledCount > 0,
+		IntroDetectionEnabled: enabledCount > 0,
 	}, nil
 }
 
@@ -197,13 +453,16 @@ func (r *Repository) IsFileInEnabledLibrary(ctx context.Context, fileID int) (bo
 	return true, nil
 }
 
-func scanCandidates(rows pgx.Rows) ([]Candidate, error) {
+// scanCandidates scans candidates from rows. A query that selects more
+// columns after the candidate columns passes their destinations as extra;
+// after the scan they hold the last row's values.
+func scanCandidates(rows pgx.Rows, extra ...any) ([]Candidate, error) {
 	defer rows.Close()
 	var candidates []Candidate
 	for rows.Next() {
 		var c Candidate
-		var chaptersJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON []byte
-		if err := rows.Scan(
+		var chaptersJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON, videoTrackJSON []byte
+		if err := rows.Scan(append([]any{
 			&c.FileID,
 			&c.EpisodeID,
 			&c.SeasonID,
@@ -223,10 +482,26 @@ func scanCandidates(rows pgx.Rows) ([]Candidate, error) {
 			&c.IntroMarkersSource,
 			&c.IntroMarkersConfidence,
 			&c.IntroMarkersAlgorithm,
+			&c.CreditsStart,
+			&c.CreditsEnd,
+			&c.CreditsMarkersSource,
+			&c.CreditsMarkersConfidence,
+			&c.CreditsMarkersAlgorithm,
+			&c.PreviewStart,
 			&c.MarkersSource,
-		); err != nil {
+			&c.ContentID,
+			&c.ExtraID,
+			&c.SeasonNumber,
+			&c.EpisodeNumber,
+			&c.FileModifiedAt,
+			&c.MarkersInvalidatedAt,
+			&c.CodecVideo,
+			&c.CodecAudio,
+			&videoTrackJSON,
+		}, extra...)...); err != nil {
 			return nil, fmt.Errorf("scanning intro marker candidate: %w", err)
 		}
+		c.ChaptersHash = chaptersHash(chaptersJSON)
 		if len(chaptersJSON) > 0 {
 			if err := json.Unmarshal(chaptersJSON, &c.Chapters); err != nil {
 				return nil, fmt.Errorf("unmarshaling chapters for file %d: %w", c.FileID, err)
@@ -238,6 +513,12 @@ func scanCandidates(rows pgx.Rows) ([]Candidate, error) {
 				return nil, fmt.Errorf("unmarshaling audio tracks for file %d: %w", c.FileID, err)
 			}
 			c.AudioLanguage = effectiveAudioLanguage(tracks)
+		}
+		// The bit depth only shapes a hardware decode, so a video track that
+		// does not parse leaves it unknown rather than failing the scan.
+		var videoTrack models.VideoTrack
+		if len(videoTrackJSON) > 0 && json.Unmarshal(videoTrackJSON, &videoTrack) == nil {
+			c.VideoBitDepth = models.NormalizeVideoBitDepth(videoTrack.BitDepth, videoTrack.PixelFormat, videoTrack.Profile)
 		}
 		if len(subtitleTracksJSON) > 0 {
 			if err := json.Unmarshal(subtitleTracksJSON, &c.SubtitleTracks); err != nil {
@@ -257,6 +538,16 @@ func scanCandidates(rows pgx.Rows) ([]Candidate, error) {
 	return candidates, nil
 }
 
+// chaptersHash is the SHA-256 of the chapters column exactly as Postgres
+// renders it, with a NULL column hashed as empty input, so the backfill query
+// can compute the same value from mf.chapters::text.
+func chaptersHash(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// CountEnabledLibraries counts the enabled libraries with marker detection on
+// whose kind local analysis covers: series, mixed, and movies.
 func (r *Repository) CountEnabledLibraries(ctx context.Context) (int, error) {
 	var count int
 	err := r.pool.QueryRow(ctx, `
@@ -264,219 +555,163 @@ func (r *Repository) CountEnabledLibraries(ctx context.Context) (int, error) {
 		FROM media_folders
 		WHERE enabled = true
 		  AND intro_detection_enabled = true
-		  AND type IN ('series', 'mixed')`).Scan(&count)
+		  AND type IN ('series', 'mixed', 'movies')`).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("counting intro-enabled libraries: %w", err)
 	}
 	return count, nil
 }
 
-func (r *Repository) PatchIntroMarker(ctx context.Context, patch IntroMarkerPatch) (bool, error) {
+// PatchMarker writes a detected marker of patch.Kind through the scanner's
+// marker write policy, which keeps higher-priority markers in place.
+func (r *Repository) PatchMarker(ctx context.Context, patch MarkerPatch) (bool, error) {
+	update, err := patch.markerUpdate()
+	if err != nil {
+		return false, err
+	}
+	return scanner.NewFileRepository(r.pool).UpsertMarkers(ctx, patch.FileID, update)
+}
+
+// WithdrawMarker clears a file's marker of withdrawal.Kind while it still
+// holds the scanner result withdrawal.Algorithm wrote, and reports whether it
+// did. A marker another source or detector has written since stays.
+func (r *Repository) WithdrawMarker(ctx context.Context, withdrawal MarkerWithdrawal) (bool, error) {
+	if withdrawal.Kind != kindIntro && withdrawal.Kind != kindCredits {
+		return false, fmt.Errorf("marker withdrawal for file %d has no marker kind", withdrawal.FileID)
+	}
+	return scanner.NewFileRepository(r.pool).WithdrawScannerMarker(ctx, withdrawal.FileID, withdrawal.Kind.String(), withdrawal.Algorithm, withdrawal.ExpectedFile)
+}
+
+func (patch MarkerPatch) markerUpdate() (scanner.MarkerUpdate, error) {
+	if patch.Kind != kindIntro && patch.Kind != kindCredits {
+		return scanner.MarkerUpdate{}, fmt.Errorf("marker patch for file %d has no marker kind", patch.FileID)
+	}
 	if patch.Source == "" {
-		return false, fmt.Errorf("intro marker source is required")
+		return scanner.MarkerUpdate{}, fmt.Errorf("%s marker source is required", patch.Kind)
 	}
 	if patch.Algorithm == "" {
-		return false, fmt.Errorf("intro marker algorithm is required")
+		return scanner.MarkerUpdate{}, fmt.Errorf("%s marker algorithm is required", patch.Kind)
 	}
 	if patch.Start < 0 || patch.End <= patch.Start {
-		return false, fmt.Errorf("invalid intro marker range %.3f-%.3f", patch.Start, patch.End)
+		return scanner.MarkerUpdate{}, fmt.Errorf("invalid %s marker range %.3f-%.3f", patch.Kind, patch.Start, patch.End)
 	}
-	if patch.DetectedAt.IsZero() {
-		patch.DetectedAt = time.Now().UTC()
+	update := scanner.MarkerUpdate{
+		MarkersSource:     patch.Source,
+		MarkersConfidence: &patch.Confidence,
+		MarkersAlgorithm:  patch.Algorithm,
+		DetectedAt:        patch.DetectedAt,
+		ExpectedFile:      patch.ExpectedFile,
 	}
-
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return false, fmt.Errorf("begin intro marker patch transaction: %w", err)
+	if patch.Kind == kindCredits {
+		update.CreditsStart, update.CreditsEnd = &patch.Start, &patch.End
+	} else {
+		update.IntroStart, update.IntroEnd = &patch.Start, &patch.End
 	}
-	defer tx.Rollback(ctx)
-
-	var row markerRow
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(duration, 0),
-		       intro_start,
-		       intro_end,
-		       markers_source,
-		       markers_confidence,
-		       intro_markers_source,
-		       intro_markers_confidence,
-		       intro_markers_algorithm
-		FROM media_files
-		WHERE id = $1
-		FOR UPDATE`, patch.FileID).Scan(
-		&row.Duration,
-		&row.IntroStart,
-		&row.IntroEnd,
-		&row.MarkersSource,
-		&row.MarkersConfidence,
-		&row.IntroMarkersSource,
-		&row.IntroMarkersConfidence,
-		&row.IntroMarkersAlgorithm,
-	); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, fmt.Errorf("media file not found")
-		}
-		return false, fmt.Errorf("loading intro marker row: %w", err)
-	}
-	if row.Duration > 0 && patch.End > row.Duration+1 {
-		return false, fmt.Errorf("intro marker end %.3f exceeds duration %.3f", patch.End, row.Duration)
-	}
-	if !shouldApplyIntroPatch(row, patch) {
-		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("commit intro marker no-op transaction: %w", err)
-		}
-		return false, nil
-	}
-
-	sharedSource := row.MarkersSource
-	if sharedSource == nil || models.MarkerSourcePriority(patch.Source) > models.MarkerSourcePriority(*sharedSource) {
-		sharedSource = &patch.Source
-	}
-	sharedConfidence := row.MarkersConfidence
-	if sharedSource != row.MarkersSource {
-		sharedConfidence = &patch.Confidence
-	}
-
-	tag, err := tx.Exec(ctx, `
-		UPDATE media_files
-		SET intro_start = $2,
-		    intro_end = $3,
-		    intro_markers_source = $4,
-		    intro_markers_provider = NULL,
-		    intro_markers_confidence = $5,
-		    intro_markers_algorithm = $6,
-		    intro_markers_detected_at = $7,
-		    markers_source = $8,
-		    markers_confidence = $9,
-		    updated_at = NOW()
-		WHERE id = $1`,
-		patch.FileID,
-		patch.Start,
-		patch.End,
-		patch.Source,
-		patch.Confidence,
-		patch.Algorithm,
-		patch.DetectedAt,
-		sharedSource,
-		sharedConfidence,
-	)
-	if err != nil {
-		return false, fmt.Errorf("updating intro marker: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return false, fmt.Errorf("media file not found")
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit intro marker patch transaction: %w", err)
-	}
-	return true, nil
+	return update, nil
 }
 
+// LoadArtifact returns a file's stored artifact for key whatever its status,
+// or nil when there is none.
+func (r *Repository) LoadArtifact(ctx context.Context, fileID int, key mediaartifact.Key) (*mediaartifact.Artifact, error) {
+	return r.artifacts.Load(ctx, fileID, key)
+}
+
+// LoadArtifacts returns the stored artifacts for key of the given files,
+// keyed by file ID.
+func (r *Repository) LoadArtifacts(ctx context.Context, fileIDs []int, key mediaartifact.Key) (map[int]mediaartifact.Artifact, error) {
+	return r.artifacts.LoadMany(ctx, fileIDs, key)
+}
+
+// UpsertArtifact stores a complete or unusable artifact.
+func (r *Repository) UpsertArtifact(ctx context.Context, a mediaartifact.Artifact) error {
+	return r.artifacts.Upsert(ctx, a)
+}
+
+// RecordArtifactFailure records a failed analysis with a backed-off retry
+// time.
+func (r *Repository) RecordArtifactFailure(ctx context.Context, failure mediaartifact.Failure) error {
+	return r.artifacts.RecordFailure(ctx, failure)
+}
+
+// ArtifactKindIntroFingerprint is the raw Chromaprint of a file's opening
+// audio, stored as a mediaartifact. Its config_hash is Config.ConfigHash,
+// which predates kind namespacing and must not change.
+const ArtifactKindIntroFingerprint = "intro_fingerprint"
+
+// introFingerprintKey and introFingerprintIdentity locate a candidate's intro
+// fingerprint: the opening window of the file, keyed by Config.ConfigHash.
+func introFingerprintKey(cfg Config) mediaartifact.Key {
+	return mediaartifact.Key{
+		Kind:             ArtifactKindIntroFingerprint,
+		AlgorithmVersion: AlgorithmVersion,
+		ConfigHash:       cfg.ConfigHash(),
+	}
+}
+
+func introFingerprintIdentity(candidate Candidate, cfg Config) mediaartifact.Identity {
+	return headWindow(candidate, cfg).identity(candidate)
+}
+
+// LoadFingerprint returns the candidate's cached intro fingerprint, or nil
+// when none is stored for its current file and analysis window.
 func (r *Repository) LoadFingerprint(ctx context.Context, candidate Candidate, cfg Config) (*Fingerprint, error) {
 	cfg = cfg.normalized()
-	var fp Fingerprint
-	var points []byte
-	err := r.pool.QueryRow(ctx, `
-		SELECT media_file_id,
-		       file_hash,
-		       COALESCE(file_size, 0),
-		       duration_seconds,
-		       window_start_seconds,
-		       window_end_seconds,
-		       algorithm_version,
-		       config_hash,
-		       fingerprint_format,
-		       sample_duration_seconds,
-		       points
-		FROM media_intro_fingerprints
-		WHERE media_file_id = $1
-		  AND algorithm_version = $2
-		  AND config_hash = $3`,
-		candidate.FileID,
-		AlgorithmVersion,
-		cfg.ConfigHash(),
-	).Scan(
-		&fp.MediaFileID,
-		&fp.FileHash,
-		&fp.FileSize,
-		&fp.DurationSeconds,
-		&fp.WindowStartSeconds,
-		&fp.WindowEndSeconds,
-		&fp.AlgorithmVersion,
-		&fp.ConfigHash,
-		&fp.FingerprintFormat,
-		&fp.SampleDurationSeconds,
-		&points,
-	)
+	artifact, err := r.LoadArtifact(ctx, candidate.FileID, introFingerprintKey(cfg))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("loading intro fingerprint: %w", err)
+		return nil, err
 	}
-	fp.Points = decodeRawPoints(points)
-	if fp.FileHash != candidate.FileHash ||
-		fp.FileSize != candidate.FileSize ||
-		fp.DurationSeconds != candidate.DurationSeconds ||
-		fp.WindowStartSeconds != 0 ||
-		fp.WindowEndSeconds != analysisWindowEnd(candidate.DurationSeconds, cfg) ||
-		fp.FingerprintFormat != ChromaprintFormat ||
-		len(fp.Points) == 0 {
+	if artifact.State(introFingerprintIdentity(candidate, cfg), "", time.Time{}) != mediaartifact.Ready {
 		return nil, nil
 	}
-	return &fp, nil
-}
-
-func (r *Repository) UpsertFingerprint(ctx context.Context, fp Fingerprint) error {
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO media_intro_fingerprints (
-		    media_file_id,
-		    file_hash,
-		    file_size,
-		    duration_seconds,
-		    window_start_seconds,
-		    window_end_seconds,
-		    algorithm_version,
-		    config_hash,
-		    fingerprint_format,
-		    sample_duration_seconds,
-		    point_count,
-		    points
-		) VALUES (
-		    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
-		)
-		ON CONFLICT (media_file_id, algorithm_version, config_hash) DO UPDATE SET
-		    file_hash = EXCLUDED.file_hash,
-		    file_size = EXCLUDED.file_size,
-		    duration_seconds = EXCLUDED.duration_seconds,
-		    window_start_seconds = EXCLUDED.window_start_seconds,
-		    window_end_seconds = EXCLUDED.window_end_seconds,
-		    fingerprint_format = EXCLUDED.fingerprint_format,
-		    sample_duration_seconds = EXCLUDED.sample_duration_seconds,
-		    point_count = EXCLUDED.point_count,
-		    points = EXCLUDED.points,
-		    updated_at = NOW()`,
-		fp.MediaFileID,
-		fp.FileHash,
-		fp.FileSize,
-		fp.DurationSeconds,
-		fp.WindowStartSeconds,
-		fp.WindowEndSeconds,
-		fp.AlgorithmVersion,
-		fp.ConfigHash,
-		fp.FingerprintFormat,
-		fp.SampleDurationSeconds,
-		len(fp.Points),
-		encodeRawPoints(fp.Points),
-	)
-	if err != nil {
-		return fmt.Errorf("upserting intro fingerprint: %w", err)
+	points, silences := decodeFingerprintPayload(artifact.PayloadFormat, artifact.Payload, artifact.WindowStartSeconds)
+	if len(points) == 0 {
+		return nil, nil
 	}
-	return nil
+	return &Fingerprint{
+		MediaFileID:           artifact.MediaFileID,
+		FileHash:              artifact.FileHash,
+		FileSize:              artifact.FileSize,
+		DurationSeconds:       artifact.DurationSeconds,
+		WindowStartSeconds:    artifact.WindowStartSeconds,
+		WindowEndSeconds:      artifact.WindowEndSeconds,
+		AlgorithmVersion:      artifact.AlgorithmVersion,
+		ConfigHash:            artifact.ConfigHash,
+		FingerprintFormat:     artifact.PayloadFormat,
+		SampleDurationSeconds: artifact.SampleDurationSeconds,
+		Points:                points,
+		Silences:              silences,
+	}, nil
 }
 
-func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, cfg Config) (*SeasonState, error) {
-	cfg = cfg.normalized()
+// UpsertFingerprint stores a computed intro fingerprint as a complete
+// artifact.
+func (r *Repository) UpsertFingerprint(ctx context.Context, fp Fingerprint) error {
+	return r.UpsertArtifact(ctx, mediaartifact.Artifact{
+		MediaFileID: fp.MediaFileID,
+		Key: mediaartifact.Key{
+			Kind:             ArtifactKindIntroFingerprint,
+			AlgorithmVersion: fp.AlgorithmVersion,
+			ConfigHash:       fp.ConfigHash,
+		},
+		Identity: mediaartifact.Identity{
+			FileHash:           fp.FileHash,
+			FileSize:           fp.FileSize,
+			DurationSeconds:    fp.DurationSeconds,
+			WindowStartSeconds: fp.WindowStartSeconds,
+			WindowEndSeconds:   fp.WindowEndSeconds,
+		},
+		Status:                mediaartifact.StatusComplete,
+		PayloadFormat:         fp.FingerprintFormat,
+		SampleDurationSeconds: fp.SampleDurationSeconds,
+		ItemCount:             len(fp.Points),
+		Payload:               fingerprintPayload(fp),
+	})
+}
+
+// LoadSeasonState returns a season group's stored analysis under
+// analysisHash, which keys the state of one marker kind's analysis settings
+// (Config.AnalysisConfigHash for intros), or nil when there is none.
+func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, analysisHash string) (*SeasonState, error) {
 	var existing SeasonState
 	err := r.pool.QueryRow(ctx, `
 		SELECT season_id,
@@ -487,7 +722,8 @@ func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, cfg
 		       file_count,
 		       status,
 		       markers_written,
-		       COALESCE(last_error, '')
+		       COALESCE(last_error, ''),
+		       analyzed_at
 		FROM intro_season_analysis_state
 		WHERE season_id = $1
 		  AND media_folder_id = $2
@@ -498,7 +734,7 @@ func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, cfg
 		state.MediaFolderID,
 		state.AnalysisGroupKey,
 		AlgorithmVersion,
-		cfg.AnalysisConfigHash(),
+		analysisHash,
 	).Scan(
 		&existing.SeasonID,
 		&existing.MediaFolderID,
@@ -509,6 +745,7 @@ func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, cfg
 		&existing.Status,
 		&existing.MarkersWritten,
 		&existing.LastError,
+		&existing.AnalyzedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -519,8 +756,9 @@ func (r *Repository) LoadSeasonState(ctx context.Context, state SeasonState, cfg
 	return &existing, nil
 }
 
-func (r *Repository) UpsertSeasonState(ctx context.Context, state SeasonState, cfg Config) error {
-	cfg = cfg.normalized()
+// UpsertSeasonState stores a season group's analysis under analysisHash; see
+// LoadSeasonState.
+func (r *Repository) UpsertSeasonState(ctx context.Context, state SeasonState, analysisHash string) error {
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO intro_season_analysis_state (
 		    season_id,
@@ -549,7 +787,7 @@ func (r *Repository) UpsertSeasonState(ctx context.Context, state SeasonState, c
 		state.MediaFolderID,
 		state.AnalysisGroupKey,
 		AlgorithmVersion,
-		cfg.AnalysisConfigHash(),
+		analysisHash,
 		state.InputSignature,
 		state.EpisodeCount,
 		state.FileCount,
@@ -563,96 +801,27 @@ func (r *Repository) UpsertSeasonState(ctx context.Context, state SeasonState, c
 	return nil
 }
 
-type markerRow struct {
-	Duration               float64
-	IntroStart             *float64
-	IntroEnd               *float64
-	MarkersSource          *string
-	MarkersConfidence      *float64
-	IntroMarkersSource     *string
-	IntroMarkersConfidence *float64
-	IntroMarkersAlgorithm  *string
-}
-
-func shouldApplyIntroPatch(row markerRow, patch IntroMarkerPatch) bool {
-	if row.IntroStart == nil || row.IntroEnd == nil {
-		return true
+// UnsettleSeasonState drops a season group's stored analysis under
+// analysisHash (see LoadSeasonState), so the next run analyzes the group again
+// whatever its input signature.
+func (r *Repository) UnsettleSeasonState(ctx context.Context, state SeasonState, analysisHash string) error {
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM intro_season_analysis_state
+		WHERE season_id = $1
+		  AND media_folder_id = $2
+		  AND analysis_group_key = $3
+		  AND algorithm_version = $4
+		  AND config_hash = $5`,
+		state.SeasonID,
+		state.MediaFolderID,
+		state.AnalysisGroupKey,
+		AlgorithmVersion,
+		analysisHash,
+	)
+	if err != nil {
+		return fmt.Errorf("unsettling intro season state: %w", err)
 	}
-	source := ""
-	if row.IntroMarkersSource != nil {
-		source = *row.IntroMarkersSource
-	} else if row.MarkersSource != nil {
-		source = *row.MarkersSource
-	}
-	if models.MarkerSourcePriority(source) > models.MarkerSourcePriority(patch.Source) {
-		return false
-	}
-	if models.MarkerSourcePriority(source) < models.MarkerSourcePriority(patch.Source) {
-		return true
-	}
-	if row.IntroMarkersConfidence == nil {
-		return true
-	}
-
-	existingAlgorithm := ""
-	if row.IntroMarkersAlgorithm != nil {
-		existingAlgorithm = *row.IntroMarkersAlgorithm
-	}
-	if existingAlgorithm == "" {
-		return true
-	}
-	patchPriority := scannerAlgorithmPriority(patch.Algorithm)
-	existingPriority := scannerAlgorithmPriority(existingAlgorithm)
-	if patchPriority > existingPriority {
-		return true
-	}
-	if patchPriority < existingPriority {
-		return false
-	}
-	if patch.Confidence > *row.IntroMarkersConfidence {
-		return true
-	}
-	if patch.Confidence < *row.IntroMarkersConfidence {
-		return false
-	}
-	if existingAlgorithm != patch.Algorithm && patchPriority == 0 {
-		return true
-	}
-	if existingAlgorithm == patch.Algorithm && introRangeDiffers(row, patch, 0.5) {
-		return true
-	}
-	return false
-}
-
-func scannerAlgorithmPriority(algorithm string) int {
-	switch algorithm {
-	case ChapterSilenceAlgorithm:
-		return 40
-	case ChapterAlgorithm:
-		return 30
-	case EpisodeVersionCopyAlgorithm:
-		return 20
-	case ChromaprintDialogueAlgorithm:
-		return 15
-	case ChromaprintAlgorithm:
-		return 10
-	default:
-		return 0
-	}
-}
-
-func introRangeDiffers(row markerRow, patch IntroMarkerPatch, tolerance float64) bool {
-	if row.IntroStart == nil || row.IntroEnd == nil {
-		return true
-	}
-	return absFloat(*row.IntroStart-patch.Start) > tolerance || absFloat(*row.IntroEnd-patch.End) > tolerance
-}
-
-func absFloat(v float64) float64 {
-	if v < 0 {
-		return -v
-	}
-	return v
+	return nil
 }
 
 func effectiveAudioLanguage(tracks []models.AudioTrack) string {
@@ -669,17 +838,27 @@ func effectiveAudioLanguage(tracks []models.AudioTrack) string {
 	return ""
 }
 
+// InputSignature identifies what a season group's analysis read. It also
+// covers when the database last invalidated each file's markers: a rematch or
+// a new modification time clears the markers the analysis wrote without
+// changing anything it reads, and must send the group back to analysis. A file
+// that was never invalidated adds nothing, so its signature is the one stored
+// before invalidation times existed.
 func InputSignature(candidates []Candidate) string {
 	parts := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		parts = append(parts, fmt.Sprintf("%d:%s:%d:%.3f:%s:%s",
+		part := fmt.Sprintf("%d:%s:%d:%.3f:%s:%s",
 			c.FileID,
 			c.FileHash,
 			c.FileSize,
 			c.DurationSeconds,
 			c.EpisodeID,
 			subtitleInventorySignature(c),
-		))
+		)
+		if c.MarkersInvalidatedAt != nil {
+			part += fmt.Sprintf(":invalidated=%d", c.MarkersInvalidatedAt.UnixMicro())
+		}
+		parts = append(parts, part)
 	}
 	sort.Strings(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
@@ -710,4 +889,34 @@ func subtitleInventorySignature(candidate Candidate) string {
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
+}
+
+// decodeFingerprintPayload reads a stored intro fingerprint in either payload
+// format. It returns no points for a payload that is not usable, which the
+// caller treats as a cache miss: the file is fingerprinted again and the row
+// replaced.
+func decodeFingerprintPayload(format string, payload []byte, windowStart float64) ([]uint32, []mediasample.Interval) {
+	switch format {
+	case ChromaprintFormat:
+		// Stored before the fingerprint pass detected silences: the match
+		// keeps its edges rather than reading the opening again.
+		return mediasample.DecodeRawFingerprint(payload), nil
+	case chromaprintSilenceFormat:
+		points, silences, err := decodeFingerprintSilences(payload, windowStart)
+		if err != nil {
+			return nil, nil
+		}
+		return points, silences
+	default:
+		return nil, nil
+	}
+}
+
+// fingerprintPayload encodes fp's points, with its silences when its format
+// carries them.
+func fingerprintPayload(fp Fingerprint) []byte {
+	if fp.FingerprintFormat == chromaprintSilenceFormat {
+		return encodeFingerprintSilences(fp.Points, fp.Silences, fp.WindowStartSeconds)
+	}
+	return mediasample.EncodeRawFingerprint(fp.Points)
 }

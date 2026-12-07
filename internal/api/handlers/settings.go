@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,11 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5"
-
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
-	"github.com/Silo-Server/silo-server/internal/cache"
 	evt "github.com/Silo-Server/silo-server/internal/events"
 	"github.com/Silo-Server/silo-server/internal/settingscontract"
 	"github.com/Silo-Server/silo-server/internal/settingskeys"
@@ -59,33 +57,20 @@ type ServerSettingReader interface {
 type SettingsHandler struct {
 	storeProvider  userstore.UserStoreProvider
 	serverSettings ServerSettingReader
-	deviceSeen     *cache.TTLCache[struct{}]
-	EventsHub      *evt.Hub
+	// DeviceSightings registers the request's device; the router shares one
+	// instance across every handler that records sightings.
+	DeviceSightings *DeviceSightings
+	EventsHub       *evt.Hub
+	// RecWorker is told when a profile's hidden libraries change. Optional.
+	RecWorker SignalsChangedNotifier
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
 func NewSettingsHandler(provider userstore.UserStoreProvider) *SettingsHandler {
 	return &SettingsHandler{
-		storeProvider: provider,
-		deviceSeen:    cache.NewTTLCache[struct{}](),
+		storeProvider:   provider,
+		DeviceSightings: NewDeviceSightings(),
 	}
-}
-
-// shouldRegisterDevice reports whether the device's last_seen_at should be
-// refreshed now, throttling to one upsert per deviceSeenThrottle window per
-// (profile, device). It marks the device seen before returning true so a burst
-// of concurrent reads collapses to a single upsert instead of contending on the
-// device row.
-func (h *SettingsHandler) shouldRegisterDevice(profileID, deviceID string) bool {
-	if h == nil || h.deviceSeen == nil {
-		return true
-	}
-	key := profileID + "\x00" + deviceID
-	if _, seen := h.deviceSeen.Get(key); seen {
-		return false
-	}
-	h.deviceSeen.Set(key, struct{}{}, deviceSeenThrottle)
-	return true
 }
 
 // SetServerSettings configures the optional server settings reader for overlay config etc.
@@ -94,37 +79,6 @@ func (h *SettingsHandler) SetServerSettings(reader ServerSettingReader) {
 }
 
 // --- Request/Response types ---
-
-type setSettingRequest struct {
-	Value string `json:"value"`
-}
-
-type settingResponse struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
-
-type settingsListResponse struct {
-	Settings []settingResponse `json:"settings"`
-}
-
-type effectiveSettingResponse struct {
-	Key               string `json:"key"`
-	ProfileID         string `json:"profile_id,omitempty"`
-	UserValue         string `json:"user_value,omitempty"`
-	DeviceValue       string `json:"device_value,omitempty"`
-	EffectiveValue    string `json:"effective_value"`
-	Source            string `json:"source"`
-	HasDeviceOverride bool   `json:"has_device_override"`
-	DeviceID          string `json:"device_id,omitempty"`
-	DeviceName        string `json:"device_name,omitempty"`
-	DevicePlatform    string `json:"device_platform,omitempty"`
-	UpdatedAt         string `json:"updated_at,omitempty"`
-}
-
-type effectiveSettingsResponse struct {
-	Settings []effectiveSettingResponse `json:"settings"`
-}
 
 type EffectiveSubtitleAppearanceView struct {
 	Key               string `json:"key"`
@@ -285,222 +239,6 @@ var settingsRegistry = map[string]settingSpec{
 
 // --- Handler methods ---
 
-// HandleListSettings handles GET /settings.
-func (h *SettingsHandler) HandleListSettings(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-
-	entries, err := store.ListSettings(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list settings")
-		return
-	}
-
-	resp := settingsListResponse{
-		Settings: make([]settingResponse, 0, len(entries)),
-	}
-	for _, e := range entries {
-		if !keyUsesUserScope(e.Key) {
-			continue
-		}
-		resp.Settings = append(resp.Settings, settingResponse{
-			Key:   e.Key,
-			Value: e.Value,
-		})
-	}
-
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleGetSetting handles GET /settings/{key}.
-func (h *SettingsHandler) HandleGetSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	key := chi.URLParam(r, "key")
-
-	if key == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Setting key is required")
-		return
-	}
-	if !keyUsesUserScope(key) {
-		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("%s is not a %s setting", key, scopeUser))
-		return
-	}
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-
-	value, err := store.GetSetting(r.Context(), key)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to get setting")
-		return
-	}
-
-	if value == "" {
-		writeError(w, http.StatusNotFound, "not_found", "Setting not found")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, settingResponse{
-		Key:   key,
-		Value: value,
-	})
-}
-
-// HandleSetSetting handles PUT /settings/{key}.
-func (h *SettingsHandler) HandleSetSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	key := chi.URLParam(r, "key")
-
-	if key == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Setting key is required")
-		return
-	}
-	if !keyUsesUserScope(key) {
-		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("%s is not a %s setting", key, scopeUser))
-		return
-	}
-
-	var req setSettingRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := validateRegisteredSetting(key, req.Value, scopeUser); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-
-	if err := h.syncLegacyUserSetting(r.Context(), store, userID, key, &req.Value); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to set setting")
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// HandleDeleteSetting handles DELETE /settings/{key}.
-func (h *SettingsHandler) HandleDeleteSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	key := chi.URLParam(r, "key")
-
-	if key == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Setting key is required")
-		return
-	}
-	if !keyUsesUserScope(key) {
-		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("%s is not a %s setting", key, scopeUser))
-		return
-	}
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-
-	if err := h.syncLegacyUserSetting(r.Context(), store, userID, key, nil); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to delete setting")
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// HandleGetDeviceSetting handles GET /settings/device/{key}.
-func (h *SettingsHandler) HandleGetDeviceSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID, ok := activeProfileIDFromRequest(w, r)
-	if !ok {
-		return
-	}
-	key := chi.URLParam(r, "key")
-	device := deviceMetadataFromRequest(r)
-
-	if key == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Setting key is required")
-		return
-	}
-	requestedKey := key
-	key = canonicalDeviceSettingKey(key)
-	if !keyUsesDeviceScope(key) {
-		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("%s is not a %s setting", key, scopeDevice))
-		return
-	}
-	if device.DeviceID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Device id is required")
-		return
-	}
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-	h.registerRequestDevice(r.Context(), store, profileID, device)
-
-	value, err := getDeviceSettingWithLegacyFallback(r.Context(), store, profileID, device.DeviceID, key)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to get device setting")
-		return
-	}
-	if value == nil {
-		writeError(w, http.StatusNotFound, "not_found", "Setting not found")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, settingResponse{
-		Key:   requestedKey,
-		Value: value.Value,
-	})
-}
-
-// HandleSetDeviceSetting handles PUT /settings/device/{key}.
-func (h *SettingsHandler) HandleSetDeviceSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID, ok := activeProfileIDFromRequest(w, r)
-	if !ok {
-		return
-	}
-	cmd := DeviceSettingCommand{
-		UserID:    userID,
-		ProfileID: profileID,
-		Device:    deviceMetadataFromRequest(r),
-		Key:       chi.URLParam(r, "key"),
-	}
-	// The target is judged before the body is read, as it always was, so a
-	// request that is wrong in both ways is refused for the same reason.
-	if err := validateDeviceSettingTarget(&cmd); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	var req setSettingRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if err := h.SetDeviceSetting(r.Context(), cmd, req.Value); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
 // DeviceSettingCommand is one device-scoped setting write or delete: the
 // account, the acting profile, the device the client declared in its headers,
 // and the setting key.
@@ -537,20 +275,41 @@ func DeviceMetadataFromHeaders(h http.Header) DeviceMetadata {
 func NewDeviceMetadata(id, name, platform string) DeviceMetadata {
 	return DeviceMetadata{
 		DeviceID:       clampHeaderValue(id, 128),
-		DeviceName:     clampHeaderValue(name, 120),
-		DevicePlatform: clampHeaderValue(platform, 40),
+		DeviceName:     clampHeaderValue(headerText(name), MaxDeviceNameRunes),
+		DevicePlatform: clampHeaderValue(headerText(platform), 40),
 	}
 }
 
+// headerText returns a display header value as valid UTF-8, which the device
+// registry needs to store it. A value that is not valid UTF-8 is read as
+// ISO-8859-1, the charset HTTP header text historically used: a Tizen TV sends
+// a French name such as "Téléviseur" that way.
+func headerText(value string) string {
+	if utf8.ValidString(value) {
+		return value
+	}
+	runes := make([]rune, len(value))
+	for i := range len(value) {
+		runes[i] = rune(value[i])
+	}
+	return string(runes)
+}
+
 // SetDeviceSetting validates and stores a device-scoped setting for the
-// acting profile, keeping the canonical runtime settings in sync. v1 PUT
-// /settings/device/{key} and v2 updateSubtitleAppearanceDeviceOverride both
-// go through it; a *APIError is a decision the caller renders.
+// acting profile, keeping the canonical runtime settings in sync. v2
+// updateSubtitleAppearanceDeviceOverride goes through it; a *APIError is a
+// decision the caller renders. A value the canonical schema cannot hold is
+// refused: readers resolve the canonical rows, so storing it in the legacy row
+// alone would accept a write no reader ever serves.
 func (h *SettingsHandler) SetDeviceSetting(ctx context.Context, cmd DeviceSettingCommand, value string) error {
 	if err := validateDeviceSettingTarget(&cmd); err != nil {
 		return err
 	}
 	if err := validateRegisteredSetting(cmd.Key, value, scopeDevice); err != nil {
+		return fieldError("value", err.Error())
+	}
+	writes, err := planLegacyRuntimeSettings(cmd.Key, &value)
+	if err != nil {
 		return fieldError("value", err.Error())
 	}
 	store, err := h.storeProvider.ForUser(ctx, cmd.UserID)
@@ -565,16 +324,15 @@ func (h *SettingsHandler) SetDeviceSetting(ctx context.Context, cmd DeviceSettin
 		Key:            cmd.Key,
 		Value:          value,
 	}
-	if err := h.syncLegacyDeviceSetting(ctx, store, cmd.UserID, entry, &value); err != nil {
+	if err := h.syncLegacyDeviceSetting(ctx, store, cmd.UserID, entry, &value, writes); err != nil {
 		return apiError(http.StatusInternalServerError, "internal_error", "Failed to set device setting")
 	}
 	return nil
 }
 
 // DeleteDeviceSetting removes a device-scoped setting for the acting profile
-// (and its legacy alias row), refreshing the device registry as the v1 route
-// does. v1 DELETE /settings/device/{key} and v2
-// deleteSubtitleAppearanceDeviceOverride both go through it.
+// (and its legacy alias row), refreshing the device registry. v2
+// deleteSubtitleAppearanceDeviceOverride goes through it.
 func (h *SettingsHandler) DeleteDeviceSetting(ctx context.Context, cmd DeviceSettingCommand) error {
 	if err := validateDeviceSettingTarget(&cmd); err != nil {
 		return err
@@ -586,31 +344,17 @@ func (h *SettingsHandler) DeleteDeviceSetting(ctx context.Context, cmd DeviceSet
 	h.registerRequestDevice(ctx, store, cmd.ProfileID, cmd.Device)
 
 	entry := userstore.DeviceSettingEntry{ProfileID: cmd.ProfileID, DeviceID: cmd.Device.DeviceID, Key: cmd.Key}
-	if err := h.syncLegacyDeviceSetting(ctx, store, cmd.UserID, entry, nil); err != nil {
+	writes, err := planLegacyRuntimeSettings(cmd.Key, nil)
+	if err != nil {
+		// A key with no canonical target still clears its legacy row.
+		slog.WarnContext(ctx, "legacy device setting has no canonical representation; clearing legacy row only",
+			"component", "api", "key", cmd.Key, "error", err)
+		writes = nil
+	}
+	if err := h.syncLegacyDeviceSetting(ctx, store, cmd.UserID, entry, nil, writes); err != nil {
 		return apiError(http.StatusInternalServerError, "internal_error", "Failed to delete device setting")
 	}
 	return nil
-}
-
-// HandleDeleteDeviceSetting handles DELETE /settings/device/{key}.
-func (h *SettingsHandler) HandleDeleteDeviceSetting(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID, ok := activeProfileIDFromRequest(w, r)
-	if !ok {
-		return
-	}
-	cmd := DeviceSettingCommand{
-		UserID:    userID,
-		ProfileID: profileID,
-		Device:    deviceMetadataFromRequest(r),
-		Key:       chi.URLParam(r, "key"),
-	}
-	if err := h.DeleteDeviceSetting(r.Context(), cmd); err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func planLegacyRuntimeSettings(key string, value *string) ([]profileSettingSync, error) {
@@ -641,89 +385,17 @@ func planLegacyRuntimeSettings(key string, value *string) ([]profileSettingSync,
 	return out, nil
 }
 
-// syncLegacyUserSetting commits the account-wide legacy row and its
-// profile-scoped canonical fan-out together. The old endpoint was shared by
-// every household profile, so mirroring only the active profile would change
-// its shipped semantics.
-func (h *SettingsHandler) syncLegacyUserSetting(
-	ctx context.Context,
-	store userstore.UserStore,
-	userID int,
-	key string,
-	value *string,
-) error {
-	writes, err := planLegacyRuntimeSettings(key, value)
-	if err != nil {
-		// The surviving v1 route historically accepted its registry validation.
-		// Some JSON entries are intentionally looser than the new typed schema;
-		// preserve their successful legacy write instead of changing 204 to 500.
-		slog.WarnContext(ctx, "legacy user setting has no canonical representation; preserving legacy write",
-			"component", "api", "key", key, "error", err)
-		writes = nil
-	}
-	transactioner, ok := store.(userstore.PreferenceSettingsTransactioner)
-	if !ok {
-		return fmt.Errorf("user store does not support atomic preference settings synchronization")
-	}
-	type changedProfile struct {
-		profileID string
-		keys      []string
-	}
-	var changed []changedProfile
-	err = transactioner.WithPreferenceSettingsTransaction(ctx, func(tx userstore.PreferenceSettingsWriter) error {
-		if value == nil {
-			if err := tx.DeleteSetting(ctx, key); err != nil {
-				return err
-			}
-		} else if err := tx.SetSetting(ctx, key, *value); err != nil {
-			return err
-		}
-		profileIDs, err := tx.ListProfileIDs(ctx)
-		if err != nil {
-			return fmt.Errorf("listing profiles for settings synchronization: %w", err)
-		}
-		changed = make([]changedProfile, 0, len(profileIDs))
-		for _, profileID := range profileIDs {
-			keys, err := writeCanonicalSettingsSync(ctx, tx, userstore.SettingIdentity{
-				Scope: settingscontract.ScopeProfile, ProfileID: profileID,
-			}, writes)
-			if err != nil {
-				return err
-			}
-			changed = append(changed, changedProfile{profileID: profileID, keys: keys})
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, profile := range changed {
-		for _, changedKey := range profile.keys {
-			publishUserSettingsEvent(ctx, h.EventsHub, userID, profile.profileID,
-				changedKey, string(settingscontract.ScopeProfile))
-		}
-	}
-	return nil
-}
-
-// syncLegacyDeviceSetting mirrors a shipped device-setting mutation to its
-// profile_device canonical rows. Alias cleanup participates in the same
-// transaction, so a failure cannot leave the two spellings disagreeing.
+// syncLegacyDeviceSetting applies a shipped device-setting mutation and its
+// planned profile_device canonical writes. Alias cleanup participates in the
+// same transaction, so a failure cannot leave the two spellings disagreeing.
 func (h *SettingsHandler) syncLegacyDeviceSetting(
 	ctx context.Context,
 	store userstore.UserStore,
 	userID int,
 	entry userstore.DeviceSettingEntry,
 	value *string,
+	writes []profileSettingSync,
 ) error {
-	writes, err := planLegacyRuntimeSettings(entry.Key, value)
-	if err != nil {
-		// Keep the established loose JSON endpoint compatible when a syntactically
-		// valid legacy document cannot satisfy the stricter canonical schema.
-		slog.WarnContext(ctx, "legacy device setting has no canonical representation; preserving legacy write",
-			"component", "api", "key", entry.Key, "error", err)
-		writes = nil
-	}
 	base := userstore.SettingIdentity{
 		Scope:     settingscontract.ScopeProfileDevice,
 		ProfileID: entry.ProfileID, DeviceID: entry.DeviceID,
@@ -781,64 +453,12 @@ func planInheritedLegacyUserSettings(
 	return out, nil
 }
 
-// HandleGetEffectiveSettings handles GET /settings/effective?keys=key1,key2
-func (h *SettingsHandler) HandleGetEffectiveSettings(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID, ok := activeProfileIDFromRequest(w, r)
-	if !ok {
-		return
-	}
-	keysParam := strings.TrimSpace(r.URL.Query().Get("keys"))
-	if keysParam == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Query parameter keys is required")
-		return
-	}
-
-	store, err := h.storeProvider.ForUser(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to access user store")
-		return
-	}
-
-	device := deviceMetadataFromRequest(r)
-	h.registerRequestDevice(r.Context(), store, profileID, device)
-	keys := parseSettingKeys(keysParam)
-	resp := effectiveSettingsResponse{
-		Settings: make([]effectiveSettingResponse, 0, len(keys)),
-	}
-	for _, key := range keys {
-		resolved, err := h.resolveEffectiveSetting(r.Context(), store, profileID, device, key)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to resolve effective settings")
-			return
-		}
-		resp.Settings = append(resp.Settings, resolved)
-	}
-
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleGetEffectiveSubtitleAppearance handles GET /settings/subtitle_appearance/effective.
-func (h *SettingsHandler) HandleGetEffectiveSubtitleAppearance(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID, ok := activeProfileIDFromRequest(w, r)
-	if !ok {
-		return
-	}
-	resp, err := h.EffectiveSubtitleAppearance(r.Context(), userID, profileID, deviceMetadataFromRequest(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// EffectiveSubtitleAppearance resolves the subtitle_appearance setting for
-// the acting profile on the declared device (device override over the
-// profile-wide value), refreshing the device registry as a side effect. v1
-// GET /settings/subtitle_appearance/effective and v2
-// getEffectiveSubtitleAppearance both answer from it.
+// EffectiveSubtitleAppearance resolves the subtitle appearance for the acting
+// profile on the declared device from the canonical
+// playback.subtitle_appearance rows the clients and the companion device
+// mutations write: the profile_device override over the profile-wide value,
+// the contract's resolution order. It refreshes the device registry as a side
+// effect. v2 getEffectiveSubtitleAppearance answers from it.
 func (h *SettingsHandler) EffectiveSubtitleAppearance(ctx context.Context, userID int, profileID string, device DeviceMetadata) (EffectiveSubtitleAppearanceView, error) {
 	store, err := h.storeProvider.ForUser(ctx, userID)
 	if err != nil {
@@ -846,52 +466,70 @@ func (h *SettingsHandler) EffectiveSubtitleAppearance(ctx context.Context, userI
 	}
 	h.registerRequestDevice(ctx, store, profileID, device)
 
-	resolved, err := h.resolveEffectiveSetting(ctx, store, profileID, device, SubtitleAppearanceSettingKey)
+	// device_id names the device an override belongs to, so it is set only
+	// when one is found below, as the v2 schema documents.
+	view := EffectiveSubtitleAppearanceView{
+		Key:            SubtitleAppearanceSettingKey,
+		ProfileID:      profileID,
+		DeviceName:     device.DeviceName,
+		DevicePlatform: device.DevicePlatform,
+	}
+	profileRow, err := store.GetSettingValue(ctx, userstore.SettingIdentity{
+		Key: settingskeys.PlaybackSubtitleAppearance, Scope: settingscontract.ScopeProfile, ProfileID: profileID,
+	})
 	if err != nil {
 		return EffectiveSubtitleAppearanceView{}, apiError(http.StatusInternalServerError, "internal_error", "Failed to get setting")
 	}
-
-	return EffectiveSubtitleAppearanceView{
-		Key:               SubtitleAppearanceSettingKey,
-		ProfileID:         resolved.ProfileID,
-		GlobalValue:       resolved.UserValue,
-		DeviceValue:       resolved.DeviceValue,
-		EffectiveValue:    resolved.EffectiveValue,
-		HasDeviceOverride: resolved.HasDeviceOverride,
-		DeviceID:          resolved.DeviceID,
-		DeviceName:        resolved.DeviceName,
-		DevicePlatform:    resolved.DevicePlatform,
-		UpdatedAt:         resolved.UpdatedAt,
-	}, nil
+	if profileRow != nil {
+		view.GlobalValue = compactSettingJSON(profileRow.Value)
+		view.EffectiveValue = view.GlobalValue
+	}
+	if device.DeviceID == "" {
+		return view, nil
+	}
+	deviceRow, err := store.GetSettingValue(ctx, userstore.SettingIdentity{
+		Key: settingskeys.PlaybackSubtitleAppearance, Scope: settingscontract.ScopeProfileDevice,
+		ProfileID: profileID, DeviceID: device.DeviceID,
+	})
+	if err != nil {
+		return EffectiveSubtitleAppearanceView{}, apiError(http.StatusInternalServerError, "internal_error", "Failed to get setting")
+	}
+	if deviceRow != nil {
+		view.DeviceValue = compactSettingJSON(deviceRow.Value)
+		view.EffectiveValue = view.DeviceValue
+		view.HasDeviceOverride = true
+		view.DeviceID = device.DeviceID
+		view.UpdatedAt = deviceRow.UpdatedAt
+		// The device name and platform live on the row the companion PUT
+		// wrote, so a GET that declares only the device id still reports them.
+		registered, err := store.GetDeviceSetting(ctx, profileID, device.DeviceID, SubtitleAppearanceSettingKey)
+		if err != nil {
+			return EffectiveSubtitleAppearanceView{}, apiError(http.StatusInternalServerError, "internal_error", "Failed to get setting")
+		}
+		if registered != nil {
+			view.DeviceName = registered.DeviceName
+			view.DevicePlatform = registered.DevicePlatform
+		}
+	}
+	return view, nil
 }
 
-// HandleSetSubtitleAppearanceDeviceOverride handles PUT /settings/device/subtitle_appearance.
-func (h *SettingsHandler) HandleSetSubtitleAppearanceDeviceOverride(w http.ResponseWriter, r *http.Request) {
-	routeCtx := chi.NewRouteContext()
-	routeCtx.URLParams.Add("key", SubtitleAppearanceSettingKey)
-	h.HandleSetDeviceSetting(w, r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, routeCtx)))
-}
-
-// HandleDeleteSubtitleAppearanceDeviceOverride handles DELETE /settings/device/subtitle_appearance.
-func (h *SettingsHandler) HandleDeleteSubtitleAppearanceDeviceOverride(w http.ResponseWriter, r *http.Request) {
-	routeCtx := chi.NewRouteContext()
-	routeCtx.URLParams.Add("key", SubtitleAppearanceSettingKey)
-	h.HandleDeleteDeviceSetting(w, r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, routeCtx)))
+// compactSettingJSON renders a stored setting value as compact JSON, dropping
+// the spaces Postgres jsonb adds. jsonb also reorders object keys while SQLite
+// keeps them as sent, so the two backends can still return different strings
+// for the same document; compare the values as JSON, not as strings.
+func compactSettingJSON(value json.RawMessage) string {
+	var out bytes.Buffer
+	if err := json.Compact(&out, value); err != nil {
+		return string(value)
+	}
+	return out.String()
 }
 
 type DeviceMetadata struct {
 	DeviceID       string
 	DeviceName     string
 	DevicePlatform string
-}
-
-func activeProfileIDFromRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
-	profileID := strings.TrimSpace(apimw.GetProfileID(r.Context()))
-	if profileID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "X-Profile-Id header is required")
-		return "", false
-	}
-	return profileID, true
 }
 
 func deviceMetadataFromRequest(r *http.Request) DeviceMetadata {
@@ -904,31 +542,7 @@ func (h *SettingsHandler) registerRequestDevice(
 	profileID string,
 	device DeviceMetadata,
 ) {
-	if strings.TrimSpace(profileID) == "" || strings.TrimSpace(device.DeviceID) == "" {
-		return
-	}
-	if store == nil {
-		return
-	}
-	if !h.shouldRegisterDevice(profileID, device.DeviceID) {
-		return
-	}
-	registry, ok := store.(userstore.DeviceRegistry)
-	if !ok {
-		return
-	}
-	if err := registry.RegisterDevice(ctx, userstore.DeviceEntry{
-		ProfileID:      profileID,
-		DeviceID:       device.DeviceID,
-		DeviceName:     device.DeviceName,
-		DevicePlatform: device.DevicePlatform,
-	}); err != nil {
-		slog.WarnContext(ctx, "failed to register request device", "component", "api",
-			"profile_id", profileID,
-			"device_id", device.DeviceID,
-			"error", err,
-		)
-	}
+	h.DeviceSightings.Record(ctx, store, profileID, device)
 }
 
 func clampHeaderValue(value string, maxLen int) string {
@@ -938,24 +552,6 @@ func clampHeaderValue(value string, maxLen int) string {
 		return value
 	}
 	return string(runes[:maxLen])
-}
-
-func parseSettingKeys(raw string) []string {
-	parts := strings.Split(raw, ",")
-	keys := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
-		key := strings.TrimSpace(part)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
-	}
-	return keys
 }
 
 func validateRegisteredSetting(key, value string, expectedScope settingsScope) error {
@@ -1000,21 +596,6 @@ func keyUsesDeviceScope(key string) bool {
 	return ok && spec.Scope == scopeDevice
 }
 
-func isMigratedPlaybackSetting(key string) bool {
-	key = canonicalDeviceSettingKey(key)
-	switch key {
-	case "playback.preferred_quality",
-		"playback.audio_language",
-		"playback.auto_skip_intro",
-		"playback.auto_skip_credits",
-		"playback.auto_play_next",
-		canonicalNextUpPromptSettingKey:
-		return true
-	default:
-		return false
-	}
-}
-
 // canonicalDeviceSettingKey keeps the Android key shipped before the server's
 // canonical playback namespace was finalized working without storing two
 // independent values. New clients should use playback.next_up_prompt_seconds.
@@ -1030,30 +611,6 @@ func legacyDeviceSettingKey(key string) (string, bool) {
 		return legacyAndroidNextUpPromptSettingKey, true
 	}
 	return "", false
-}
-
-// getDeviceSettingWithLegacyFallback is a read-only canonical-first lookup for
-// the Android key used before the playback namespace was finalized. Canonical
-// PUT and DELETE requests own migration and cleanup.
-func getDeviceSettingWithLegacyFallback(
-	ctx context.Context,
-	store userstore.UserStore,
-	profileID, deviceID, key string,
-) (*userstore.DeviceSettingEntry, error) {
-	override, err := store.GetDeviceSetting(ctx, profileID, deviceID, key)
-	if err != nil || override != nil {
-		return override, err
-	}
-
-	legacyKey, ok := legacyDeviceSettingKey(key)
-	if !ok {
-		return nil, nil
-	}
-	return store.GetDeviceSetting(ctx, profileID, deviceID, legacyKey)
-}
-
-func usesLegacyUserFallback(key string) bool {
-	return key == SubtitleAppearanceSettingKey
 }
 
 func validateEnumSetting(key string, allowed ...string) func(string) error {
@@ -1153,109 +710,6 @@ func validateJSONSetting(key string) func(string) error {
 	}
 }
 
-func (h *SettingsHandler) resolveEffectiveSetting(
-	ctx context.Context,
-	store userstore.UserStore,
-	profileID string,
-	device DeviceMetadata,
-	key string,
-) (effectiveSettingResponse, error) {
-	requestedKey := key
-	key = canonicalDeviceSettingKey(key)
-	spec, hasSpec := settingsRegistry[key]
-	resolved := effectiveSettingResponse{
-		Key:            requestedKey,
-		ProfileID:      profileID,
-		DeviceID:       device.DeviceID,
-		DeviceName:     device.DeviceName,
-		DevicePlatform: device.DevicePlatform,
-	}
-
-	if hasSpec && spec.Scope == scopeDevice {
-		resolved.EffectiveValue = ""
-		resolved.Source = "default"
-		if spec.DefaultValue != "" {
-			resolved.EffectiveValue = spec.DefaultValue
-		} else {
-			resolved.Source = "unset"
-		}
-		if device.DeviceID != "" {
-			override, err := getDeviceSettingWithLegacyFallback(ctx, store, profileID, device.DeviceID, key)
-			if err != nil {
-				return effectiveSettingResponse{}, err
-			}
-			if override != nil {
-				resolved.DeviceValue = override.Value
-				resolved.EffectiveValue = override.Value
-				resolved.Source = "device"
-				resolved.HasDeviceOverride = true
-				resolved.DeviceName = override.DeviceName
-				resolved.DevicePlatform = override.DevicePlatform
-				resolved.UpdatedAt = override.UpdatedAt
-				return resolved, nil
-			}
-			if isMigratedPlaybackSetting(key) {
-				legacyValue, err := store.GetSetting(ctx, key)
-				if err != nil {
-					return effectiveSettingResponse{}, err
-				}
-				if legacyValue != "" {
-					entry := userstore.DeviceSettingEntry{
-						ProfileID:      profileID,
-						DeviceID:       device.DeviceID,
-						DeviceName:     device.DeviceName,
-						DevicePlatform: device.DevicePlatform,
-						Key:            key,
-						Value:          legacyValue,
-					}
-					if err := store.SetDeviceSetting(ctx, entry); err != nil {
-						return effectiveSettingResponse{}, err
-					}
-					resolved.DeviceValue = legacyValue
-					resolved.EffectiveValue = legacyValue
-					resolved.Source = "device"
-					resolved.HasDeviceOverride = true
-					return resolved, nil
-				}
-			}
-		}
-		if usesLegacyUserFallback(key) {
-			legacyValue, err := store.GetSetting(ctx, key)
-			if err != nil {
-				return effectiveSettingResponse{}, err
-			}
-			if legacyValue != "" {
-				resolved.UserValue = legacyValue
-				resolved.EffectiveValue = legacyValue
-				resolved.Source = "user"
-				return resolved, nil
-			}
-		}
-		return resolved, nil
-	}
-
-	userValue, err := store.GetSetting(ctx, key)
-	if err != nil {
-		return effectiveSettingResponse{}, err
-	}
-	resolved.UserValue = userValue
-	resolved.EffectiveValue = userValue
-	resolved.Source = "user"
-
-	if resolved.EffectiveValue != "" {
-		return resolved, nil
-	}
-
-	if hasSpec && spec.DefaultValue != "" {
-		resolved.EffectiveValue = spec.DefaultValue
-		resolved.Source = "default"
-		return resolved, nil
-	}
-
-	resolved.Source = "unset"
-	return resolved, nil
-}
-
 const defaultCardQuickActionMode = "both"
 
 // isCardQuickActionMode reports whether v is one of the ui.card_quick_actions
@@ -1284,16 +738,6 @@ type OverlayConfigView struct {
 	Defaults            string `json:"defaults,omitempty"`
 	QuickActionsEnabled bool   `json:"quick_actions_enabled"`
 	QuickActionsDefault string `json:"quick_actions_default"`
-}
-
-// HandleGetOverlayConfig returns the server-wide overlay configuration.
-// Available to all authenticated users (not admin-only). Enabled and
-// QuickActionsEnabled are only the defaults for profiles that have not chosen:
-// an explicit ui.card_overlays_enabled / ui.card_quick_actions_enabled profile
-// setting overrides them in either direction.
-func (h *SettingsHandler) HandleGetOverlayConfig(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "private, no-cache")
-	writeJSON(w, http.StatusOK, h.OverlayConfig(r.Context()))
 }
 
 // OverlayConfig reads the server-wide overlay defaults. v1 GET

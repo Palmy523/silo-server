@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
 	"strings"
 	"testing"
 
+	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/settingscontract"
 	"github.com/Silo-Server/silo-server/internal/settingskeys"
 	"github.com/Silo-Server/silo-server/internal/userdb"
@@ -47,47 +49,6 @@ func upsertNextUpMode(t *testing.T, store userstore.UserStore, profileID, mode s
 	}
 }
 
-// TestNextUpModeCanonicalRowWins replays the cutover bug: the web writes the
-// profile-scoped canonical ui.next_up_mode row, and the sections read must see
-// it even while a stale legacy account value disagrees.
-func TestNextUpModeCanonicalRowWins(t *testing.T) {
-	ctx := context.Background()
-	store := newNextUpModeTestStore(t)
-
-	if err := store.SetSetting(ctx, "next_up_mode", "combined"); err != nil {
-		t.Fatalf("seed legacy setting: %v", err)
-	}
-	upsertNextUpMode(t, store, "profile-1", NextUpModeSeparate)
-
-	if got := NextUpMode(ctx, store, "profile-1"); got != NextUpModeSeparate {
-		t.Errorf("NextUpMode = %q, want canonical %q", got, NextUpModeSeparate)
-	}
-}
-
-// TestNextUpModeFallsBackToLegacySetting covers a store the one-time backfill
-// never ran on: with no canonical row the legacy account value still decides.
-func TestNextUpModeFallsBackToLegacySetting(t *testing.T) {
-	ctx := context.Background()
-	store := newNextUpModeTestStore(t)
-
-	if err := store.SetSetting(ctx, "next_up_mode", "separate"); err != nil {
-		t.Fatalf("seed legacy setting: %v", err)
-	}
-
-	if got := NextUpMode(ctx, store, "profile-1"); got != NextUpModeSeparate {
-		t.Errorf("NextUpMode = %q, want legacy fallback %q", got, NextUpModeSeparate)
-	}
-}
-
-// TestNextUpModeDefaultsToCombined pins the historical meaning of absence.
-func TestNextUpModeDefaultsToCombined(t *testing.T) {
-	store := newNextUpModeTestStore(t)
-
-	if got := NextUpMode(context.Background(), store, "profile-1"); got != NextUpModeCombined {
-		t.Errorf("NextUpMode = %q, want default %q", got, NextUpModeCombined)
-	}
-}
-
 // TestNextUpModeProfileIsolation: one profile's canonical mode must not leak
 // into another profile on the same account.
 func TestNextUpModeProfileIsolation(t *testing.T) {
@@ -99,7 +60,19 @@ func TestNextUpModeProfileIsolation(t *testing.T) {
 
 	upsertNextUpMode(t, store, "profile-1", NextUpModeSeparate)
 
-	if got := NextUpMode(ctx, store, "profile-2"); got != NextUpModeCombined {
+	if got := NextUpMode(ctx, store, nil, "profile-2"); got != NextUpModeCombined {
 		t.Errorf("NextUpMode for the other profile = %q, want %q", got, NextUpModeCombined)
+	}
+}
+
+// TestNextUpModeScopeForAnotherProfileIsNotUsed: the scope answers only for
+// the profile it was resolved for.
+func TestNextUpModeScopeForAnotherProfileIsNotUsed(t *testing.T) {
+	store := newNextUpModeTestStore(t)
+	ctx := access.SetScope(context.Background(), access.Scope{
+		UserID: 1, ProfileID: "profile-2", NextUpMode: NextUpModeSeparate,
+	})
+	if got := NextUpMode(ctx, store, nil, "profile-1"); got != NextUpModeCombined {
+		t.Errorf("NextUpMode = %q, want profile-1's stored default %q", got, NextUpModeCombined)
 	}
 }

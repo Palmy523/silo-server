@@ -1,18 +1,17 @@
-import { useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   ConnectionCheckAction,
   useConnectionCheck,
 } from "@/components/admin/ConnectionCheckAction";
 import { MobilePushPrivacyDisclosure } from "@/components/notifications/MobilePushPrivacyDisclosure";
-import { Button } from "@/components/ui/button";
 import { useSettingsForm } from "@/hooks/useSettingsForm";
-import {
-  RECOMMENDATION_PROVIDER_OPTIONS,
-  matchRecommendationProviderPreset,
-  type RecommendationProviderPreset,
-} from "@/lib/recommendation-provider-presets";
+import { useT } from "@/i18n";
+import { MARKER_SHARING_DISCLOSURE_KEY } from "@/lib/markers";
+import { EmbeddingProviderField } from "@/pages/admin-settings/AIProviders";
+import { ModelField } from "@/pages/admin-settings/AIModelField";
 import { SettingField } from "@/pages/admin-settings/SettingField";
+import { markerSources, useMarkerSourceDraft } from "@/pages/admin-settings/useMarkerSourceDraft";
 
 import { StepFrame, StepSection, StepSkeleton } from "../StepFrame";
 import { useStepSubmit, useStepSummary } from "../useStep";
@@ -20,28 +19,47 @@ import { useStepSubmit, useStepSummary } from "../useStep";
 const APPLE_PUSH_KEY = "notifications.apple_push_delivery_enabled";
 const ANDROID_PUSH_KEY = "notifications.android_push_delivery_enabled";
 
+const SHARE_MARKERS_KEY = "markers.share_by_default";
+
+const MARKER_KEYS = [
+  "markers.mode",
+  "markers.lazy_playback",
+  "markers.online_storage",
+  SHARE_MARKERS_KEY,
+];
+
+const SERVER_BANDWIDTH_KEY = "download.server_bandwidth_mbps";
+const USER_BANDWIDTH_KEY = "download.user_bandwidth_mbps";
 const DOWNLOAD_KEYS = [
   "download.enabled",
-  "download.server_bandwidth_mbps",
-  "download.user_bandwidth_mbps",
+  SERVER_BANDWIDTH_KEY,
+  USER_BANDWIDTH_KEY,
   "download.max_concurrent_per_user",
 ];
 
-const RECS_KEYS = [
-  "recommendations.enabled",
-  "recommendations.embedding_base_url",
-  "recommendations.embedding_model",
-  "recommendations.embedding_auth_token",
-];
+const EMBEDDING_PROVIDER_KEY = "recommendations.embedding_provider_id";
+const EMBEDDING_MODEL_KEY = "recommendations.embedding_model";
+const RECS_KEYS = ["recommendations.enabled", EMBEDDING_PROVIDER_KEY, EMBEDDING_MODEL_KEY];
 
-const KEYS = [APPLE_PUSH_KEY, ANDROID_PUSH_KEY, ...DOWNLOAD_KEYS, ...RECS_KEYS];
+const KEYS = [APPLE_PUSH_KEY, ANDROID_PUSH_KEY, ...MARKER_KEYS, ...DOWNLOAD_KEYS, ...RECS_KEYS];
 
 export function FeaturesStep() {
-  const form = useSettingsForm({ keys: useMemo(() => KEYS, []) });
-  const { handleSubmit, busy } = useStepSubmit("features", form, "Failed to save");
+  const t = useT();
+  const form = useSettingsForm({ keys: KEYS });
+  const { handleSubmit, busy } = useStepSubmit("features", form, t("web.setup.wizard.saveFailed"));
   const recsCheck = useConnectionCheck("recommendations_embedding", form, RECS_KEYS);
   const [showDisclosure, setShowDisclosure] = useState(false);
-  const [presetId, setPresetId] = useState<string | null>(null);
+  const sharePrefilled = useRef(false);
+
+  // A new server shares markers by default only once this choice is saved,
+  // so stage the switch's on default while nothing is stored. Continuing
+  // saves it; leaving the step unsaved keeps sharing off.
+  const { loaded, getPersistedValue, setValue } = form;
+  useEffect(() => {
+    if (sharePrefilled.current || !loaded) return;
+    sharePrefilled.current = true;
+    if (getPersistedValue(SHARE_MARKERS_KEY) === "") setValue(SHARE_MARKERS_KEY, "true");
+  }, [loaded, getPersistedValue, setValue]);
 
   // Both push keys are written together; either still on means push is on.
   // The snapshot carries the server default (on) for a fresh install, so the
@@ -49,55 +67,78 @@ export function FeaturesStep() {
   const pushEnabled =
     form.getValue(APPLE_PUSH_KEY) === "true" || form.getValue(ANDROID_PUSH_KEY) === "true";
   const downloadsEnabled = form.getValue("download.enabled") === "true";
+  // A field hidden by the switch above it stays in view, marked as changed,
+  // while it holds an unsaved edit, so Continue never saves a value the admin
+  // can't see.
+  const serverBandwidthKept = !downloadsEnabled && form.isDirty(SERVER_BANDWIDTH_KEY);
+  const userBandwidthKept = !downloadsEnabled && form.isDirty(USER_BANDWIDTH_KEY);
   const recsEnabled = form.getValue("recommendations.enabled") === "true";
+  const embeddingProviderKept = !recsEnabled && form.isDirty(EMBEDDING_PROVIDER_KEY);
+  const embeddingModelKept = !recsEnabled && form.isDirty(EMBEDDING_MODEL_KEY);
+  const markerMode = form.getValue("markers.mode");
+  const { online: onlineMarkersEnabled, local: localMarkersEnabled } = markerSources(markerMode);
+  const onlineMarkerStorage = form.getValue("markers.online_storage") || "stored";
+  // The storage choice stays in view while it holds an edit, after online
+  // markers are turned off.
+  const onlineStorageKept = !onlineMarkersEnabled && form.isDirty("markers.online_storage");
+  // Unset reads as on, the default the effect above stages.
+  const shareMarkers = form.getValue(SHARE_MARKERS_KEY) !== "false";
 
-  const baseUrl = form.getValue("recommendations.embedding_base_url");
-  const model = form.getValue("recommendations.embedding_model");
-  const activePreset =
-    RECOMMENDATION_PROVIDER_OPTIONS.find((p) => p.id === presetId) ??
-    matchRecommendationProviderPreset(baseUrl, model) ??
-    null;
-  const tokenConfigured = form.sensitiveConfigured.includes("recommendations.embedding_auth_token");
-  const showToken =
-    activePreset?.needsToken ??
-    (form.getValue("recommendations.embedding_auth_token") !== "" || tokenConfigured);
+  const embeddingProviderID = form.getValue(EMBEDDING_PROVIDER_KEY);
 
   const enabledFeatures = [
-    pushEnabled ? "Push" : null,
-    downloadsEnabled ? "Downloads" : null,
-    recsEnabled ? "Recommendations" : null,
+    onlineMarkersEnabled || localMarkersEnabled ? t("web.setup.features.summarySkipMarkers") : null,
+    pushEnabled ? t("web.setup.features.summaryPush") : null,
+    downloadsEnabled ? t("web.setup.features.downloads") : null,
+    recsEnabled ? t("web.setup.features.recommendations") : null,
   ].filter(Boolean);
-  useStepSummary("features", enabledFeatures.length ? enabledFeatures.join(", ") : "Nothing extra");
+  useStepSummary(
+    "features",
+    enabledFeatures.length ? enabledFeatures.join(", ") : t("web.setup.features.summaryNone"),
+  );
 
+  // Switching back to how the switch read when saved takes both keys back,
+  // rather than writing a platform whose saved value differs.
+  const savedPushEnabled =
+    form.getPersistedValue(APPLE_PUSH_KEY) === "true" ||
+    form.getPersistedValue(ANDROID_PUSH_KEY) === "true";
   function setPush(value: boolean) {
-    form.setValue(APPLE_PUSH_KEY, String(value));
-    form.setValue(ANDROID_PUSH_KEY, String(value));
+    for (const key of [APPLE_PUSH_KEY, ANDROID_PUSH_KEY]) {
+      if (value === savedPushEnabled) form.resetValue(key);
+      else form.setValue(key, String(value));
+    }
   }
 
-  function applyPreset(preset: RecommendationProviderPreset) {
-    setPresetId(preset.id);
-    if (preset.id !== "custom") {
-      form.setValue("recommendations.embedding_base_url", preset.baseUrl);
-      form.setValue("recommendations.embedding_model", preset.model);
-    }
+  // This step has no lazy playback row: the value only ever comes with a
+  // marker switch, and is taken back with it.
+  const markerDraft = useMarkerSourceDraft(form);
+
+  function setOnlineMarkers(enabled: boolean) {
+    let nextMode = enabled ? "online" : "off";
+    if (localMarkersEnabled) nextMode = enabled ? "both" : "local";
+    markerDraft.setMarkerMode(nextMode);
+  }
+
+  function setLocalMarkers(enabled: boolean) {
+    let nextMode = enabled ? "local" : "off";
+    if (onlineMarkersEnabled) nextMode = enabled ? "both" : "online";
+    markerDraft.setMarkerMode(nextMode);
   }
 
   if (form.isPending) return <StepSkeleton rows={4} />;
 
-  // Without the settings snapshot both push values read as empty and the
-  // switch would show off while the server default is on. Don't let the step
-  // complete on a guess.
+  // Require the snapshot so enabled defaults are reviewed before continuing.
   if (form.loadError) {
     return (
       <StepFrame
-        title="Features"
-        lede="Couldn't load the current settings for this step."
+        title={t("web.setup.features.title")}
+        lede={t("web.setup.features.loadFailedLede")}
         onContinue={() => window.location.reload()}
-        continueLabel="Reload"
+        continueLabel={t("web.setup.features.reload")}
       >
         <StepSection>
           <p className="text-muted-foreground py-3 text-sm">
-            Mobile push is on by default. Reload to review the setting before continuing.
+            {t("web.setup.features.loadFailedBody")}
           </p>
         </StepSection>
       </StepFrame>
@@ -106,26 +147,67 @@ export function FeaturesStep() {
 
   return (
     <StepFrame
-      title="Features"
-      lede="Three things you can switch on now and tune later. Nothing here is required."
+      title={t("web.setup.features.title")}
+      lede={t("web.setup.features.lede")}
       onSubmit={handleSubmit}
       busy={busy}
-      footnote="Each of these has its own page under Admin › Settings."
+      footnote={t("web.setup.features.footnote")}
     >
       <StepSection>
         <SettingField
-          label="Mobile push notifications"
+          label={t("web.setup.features.onlineMarkersLabel")}
+          type="toggle"
+          description={t("web.setup.features.onlineMarkersDescription")}
+          value={onlineMarkersEnabled ? "true" : "false"}
+          onChange={(value) => setOnlineMarkers(value === "true")}
+        />
+        {onlineMarkersEnabled || onlineStorageKept ? (
+          <SettingField
+            label={t("web.setup.features.storageLabel")}
+            dirty={onlineStorageKept}
+            type="select"
+            description={
+              onlineMarkerStorage === "stored"
+                ? t("web.setup.features.storageStoredDescription")
+                : t("web.setup.features.storageOnDemandDescription")
+            }
+            options={[
+              { value: "stored", label: t("web.setup.features.storageStored") },
+              { value: "on_demand", label: t("web.setup.features.storageOnDemand") },
+            ]}
+            value={onlineMarkerStorage}
+            onChange={(value) => markerDraft.setOnlineStorage(value)}
+          />
+        ) : null}
+        <SettingField
+          label={t("web.setup.features.localMarkersLabel")}
+          type="toggle"
+          description={t("web.setup.features.localMarkersDescription")}
+          value={localMarkersEnabled ? "true" : "false"}
+          onChange={(value) => setLocalMarkers(value === "true")}
+        />
+        <SettingField
+          label={t("web.setup.features.shareMarkersLabel")}
+          type="toggle"
+          description={t(MARKER_SHARING_DISCLOSURE_KEY)}
+          value={shareMarkers ? "true" : "false"}
+          onChange={(value) => form.setValue(SHARE_MARKERS_KEY, value)}
+        />
+        <SettingField
+          label={t("web.setup.features.pushLabel")}
           type="toggle"
           description={
             <>
-              Delivers to the iOS and Android apps through Silo's open-source relay. On by default.{" "}
+              {t("web.setup.features.pushDescription")}{" "}
               <button
                 type="button"
                 className="text-foreground underline underline-offset-2"
                 onClick={() => setShowDisclosure((v) => !v)}
                 aria-expanded={showDisclosure}
               >
-                {showDisclosure ? "Hide what the relay sees" : "What does the relay see?"}
+                {showDisclosure
+                  ? t("web.setup.features.pushDisclosureHide")
+                  : t("web.setup.features.pushDisclosureShow")}
               </button>
             </>
           }
@@ -138,97 +220,76 @@ export function FeaturesStep() {
           </div>
         ) : null}
         <SettingField
-          label="Downloads"
+          label={t("web.setup.features.downloads")}
           type="toggle"
-          description="Let people save files to their devices for offline viewing."
+          description={t("web.setup.features.downloadsDescription")}
           value={downloadsEnabled ? "true" : "false"}
           onChange={(v) => form.setValue("download.enabled", v)}
         />
-        {downloadsEnabled ? (
-          <>
-            <SettingField
-              label="Total download bandwidth"
-              type="number"
-              unit="Mbps"
-              description="Shared across everyone. 0 means unlimited."
-              value={form.getValue("download.server_bandwidth_mbps")}
-              onChange={(v) => form.setValue("download.server_bandwidth_mbps", v)}
-            />
-            <SettingField
-              label="Per-person download bandwidth"
-              type="number"
-              unit="Mbps"
-              description="0 means unlimited."
-              value={form.getValue("download.user_bandwidth_mbps")}
-              onChange={(v) => form.setValue("download.user_bandwidth_mbps", v)}
-            />
-          </>
-        ) : null}
+        {(downloadsEnabled || serverBandwidthKept) && (
+          <SettingField
+            label={t("web.setup.features.serverBandwidthLabel")}
+            dirty={serverBandwidthKept}
+            type="number"
+            unit={t("web.setup.features.mbps")}
+            description={t("web.setup.features.serverBandwidthDescription")}
+            value={form.getValue(SERVER_BANDWIDTH_KEY)}
+            onChange={(v) => form.setValue(SERVER_BANDWIDTH_KEY, v)}
+          />
+        )}
+        {(downloadsEnabled || userBandwidthKept) && (
+          <SettingField
+            label={t("web.setup.features.userBandwidthLabel")}
+            dirty={userBandwidthKept}
+            type="number"
+            unit={t("web.setup.features.mbps")}
+            description={t("web.setup.features.userBandwidthDescription")}
+            value={form.getValue(USER_BANDWIDTH_KEY)}
+            onChange={(v) => form.setValue(USER_BANDWIDTH_KEY, v)}
+          />
+        )}
         <SettingField
-          label="Recommendations"
+          label={t("web.setup.features.recommendations")}
           type="toggle"
-          description="Suggests what to watch next using embeddings from an AI provider. Needs the pgvector extension."
+          description={t("web.setup.features.recommendationsDescription")}
           value={recsEnabled ? "true" : "false"}
           onChange={(v) => form.setValue("recommendations.enabled", v)}
+          managedByEnv={form.envVar("recommendations.enabled")}
         />
       </StepSection>
 
-      {recsEnabled ? (
-        <StepSection title="Recommendation provider">
-          <div className="py-3">
-            <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Provider">
-              {RECOMMENDATION_PROVIDER_OPTIONS.map((preset) => {
-                const selected = activePreset?.id === preset.id;
-                return (
-                  <Button
-                    key={preset.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    variant={selected ? "default" : "secondary"}
-                    size="sm"
-                    onClick={() => applyPreset(preset)}
-                  >
-                    {preset.label}
-                    {preset.tag ? (
-                      <span className="ml-1.5 text-[10px] opacity-70">{preset.tag}</span>
-                    ) : null}
-                  </Button>
-                );
-              })}
-            </div>
-            {activePreset ? (
-              <p className="text-muted-foreground mt-2 text-xs">{activePreset.description}</p>
-            ) : null}
-          </div>
-          <SettingField
-            label="Base URL"
-            hint="https://generativelanguage.googleapis.com"
-            value={baseUrl}
-            onChange={(v) => form.setValue("recommendations.embedding_base_url", v)}
-          />
-          <SettingField
-            label="Model"
-            hint="gemini-embedding-001"
-            value={model}
-            onChange={(v) => form.setValue("recommendations.embedding_model", v)}
-          />
-          {showToken ? (
-            <SettingField
-              label="API key"
-              type="password"
-              value={form.getValue("recommendations.embedding_auth_token")}
-              onChange={(v) => form.setValue("recommendations.embedding_auth_token", v)}
-              sensitiveConfigured={tokenConfigured}
+      {recsEnabled || embeddingProviderKept || embeddingModelKept ? (
+        <StepSection title={t("web.setup.features.providerTitle")}>
+          {(recsEnabled || embeddingProviderKept) && (
+            <EmbeddingProviderField
+              value={embeddingProviderID}
+              dirty={embeddingProviderKept}
+              onChange={(id) => form.setValue(EMBEDDING_PROVIDER_KEY, id)}
+              managedByEnv={form.envVar(EMBEDDING_PROVIDER_KEY)}
+            />
+          )}
+          {(recsEnabled || embeddingModelKept) && (
+            <ModelField
+              label={t("web.setup.features.modelLabel")}
+              dirty={embeddingModelKept}
+              providerID={embeddingProviderID}
+              kind="embeddings"
+              value={form.getValue(EMBEDDING_MODEL_KEY)}
+              onChange={(v) => form.setValue(EMBEDDING_MODEL_KEY, v)}
+              managedByEnv={form.envVar(EMBEDDING_MODEL_KEY)}
+              // eslint-disable-next-line formatjs/no-literal-string-in-jsx -- example model identifier
+              placeholder="gemini-embedding-001"
+            />
+          )}
+          {recsEnabled ? (
+            <ConnectionCheckAction
+              onClick={recsCheck.run}
+              result={recsCheck.result}
+              isPending={recsCheck.isPending}
+              disabled={busy}
+              label={t("web.setup.wizard.checkConnection")}
             />
           ) : null}
-          <ConnectionCheckAction
-            onClick={recsCheck.run}
-            result={recsCheck.result}
-            isPending={recsCheck.isPending}
-            disabled={busy}
-            label="Check connection"
-          />
         </StepSection>
       ) : null}
     </StepFrame>

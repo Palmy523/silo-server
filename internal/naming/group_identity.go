@@ -6,6 +6,8 @@ import (
 	"hash/fnv"
 	"path/filepath"
 	"strings"
+
+	"github.com/Silo-Server/silo-server/internal/fspath"
 )
 
 const ContentGroupKeyVersion = 1
@@ -43,7 +45,7 @@ func InferGroupIdentity(filePath string, libraryType string, assignment RootAssi
 	}
 
 	if group.BaseType == "" {
-		ctx := ResolvePathContext(cleanFilePath, libraryType)
+		ctx := ResolvePathContext(cleanFilePath, libraryType, assignment.LibraryRootPath)
 		group.BaseType = "movie"
 		if ctx != nil && ctx.Type != "" {
 			group.BaseType = ctx.Type
@@ -55,7 +57,11 @@ func InferGroupIdentity(filePath string, libraryType string, assignment RootAssi
 	// conflicts must not mark the group ambiguous. Renamed releases inside a
 	// tagged folder ("Override (2021) {tmdb-694938}" containing "R.I.A.
 	// (2021).mkv") are the common case.
-	idAnchored := hasStructuredIDAnchor(cleanFilePath, group.ObservedRootPath)
+	idAnchorRoot := group.ObservedRootPath
+	if idAnchorRoot == assignment.LibraryRootPath {
+		idAnchorRoot = ""
+	}
+	idAnchored := hasStructuredIDAnchor(cleanFilePath, idAnchorRoot)
 
 	if group.BaseType == "series" {
 		populateSeriesGroupIdentity(cleanFilePath, libraryType, assignment, idAnchored, &group)
@@ -63,26 +69,8 @@ func InferGroupIdentity(filePath string, libraryType string, assignment RootAssi
 		populateMovieGroupIdentity(cleanFilePath, assignment, idAnchored, &group)
 	}
 
-	// ID persistence must mirror hasStructuredIDAnchor: any evidence strong
-	// enough to anchor identity must also reach downstream matching.
-	if ids := ParseFolderIDs(filepath.Base(group.ObservedRootPath)); ids != nil {
-		group.TmdbID = ids.TmdbID
-		group.ImdbID = ids.ImdbID
-		group.TvdbID = ids.TvdbID
-	}
-	if group.TmdbID == "" || group.ImdbID == "" || group.TvdbID == "" {
-		if ids := ParseFolderIDs(strings.TrimSuffix(filepath.Base(cleanFilePath), filepath.Ext(cleanFilePath))); ids != nil {
-			if group.TmdbID == "" {
-				group.TmdbID = ids.TmdbID
-			}
-			if group.ImdbID == "" {
-				group.ImdbID = ids.ImdbID
-			}
-			if group.TvdbID == "" {
-				group.TvdbID = ids.TvdbID
-			}
-		}
-	}
+	ids := groupProviderIDs(cleanFilePath, idAnchorRoot)
+	group.TmdbID, group.ImdbID, group.TvdbID = ids.TmdbID, ids.ImdbID, ids.TvdbID
 
 	// Structured provider IDs anchor the group KEY, not just the identity.
 	// Title+year keys merge distinct titles that normalize identically
@@ -98,6 +86,7 @@ func InferGroupIdentity(filePath string, libraryType string, assignment RootAssi
 	if group.ContentGroupKey == "" {
 		group.ContentGroupKey = isolatedGroupKey(group.BaseType, group.ObservedRootPath, cleanFilePath)
 	}
+	group.BaseTitle = fspath.Display(group.BaseTitle)
 
 	return group
 }
@@ -105,6 +94,9 @@ func InferGroupIdentity(filePath string, libraryType string, assignment RootAssi
 func populateMovieGroupIdentity(filePath string, assignment RootAssignment, idAnchored bool, group *GroupIdentity) {
 	parentDir := filepath.Dir(filePath)
 	parentTitle, parentYear, parentTrusted := parseInferFolderTitleYear(filepath.Base(group.ObservedRootPath))
+	if group.ObservedRootPath == assignment.LibraryRootPath || filepath.Clean(group.ObservedRootPath) == filepath.Clean(filePath) {
+		parentTitle, parentYear, parentTrusted = "", 0, false
+	}
 	parentTitle = StripComparisonSafeEditionSuffix(parentTitle)
 	baseNoExt := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 	stem := parseInferMovieStem(baseNoExt, parentTitle, parentYear)
@@ -132,6 +124,8 @@ func populateMovieGroupIdentity(filePath string, assignment RootAssignment, idAn
 		case parentTrusted && relation == titleRelationHard:
 			if idAnchored {
 				reasons = append(reasons, "unrelated_title_resolved_by_provider_ids")
+			} else if stem.Year == 0 {
+				reasons = append(reasons, "undated_title_resolved_by_folder")
 			} else {
 				state = "ambiguous"
 				reasons = append(reasons, "unrelated_title")
@@ -182,7 +176,7 @@ func populateMovieGroupIdentity(filePath string, assignment RootAssignment, idAn
 }
 
 func populateSeriesGroupIdentity(filePath string, libraryType string, assignment RootAssignment, idAnchored bool, group *GroupIdentity) {
-	ctx := ResolvePathContext(filePath, libraryType)
+	ctx := ResolvePathContext(filePath, libraryType, assignment.LibraryRootPath)
 	title := assignment.Title
 	year := assignment.Year
 	state := "resolved"
@@ -195,12 +189,15 @@ func populateSeriesGroupIdentity(filePath string, libraryType string, assignment
 			year = ctx.Year
 		}
 	}
-	if title == "" {
+	if title == "" && group.ObservedRootPath != assignment.LibraryRootPath {
 		folderTitle, folderYear, _ := parseInferFolderTitleYear(filepath.Base(group.ObservedRootPath))
 		title = folderTitle
 		year = folderYear
 	}
 	observedTitle, observedYear, observedTrusted := parseInferFolderTitleYear(filepath.Base(group.ObservedRootPath))
+	if filepath.Clean(group.ObservedRootPath) == filepath.Clean(filePath) || group.ObservedRootPath == assignment.LibraryRootPath {
+		observedTitle, observedYear, observedTrusted = "", 0, false
+	}
 	if observedTrusted && observedTitle != "" && title != "" {
 		switch classifyTitleRelation(observedTitle, title) {
 		case titleRelationSoft:
@@ -275,6 +272,39 @@ func hasStructuredIDAnchor(filePath, observedRootPath string) bool {
 	}
 	baseNoExt := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 	return ParseFolderIDs(baseNoExt) != nil
+}
+
+// GroupProviderIDs returns the provider IDs a scan stores on the content group
+// of the file at filePath under observedRootPath, so a later reader can tell
+// whether a rescan would store different ones.
+func GroupProviderIDs(filePath, observedRootPath, libraryRootPath string) FolderIDHints {
+	anchorRoot := filepath.Clean(observedRootPath)
+	if observedRootPath == "" || anchorRoot == filepath.Clean(libraryRootPath) {
+		anchorRoot = ""
+	}
+	return groupProviderIDs(filepath.Clean(filePath), anchorRoot)
+}
+
+// groupProviderIDs mirrors hasStructuredIDAnchor: any evidence strong enough
+// to anchor identity must also reach downstream matching. The anchor folder's
+// IDs win, and the file name fills only providers the folder leaves out.
+func groupProviderIDs(filePath, anchorRoot string) FolderIDHints {
+	var ids FolderIDHints
+	if folder := ParseFolderIDs(filepath.Base(anchorRoot)); folder != nil {
+		ids = *folder
+	}
+	if file := ParseFolderIDs(strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))); file != nil {
+		if ids.TmdbID == "" {
+			ids.TmdbID = file.TmdbID
+		}
+		if ids.ImdbID == "" {
+			ids.ImdbID = file.ImdbID
+		}
+		if ids.TvdbID == "" {
+			ids.TvdbID = file.TvdbID
+		}
+	}
+	return ids
 }
 
 func deriveObservedRootPath(filePath, candidateRoot string) string {

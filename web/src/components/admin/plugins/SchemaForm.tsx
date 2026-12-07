@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Loader2 } from "lucide-react";
+import { Direction } from "radix-ui";
 
 import type { PluginAdminForm, PluginAdminFormField, PluginAdminFormSection } from "@/api/types";
 import { Button } from "@/components/ui/button";
@@ -16,10 +17,15 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { useT } from "@/i18n";
 
 import {
   effectiveValue,
   evaluateShowWhen,
+  isSecretField,
+  ownValue,
+  rendersMultiline,
+  textDirection,
   validateSchemaValues,
   type SchemaOption,
 } from "./schemaFormUtils";
@@ -39,14 +45,36 @@ type Props = {
   optionsLoading?: boolean;
   idPrefix?: string;
   onValidityChange?: (valid: boolean) => void;
+  /**
+   * Fields the host owns for this form and does not show. Their values pass
+   * through untouched, they are left out of validation (an admin could not fix
+   * a field they cannot see), and a section left with no fields is dropped.
+   */
+  hiddenKeys?: readonly string[];
+  /** Render every section open and without its Show/Hide toggle. */
+  expandSections?: boolean;
+  /**
+   * Fields shown but not editable right now, each with the reason, which is
+   * shown under the control (e.g. why a server's type cannot change).
+   */
+  lockedKeys?: Readonly<Record<string, string>>;
+  /**
+   * Fields that hold server paths. On a right-to-left page their values stay
+   * left to right, even when a path starts with a right-to-left folder name.
+   */
+  pathKeys?: readonly string[];
 };
+
+const NO_HIDDEN_KEYS: readonly string[] = [];
+const NO_LOCKED_KEYS: Readonly<Record<string, string>> = {};
+const NO_PATH_KEYS: readonly string[] = [];
 
 function optionsFor(
   field: PluginAdminFormField,
   dynamicOptions: Record<string, SchemaOption[]> | undefined,
 ): SchemaOption[] {
   if (field.dynamic_options) {
-    return dynamicOptions?.[field.key] ?? field.options ?? [];
+    return ownValue(dynamicOptions, field.key) ?? field.options ?? [];
   }
   return field.options ?? [];
 }
@@ -61,6 +89,9 @@ function isPending(
 ): boolean {
   return Boolean(field.dynamic_options) && Boolean(optionsLoading) && options.length === 0;
 }
+
+// Stands in for a SELECT option whose value is the empty string.
+const EMPTY_OPTION_VALUE = "\u0000empty";
 
 // Loading placeholder for a single dynamic SELECT: a select-sized row with a
 // spinner and a shimmer bar, so the field reads as "fetching from the service".
@@ -99,24 +130,28 @@ function SchemaFormSection({
   values,
   fields,
   forceOpen,
+  expanded,
   renderFields,
 }: {
   section: PluginAdminFormSection;
   values: Record<string, unknown>;
   fields: PluginAdminFormField[];
   forceOpen: boolean;
+  expanded: boolean;
   renderFields: (keys: string[]) => React.ReactNode;
 }) {
   // null = operator hasn't toggled; fall back to collapsed_default. forceOpen
   // (the section has unresolved errors) always wins so setup can't be hidden.
+  const t = useT();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
 
   if (!evaluateShowWhen(section.show_when, values, fields)) {
     return null;
   }
 
+  const collapsible = section.collapsible && !expanded;
   const open = forceOpen || (userOpen ?? !section.collapsed_default);
-  const showFields = section.collapsible ? open : true;
+  const showFields = collapsible ? open : true;
 
   return (
     <section className="border-border/70 bg-muted/10 space-y-3 rounded-lg border p-4">
@@ -125,9 +160,9 @@ function SchemaFormSection({
           <Label className="text-foreground text-sm font-semibold">{section.title}</Label>
           <FieldDescription text={section.description} />
         </div>
-        {section.collapsible ? (
+        {collapsible ? (
           <Button type="button" size="xs" variant="ghost" onClick={() => setUserOpen(!open)}>
-            {open ? "Hide" : "Show"}
+            {open ? t("web.common.schemaForm.hideSection") : t("web.common.schemaForm.showSection")}
           </Button>
         ) : null}
       </div>
@@ -145,19 +180,27 @@ export function SchemaForm({
   optionsLoading,
   idPrefix = "schema",
   onValidityChange,
+  hiddenKeys = NO_HIDDEN_KEYS,
+  expandSections = false,
+  lockedKeys = NO_LOCKED_KEYS,
+  pathKeys = NO_PATH_KEYS,
 }: Props) {
+  const t = useT();
+  const pageDir = Direction.useDirection();
+  const hidden = useMemo(() => new Set(hiddenKeys), [hiddenKeys]);
   const byKey = useMemo(() => {
     const map = new Map<string, PluginAdminFormField>();
     for (const field of descriptor.fields) {
-      map.set(field.key, field);
+      if (!hidden.has(field.key)) map.set(field.key, field);
     }
     return map;
-  }, [descriptor.fields]);
+  }, [descriptor.fields, hidden]);
 
-  const clientErrors = useMemo(
-    () => validateSchemaValues(descriptor, values),
-    [descriptor, values],
-  );
+  const clientErrors = useMemo(() => {
+    const all = validateSchemaValues(descriptor, values, t);
+    if (hidden.size === 0) return all;
+    return Object.fromEntries(Object.entries(all).filter(([key]) => !hidden.has(key)));
+  }, [descriptor, values, hidden, t]);
 
   const mergedErrors = useMemo(() => {
     return { ...clientErrors, ...(errors ?? {}) };
@@ -185,25 +228,52 @@ export function SchemaForm({
     onChange({ ...values, [key]: value });
   }
 
+  function lockNoteId(field: PluginAdminFormField): string {
+    return `${idPrefix}-${field.key}-locked`;
+  }
+
+  // The reason a locked field cannot change, tied to its control.
+  function renderLockNote(field: PluginAdminFormField): React.ReactNode {
+    const reason = ownValue(lockedKeys, field.key);
+    return reason ? (
+      <p id={lockNoteId(field)} className="text-muted-foreground text-xs">
+        {reason}
+      </p>
+    ) : null;
+  }
+
   function renderControl(field: PluginAdminFormField): React.ReactNode {
     const id = `${idPrefix}-${field.key}`;
+    const locked = ownValue(lockedKeys, field.key) !== undefined;
+    const describedBy = locked ? lockNoteId(field) : undefined;
 
     if (field.control === "SELECT") {
       const options = optionsFor(field, dynamicOptions);
       if (isPending(field, options, optionsLoading)) {
         return <SelectSkeleton />;
       }
+      // Radix reserves the empty string for "no selection", so an option
+      // whose value is "" (a plugin's "Provider default") travels as a
+      // stand-in and is written back as "".
+      const current = String(effectiveValue(field, values) ?? "");
+      const hasEmptyOption = options.some((option) => option.value === "");
+      const toItem = (value: string) => (value === "" ? EMPTY_OPTION_VALUE : value);
       return (
         <Select
-          value={String(effectiveValue(field, values) ?? "")}
-          onValueChange={(nextValue) => setField(field.key, nextValue)}
+          value={hasEmptyOption ? toItem(current) : current}
+          onValueChange={(nextValue) =>
+            setField(field.key, nextValue === EMPTY_OPTION_VALUE ? "" : nextValue)
+          }
+          disabled={locked}
         >
-          <SelectTrigger id={id} className="w-full">
-            <SelectValue placeholder={field.placeholder || "Select"} />
+          <SelectTrigger id={id} className="w-full" aria-describedby={describedBy}>
+            <SelectValue
+              placeholder={field.placeholder || t("web.common.schemaForm.selectPlaceholder")}
+            />
           </SelectTrigger>
           <SelectContent>
             {options.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
+              <SelectItem key={option.value} value={toItem(option.value)}>
                 {option.label}
               </SelectItem>
             ))}
@@ -222,7 +292,7 @@ export function SchemaForm({
       if (options.length === 0) {
         return (
           <p className="text-muted-foreground rounded-md border border-dashed px-3 py-2 text-xs">
-            No options available.
+            {t("web.common.schemaForm.noOptions")}
           </p>
         );
       }
@@ -236,6 +306,8 @@ export function SchemaForm({
                 type="button"
                 size="xs"
                 variant={isSelected ? "default" : "outline"}
+                disabled={locked}
+                aria-describedby={describedBy}
                 onClick={() => {
                   const next = isSelected
                     ? selected.filter((value) => value !== option.value)
@@ -251,15 +323,23 @@ export function SchemaForm({
       );
     }
 
-    if (field.control === "TEXTAREA" || field.multiline) {
+    const text = String(effectiveValue(field, values) ?? "");
+    const masked = isSecretField(field);
+    const alwaysLeftToRight = masked || pathKeys.includes(field.key);
+    const textDir = textDirection(pageDir, text, field.placeholder, alwaysLeftToRight);
+
+    if (rendersMultiline(field)) {
       return (
         <textarea
           id={id}
-          className="border-border bg-background min-h-24 w-full rounded-md border px-3 py-2 text-sm"
+          dir={textDir}
+          className="border-input bg-background min-h-24 w-full rounded-md border px-3 py-2 text-sm"
           rows={field.rows && field.rows > 0 ? field.rows : 4}
-          value={String(effectiveValue(field, values) ?? "")}
+          value={text}
           placeholder={field.placeholder}
           onChange={(event) => setField(field.key, event.target.value)}
+          disabled={locked}
+          aria-describedby={describedBy}
         />
       );
     }
@@ -267,14 +347,11 @@ export function SchemaForm({
     return (
       <Input
         id={id}
-        type={
-          field.control === "PASSWORD" || field.secret
-            ? "password"
-            : field.control === "NUMBER"
-              ? "number"
-              : "text"
-        }
-        value={String(effectiveValue(field, values) ?? "")}
+        disabled={locked}
+        aria-describedby={describedBy}
+        type={masked ? "password" : field.control === "NUMBER" ? "number" : "text"}
+        dir={textDir}
+        value={text}
         placeholder={field.placeholder}
         onChange={(event) => setField(field.key, event.target.value)}
       />
@@ -283,7 +360,7 @@ export function SchemaForm({
 
   // A non-switch field: label + optional description stacked above the control.
   function renderField(field: PluginAdminFormField): React.ReactNode {
-    const err = mergedErrors[field.key];
+    const err = ownValue(mergedErrors, field.key);
     // A field that only appears because its show_when passed reads as nested
     // under whatever toggle gates it (e.g. the anime overrides under anime_enabled).
     const nested = Boolean(field.show_when);
@@ -291,23 +368,24 @@ export function SchemaForm({
       <div
         key={field.key}
         data-nested={nested ? "true" : undefined}
-        className={cn("space-y-2", nested && "border-border/60 ml-0.5 border-l pl-3")}
+        className={cn("space-y-2", nested && "border-border/60 ms-0.5 border-s ps-3")}
       >
         <div className="space-y-1">
           <Label htmlFor={`${idPrefix}-${field.key}`}>{field.label || field.key}</Label>
           <FieldDescription text={field.description} />
         </div>
         {renderControl(field)}
+        {renderLockNote(field)}
         {err ? <p className="text-destructive text-xs">{err}</p> : null}
       </div>
     );
   }
 
-  // A switch field as a single settings row: label + description on the left,
-  // the toggle on the right. No outer border — the group container owns it.
+  // A switch field as a single settings row: label + description at the start,
+  // the toggle at the end. No outer border — the group container owns it.
   function renderSwitchRow(field: PluginAdminFormField): React.ReactNode {
     const id = `${idPrefix}-${field.key}`;
-    const err = mergedErrors[field.key];
+    const err = ownValue(mergedErrors, field.key);
     return (
       <div key={field.key} className="px-3.5 py-3 transition-colors">
         <div className="flex items-start gap-3">
@@ -316,15 +394,20 @@ export function SchemaForm({
             className="mt-0.5 shrink-0"
             checked={Boolean(effectiveValue(field, values))}
             onCheckedChange={(checked) => setField(field.key, checked)}
+            disabled={ownValue(lockedKeys, field.key) !== undefined}
+            aria-describedby={
+              ownValue(lockedKeys, field.key) !== undefined ? lockNoteId(field) : undefined
+            }
           />
           <div className="min-w-0 space-y-0.5">
             <Label htmlFor={id} className="cursor-pointer font-medium">
               {field.label || field.key}
             </Label>
             <FieldDescription text={field.description} />
+            {renderLockNote(field)}
           </div>
         </div>
-        {err ? <p className="text-destructive mt-1.5 ml-11 text-xs">{err}</p> : null}
+        {err ? <p className="text-destructive ms-11 mt-1.5 text-xs">{err}</p> : null}
       </div>
     );
   }
@@ -378,7 +461,9 @@ export function SchemaForm({
       groupedKeys.add(key);
     }
   }
-  const ungroupedFields = descriptor.fields.filter((field) => !groupedKeys.has(field.key));
+  const ungroupedFields = descriptor.fields.filter(
+    (field) => !groupedKeys.has(field.key) && !hidden.has(field.key),
+  );
 
   const resolveKeys = (keys: string[]): PluginAdminFormField[] =>
     keys
@@ -388,16 +473,19 @@ export function SchemaForm({
   return (
     <div className="grid gap-5">
       {ungroupedFields.length > 0 ? renderFieldList(ungroupedFields) : null}
-      {sections.map((section) => (
-        <SchemaFormSection
-          key={section.key}
-          section={section}
-          values={values}
-          fields={descriptor.fields}
-          forceOpen={section.field_keys.some((key) => mergedErrors[key] != null)}
-          renderFields={(keys) => renderFieldList(resolveKeys(keys))}
-        />
-      ))}
+      {sections
+        .filter((section) => resolveKeys(section.field_keys).length > 0)
+        .map((section) => (
+          <SchemaFormSection
+            key={section.key}
+            section={section}
+            values={values}
+            fields={descriptor.fields}
+            forceOpen={section.field_keys.some((key) => ownValue(mergedErrors, key) != null)}
+            expanded={expandSections}
+            renderFields={(keys) => renderFieldList(resolveKeys(keys))}
+          />
+        ))}
     </div>
   );
 }

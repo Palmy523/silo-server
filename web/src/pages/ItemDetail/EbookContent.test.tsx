@@ -1,485 +1,321 @@
-import type { ReactNode } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import type { FileVersion, ItemDetail } from "@/api/types";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ItemDetail } from "@/api/types";
 import EbookContent from "./EbookContent";
+import { makeFileVersion, makeItemDetail } from "./itemDetail.test-support";
 
 const mocks = vi.hoisted(() => ({
   useAuth: vi.fn(),
   useEbookReaderProgress: vi.fn(),
   useWatchedStateMutation: vi.fn(),
+  useUICustomization: vi.fn(),
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
   useAuth: mocks.useAuth,
 }));
 
+vi.mock("@/hooks/queries/ebookReaderProgress", () => ({
+  useEbookReaderProgress: mocks.useEbookReaderProgress,
+}));
+
 vi.mock("@/hooks/queries/items", () => ({
   useWatchedStateMutation: mocks.useWatchedStateMutation,
+}));
+
+vi.mock("@/hooks/useUICustomization", () => ({
+  useUICustomization: mocks.useUICustomization,
 }));
 
 vi.mock("@/hooks/useAmbientColor", () => ({
   useAmbientColor: vi.fn(),
 }));
 
-vi.mock("@/hooks/queries/ebookReaderProgress", () => ({
-  useEbookReaderProgress: mocks.useEbookReaderProgress,
+vi.mock("@/hooks/useCarouselEmbla", () => ({
+  useCarouselEmbla: () => ({
+    emblaApi: undefined,
+    emblaRef: vi.fn(),
+    canScrollPrev: false,
+    canScrollNext: false,
+    scrollPrev: vi.fn(),
+    scrollNext: vi.fn(),
+  }),
 }));
 
-vi.mock("@/components/PageBack", () => ({
-  default: () => <div />,
-}));
-
-vi.mock("@/components/MediaLocations", () => ({
-  default: ({
-    title,
-    versions,
-    emptyMessage,
-    summaryBuilder,
-  }: {
-    title: string;
-    versions: FileVersion[];
-    emptyMessage: string;
-    summaryBuilder?: (version: FileVersion) => string;
-  }) => (
-    <div>
-      <span>{title}</span>
-      <span>{versions.length}</span>
-      <span>{emptyMessage}</span>
-      {versions.map((version) => (
-        <span key={version.file_id}>{summaryBuilder?.(version)}</span>
-      ))}
-    </div>
-  ),
-}));
-
-vi.mock("@/components/DownloadVersionPicker", () => ({
-  default: ({ versions, title }: { versions: FileVersion[]; title: string }) => (
-    <div>
-      <span>download picker</span>
-      <span>{title}</span>
-      <span>{versions.length}</span>
-    </div>
-  ),
-}));
-
-vi.mock("@/pages/audiobooks/components/RelatedRail", () => ({
-  RelatedRail: ({
-    heading,
-    items,
-    coverAspect,
-  }: {
-    heading: string;
-    coverAspect?: "square" | "poster";
-    items: Array<{ content_id: string; title: string; subtitle?: string; highlight?: boolean }>;
-  }) => (
-    <section>
-      <h2>{heading}</h2>
-      {coverAspect && <span>aspect:{coverAspect}</span>}
-      {items.map((item) => (
-        <div key={item.content_id}>
-          <span>{item.title}</span>
-          {item.subtitle && <span>{item.subtitle}</span>}
-          {item.highlight && <span>Current</span>}
-        </div>
-      ))}
-    </section>
-  ),
-}));
-
-vi.mock("./DetailHero", () => ({
-  default: ({
-    title,
-    context,
-    crewLine,
-    actions,
-    genres,
-    genreHref,
-  }: {
-    title: string;
-    context?: ReactNode;
-    crewLine?: ReactNode;
-    actions?: ReactNode;
-    genres?: string[];
-    genreHref?: (genre: string) => string;
-  }) => (
-    <div>
-      <span>{title}</span>
-      <span>{context}</span>
-      {crewLine}
-      {genres?.map((genre) => (
-        <a key={genre} href={genreHref?.(genre) ?? "#"}>
-          {genre}
-        </a>
-      ))}
-      {actions}
-    </div>
-  ),
-}));
-
-vi.mock("./components/MetadataBadges", () => ({
-  default: () => <div />,
-}));
-
-vi.mock("./components/ScoreRow", () => ({
-  default: () => <div />,
-}));
-
-function makeVersion(overrides: Partial<FileVersion> = {}): FileVersion {
-  return {
-    file_id: overrides.file_id ?? 1,
-    file_path: overrides.file_path ?? "/books/book.epub",
-    resolution: overrides.resolution ?? "",
-    codec_video: overrides.codec_video ?? "",
-    codec_audio: overrides.codec_audio ?? "",
-    hdr: overrides.hdr ?? false,
-    container: overrides.container ?? "epub",
-    file_size: overrides.file_size ?? 1234,
-    duration: overrides.duration ?? 0,
-    bitrate: overrides.bitrate ?? 0,
-    file_name: overrides.file_name ?? "Book.epub",
-    audio_tracks: overrides.audio_tracks,
-    video_tracks: overrides.video_tracks,
-    subtitle_tracks: overrides.subtitle_tracks,
-  };
+function makeEbook(overrides: Partial<ItemDetail> = {}): ItemDetail & { type: "ebook" } {
+  return makeItemDetail("ebook", {
+    content_id: "book-1",
+    title: "The Glass Cartographer",
+    year: 2021,
+    genres: ["Science Fiction", "Mystery"],
+    studios: ["Northstar Press"],
+    overview: "An archivist traces coastal charts.",
+    versions: [
+      makeFileVersion({
+        file_id: 101,
+        file_name: "glass.epub",
+        file_path: "/books/glass.epub",
+        container: "epub",
+        file_size: 2048,
+      }),
+    ],
+    ebook: {
+      authors: [{ name: "Clara Vance" }],
+      publisher: "Northstar Press",
+      series: {
+        name: "The Meridian Chronicles",
+        entries: [
+          {
+            content_id: "book-1",
+            title: "The Glass Cartographer",
+            year: 2021,
+            series_index: 1,
+            progress_ratio: 0.42,
+          },
+          {
+            content_id: "book-2",
+            title: "A Map of Salt and Ash",
+            year: 2022,
+            series_index: 2,
+            played: true,
+          },
+        ],
+      },
+      related: {
+        also_by_author: [],
+        similar: [],
+      },
+    },
+    ...overrides,
+  });
 }
 
-function makeEbookItem(
-  overrides: Partial<ItemDetail & { type: "ebook" }> = {},
-): ItemDetail & { type: "ebook" } {
-  return {
-    content_id: "ebook-1",
-    type: "ebook",
-    title: "A Psalm for the Wild-Built",
-    original_title: "",
-    year: 2021,
-    overview: "An ebook overview",
-    tagline: "",
-    runtime: 0,
-    content_rating: "",
-    genres: [],
-    rating_imdb: null,
-    rating_tmdb: null,
-    rating_rt_critic: null,
-    rating_rt_audience: null,
-    imdb_id: "",
-    tmdb_id: "",
-    tvdb_id: "",
-    cast: [],
-    crew: [
-      { name: "Becky Chambers", job: "Author", person_id: "author-1" },
-      { name: "A Narrator Should Not Appear", job: "Narrator", person_id: "narrator-1" },
-    ],
-    studios: ["Tor"],
-    networks: [],
-    countries: [],
-    release_date: null,
-    first_air_date: null,
-    last_air_date: null,
-    poster_url: "",
-    poster_thumbhash: "",
-    backdrop_url: "",
-    backdrop_thumbhash: "",
-    logo_url: "",
-    season_count: null,
-    series_id: "",
-    series_title: "",
-    season_number: null,
-    episode_number: null,
-    episode_count: null,
-    air_date: null,
-    is_specials: false,
-    versions: [makeVersion()],
-    subtitles: [],
-    intro: null,
-    credits: null,
-    ...overrides,
-  };
+function renderEbook(item: ItemDetail & { type: "ebook" }, libraryId?: number) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <EbookContent item={item} libraryId={libraryId} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
 describe("EbookContent", () => {
   beforeEach(() => {
-    mocks.useAuth.mockReset();
     mocks.useAuth.mockReturnValue({ user: { download_allowed: true } });
-    mocks.useEbookReaderProgress.mockReset();
     mocks.useEbookReaderProgress.mockReturnValue({ data: null });
-    mocks.useWatchedStateMutation.mockReset();
     mocks.useWatchedStateMutation.mockReturnValue({ mutate: vi.fn(), isPending: false });
+    mocks.useUICustomization.mockReturnValue({ cardPresentation: { poster_size: "medium" } });
   });
 
-  it("renders ebook authors without audiobook narrator credits", () => {
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("Ebook");
-    expect(markup).toContain("By");
-    expect(markup).toContain("Becky Chambers");
-    expect(markup).not.toContain("A Narrator Should Not Appear");
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
   });
 
-  it("only shows download action when downloads are allowed and files exist", () => {
-    let markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} />
-      </MemoryRouter>,
-    );
-    expect(markup).toContain("Download");
-
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-    markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} />
-      </MemoryRouter>,
-    );
-    expect(markup).not.toContain("Download");
-
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: true } });
-    markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem({ versions: [] })} />
-      </MemoryRouter>,
-    );
-    expect(markup).not.toContain("Download");
-  });
-
-  it("shows read action for ebook files even when downloads are disabled", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-
-    let markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("Read");
-    expect(markup).toContain("/reader/ebook/ebook-1?file_id=1");
-
-    markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem({ versions: [] })} />
-      </MemoryRouter>,
-    );
-    expect(markup).not.toContain("/reader/ebook/");
-  });
-
-  it("shows the mark read toggle backed by the watched mutation", () => {
-    const item = makeEbookItem();
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={item} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("Mark Read");
-    expect(mocks.useWatchedStateMutation).toHaveBeenCalledWith(item);
-  });
-
-  it("shows the mark unread toggle for ebooks already marked read", () => {
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            user_data: { played: true, position_seconds: 0, duration_seconds: 0 },
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("Mark Unread");
-  });
-
-  it("preserves library context on reader links", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} libraryId={12} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("/reader/ebook/ebook-1?file_id=1&amp;libraryId=12");
-  });
-
-  it("links ebook genres back to the scoped library", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem({ genres: ["Science Fiction"] })} libraryId={12} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain('href="/library/12?tab=library&amp;genre=Science+Fiction"');
-  });
-
-  it("links ebook genres to the ebook catalog outside a library", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem({ genres: ["Science Fiction"] })} />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain(
-      'href="/catalog?source=query&amp;type=ebook&amp;genre=Science+Fiction"',
-    );
-  });
-
-  it("does not show read action when ebook files are not reader-supported", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: true } });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            versions: [makeVersion({ container: "docx", file_name: "Book.docx" })],
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(markup).not.toContain("/reader/ebook/");
-    expect(markup).toContain("Download");
-  });
-
-  it("shows continue action and saved progress when ebook progress exists", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
+  it("shows Continue and reading progress only when unfinished progress matches a visible readable file", () => {
     mocks.useEbookReaderProgress.mockReturnValue({
-      data: {
-        file_id: 1,
-        location: "epubcfi(/6/4)",
-        progress: 0.42,
+      data: { file_id: 101, location: "fraction:0.42", progress: 0.42 },
+    });
+    renderEbook(makeEbook(), 3);
+    expect(screen.getByRole("link", { name: "Continue" })).toHaveAttribute(
+      "href",
+      "/reader/ebook/book-1?file_id=101&libraryId=3",
+    );
+    expect(screen.getByText("Reading progress")).toBeInTheDocument();
+    expect(screen.getByText("42%")).toBeInTheDocument();
+
+    cleanup();
+
+    // Finished book with stored progress=1.0 must show Read + Finished status, not Continue.
+    mocks.useEbookReaderProgress.mockReturnValue({
+      data: { file_id: 101, location: "fraction:1.0", progress: 1 },
+    });
+    renderEbook(makeEbook({ user_data: { played: true } }), 3);
+    expect(screen.getByRole("link", { name: "Read" })).toBeInTheDocument();
+    expect(screen.getByText("100%")).toBeInTheDocument();
+    expect(screen.queryByText("Reading progress")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Download" })).toHaveTextContent("Download");
+
+    cleanup();
+
+    // Progress referencing a file absent from the scoped library falls back to Read.
+    mocks.useEbookReaderProgress.mockReturnValue({
+      data: { file_id: 999, location: "fraction:0.5", progress: 0.5 },
+    });
+    renderEbook(makeEbook(), 3);
+    expect(screen.getByRole("link", { name: "Read" })).toBeInTheDocument();
+    expect(screen.queryByText("Reading progress")).not.toBeInTheDocument();
+  });
+
+  it("omits the empty-files notice when versions exist without visible file paths", () => {
+    const nonAdminBook = makeEbook({
+      versions: [
+        makeFileVersion({
+          file_id: 101,
+          file_name: "glass.epub",
+          file_path: undefined,
+          container: "epub",
+          file_size: 2048,
+        }),
+      ],
+    });
+    renderEbook(nonAdminBook, 3);
+    expect(screen.queryByText("No ebook files found.")).not.toBeInTheDocument();
+
+    cleanup();
+
+    renderEbook(makeEbook({ versions: [], user_data: { played: true } }), 3);
+    expect(screen.getByText("No ebook files found.")).toBeInTheDocument();
+    expect(screen.getByText("100%")).toBeInTheDocument();
+  });
+
+  it("links series and genres to the library when libraryId is set, keeps related books unscoped, and avoids dead-end links without libraryId", () => {
+    renderEbook(makeEbook(), 3);
+    const seriesLink = screen.getByRole("link", { name: "The Meridian Chronicles, book 1" });
+    expect(seriesLink.getAttribute("href")).toContain("/library/3?");
+    expect(seriesLink.getAttribute("href")).toContain(
+      "groups%5B0%5D%5Brules%5D%5B0%5D%5Bfield%5D=series",
+    );
+    expect(screen.getByRole("link", { name: "Science Fiction" })).toHaveAttribute(
+      "href",
+      "/library/3?tab=library&genre=Science+Fiction",
+    );
+    const relatedLink = screen.getByRole("link", { name: /A Map of Salt and Ash/i });
+    expect(relatedLink).toHaveAttribute("href", "/item/book-2");
+
+    cleanup();
+
+    renderEbook(makeEbook());
+    expect(screen.getByText("The Meridian Chronicles, book 1").tagName).toBe("P");
+    expect(screen.queryByRole("link", { name: "Science Fiction" })).not.toBeInTheDocument();
+    expect(screen.getByText("Science Fiction")).toBeInTheDocument();
+  });
+
+  it("clamps long descriptions by default with a More/Less toggle and resets on book change", () => {
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(240);
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(112);
+
+    try {
+      const longOverview = "A very long publisher blurb ".repeat(30).trim();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EbookContent item={makeEbook({ overview: longOverview })} libraryId={3} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      const paragraph = screen.getByText(longOverview);
+      expect(paragraph).toHaveClass("line-clamp-4");
+
+      const moreButton = screen.getByRole("button", { name: "More" });
+      expect(moreButton).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(moreButton);
+      expect(paragraph).not.toHaveClass("line-clamp-4");
+
+      const lessButton = screen.getByRole("button", { name: "Less" });
+      expect(lessButton).toHaveAttribute("aria-expanded", "true");
+
+      // Navigating to another book resets expanded state back to clamped.
+      const nextOverview = "Another long publisher blurb ".repeat(30).trim();
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <EbookContent
+              item={makeEbook({ content_id: "book-2", overview: nextOverview })}
+              libraryId={3}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(screen.getByText(nextOverview)).toHaveClass("line-clamp-4");
+      expect(screen.getByRole("button", { name: "More" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    } finally {
+      scrollHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+    }
+  });
+
+  it("renders series, also-by-author, and similar rows inside the shared MediaCarousel without leaking stale rails on book switch", () => {
+    const base = makeEbook();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const firstBook = makeEbook({
+      ebook: {
+        ...base.ebook!,
+        related: {
+          also_by_author: [{ content_id: "book-3", title: "Notes from an Inland Sea", year: 2019 }],
+          similar: [{ content_id: "book-4", title: "The Paper Observatory", year: 2023 }],
+        },
       },
     });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent item={makeEbookItem()} />
-      </MemoryRouter>,
+    const { container, rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <EbookContent item={firstBook} libraryId={3} />
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
 
-    expect(markup).toContain("Continue");
-    expect(markup).toContain("42%");
-    expect(markup).not.toContain(">Read<");
-  });
+    expect(container.querySelectorAll("section.media-carousel")).toHaveLength(3);
+    expect(screen.getByRole("heading", { name: "In The Meridian Chronicles" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Also by Clara Vance" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "You might also like" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Notes from an Inland Sea/i })).toHaveAttribute(
+      "href",
+      "/item/book-3",
+    );
+    expect(screen.getByRole("link", { name: /The Paper Observatory/i })).toHaveAttribute(
+      "href",
+      "/item/book-4",
+    );
 
-  it("continues from the saved reader file when progress points at another format", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-    mocks.useEbookReaderProgress.mockReturnValue({
-      data: {
-        file_id: 1,
-        location: "pdf-location",
-        progress: 0.2,
+    // Switching to another cached book with all three rails replaces every rail cleanly.
+    const secondBook = makeEbook({
+      content_id: "book-9",
+      title: "Winter Harbor",
+      ebook: {
+        authors: [{ name: "Kenji Sato" }],
+        series: {
+          entries: [{ content_id: "book-9", title: "Winter Harbor", year: 2024 }],
+        },
+        related: {
+          also_by_author: [{ content_id: "book-10", title: "Glass Harbor", year: 2022 }],
+          similar: [{ content_id: "book-11", title: "Tidal Atlas", year: 2021 }],
+        },
       },
     });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            versions: [
-              makeVersion({ file_id: 1, container: "pdf", file_name: "Book.pdf" }),
-              makeVersion({ file_id: 2, container: "epub", file_name: "Book.epub" }),
-            ],
-          })}
-        />
-      </MemoryRouter>,
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <EbookContent item={secondBook} libraryId={3} />
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
 
-    expect(markup).toContain("Continue");
-    expect(markup).toContain("/reader/ebook/ebook-1?file_id=1");
-  });
-
-  it("prefers EPUB for the read action when multiple ebook files exist", () => {
-    mocks.useAuth.mockReturnValue({ user: { download_allowed: false } });
-
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            versions: [
-              makeVersion({ file_id: 1, container: "pdf", file_name: "Book.pdf" }),
-              makeVersion({ file_id: 2, container: "epub", file_name: "Book.epub" }),
-            ],
-          })}
-        />
-      </MemoryRouter>,
+    expect(container.querySelectorAll("section.media-carousel")).toHaveLength(3);
+    expect(screen.queryByRole("heading", { name: "Also by Clara Vance" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Also by Kenji Sato" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Glass Harbor/i })).toHaveAttribute(
+      "href",
+      "/item/book-10",
     );
-
-    expect(markup).toContain("/reader/ebook/ebook-1?file_id=2");
-  });
-
-  it("renders ebook series and related rails from ebook detail extension", () => {
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            ebook: {
-              authors: [{ name: "Becky Chambers" }],
-              publisher: "Tor",
-              series: {
-                name: "Monk and Robot",
-                entries: [
-                  {
-                    content_id: "ebook-1",
-                    title: "A Psalm for the Wild-Built",
-                    series_index: 1,
-                  },
-                  {
-                    content_id: "ebook-2",
-                    title: "A Prayer for the Crown-Shy",
-                    series_index: 2,
-                  },
-                ],
-              },
-              related: {
-                also_by_author: [{ content_id: "ebook-3", title: "The Long Way", year: 2014 }],
-                similar: [{ content_id: "ebook-4", title: "All Systems Red", year: 2017 }],
-              },
-            },
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("In Monk and Robot");
-    expect(markup).toContain("A Prayer for the Crown-Shy");
-    expect(markup).toContain("Book 2");
-    expect(markup).toContain("Also by Becky Chambers");
-    expect(markup).toContain("The Long Way");
-    expect(markup).toContain("You might also like");
-    expect(markup).toContain("All Systems Red");
-    expect(markup).toContain("aspect:poster");
-  });
-
-  it("shows ebook file format, size, and page count without video quality labels", () => {
-    const markup = renderToStaticMarkup(
-      <MemoryRouter>
-        <EbookContent
-          item={makeEbookItem({
-            versions: [
-              makeVersion({
-                container: "cbz",
-                file_name: "Comic.cbz",
-                file_path: "/books/Comic.cbz",
-                file_size: 25 * 1024 ** 2,
-                duration: 48,
-                resolution: "",
-                codec_video: "",
-                codec_audio: "",
-              }),
-            ],
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(markup).toContain("CBZ · 25.0 MB · 48 pages");
-    expect(markup).not.toContain("1080p");
   });
 });

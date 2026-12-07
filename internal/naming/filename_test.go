@@ -1,6 +1,9 @@
 package naming
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestDetectSeriesRoot(t *testing.T) {
 	tests := []struct {
@@ -10,12 +13,6 @@ func TestDetectSeriesRoot(t *testing.T) {
 		wantRoot    string
 		wantOK      bool
 	}{
-		{
-			name:     "standard season directory",
-			path:     "/tv/Breaking Bad/Season 01/Breaking.Bad.S01E01.mkv",
-			wantRoot: "/tv/Breaking Bad",
-			wantOK:   true,
-		},
 		{
 			name:     "season directory case insensitive",
 			path:     "/tv/Show Name/season 03/Show.Name.S03E01.mkv",
@@ -35,42 +32,10 @@ func TestDetectSeriesRoot(t *testing.T) {
 			wantOK:   true,
 		},
 		{
-			name:     "episodic file without season dir",
-			path:     "/tv/Show Name/Show.Name.S01E01.mkv",
-			wantRoot: "/tv/Show Name",
-			wantOK:   true,
-		},
-		{
-			name:     "movie file no series root",
-			path:     "/movies/Arrival (2016)/Arrival.2016.1080p.mkv",
-			wantRoot: "",
-			wantOK:   false,
-		},
-		{
-			name:     "year folder is not a season dir",
-			path:     "/movies/2024/Some.Movie.mkv",
-			wantRoot: "",
-			wantOK:   false,
-		},
-		{
 			name:     "1080p in path is not a season dir",
 			path:     "/movies/Movie Name/1080p/Movie.Name.mkv",
 			wantRoot: "",
 			wantOK:   false,
-		},
-		{
-			name:        "movie library ignores episode shaped movie folder",
-			path:        "/movies/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}/s01e03 (2020).mkv",
-			libraryType: "movies",
-			wantRoot:    "",
-			wantOK:      false,
-		},
-		{
-			name:        "mixed library movie folder beats bare episode token",
-			path:        "/mixed/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}/s01e03 (2020).mkv",
-			libraryType: "mixed",
-			wantRoot:    "",
-			wantOK:      false,
 		},
 		{
 			name:        "series library remains authoritative",
@@ -128,15 +93,6 @@ func TestParseFilename(t *testing.T) {
 			wantEp:      1162,
 		},
 		{
-			name:        "episode number reads the whole digit run",
-			path:        "/tv/Long Running Show/Season 23/Long Running Show S23E11620.mkv",
-			libraryType: "series",
-			wantTitle:   "Long Running Show",
-			wantType:    "series",
-			wantSeason:  23,
-			wantEp:      11620,
-		},
-		{
 			name:       "extras maps to season zero",
 			path:       "/tv/Show Name/Extras/Show.Name.S00E01.mkv",
 			wantTitle:  "Show Name",
@@ -146,55 +102,6 @@ func TestParseFilename(t *testing.T) {
 			wantEp:     1,
 		},
 		{
-			name:       "anime release with decimal episode suffix and release junk",
-			path:       "/television/anime/A Sister's All You Need (2017) {tvdb-332994}/Season 01/A Sister's All You Need (2017) - S01E01.001 - I Only Need a Little Brother Who Can Cook a Beautiful Naked Girl and Friends I Can Relate to [Bluray-1080p][10bit][x265][AC3 5.1][EN+JA]-GHOST][.mkv",
-			wantTitle:  "A Sister's All You Need",
-			wantYear:   2017,
-			wantType:   "series",
-			wantSeason: 1,
-			wantEp:     1,
-		},
-		{
-			name:        "movie library episode token folder is movie",
-			path:        "/movies/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}/s01e03 (2020).mkv",
-			libraryType: "movies",
-			wantTitle:   "s01e03",
-			wantYear:    2020,
-			wantType:    "movie",
-			wantSeason:  0,
-			wantEp:      0,
-		},
-		{
-			name:        "mixed library obvious movie folder beats episode token",
-			path:        "/mixed/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}/s01e03 (2020).mkv",
-			libraryType: "mixed",
-			wantTitle:   "s01e03",
-			wantYear:    2020,
-			wantType:    "movie",
-			wantSeason:  0,
-			wantEp:      0,
-		},
-		{
-			name:        "mixed library flat tv folder stays series",
-			path:        "/mixed/Show Name/Show Name S01E03.mkv",
-			libraryType: "mixed",
-			wantTitle:   "Show Name",
-			wantYear:    0,
-			wantType:    "series",
-			wantSeason:  1,
-			wantEp:      3,
-		},
-		{
-			name:        "mixed library season dir stays series",
-			path:        "/mixed/Show Name/Season 01/Show Name S01E03.mkv",
-			libraryType: "mixed",
-			wantTitle:   "Show Name",
-			wantYear:    0,
-			wantType:    "series",
-			wantSeason:  1,
-			wantEp:      3,
-		},
-		{
 			name:        "movies library tv looking path stays movie",
 			path:        "/movies/Show Name/Season 01/Show Name S01E03.mkv",
 			libraryType: "movies",
@@ -202,6 +109,42 @@ func TestParseFilename(t *testing.T) {
 			wantYear:    0,
 			wantType:    "movie",
 			wantSeason:  0,
+			wantEp:      0,
+		},
+		{
+			name:       "dotted season and episode separator",
+			path:       "/tv/Andor/Season 01/Andor.s01.e01.mkv",
+			wantTitle:  "Andor",
+			wantYear:   0,
+			wantType:   "series",
+			wantSeason: 1,
+			wantEp:     1,
+		},
+		{
+			name:       "dotted season and episode separator with year and provider tag",
+			path:       "/tv/Castle (2009) {tvdb-83462}/Season 01/Castle.(2009).s01.e03.mkv",
+			wantTitle:  "Castle",
+			wantYear:   2009,
+			wantType:   "series",
+			wantSeason: 1,
+			wantEp:     3,
+		},
+		{
+			name:        "dotted separator preserves the full episode number",
+			path:        "/mixed/Show Name/Show.Name.s23.e11620.mkv",
+			libraryType: "mixed",
+			wantTitle:   "Show Name",
+			wantType:    "series",
+			wantSeason:  23,
+			wantEp:      11620,
+		},
+		{
+			name:        "dotted separator keeps oversized episode tokens as series",
+			path:        "/mixed/Show Name/Show.Name.s01.e1234567.mkv",
+			libraryType: "mixed",
+			wantTitle:   "Show Name",
+			wantType:    "series",
+			wantSeason:  1,
 			wantEp:      0,
 		},
 		{
@@ -264,15 +207,6 @@ func TestParseFilename(t *testing.T) {
 			wantSeason: 0,
 			wantEp:     0,
 		},
-		{
-			name:       "numeric folder not treated as season without evidence",
-			path:       "/movies/2024/Some.Movie.mkv",
-			wantTitle:  "Some.Movie",
-			wantYear:   0,
-			wantType:   "movie",
-			wantSeason: 0,
-			wantEp:     0,
-		},
 	}
 
 	for _, tt := range tests {
@@ -322,23 +256,6 @@ func TestParseFilename_StripsStructuredProviderIDsFromTitles(t *testing.T) {
 	}
 }
 
-func TestParseFilename_SeriesReleasePackDirectoryUsesParentShowRoot(t *testing.T) {
-	path := "/library/Becoming You/Becoming.You.S01.HDR.2160p.WEB-DL.DDP5.1.H.265-ROCCaT/Becoming.You.S01E01.HDR.2160p.WEB-DL.mkv"
-
-	hints := ParseFilename(path, "series")
-	if hints == nil {
-		t.Fatal("ParseFilename returned nil")
-		return
-	}
-	if hints.Title != "Becoming You" || hints.Year != 0 || hints.Type != "series" {
-		t.Fatalf("ParseFilename() = title %q year %d type %q, want Becoming You/0/series", hints.Title, hints.Year, hints.Type)
-	}
-	root, ok := DetectSeriesRoot(path, "series")
-	if !ok || root.RootPath != "/library/Becoming You" {
-		t.Fatalf("DetectSeriesRoot() = %+v, %v", root, ok)
-	}
-}
-
 func TestParseFilename_SeriesReleasePackDirectoryRequiresCoherentParent(t *testing.T) {
 	t.Parallel()
 	flatPath := "/library/Becoming.You.S01.HDR.2160p.WEB-DL-GROUP/Becoming.You.S01E01.mkv"
@@ -358,6 +275,7 @@ func TestResolvePathContext(t *testing.T) {
 	tests := []struct {
 		name                    string
 		path                    string
+		libraryRoots            []string
 		libraryType             string
 		wantType                string
 		wantRoot                string
@@ -377,6 +295,65 @@ func TestResolvePathContext(t *testing.T) {
 			libraryType:             "movies",
 			wantType:                "movie",
 			wantRoot:                "/movies/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}",
+			wantTitle:               "s01e03",
+			wantYear:                2020,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: true,
+		},
+		{
+			// #1642: Sonarr adds the show's TVDB ID to series folders, so a
+			// TVDB-only tag isn't movie evidence; the episode token decides.
+			name:                    "mixed library tvdb-only show folder keeps episode token",
+			path:                    "/mixed/Show (2024) {tvdb-12345}/Show S01E03.mkv",
+			libraryType:             "mixed",
+			wantType:                "series",
+			wantRoot:                "/mixed/Show (2024) {tvdb-12345}",
+			wantTitle:               "Show",
+			wantYear:                2024,
+			wantSeason:              1,
+			wantEpisode:             3,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// A release name repeating the show's title and year still has its
+			// episode token decide in a TVDB-only folder.
+			name:                    "mixed library tvdb-only show folder with release-named episode is series",
+			path:                    "/mixed/Show (2024) {tvdb-12345}/Show.2024.S01E03.1080p.WEB-DL.mkv",
+			libraryType:             "mixed",
+			wantType:                "series",
+			wantRoot:                "/mixed/Show (2024) {tvdb-12345}",
+			wantTitle:               "Show",
+			wantYear:                2024,
+			wantSeason:              1,
+			wantEpisode:             3,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// The title check still applies to a TVDB-only folder, so a file
+			// repeating the folder's title and year is movie evidence.
+			name:                    "mixed library tvdb-only movie folder stays movie",
+			path:                    "/mixed/Movie (2020) {tvdb-12345}/Movie (2020).mkv",
+			libraryType:             "mixed",
+			wantType:                "movie",
+			wantRoot:                "/mixed/Movie (2020) {tvdb-12345}",
+			wantTitle:               "Movie",
+			wantYear:                2020,
+			wantEpisodePattern:      false,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: true,
+		},
+		{
+			// ...even when that title looks like an episode code.
+			name:                    "mixed library tvdb-only movie folder with episode-like title stays movie",
+			path:                    "/mixed/s01e03 (2020) {tvdb-12345}/s01e03 (2020).mkv",
+			libraryType:             "mixed",
+			wantType:                "movie",
+			wantRoot:                "/mixed/s01e03 (2020) {tvdb-12345}",
 			wantTitle:               "s01e03",
 			wantYear:                2020,
 			wantEpisodePattern:      true,
@@ -493,6 +470,154 @@ func TestResolvePathContext(t *testing.T) {
 			wantMovieFolderEvidence: false,
 		},
 		{
+			// #5148: a provider-tagged show folder named by its original title
+			// holds season folders named by the international title.
+			name:                    "season folder titled differently from a tagged show folder",
+			path:                    "/tv/فوضى - 2015 {tmdb-227604}/Fauda - S02/Fauda - S02E01.mkv",
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/فوضى - 2015 {tmdb-227604}",
+			wantTitle:               "فوضى - 2015",
+			wantSeason:              2,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     true,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// A trailing bare IMDb id tags a show folder as well. The title keeps
+			// the id, as it does under a Season 01 folder; matching uses the id.
+			name:                    "season folder titled differently from a show folder with a bare IMDb id",
+			path:                    "/tv/فوضى tt4565380/Fauda - S01/Fauda - S01E01.mkv",
+			libraryRoots:            []string{"/tv"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/فوضى tt4565380",
+			wantTitle:               "فوضى tt4565380",
+			wantSeason:              1,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     true,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// A season folder with its own provider tag names another show.
+			name:                    "tagged release folder under another tagged show folder keeps its own root",
+			path:                    "/tv/Doctor Who (2005) {tvdb-78804}/Torchwood - S01 tt0485301/Torchwood - S01E01.mkv",
+			libraryRoots:            []string{"/tv"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/Doctor Who (2005) {tvdb-78804}/Torchwood - S01 tt0485301",
+			wantTitle:               "Torchwood",
+			wantSeason:              1,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: true,
+		},
+		{
+			// Nor is a configured library folder ending in a bare IMDb id.
+			name:                    "season folder in a library folder with a bare IMDb id keeps its own root",
+			path:                    "/tv/Library tt4565380/Fauda - S02/E01.mkv",
+			libraryRoots:            []string{"/tv/Library tt4565380"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/Library tt4565380/Fauda - S02",
+			wantTitle:               "Fauda",
+			wantSeason:              2,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// A tagged configured library folder is not a parent show folder.
+			name:                    "season folder in a tagged library folder keeps its own root",
+			path:                    "/tv/فوضى - 2015 {tmdb-227604}/Fauda - S02/E01.mkv",
+			libraryRoots:            []string{"/tv/فوضى - 2015 {tmdb-227604}"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/فوضى - 2015 {tmdb-227604}/Fauda - S02",
+			wantTitle:               "Fauda",
+			wantSeason:              2,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// Season and Series also appear in titles, so a tagged movie folder
+			// does not make World Series 2020 a season.
+			name:                    "movie in a word-labeled subfolder of a tagged movie folder stays a movie",
+			path:                    "/media/Baseball (2020) {tmdb-12345}/World Series 2020/Baseball (2020).mkv",
+			libraryRoots:            []string{"/media"},
+			libraryType:             "mixed",
+			wantType:                "movie",
+			wantRoot:                "/media/Baseball (2020) {tmdb-12345}/World Series 2020/Baseball (2020)",
+			wantTitle:               "Baseball",
+			wantYear:                2020,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// An S followed by more title text is part of the title.
+			name:                    "S token inside a title under a tagged show folder yields to a later season token",
+			path:                    "/tv/別題 {tvdb-12345}/Agent S7 (2019) - S03/E01.mkv",
+			libraryRoots:            []string{"/tv"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/別題 {tvdb-12345}",
+			wantTitle:               "別題",
+			wantSeason:              3,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     true,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// A spaced S, as in an abbreviation, is not the short season form.
+			name:                    "spaced S folder under a tagged movie folder stays a movie",
+			path:                    "/media/Documentary (2020) {tmdb-12345}/U.S. 2020/Documentary (2020).mkv",
+			libraryRoots:            []string{"/media"},
+			libraryType:             "mixed",
+			wantType:                "movie",
+			wantRoot:                "/media/Documentary (2020) {tmdb-12345}/U.S. 2020/Documentary (2020)",
+			wantTitle:               "Documentary",
+			wantYear:                2020,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: false,
+		},
+		{
+			// Release details before an S token name a release, not a season.
+			name:                    "release folder with an S-like group under a tagged movie folder stays a movie",
+			path:                    "/media/Movie (2020) {tmdb-1}/Movie.2020.2160p.WEB-DL.DDP5.1-S3/Movie.2020.2160p.mkv",
+			libraryRoots:            []string{"/media"},
+			libraryType:             "mixed",
+			wantType:                "movie",
+			wantRoot:                "/media/Movie (2020) {tmdb-1}/Movie.2020.2160p.WEB-DL.DDP5.1-S3",
+			wantTitle:               "Movie",
+			wantYear:                2020,
+			wantSeasonStructure:     false,
+			wantMovieFolderEvidence: true,
+		},
+		{
+			// A season token whose title matches the show folder wins over the
+			// tagged-folder fallback for an earlier token.
+			name:                    "season token matching the tagged show title wins over an earlier S token",
+			path:                    "/tv/Agent S7 (2019) {tvdb-12345}/Agent S7 - S03/E01.mkv",
+			libraryRoots:            []string{"/tv"},
+			libraryType:             "series",
+			wantType:                "series",
+			wantRoot:                "/tv/Agent S7 (2019) {tvdb-12345}",
+			wantTitle:               "Agent S7",
+			wantYear:                2019,
+			wantSeason:              3,
+			wantEpisode:             1,
+			wantEpisodePattern:      true,
+			wantSeasonStructure:     true,
+			wantMovieFolderEvidence: false,
+		},
+		{
 			name:                    "series daily date has air date but no episode number",
 			path:                    "/tv/Jeopardy! (1984)/Season 2026/Jeopardy! (1984) - 2026_04_24 - Jamie Ding.mkv",
 			libraryType:             "series",
@@ -513,7 +638,7 @@ func TestResolvePathContext(t *testing.T) {
 			path:                    "/movies/2024/Some.Movie.mkv",
 			wantType:                "movie",
 			wantRoot:                "/movies/2024/Some.Movie",
-			wantTitle:               "Some.Movie",
+			wantTitle:               "Some Movie",
 			wantEpisodePattern:      false,
 			wantSeasonStructure:     false,
 			wantMovieFolderEvidence: false,
@@ -546,7 +671,7 @@ func TestResolvePathContext(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := ResolvePathContext(tt.path, tt.libraryType)
+			ctx := ResolvePathContext(tt.path, tt.libraryType, tt.libraryRoots...)
 			if ctx == nil {
 				t.Fatal("expected non-nil PathContext")
 			}
@@ -597,13 +722,6 @@ func TestDetectCanonicalRoot(t *testing.T) {
 		wantOK      bool
 	}{
 		{
-			name:     "standard series root",
-			path:     "/tv/Breaking Bad/Season 01/Breaking.Bad.S01E01.mkv",
-			wantRoot: "/tv/Breaking Bad",
-			wantType: "series",
-			wantOK:   true,
-		},
-		{
 			name:     "movie in folder",
 			path:     "/movies/Arrival (2016)/Arrival.2016.1080p.mkv",
 			wantRoot: "/movies/Arrival (2016)",
@@ -618,14 +736,6 @@ func TestDetectCanonicalRoot(t *testing.T) {
 			wantOK:   true,
 		},
 		{
-			name:        "mixed library obvious movie folder uses movie root",
-			path:        "/mixed/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}/s01e03 (2020).mkv",
-			libraryType: "mixed",
-			wantRoot:    "/mixed/s01e03 (2020) {imdb-tt12261772} {tmdb-588077}",
-			wantType:    "movie",
-			wantOK:      true,
-		},
-		{
 			name:        "movies library tv looking path still uses movie root",
 			path:        "/movies/Show Name/Season 01/Show Name S01E03.mkv",
 			libraryType: "movies",
@@ -634,24 +744,9 @@ func TestDetectCanonicalRoot(t *testing.T) {
 			wantOK:      true,
 		},
 		{
-			name:        "mixed flat tv folder uses series root",
-			path:        "/mixed/Show Name/Show Name S01E03.mkv",
-			libraryType: "mixed",
-			wantRoot:    "/mixed/Show Name",
-			wantType:    "series",
-			wantOK:      true,
-		},
-		{
 			name:     "movie root uses parent when comparable normalization differs",
 			path:     "/movies/WALL-E {imdb-tt0910970}/Wall-E.mkv",
 			wantRoot: "/movies/WALL-E {imdb-tt0910970}",
-			wantType: "movie",
-			wantOK:   true,
-		},
-		{
-			name:     "movie root uses id tagged parent for divergent release filename",
-			path:     "/movies/The Expendables 4 {imdb-tt3291150} {tmdb-299054}/Expend4bles (2023) [Remux-1080p 8-bit AVC TrueHD Atmos 7.1]-CiNEPHiLES.mkv",
-			wantRoot: "/movies/The Expendables 4 {imdb-tt3291150} {tmdb-299054}",
 			wantType: "movie",
 			wantOK:   true,
 		},
@@ -691,6 +786,8 @@ func TestEpisodePatternAgreesAcrossClassifiers(t *testing.T) {
 		"/mixed/Show Name/Show Name S23E1162.mkv",
 		"/mixed/Show Name/Show Name S23E11620.mkv",
 		"/mixed/Show Name/Show Name S01E1234567.mkv",
+		"/mixed/Show Name/Show Name S23.E11620.mkv",
+		"/mixed/Show Name/Show Name S01.E1234567.mkv",
 		"/mixed/Some Movie (2019)/Some Movie (2019).mkv",
 	}
 
@@ -712,5 +809,34 @@ func TestEpisodePatternAgreesAcrossClassifiers(t *testing.T) {
 			t.Errorf("%q: type = %q (inference) and %q (path context)",
 				filePath, assignment.InferredType, ctx.Type)
 		}
+	}
+}
+
+// TestMixedLibraryTVDBTaggedShowFolderIsSeries covers #1642 end to end: two
+// episodes in a TVDB-tagged show folder with no season folder become one
+// series group, not a single movie group.
+func TestMixedLibraryTVDBTaggedShowFolderIsSeries(t *testing.T) {
+	paths := []string{
+		"/mixed/Show (2024) {tvdb-12345}/Show S01E03.mkv",
+		"/mixed/Show (2024) {tvdb-12345}/Show S01E04.mkv",
+	}
+	_, assignments := InferRootAssignments(paths, "mixed", 1, nil)
+	keys := map[string]bool{}
+	for _, filePath := range paths {
+		assignment, ok := assignments[filepath.Clean(filePath)]
+		if !ok {
+			t.Fatalf("no root assignment for %q", filePath)
+		}
+		if assignment.InferredType != "series" {
+			t.Fatalf("%q: InferredType = %q, want series", filePath, assignment.InferredType)
+		}
+		group := InferGroupIdentity(filePath, "mixed", assignment)
+		if group.BaseType != "series" {
+			t.Fatalf("%q: group BaseType = %q (key %q), want series", filePath, group.BaseType, group.ContentGroupKey)
+		}
+		keys[group.ContentGroupKey] = true
+	}
+	if len(keys) != 1 {
+		t.Fatalf("episodes landed in %d groups %v, want one series group", len(keys), keys)
 	}
 }

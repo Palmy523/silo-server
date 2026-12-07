@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -28,12 +29,19 @@ type catalogGroupBuilder struct {
 	rules map[int]*catalogRuleBuilder
 }
 
+// catalogRuleBuilder collects one rule's parameters in whatever order the
+// query string lists them. Values stay raw until value() runs, when the field
+// is known.
 type catalogRuleBuilder struct {
 	field         string
 	op            string
-	values        []any
-	indexedValues map[int]any
+	values        []string
+	indexedValues map[int]string
 }
+
+// ErrSearchMediaScopeSource refuses a search-only type on a source other than
+// query, whose text search is the only one that reaches the episode catalog.
+var ErrSearchMediaScopeSource = errors.New(`type "video_with_episodes" is only supported with source "query"`)
 
 // ParseCatalogRequest converts catalog URL params into a normalized request.
 func ParseCatalogRequest(values url.Values) (CatalogRequest, error) {
@@ -43,6 +51,12 @@ func ParseCatalogRequest(values url.Values) (CatalogRequest, error) {
 	}
 	if req.Source == "" {
 		req.Source = CatalogSourceQuery
+	}
+	searchMediaScope := isSearchMediaScope(values.Get("type"))
+	// Refuse the search-only scope before a source's own checks run, so the
+	// refusal always names type rather than whatever the source rejects first.
+	if searchMediaScope && req.Source != CatalogSourceQuery && isKnownCatalogSource(req.Source) {
+		return CatalogRequest{}, ErrSearchMediaScopeSource
 	}
 
 	if limit := ParseIntParam(values.Get("limit")); limit > 0 {
@@ -144,7 +158,29 @@ func ParseCatalogRequest(values url.Values) (CatalogRequest, error) {
 		return CatalogRequest{}, fmt.Errorf("unsupported catalog source %q", req.Source)
 	}
 
+	if searchMediaScope {
+		// Text search applies the scope through SearchMediaScope; every other
+		// read of the request (a browse without q, filters, facets) lists media
+		// items, which never include episode rows, so it uses MediaScopeVideo.
+		req.Query.MediaScope = MediaScopeVideo
+		req.SearchMediaScope = MediaScopeVideoWithEpisodes
+	}
+
 	return req, nil
+}
+
+// isSearchMediaScope reports whether a raw type names the search-only scope.
+func isSearchMediaScope(raw string) bool {
+	return strings.ToLower(strings.TrimSpace(raw)) == MediaScopeVideoWithEpisodes
+}
+
+func isKnownCatalogSource(source CatalogSource) bool {
+	switch source {
+	case CatalogSourceQuery, CatalogSourceSection, CatalogSourceLibraryCollection, CatalogSourceUserCollection,
+		CatalogSourceFavorites, CatalogSourceWatchlist, CatalogSourceHistory, CatalogSourcePerson:
+		return true
+	}
+	return false
 }
 
 func parseCatalogSkipTotal(raw string) bool {
@@ -262,10 +298,7 @@ func parseCatalogGroups(values url.Values) ([]QueryGroup, error) {
 					rule.op = rawValues[0]
 				}
 			case "value":
-				rule.values = make([]any, 0, len(rawValues))
-				for _, value := range rawValues {
-					rule.values = append(rule.values, parseCatalogScalar(value))
-				}
+				rule.values = rawValues
 			}
 			continue
 		}
@@ -279,9 +312,9 @@ func parseCatalogGroups(values url.Values) ([]QueryGroup, error) {
 				continue
 			}
 			if rule.indexedValues == nil {
-				rule.indexedValues = map[int]any{}
+				rule.indexedValues = map[int]string{}
 			}
-			rule.indexedValues[valueIdx] = parseCatalogScalar(rawValues[0])
+			rule.indexedValues[valueIdx] = rawValues[0]
 		}
 	}
 
@@ -350,20 +383,39 @@ func (r *catalogRuleBuilder) value() any {
 		}
 		slices.Sort(indexes)
 
-		values := make([]any, 0, len(indexes))
+		raw := make([]string, 0, len(indexes))
 		for _, idx := range indexes {
-			values = append(values, r.indexedValues[idx])
+			raw = append(raw, r.indexedValues[idx])
 		}
-		return values
+		return r.scalars(raw)
 	}
 
-	if len(r.values) == 1 {
-		return r.values[0]
+	switch len(r.values) {
+	case 0:
+		return nil
+	case 1:
+		return r.scalar(r.values[0])
+	default:
+		return r.scalars(r.values)
 	}
-	if len(r.values) > 1 {
-		return r.values
+}
+
+func (r *catalogRuleBuilder) scalars(raw []string) []any {
+	values := make([]any, 0, len(raw))
+	for _, value := range raw {
+		values = append(values, r.scalar(value))
 	}
-	return nil
+	return values
+}
+
+// scalar reads a raw value as a bool or a number when it looks like one. A
+// title is text whatever it looks like, so a film called "1917" stays a string.
+func (r *catalogRuleBuilder) scalar(raw string) any {
+	field := strings.ToLower(strings.TrimSpace(r.field))
+	if field == querySortTitle || field == ruleFieldShowTitle {
+		return strings.TrimSpace(raw)
+	}
+	return parseCatalogScalar(raw)
 }
 
 func hasCatalogOverlayParams(values url.Values, ignoreLibraryID bool) bool {

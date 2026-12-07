@@ -3,145 +3,79 @@ package playback
 import (
 	"strings"
 
-	"github.com/Silo-Server/silo-server/internal/lang"
+	"github.com/Silo-Server/silo-server/internal/mediatrack"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
-// OriginalLanguageSentinel is the value stored in audio language preference
-// columns to mean "use the media item's original language." It is resolved
-// to a concrete language code in the playback handler before reaching
-// SelectAudioTrack.
-const OriginalLanguageSentinel = "original"
+const (
+	// OriginalLanguageSentinel is the value stored in audio language preference
+	// columns to mean "use the media item's original language."
+	OriginalLanguageSentinel = mediatrack.OriginalLanguageSentinel
+
+	// OriginalLanguageTag is the settings-contract spelling of the same choice
+	// for playback.audio_language.
+	OriginalLanguageTag = mediatrack.OriginalLanguageTag
+)
 
 // AudioTrackPreference holds a per-series audio track preference.
-type AudioTrackPreference struct {
-	AudioTrackIndex int
-	AudioLanguage   string
-	TrackSignature  *userstore.AudioTrackSignature
-}
+type AudioTrackPreference = mediatrack.AudioTrackPreference
 
-// langMatch accepts compatible languages for previously saved track selections.
-func langMatch(a, b string) bool { return langMatchRank(a, b) >= 0 }
-
-// langMatchRank prefers an exact BCP-47 tag, then a bare language tag, and
-// finally another regional/script variant of the same language.
-func langMatchRank(candidate, preferred string) int {
-	candidate = lang.CompatibleTag(candidate)
-	preferred = lang.CompatibleTag(preferred)
-	if candidate == "" || preferred == "" {
-		return -1
-	}
-	if candidate == preferred {
-		return 0
-	}
-	candidateBase := lang.PrimaryLanguage(candidate)
-	preferredBase := lang.PrimaryLanguage(preferred)
-	if candidateBase == "" || candidateBase != preferredBase {
-		return -1
-	}
-	if !strings.Contains(candidate, "-") {
-		return 1
-	}
-	return 2
+// IsOriginalLanguagePreference reports whether a stored audio language
+// preference means the media item's original language.
+func IsOriginalLanguagePreference(preference string) bool {
+	return mediatrack.IsOriginalLanguagePreference(preference)
 }
 
 // SelectAudioTrack determines which audio track to use based on preferences.
-//
-// Priority:
-// 1. Series preference exact track signature
-// 2. Series preference index (if track exists at that index with matching language)
-// 3. Series preference language (best language match)
-// 4. Profile preferred language (best language match)
-// 5. File's default track (first track with Default: true)
-// 6. First track (index 0)
-//
-// Language matches rank exact tag > bare language > another variant of the same
-// language. Track order breaks ties within a language rank. Saved signatures
-// and compatible saved indices take precedence over language-only preferences.
 func SelectAudioTrack(tracks []models.AudioTrack, preferredLang string, seriesPref *AudioTrackPreference) int {
-	if len(tracks) == 0 {
-		return 0
-	}
-
-	// 1. Series preference: try exact signature match first.
-	if seriesPref != nil {
-		if idx := findExactAudioTrack(tracks, seriesPref.TrackSignature); idx >= 0 {
-			return idx
-		}
-
-		// 2. Series preference: honor the saved index when its track is still
-		// the same language. Saved preferences may carry a bare tag while the
-		// scanner now preserves regional subtags, so any compatible match keeps
-		// the index rather than falling through to a different track.
-		if seriesPref.AudioTrackIndex >= 0 && seriesPref.AudioTrackIndex < len(tracks) {
-			if langMatch(tracks[seriesPref.AudioTrackIndex].Language, seriesPref.AudioLanguage) {
-				return seriesPref.AudioTrackIndex
-			}
-		}
-
-		// 3. Series preference: fall back to language match.
-		if seriesPref.AudioLanguage != "" {
-			if idx := bestLanguageTrack(tracks, seriesPref.AudioLanguage); idx >= 0 {
-				return idx
-			}
-		}
-	}
-
-	// 4. Profile language preference.
-	if preferredLang != "" {
-		if idx := bestLanguageTrack(tracks, preferredLang); idx >= 0 {
-			return idx
-		}
-	}
-
-	// 5. File's default track.
-	for i, t := range tracks {
-		if t.Default {
-			return i
-		}
-	}
-
-	// 6. First track.
-	return 0
+	return mediatrack.SelectAudioTrack(tracks, preferredLang, seriesPref)
 }
 
-func bestLanguageTrack(tracks []models.AudioTrack, preferred string) int {
-	best, bestRank := -1, 3
-	for i, track := range tracks {
-		if rank := langMatchRank(track.Language, preferred); rank >= 0 && rank < bestRank {
-			best, bestRank = i, rank
-		}
-	}
-	return best
+// SavedAudioTrackChosen reports whether SelectAudioTrack chose the track by
+// the viewer's saved series identity rather than by language or the file's
+// default flag.
+func SavedAudioTrackChosen(tracks []models.AudioTrack, pref *AudioTrackPreference, chosen int) bool {
+	return mediatrack.SavedAudioTrackChosen(tracks, pref, chosen)
+}
+
+// AudioTrackDecodable reports whether FFmpeg can decode tracks[index] of a
+// probed file whose file-level audio codec is fileCodec.
+func AudioTrackDecodable(tracks []models.AudioTrack, index int, fileCodec string) bool {
+	return mediatrack.AudioTrackDecodable(tracks, index, fileCodec)
+}
+
+// AnyAudioTrackDecodable reports whether any of a file's audio tracks passes
+// AudioTrackDecodable.
+func AnyAudioTrackDecodable(tracks []models.AudioTrack, fileCodec string) bool {
+	return mediatrack.AnyAudioTrackDecodable(tracks, fileCodec)
 }
 
 // MatchAudioTrackAcrossVersions maps a selection made against one file's
-// audio inventory onto another version of the same content. Track ordering is
-// not stable across encodes, so carrying the raw ordinal can select a different
-// language. Prefer the stable signature, then the selected language, and
-// finally the effective file's default track.
+// audio inventory onto another version of the same content.
 func MatchAudioTrackAcrossVersions(
 	requestedTracks []models.AudioTrack,
 	effectiveTracks []models.AudioTrack,
 	requestedIndex int,
 ) int {
-	if len(effectiveTracks) == 0 {
-		return 0
-	}
-	if len(requestedTracks) == 0 {
-		return SelectAudioTrack(effectiveTracks, "", nil)
-	}
-	if requestedIndex < 0 || requestedIndex >= len(requestedTracks) {
-		requestedIndex = SelectAudioTrack(requestedTracks, "", nil)
-	}
+	return mediatrack.MatchAudioTrackAcrossVersions(requestedTracks, effectiveTracks, requestedIndex)
+}
 
-	selected := requestedTracks[requestedIndex]
-	return SelectAudioTrack(effectiveTracks, "", &AudioTrackPreference{
-		AudioTrackIndex: requestedIndex,
-		AudioLanguage:   selected.Language,
-		TrackSignature:  AudioTrackSignatureFromTrack(selected),
-	})
+// MatchAudioTrack returns the track in tracks closest to wanted.
+func MatchAudioTrack(tracks []models.AudioTrack, wanted models.AudioTrack, ordinal int) int {
+	return mediatrack.MatchAudioTrack(tracks, wanted, ordinal)
+}
+
+// AudioTrackSignatureFromTrack converts a probed audio track into the stable
+// signature persisted for series-level sticky audio preferences.
+func AudioTrackSignatureFromTrack(track models.AudioTrack) *userstore.AudioTrackSignature {
+	return mediatrack.AudioTrackSignatureFromTrack(track)
+}
+
+// AtmosAudioTrack reports whether the track's profile or layout names Dolby
+// Atmos (JOC is the E-AC-3 carriage).
+func AtmosAudioTrack(track models.AudioTrack) bool {
+	return mediatrack.AtmosAudioTrack(track)
 }
 
 // BrowserSupportsAudioCodec returns true if the given audio codec can be

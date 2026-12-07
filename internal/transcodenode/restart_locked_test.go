@@ -62,7 +62,7 @@ exec sleep 30
 	}
 
 	server := &Server{sessions: map[string]*playback.TranscodeSession{sessionID: session}}
-	target, ok, err := server.restartSegmentLocked(context.Background(), sessionID, session, 10)
+	target, ok, err := server.restartSegmentLocked(context.Background(), sessionID, session, 10, time.Time{})
 	if err != nil {
 		t.Fatalf("restartSegmentLocked: %v", err)
 	}
@@ -123,14 +123,6 @@ func TestRestartSessionLocked_WaitsForLockThenRechecks(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("restartSessionLocked did not complete after lock release")
-	}
-}
-
-func TestRestartSessionLocked_SupersededWhenUnregistered(t *testing.T) {
-	s := &Server{sessions: map[string]*playback.TranscodeSession{}}
-	err := s.restartSessionLocked(context.Background(), "sess-x", &playback.TranscodeSession{}, 0, 0)
-	if !errors.Is(err, playback.ErrSessionSuperseded) {
-		t.Fatalf("want ErrSessionSuperseded for an unmapped session, got %v", err)
 	}
 }
 

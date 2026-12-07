@@ -3,7 +3,8 @@ package jellycompat
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,85 +13,150 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/Silo-Server/silo-server/internal/database/queryattr"
 	"github.com/Silo-Server/silo-server/internal/httpstream"
+	"github.com/Silo-Server/silo-server/internal/logredact"
 )
 
-type loggingResponseWriter struct {
+// statusResponseWriter records the response status for the request log and
+// the request metrics. It forwards the optional writer interfaces so media
+// keeps sendfile, progressive bodies keep flushing, and the session socket can
+// hijack the connection.
+type statusResponseWriter struct {
 	http.ResponseWriter
-	status int
+	status   int
+	hijacked bool
 }
 
-func (w *loggingResponseWriter) WriteHeader(status int) {
+// WriteHeader records and forwards the status, except on a hijacked
+// connection: net/http sends nothing for it there, so a recoverer's 500 after
+// a hijack must not replace the hijacked outcome here or in the activity log
+// beneath.
+func (w *statusResponseWriter) WriteHeader(status int) {
+	if w.hijacked {
+		return
+	}
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *loggingResponseWriter) Write(b []byte) (int, error) {
+func (w *statusResponseWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
 	return w.ResponseWriter.Write(b)
 }
 
-func (w *loggingResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+func (w *statusResponseWriter) ReadFrom(src io.Reader) (int64, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
 	return httpstream.ForwardReadFrom(w.ResponseWriter, w, src, 0, nil)
 }
 
-func (w *loggingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hj.Hijack()
+// Hijack reaches the connection through any Unwrap-only writers beneath. A
+// hijack alone does not prove which status the handler sent on the raw
+// connection, so it is recorded as a flag rather than a fabricated status.
+func (w *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.hijacked = true
 	}
-	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+	return conn, rw, err
 }
 
 // Flush implements http.Flusher so progressive responses (subtitle extracts,
-// streamed media) keep flushing through the logging wrapper.
-func (w *loggingResponseWriter) Flush() {
+// streamed media) keep flushing through the wrapper.
+func (w *statusResponseWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
 }
 
 // Unwrap returns the underlying ResponseWriter for http.ResponseController.
-func (w *loggingResponseWriter) Unwrap() http.ResponseWriter {
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
 func requestLoggerMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		ww := &loggingResponseWriter{ResponseWriter: w}
-
-		next.ServeHTTP(ww, r)
-
-		routePattern := ""
-		if routeCtx := chi.RouteContext(r.Context()); routeCtx != nil {
-			routePattern = routeCtx.RoutePattern()
+		ctx, db := queryattr.StartRequest(r.Context())
+		if db != nil {
+			r = r.WithContext(ctx)
 		}
+		start := time.Now()
+		ww := &statusResponseWriter{ResponseWriter: w}
 
-		slog.InfoContext(r.Context(), "jellycompat request", "component", "jellycompat",
-			"request_id", middleware.GetReqID(r.Context()),
-			"method", r.Method,
-			"path", r.URL.Path,
-			"original_path", firstNonEmpty(originalPathFromContext(r.Context()), r.URL.Path),
-			"query", r.URL.RawQuery,
-			"route", routePattern,
-			"status", statusOrDefault(ww.status),
-			"duration_ms", time.Since(start).Milliseconds(),
-			"remote_addr", r.RemoteAddr,
-			"user_agent", r.UserAgent(),
-			"content_length", r.ContentLength,
-			"auth_kind", authKind(r),
-		)
+		httpstream.Serve(next, ww, r, func(aborted bool) {
+			routePattern := ""
+			if routeCtx := chi.RouteContext(r.Context()); routeCtx != nil {
+				routePattern = routeCtx.RoutePattern()
+			}
+
+			//nolint:goconst // slog keys, spelled out like every other request log line
+			attrs := []any{
+				"component", "jellycompat",
+				"request_id", middleware.GetReqID(r.Context()),
+				"method", r.Method,
+				"path", redactHLSPlaySessionID(r.URL.Path),
+				"original_path", redactHLSPlaySessionID(firstNonEmpty(originalPathFromContext(r.Context()), r.URL.Path)),
+				"query", logredact.SanitizeQuery(r.URL.RawQuery),
+				"route", routePattern,
+				"status", statusOrDefault(ww.status),
+				"duration_ms", time.Since(start).Milliseconds(),
+				"remote_addr", r.RemoteAddr,
+				"user_agent", r.UserAgent(),
+				"content_length", r.ContentLength,
+				"auth_kind", authKind(r),
+			}
+			attrs = append(attrs, db.LogAttrs()...)
+			// The path and query no longer name the play, so this is what ties a
+			// request to the other log lines about it.
+			if id := firstNonEmpty(newCaseInsensitiveQuery(r.URL.Query()).Get("PlaySessionId"), chi.URLParam(r, "playlistId")); id != "" {
+				attrs = append(attrs, "play_session_id", playSessionFingerprint(id))
+			}
+			if aborted {
+				attrs = append(attrs, "outcome", "aborted")
+			}
+			slog.InfoContext(r.Context(), "jellycompat request", attrs...)
+		})
 	})
+}
+
+// redactHLSPlaySessionID masks the play session ID that HLS routes carry as
+// their {playlistId} segment: /Videos/{id}/hls/{playlistId}/... and the
+// variants with one more segment before "hls". The ID alone authorizes that
+// play's media requests, so it must not reach a log. Matching the path shape
+// rather than the matched route also covers a request the router refused,
+// such as a HEAD, and the client's own spelling of the path.
+func redactHLSPlaySessionID(path string) string {
+	segments := strings.Split(path, "/")
+	for i := 2; i+1 < len(segments); i++ {
+		if !strings.EqualFold(segments[i], compatHLSPathSegment) {
+			continue
+		}
+		if strings.EqualFold(segments[i-2], "Videos") || i >= 3 && strings.EqualFold(segments[i-3], "Videos") {
+			segments[i+1] = logredact.Placeholder
+			return strings.Join(segments, "/")
+		}
+	}
+	return path
+}
+
+// playSessionFingerprint is what log lines record instead of a play session
+// ID. The same ID always gives the same value, on every API server, so lines
+// about one play can still be matched up, but the value cannot be turned back
+// into the ID or used in its place.
+func playSessionFingerprint(id string) string {
+	if id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:8])
 }
 
 func statusOrDefault(status int) int {
@@ -191,8 +257,8 @@ func (w *debugResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// newDebugLogMiddleware creates a middleware that logs full request/response
-// pairs to the given file. Enable by setting JELLYCOMPAT_DEBUG_LOG=/path/to/file.
+// newDebugLogMiddleware logs request/response diagnostics with credentials
+// redacted. Non-JSON bodies are omitted. Enable with JELLYCOMPAT_DEBUG_LOG.
 // When userAgentFilter is non-empty, only requests whose User-Agent contains
 // the filter string (case-insensitive) are logged.
 func newDebugLogMiddleware(logFile io.Writer, userAgentFilter string) func(http.Handler) http.Handler {
@@ -205,10 +271,10 @@ func newDebugLogMiddleware(logFile io.Writer, userAgentFilter string) func(http.
 			}
 
 			// Capture request body for POST/PUT/PATCH.
-			var reqBody []byte
+			var requestCapture *debugRequestBody
 			if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
-				reqBody, _ = io.ReadAll(io.LimitReader(r.Body, debugMaxBodyCapture))
-				r.Body = io.NopCloser(bytes.NewReader(reqBody))
+				requestCapture = &debugRequestBody{ReadCloser: r.Body}
+				r.Body = requestCapture
 			}
 
 			start := time.Now()
@@ -218,6 +284,10 @@ func newDebugLogMiddleware(logFile io.Writer, userAgentFilter string) func(http.
 
 			reqID := middleware.GetReqID(r.Context())
 			status := statusOrDefault(dw.status)
+			logURL := *r.URL
+			if masked := redactHLSPlaySessionID(logURL.Path); masked != logURL.Path {
+				logURL.Path, logURL.RawPath = masked, ""
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -225,16 +295,19 @@ func newDebugLogMiddleware(logFile io.Writer, userAgentFilter string) func(http.
 			fmt.Fprintf(logFile, "=== %s %s %s [%s] %dms ===\n",
 				start.Format("2006/01/02 15:04:05"),
 				r.Method,
-				r.URL.String(),
+				logredact.SanitizeRequestURL(logURL.String()),
 				reqID,
 				elapsed.Milliseconds(),
 			)
 			fmt.Fprintf(logFile, "Remote: %s  User-Agent: %s\n", r.RemoteAddr, r.UserAgent())
 			fmt.Fprintf(logFile, "Status: %d\n", status)
 
-			if len(reqBody) > 0 {
-				fmt.Fprintf(logFile, "Request Body (%d bytes):\n", len(reqBody))
-				writeIndentedJSON(logFile, reqBody)
+			if requestCapture != nil && requestCapture.body.Len() > 0 {
+				_, _ = fmt.Fprintf(logFile, "Request Body (%d bytes captured):\n", requestCapture.body.Len())
+				if requestCapture.truncated {
+					_, _ = fmt.Fprintf(logFile, "[truncated at %d bytes]\n", debugMaxBodyCapture)
+				}
+				writeIndentedJSON(logFile, requestCapture.body.Bytes())
 			}
 
 			switch {
@@ -254,22 +327,31 @@ func newDebugLogMiddleware(logFile io.Writer, userAgentFilter string) func(http.
 	}
 }
 
-// writeIndentedJSON pretty-prints b if it's valid JSON, otherwise writes it as
-// UTF-8 text. If b is not valid UTF-8 (e.g. a handler lied about Content-Type),
-// it is omitted so the log file stays readable.
+// debugRequestBody observes reads without consuming ahead of the handler or
+// changing the request's length, read errors or Close result.
+type debugRequestBody struct {
+	io.ReadCloser
+	body      bytes.Buffer
+	truncated bool
+}
+
+func (b *debugRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	remaining := debugMaxBodyCapture - b.body.Len()
+	if n > remaining {
+		b.truncated = true
+	}
+	if remaining > 0 {
+		_, _ = b.body.Write(p[:min(n, remaining)])
+	}
+	return n, err
+}
+
+// writeIndentedJSON writes only redacted structured bodies, never a raw-text
+// fallback that could contain passwords, form credentials or stream URLs.
 func writeIndentedJSON(w io.Writer, b []byte) {
-	var buf bytes.Buffer
-	if json.Indent(&buf, b, "", "  ") == nil {
-		buf.WriteByte('\n')
-		w.Write(buf.Bytes())
-		return
-	}
-	if utf8.Valid(b) {
-		w.Write(b)
-		fmt.Fprintln(w)
-		return
-	}
-	fmt.Fprintf(w, "[non-UTF-8 payload, %d bytes omitted]\n", len(b))
+	_, _ = w.Write(logredact.SanitizeJSON(b))
+	_, _ = fmt.Fprintln(w)
 }
 
 // isTextualContentType reports whether a captured body with Content-Type ct is

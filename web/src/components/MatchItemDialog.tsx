@@ -1,5 +1,7 @@
-import { useState, useCallback, useMemo, useRef } from "react";
+import { useState, useCallback, useMemo, useRef, type ChangeEvent } from "react";
+import { joinList } from "@/lib/appLocale";
 import { Copy, Folder, Plus, Search, X } from "lucide-react";
+import { Direction } from "radix-ui";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -9,15 +11,30 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { FileVersion, ItemDetail, ItemMatchSearchRequest, MatchCandidate } from "@/api/types";
 import MediaLocations from "@/components/MediaLocations";
-import { useSearchItemMatchCandidates, useApplyItemMatch } from "@/hooks/queries/items";
+import { ItemLibraryPicker } from "@/components/ItemLibraryPicker";
+import { PathText } from "@/components/PathText";
+import {
+  useApplyItemMatch,
+  useItemFiles,
+  useItemMatchHints,
+  useSearchItemMatchCandidates,
+} from "@/hooks/queries/items";
 import { useCatalogItemDetail } from "@/hooks/queries/catalogRead";
+import { useIsActingAdmin } from "@/hooks/useIsActingAdmin";
+import { useT } from "@/i18n";
+
+import { copyTextToClipboard } from "@/lib/clipboard";
+import { libraryIdsOfFiles } from "@/lib/itemLibraries";
+import { itemTypeLabel } from "@/lib/itemTypeLabels";
 import { cn } from "@/lib/utils";
+import { formatDecimal } from "@/lib/numberFormat";
 
 type MatchableItem = Pick<
   ItemDetail,
   "content_id" | "title" | "year" | "series_id" | "season_number"
 > & {
   type: string;
+  /** The library the caller is scoped to, if any; search and apply use it. */
   library_id?: number;
   versions?: FileVersion[];
   folder_paths?: string[];
@@ -33,7 +50,18 @@ interface MatchItemDialogProps {
   item: MatchableItem;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * Called with the item's new content ID when applying the match moved it,
+   * so a page showing the old ID can follow it.
+   */
+  onReplaced?: (contentID: string) => void | Promise<void>;
 }
+
+// Example values shown as placeholders: ID formats, not text to translate.
+const EXAMPLE_IMDB_ID = "tt1234567";
+const EXAMPLE_NUMERIC_ID = "12345";
+const EXAMPLE_PROVIDER = "isbn";
+const EXAMPLE_PROVIDER_ID = "978...";
 
 function isVideoMatchType(type: string): boolean {
   switch (type.trim().toLowerCase()) {
@@ -53,7 +81,14 @@ function isVideoMatchType(type: string): boolean {
   }
 }
 
-export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemDialogProps) {
+export default function MatchItemDialog({
+  item,
+  open,
+  onOpenChange,
+  onReplaced,
+}: MatchItemDialogProps) {
+  const t = useT();
+  const dir = Direction.useDirection();
   const [title, setTitle] = useState(item.title);
   const [year, setYear] = useState(item.year ? String(item.year) : "");
   const [imdbId, setImdbId] = useState("");
@@ -72,10 +107,76 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
     needsItemDetail ? item.library_id : undefined,
   );
 
+  // Without a library scope, an item in several libraries needs the admin to
+  // pick one: the server refuses to guess. Its file list says which libraries
+  // those are; that list is admin-only, so other curators search unscoped.
+  const isAdmin = useIsActingAdmin();
+  const lookUpLibraries = open && item.library_id === undefined && isAdmin;
+  const { data: filesData, isLoading: libraryLookupLoading } = useItemFiles(
+    lookUpLibraries ? item.content_id : undefined,
+  );
+  const itemLibraryIds = useMemo(
+    () => (lookUpLibraries ? libraryIdsOfFiles(filesData?.files ?? []) : []),
+    [lookUpLibraries, filesData],
+  );
+  const [pickedLibraryId, setPickedLibraryId] = useState<number>();
+  // The dialog stays mounted between opens, so drop a pick the item has since
+  // left (a split moved those files away).
+  const currentPick =
+    pickedLibraryId !== undefined && itemLibraryIds.includes(pickedLibraryId)
+      ? pickedLibraryId
+      : undefined;
+  const needsLibraryPick = item.library_id === undefined && itemLibraryIds.length > 1;
+  const libraryId = needsLibraryPick ? currentPick : item.library_id;
+  // Also blocks Apply: a candidate found in a library the item has since left
+  // would otherwise apply unscoped, which the server refuses.
+  const searchBlocked = libraryLookupLoading || (needsLibraryPick && currentPick === undefined);
+
+  // The item's own title and year come from its current match, which is the
+  // one an admin usually opens this dialog to correct. Suggest what the
+  // scanner read from the folder and file names instead, once per answer,
+  // leaving any field the admin has edited. Search waits for it, so a quick click
+  // cannot search the stale year.
+  const { data: hints, isLoading: hintsLoading } = useItemMatchHints(
+    open && !searchBlocked ? item.content_id : undefined,
+    libraryId,
+  );
+  const [seededHints, setSeededHints] = useState<typeof hints>();
+  const [editedFields, setEditedFields] = useState<ReadonlySet<(value: string) => void>>(new Set());
+  const suggest = (set: (value: string) => void, value: string) => {
+    if (!editedFields.has(set)) set(value);
+  };
+  if (hints && hints !== seededHints) {
+    setSeededHints(hints);
+    // An answer without a parsed title (another library's, say) falls back to
+    // the item's own title and year rather than keeping the last suggestion.
+    const suggestedYear = hints.title ? hints.year : item.year;
+    suggest(setTitle, hints.title || item.title);
+    suggest(setYear, suggestedYear ? String(suggestedYear) : "");
+    if (showVideoExternalIds) {
+      suggest(setImdbId, hints.provider_ids.imdb ?? "");
+      suggest(setTmdbId, hints.provider_ids.tmdb ?? "");
+      suggest(setTvdbId, hints.provider_ids.tvdb ?? "");
+    }
+  }
+  const editField = (set: (value: string) => void) => (e: ChangeEvent<HTMLInputElement>) => {
+    setEditedFields((edited) => new Set(edited).add(set));
+    set(e.target.value);
+  };
+  // The library a search resolves to, including the one an unscoped search of
+  // a single-library item lands in.
+  const searchScope = libraryId ?? (itemLibraryIds.length === 1 ? itemLibraryIds[0] : undefined);
+  const [searchedScope, setSearchedScope] = useState<number>();
+
   const searchMutation = useSearchItemMatchCandidates(item.content_id);
   const applyMutation = useApplyItemMatch();
+  const searchDisabled = searchMutation.isPending || searchBlocked || hintsLoading;
 
-  const candidates = searchMutation.data?.candidates ?? [];
+  // Results found under another library's settings do not apply to this one,
+  // e.g. after a split left the item in a single library.
+  const searchResults = searchedScope === searchScope ? searchMutation.data : undefined;
+  const candidates = searchResults?.candidates ?? [];
+  const scopedCandidate = searchResults ? selectedCandidate : null;
   const effectiveItem = needsItemDetail ? (enrichedItem ?? item) : item;
   const genericProviderIds = useMemo(() => {
     if (showVideoExternalIds) return {};
@@ -92,12 +193,13 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
 
   const handleSearch = useCallback(() => {
     setSelectedCandidate(null);
+    setSearchedScope(searchScope);
     const normalizedYear = year.trim();
     const parsedYear = normalizedYear === "" ? undefined : Number.parseInt(normalizedYear, 10);
     const request: ItemMatchSearchRequest = {
       title: title || undefined,
       year: parsedYear !== undefined && Number.isFinite(parsedYear) ? parsedYear : undefined,
-      library_id: item.library_id,
+      library_id: libraryId,
     };
 
     if (showVideoExternalIds) {
@@ -112,7 +214,8 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
   }, [
     title,
     year,
-    item.library_id,
+    libraryId,
+    searchScope,
     showVideoExternalIds,
     imdbId,
     tmdbId,
@@ -146,31 +249,56 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
   }, []);
 
   const handleApply = useCallback(() => {
-    if (!selectedCandidate) return;
+    if (!scopedCandidate) return;
     applyMutation.mutate(
-      { item, providerIds: selectedCandidate.provider_ids },
+      {
+        item: libraryId === item.library_id ? item : { ...item, library_id: libraryId },
+        providerIds: scopedCandidate.provider_ids,
+        // Close before following the new ID: the page keys this dialog by
+        // content ID, so it unmounts on navigation and the per-call onSuccess
+        // below never runs, which would leave the page's open state set.
+        onReplaced: (contentID) => {
+          onOpenChange(false);
+          return onReplaced?.(contentID);
+        },
+      },
       {
         onSuccess: () => {
           onOpenChange(false);
         },
       },
     );
-  }, [selectedCandidate, applyMutation, item, onOpenChange]);
+  }, [scopedCandidate, applyMutation, item, libraryId, onOpenChange, onReplaced]);
+
+  // Candidates came from the previous library's search, so they no longer
+  // apply to the new one.
+  const pickLibrary = useCallback(
+    (id: number) => {
+      setPickedLibraryId(id);
+      setSelectedCandidate(null);
+      searchMutation.reset();
+    },
+    [searchMutation],
+  );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[85vh] max-w-2xl flex-col overflow-hidden">
         <DialogHeader>
-          <DialogTitle>Match Item</DialogTitle>
+          <DialogTitle>{t("web.item.dialog.matchItemTitle")}</DialogTitle>
         </DialogHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+        <div className="overlay-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain pe-1">
           {/* Current item summary */}
           <div className="bg-muted/50 shrink-0 rounded-lg px-3 py-2 text-sm">
             <span className="font-medium">{item.title}</span>
-            {item.year ? <span className="text-muted-foreground ml-2">({item.year})</span> : null}
-            <Badge variant="secondary" className="ml-2 text-[10px]">
-              {item.type}
+            {item.year ? (
+              <span className="text-muted-foreground ms-2">
+                {t("web.item.dialog.yearInParens", { year: item.year })}
+              </span>
+            ) : null}
+            <Badge variant="secondary" className="ms-2 text-[0.625rem]">
+              {itemTypeLabel(t, item.type)}
             </Badge>
           </div>
 
@@ -180,141 +308,153 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
               : effectiveItem.versions !== undefined)) &&
             (enrichedItemLoading ? (
               <div className="text-muted-foreground bg-muted/30 shrink-0 rounded-lg border px-3 py-2 text-sm">
-                Loading local media…
+                {t("web.item.match.loadingLocalMedia")}
               </div>
             ) : isSeries ? (
               <FolderPathsList paths={effectiveItem.folder_paths ?? []} />
             ) : (
               <MediaLocations
-                title="Local media"
+                title={t("web.item.match.localMedia")}
                 versions={effectiveItem.versions ?? []}
                 className="shrink-0"
                 compact
-                emptyMessage="No file paths are available for this item."
+                emptyMessage={t("web.item.match.noFilePaths")}
               />
             ))}
 
           {/* Search inputs */}
-          <div className="grid shrink-0 grid-cols-2 gap-3">
-            <div className="col-span-2">
-              <Label htmlFor="match-title">Title</Label>
-              <Input
-                id="match-title"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="Title"
-              />
-            </div>
-            <div>
-              <Label htmlFor="match-year">Year</Label>
-              <Input
-                id="match-year"
-                value={year}
-                onChange={(e) => setYear(e.target.value)}
-                placeholder="Year"
-                type="number"
-              />
-            </div>
-            {showVideoExternalIds ? (
-              <>
-                <div>
-                  <Label htmlFor="match-imdb">IMDb ID</Label>
-                  <Input
-                    id="match-imdb"
-                    value={imdbId}
-                    onChange={(e) => setImdbId(e.target.value)}
-                    placeholder="tt1234567"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="match-tmdb">TMDB ID</Label>
-                  <Input
-                    id="match-tmdb"
-                    value={tmdbId}
-                    onChange={(e) => setTmdbId(e.target.value)}
-                    placeholder="12345"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="match-tvdb">TVDB ID</Label>
-                  <Input
-                    id="match-tvdb"
-                    value={tvdbId}
-                    onChange={(e) => setTvdbId(e.target.value)}
-                    placeholder="12345"
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="col-span-2 space-y-2">
-                <Label>Provider IDs</Label>
-                {providerIdInputs.map((entry, index) => (
-                  <div
-                    key={entry.id}
-                    className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_2rem] gap-2"
-                  >
+          <form
+            className="contents"
+            noValidate
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!searchDisabled) handleSearch();
+            }}
+          >
+            <div className="grid shrink-0 grid-cols-2 gap-3">
+              <div className="col-span-2">
+                <Label htmlFor="match-title">{t("web.item.dialog.fieldTitle")}</Label>
+                <Input
+                  id="match-title"
+                  value={title}
+                  onChange={editField(setTitle)}
+                  placeholder={t("web.item.dialog.fieldTitle")}
+                />
+              </div>
+              <div>
+                <Label htmlFor="match-year">{t("web.item.dialog.fieldYear")}</Label>
+                <Input
+                  id="match-year"
+                  value={year}
+                  onChange={editField(setYear)}
+                  placeholder={t("web.item.dialog.fieldYear")}
+                  type="number"
+                />
+              </div>
+              {showVideoExternalIds ? (
+                <>
+                  <div>
+                    <Label htmlFor="match-imdb">{t("web.item.dialog.imdbId")}</Label>
                     <Input
-                      value={entry.provider}
-                      onChange={(e) => updateProviderIdInput(index, "provider", e.target.value)}
-                      placeholder="isbn"
-                      aria-label="Provider"
+                      id="match-imdb"
+                      value={imdbId}
+                      onChange={editField(setImdbId)}
+                      placeholder={EXAMPLE_IMDB_ID}
                     />
-                    <Input
-                      value={entry.value}
-                      onChange={(e) => updateProviderIdInput(index, "value", e.target.value)}
-                      placeholder="978..."
-                      aria-label="Provider ID"
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="h-9 w-9"
-                      onClick={() => removeProviderIdInput(index)}
-                      disabled={providerIdInputs.length === 1 && !entry.provider && !entry.value}
-                      aria-label="Remove provider ID"
-                      title="Remove provider ID"
-                    >
-                      <X className="h-4 w-4" />
-                    </Button>
                   </div>
-                ))}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  className="h-9 w-9"
-                  onClick={addProviderIdInput}
-                  aria-label="Add provider ID"
-                  title="Add provider ID"
-                >
-                  <Plus className="h-4 w-4" />
-                </Button>
+                  <div>
+                    <Label htmlFor="match-tmdb">{t("web.item.dialog.tmdbId")}</Label>
+                    <Input
+                      id="match-tmdb"
+                      value={tmdbId}
+                      onChange={editField(setTmdbId)}
+                      placeholder={EXAMPLE_NUMERIC_ID}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="match-tvdb">{t("web.item.dialog.tvdbId")}</Label>
+                    <Input
+                      id="match-tvdb"
+                      value={tvdbId}
+                      onChange={editField(setTvdbId)}
+                      placeholder={EXAMPLE_NUMERIC_ID}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="col-span-2 space-y-2">
+                  <Label>{t("web.item.match.providerIds")}</Label>
+                  {providerIdInputs.map((entry, index) => (
+                    <div
+                      key={entry.id}
+                      className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_2rem] gap-2"
+                    >
+                      <Input
+                        value={entry.provider}
+                        onChange={(e) => updateProviderIdInput(index, "provider", e.target.value)}
+                        placeholder={EXAMPLE_PROVIDER}
+                        aria-label={t("web.item.match.provider")}
+                      />
+                      <Input
+                        value={entry.value}
+                        onChange={(e) => updateProviderIdInput(index, "value", e.target.value)}
+                        placeholder={EXAMPLE_PROVIDER_ID}
+                        aria-label={t("web.item.match.providerId")}
+                      />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-9 w-9"
+                        onClick={() => removeProviderIdInput(index)}
+                        disabled={providerIdInputs.length === 1 && !entry.provider && !entry.value}
+                        aria-label={t("web.item.match.removeProviderId")}
+                        title={t("web.item.match.removeProviderId")}
+                      >
+                        <X className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  ))}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-9 w-9"
+                    onClick={addProviderIdInput}
+                    aria-label={t("web.item.match.addProviderId")}
+                    title={t("web.item.match.addProviderId")}
+                  >
+                    <Plus className="h-4 w-4" />
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {needsLibraryPick && (
+              <div className="shrink-0">
+                <ItemLibraryPicker
+                  libraryIds={itemLibraryIds}
+                  value={currentPick}
+                  onChange={pickLibrary}
+                />
               </div>
             )}
-          </div>
 
-          <Button
-            onClick={handleSearch}
-            disabled={searchMutation.isPending}
-            className="w-full shrink-0 gap-2"
-          >
-            <Search className={cn("h-4 w-4", searchMutation.isPending && "animate-spin")} />
-            Search
-          </Button>
+            <Button type="submit" disabled={searchDisabled} className="w-full shrink-0 gap-2">
+              <Search className={cn("h-4 w-4", searchMutation.isPending && "animate-spin")} />
+              {t("web.item.dialog.search")}
+            </Button>
+          </form>
 
-          {searchMutation.data?.truncated && (
-            <p className="text-muted-foreground text-sm">
-              Showing the first 500 matches. Refine the title, year, or provider ID to narrow the
-              results.
-            </p>
+          {searchResults?.truncated && (
+            <p className="text-muted-foreground text-sm">{t("web.item.match.truncated")}</p>
           )}
           {/* Candidate list */}
           {candidates.length > 0 && (
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden">
-              <Label className="shrink-0">Results</Label>
+            <div className="flex min-w-0 flex-col gap-2">
+              <Label>{t("web.item.match.results")}</Label>
               <TooltipProvider delayDuration={150}>
-                <div className="overlay-scroll min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1 pb-1">
+                <div className="space-y-1 pb-1">
                   {candidates.map((candidate, index) => {
                     const candidateKey = Object.entries(candidate.provider_ids)
                       .map(([k, v]) => `${k}-${v}`)
@@ -331,7 +471,7 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
                         key={`${candidateKey}-${index}`}
                         type="button"
                         className={cn(
-                          "flex w-full min-w-0 items-start gap-3 rounded-lg border p-3 text-left transition-colors",
+                          "flex w-full min-w-0 items-start gap-3 rounded-lg border p-3 text-start transition-colors",
                           selectedCandidate === candidate
                             ? "border-primary bg-primary/5"
                             : "border-border hover:bg-muted/50",
@@ -349,7 +489,7 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
                               />
                             </TooltipTrigger>
                             <TooltipContent
-                              side="right"
+                              side={dir === "rtl" ? "left" : "right"}
                               className="border-border/60 overflow-hidden border bg-transparent p-0 shadow-xl"
                             >
                               <img
@@ -366,12 +506,14 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
                           <div className="truncate text-sm font-medium">{displayTitle}</div>
                           {matchedFallbackTitle ? (
                             <div className="text-muted-foreground truncate text-xs">
-                              Native title: {candidate.title}
+                              {t("web.item.match.nativeTitle", { title: candidate.title })}
                             </div>
                           ) : candidate.original_title &&
                             candidate.original_title !== candidate.title ? (
                             <div className="text-muted-foreground truncate text-xs">
-                              Original: {candidate.original_title}
+                              {t("web.item.match.originalTitle", {
+                                title: candidate.original_title,
+                              })}
                             </div>
                           ) : null}
                           {!matchedFallbackTitle &&
@@ -379,7 +521,9 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
                           candidate.matched_title !== candidate.title &&
                           candidate.matched_title !== candidate.original_title ? (
                             <div className="text-muted-foreground truncate text-xs">
-                              Matched alias: {candidate.matched_title}
+                              {t("web.item.match.matchedAlias", {
+                                title: candidate.matched_title,
+                              })}
                             </div>
                           ) : null}
                           <div className="text-muted-foreground text-xs">
@@ -387,27 +531,34 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
                           </div>
                           <div className="mt-1 flex min-w-0 flex-wrap gap-1">
                             {candidate.match_score !== undefined ? (
-                              <Badge variant="secondary" className="text-[10px] tabular-nums">
-                                Score {candidate.match_score.toFixed(1)}
+                              <Badge variant="secondary" className="text-[0.625rem] tabular-nums">
+                                {t("web.item.match.score", {
+                                  score: formatDecimal(candidate.match_score, 1),
+                                })}
                               </Badge>
                             ) : null}
                             {candidate.sources.map((source) => (
-                              <Badge key={source} variant="outline" className="text-[10px]">
+                              <Badge key={source} variant="outline" className="text-[0.625rem]">
                                 {source}
                               </Badge>
                             ))}
                             {candidate.sources.length > 1 && (
-                              <Badge variant="secondary" className="text-[10px]">
-                                {candidate.sources.length} sources agree
+                              <Badge variant="secondary" className="text-[0.625rem]">
+                                {t("web.item.match.sourcesAgree", {
+                                  count: candidate.sources.length,
+                                })}
                               </Badge>
                             )}
                           </div>
                           {candidate.match_reasons?.length ? (
                             <div className="text-muted-foreground mt-1 text-xs">
-                              Match reasons:{" "}
-                              {candidate.match_reasons
-                                .map((reason) => reason.replace(/_/g, " "))
-                                .join(", ")}
+                              {t("web.item.match.matchReasons", {
+                                reasons: joinList(
+                                  candidate.match_reasons.map((reason) =>
+                                    reason.replace(/_/g, " "),
+                                  ),
+                                ),
+                              })}
                             </div>
                           ) : null}
                         </div>
@@ -419,21 +570,25 @@ export default function MatchItemDialog({ item, open, onOpenChange }: MatchItemD
             </div>
           )}
 
-          {searchMutation.isSuccess && candidates.length === 0 && (
-            <p className="text-muted-foreground text-center text-sm">No candidates found.</p>
+          {searchMutation.isSuccess && searchResults && candidates.length === 0 && (
+            <p className="text-muted-foreground text-center text-sm">
+              {t("web.item.dialog.noCandidates")}
+            </p>
           )}
         </div>
 
         {/* Apply button — pinned below scroll area */}
-        {selectedCandidate && (
+        {scopedCandidate && (
           <div className="border-border/50 shrink-0 border-t pt-4">
             <Button
               onClick={handleApply}
-              disabled={applyMutation.isPending}
+              disabled={applyMutation.isPending || searchBlocked}
               className="w-full"
               data-testid="apply-match"
             >
-              {applyMutation.isPending ? "Applying..." : "Apply Match"}
+              {applyMutation.isPending
+                ? t("web.item.dialog.applying")
+                : t("web.item.match.applyMatch")}
             </Button>
           </div>
         )}
@@ -474,6 +629,7 @@ function computeRootPath(paths: string[]): string {
 }
 
 function FolderPathsList({ paths }: { paths: string[] }) {
+  const t = useT();
   const folderData = useMemo(() => {
     return {
       folders: paths.map((fullPath) => ({
@@ -487,9 +643,9 @@ function FolderPathsList({ paths }: { paths: string[] }) {
   if (paths.length === 0) {
     return (
       <section className="shrink-0 space-y-3">
-        <h2 className="text-base font-semibold tracking-tight">Local media</h2>
+        <h2 className="text-base font-semibold tracking-tight">{t("web.item.match.localMedia")}</h2>
         <div className="text-muted-foreground bg-muted/30 rounded-lg border px-3 py-2 text-sm">
-          No folder paths are available for this item.
+          {t("web.item.match.noFolderPaths")}
         </div>
       </section>
     );
@@ -497,19 +653,24 @@ function FolderPathsList({ paths }: { paths: string[] }) {
 
   return (
     <section className="shrink-0 space-y-2">
-      <h2 className="text-base font-semibold tracking-tight">Local media</h2>
+      <h2 className="text-base font-semibold tracking-tight">{t("web.item.match.localMedia")}</h2>
       <div className="bg-background/70 rounded-lg border">
         {folderData.rootPath ? (
           <div className="border-b px-3 py-2">
-            <div className="text-muted-foreground mb-1 text-[11px] font-medium tracking-[0.08em] uppercase">
-              Root path
+            <div className="text-muted-foreground mb-1 text-[0.6875rem] font-medium tracking-[0.08em] uppercase">
+              {t("web.item.match.rootPath")}
             </div>
             <div className="flex items-center gap-2">
-              <span
-                className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-xs"
-                title={folderData.rootPath}
-              >
-                {folderData.rootPath}
+              {/* The outer span takes the free space so the button stays at the end.
+                  The path inside reads left to right in any language, so a cut one
+                  keeps its start, and w-fit keeps it on the page's start side. */}
+              <span className="min-w-0 flex-1" title={folderData.rootPath}>
+                <span
+                  dir="ltr"
+                  className="text-muted-foreground block w-fit max-w-full truncate font-mono text-xs"
+                >
+                  <PathText path={folderData.rootPath} />
+                </span>
               </span>
               <Button
                 type="button"
@@ -518,14 +679,14 @@ function FolderPathsList({ paths }: { paths: string[] }) {
                 className="text-muted-foreground hover:text-foreground h-6 w-6 shrink-0"
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(folderData.rootPath);
-                    toast.success("Copied root path");
+                    await copyTextToClipboard(folderData.rootPath);
+                    toast.success(t("web.item.match.copiedRootPath"));
                   } catch {
-                    toast.error("Failed to copy path");
+                    toast.error(t("web.item.dialog.copyPathFailed"));
                   }
                 }}
-                title="Copy root path"
-                aria-label={`Copy root path ${folderData.rootPath}`}
+                title={t("web.item.match.copyRootPath")}
+                aria-label={t("web.item.match.copyRootPathFor", { path: folderData.rootPath })}
               >
                 <Copy className="h-3 w-3" />
               </Button>
@@ -536,11 +697,16 @@ function FolderPathsList({ paths }: { paths: string[] }) {
           {folderData.folders.map(({ fullPath, displayName }) => (
             <div key={fullPath} className="group flex items-center gap-2 px-3 py-2">
               <Folder className="text-muted-foreground h-3.5 w-3.5 shrink-0" />
-              <span
-                className="min-w-0 flex-1 truncate font-mono text-xs font-medium"
-                title={fullPath}
-              >
-                {displayName}
+              {/* The outer span takes the free space so the button stays at the end.
+                  The name inside keeps its start when cut, in either script, and
+                  w-fit keeps a short one on the page's start side. */}
+              <span className="min-w-0 flex-1" title={fullPath}>
+                <span
+                  dir="auto"
+                  className="block w-fit max-w-full truncate font-mono text-xs font-medium"
+                >
+                  {displayName}
+                </span>
               </span>
               <Button
                 type="button"
@@ -549,14 +715,14 @@ function FolderPathsList({ paths }: { paths: string[] }) {
                 className="text-muted-foreground hover:text-foreground h-6 w-6 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(fullPath);
-                    toast.success("Copied folder path");
+                    await copyTextToClipboard(fullPath);
+                    toast.success(t("web.item.dialog.copiedFolderPath"));
                   } catch {
-                    toast.error("Failed to copy path");
+                    toast.error(t("web.item.dialog.copyPathFailed"));
                   }
                 }}
-                title="Copy full path"
-                aria-label={`Copy folder path ${fullPath}`}
+                title={t("web.item.match.copyFullPath")}
+                aria-label={t("web.item.match.copyFolderPathFor", { path: fullPath })}
               >
                 <Copy className="h-3 w-3" />
               </Button>

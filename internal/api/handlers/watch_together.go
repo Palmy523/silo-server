@@ -4,18 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/access"
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
-	"github.com/Silo-Server/silo-server/internal/auth"
-	"github.com/Silo-Server/silo-server/internal/watchtogether"
-	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+
+	"github.com/Silo-Server/silo-server/internal/access"
+	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/watchtogether"
+
+	"github.com/Silo-Server/silo-server/internal/wsconn"
 )
 
 type WatchTogetherScopeResolver interface {
@@ -26,47 +26,18 @@ type WatchTogetherHandler struct {
 	Service       *watchtogether.Service
 	ScopeResolver WatchTogetherScopeResolver
 	TokenService  *watchtogether.RoomTokenService
-}
-
-type createWatchTogetherRoomRequest struct {
-	SelectionMode string `json:"selection_mode,omitempty"`
-}
-
-type joinWatchTogetherRoomRequest struct {
-	Code      string `json:"code"`
-	JoinToken string `json:"join_token"`
-}
-
-type updateWatchTogetherPolicyRequest struct {
-	GuestControlPolicy watchtogether.GuestControlPolicy `json:"guest_control_policy"`
-}
-
-type selectWatchTogetherRoomItemRequest struct {
-	ContentID string `json:"content_id"`
-	FileID    *int   `json:"file_id"`
-	LibraryID *int   `json:"library_id"`
+	// MemberState and Details serve the v2 member-state and picker reads.
+	// Both may be nil, in which case those operations fail closed.
+	MemberState        *watchtogether.MemberStateReader
+	Details            watchtogether.ItemDetailLookup
+	MemberStateCatalog interface {
+		GetSearchItemsByIDsWithAccess(context.Context, []string, catalog.AccessFilter) ([]*models.MediaItem, error)
+	}
 }
 
 type watchTogetherRoomResponse struct {
 	Room            watchtogether.Snapshot `json:"room"`
 	RoomAccessToken string                 `json:"room_access_token,omitempty"`
-}
-
-type createWatchTogetherSuggestionRequest struct {
-	ContentID   string `json:"content_id"`
-	ContentType string `json:"content_type"`
-	Title       string `json:"title"`
-	Subtitle    string `json:"subtitle,omitempty"`
-	PosterURL   string `json:"poster_url,omitempty"`
-	Note        string `json:"note,omitempty"`
-}
-
-type promoteSuggestionRequest struct {
-	SuggestionID string `json:"suggestion_id"`
-}
-
-type watchTogetherSuggestionsResponse struct {
-	Suggestions []watchtogether.Suggestion `json:"suggestions"`
 }
 
 type watchTogetherClientMessage struct {
@@ -90,10 +61,15 @@ type watchTogetherStateReportMessage struct {
 	SessionID       string  `json:"session_id"`
 	PositionSeconds float64 `json:"position_seconds"`
 	IsPaused        bool    `json:"is_paused"`
+	// Optional: the report doubles as a ready acknowledgement of command_id
+	// while the room is waiting, so a lost ready frame heals on the next tick.
+	CommandID string `json:"command_id,omitempty"`
+	IsReady   bool   `json:"is_ready,omitempty"`
 }
 
 type watchTogetherReadyMessage struct {
 	Type            string  `json:"type"`
+	CommandID       string  `json:"command_id,omitempty"`
 	SessionID       string  `json:"session_id"`
 	PositionSeconds float64 `json:"position_seconds"`
 	IsPaused        bool    `json:"is_paused"`
@@ -106,40 +82,145 @@ type watchTogetherBufferingMessage struct {
 	IsPaused        bool    `json:"is_paused"`
 }
 
+type watchTogetherLobbyReadyMessage struct {
+	Type  string `json:"type"`
+	Ready bool   `json:"ready"`
+}
+
 type watchTogetherPingMessage struct {
 	Type         string `json:"type"`
 	ClientSentAt string `json:"client_sent_at"`
 }
 
-// watchTogetherRoomConn serializes every write to the underlying gorilla
-// connection. gorilla/websocket does not support concurrent writers, and room
-// broadcasts arrive from other members' goroutines, so all writes — including
-// pong/error replies from the read loop — must go through this wrapper.
+// Each viewer has one writer and a bounded queue. A slow socket is closed
+// without delaying commands to the rest of the room.
+const watchTogetherQueueSize = 64
+const watchTogetherReplacementTimeout = time.Second
+const watchTogetherNotFound = "not_found"
+const watchTogetherReasonKey = "reason"
+const watchTogetherTypeKey = "type"
+const watchTogetherRoomClosed = "room_closed"
+
+type watchTogetherSocket interface {
+	SetWriteDeadline(time.Time) error
+	WriteMessage(int, []byte) error
+	WriteControl(int, []byte, time.Time) error
+	Close() error
+}
+type watchTogetherFrame struct {
+	data []byte
+	ping bool
+}
 type watchTogetherRoomConn struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	// pingSentAtNano is the send time of the most recent protocol-level ping,
-	// used to measure round-trip latency when the pong arrives.
+	conn           watchTogetherSocket
+	outgoing       chan watchTogetherFrame
+	done           chan struct{}
+	replaced       chan struct{}
+	stopOnce       sync.Once
+	closeOnce      sync.Once
+	replaceOnce    sync.Once
 	pingSentAtNano atomic.Int64
 }
 
+func newWatchTogetherRoomConn(conn watchTogetherSocket) *watchTogetherRoomConn {
+	c := &watchTogetherRoomConn{conn: conn, outgoing: make(chan watchTogetherFrame, watchTogetherQueueSize), done: make(chan struct{}), replaced: make(chan struct{})}
+	go c.writeLoop()
+	return c
+}
 func (c *watchTogetherRoomConn) WriteJSON(v any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return writeWebSocketJSON(c.conn, v)
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return c.enqueue(watchTogetherFrame{data: data})
 }
-
+func (c *watchTogetherRoomConn) enqueue(frame watchTogetherFrame) error {
+	select {
+	case <-c.replaced:
+		return websocket.ErrCloseSent
+	case <-c.done:
+		return websocket.ErrCloseSent
+	default:
+	}
+	select {
+	case <-c.done:
+		return websocket.ErrCloseSent
+	case c.outgoing <- frame:
+		return nil
+	default:
+		_ = c.Close()
+		return websocket.ErrCloseSent
+	}
+}
 func (c *watchTogetherRoomConn) Close() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.conn.Close()
+	c.stop()
+	var err error
+	c.closeOnce.Do(func() { err = c.conn.Close() })
+	return err
 }
 
-func (c *watchTogetherRoomConn) WritePing() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	c.pingSentAtNano.Store(time.Now().UnixNano())
-	return writeWebSocketControl(c.conn, websocket.PingMessage, nil)
+// stop ends the writer and refuses further frames, leaving the transport open.
+func (c *watchTogetherRoomConn) stop() { c.stopOnce.Do(func() { close(c.done) }) }
+
+// CloseReplaced uses the socket's single writer and waits for the terminal
+// frame to be written before closing. A blocked peer can delay takeover by at
+// most one second.
+func (c *watchTogetherRoomConn) CloseReplaced() error {
+	c.replaceOnce.Do(func() { close(c.replaced) })
+	timer := time.NewTimer(watchTogetherReplacementTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return c.Close()
+	case <-timer.C:
+		return c.Close()
+	}
+}
+
+func (c *watchTogetherRoomConn) WritePing() error { return c.enqueue(watchTogetherFrame{ping: true}) }
+func (c *watchTogetherRoomConn) writeLoop() {
+	var err error
+	defer func() {
+		// A close frame already went out, from the v2 closer or as the reply
+		// to the peer's: whoever sent it owns the transport while it waits
+		// for the other side, so the writer only stops.
+		if errors.Is(err, websocket.ErrCloseSent) {
+			c.stop()
+			return
+		}
+		_ = c.Close()
+	}()
+	for {
+		var frame watchTogetherFrame
+		select {
+		case <-c.done:
+			return
+		case <-c.replaced:
+		case frame = <-c.outgoing:
+		}
+		// Give replacement priority over queued snapshots and pings.
+		terminal := false
+		writeTimeout := wsWriteTimeout
+		select {
+		case <-c.replaced:
+			terminal = true
+			writeTimeout = watchTogetherReplacementTimeout
+			frame = watchTogetherFrame{data: []byte(`{"type":"connection_replaced","reason":"This profile joined the Watch Party on another device."}`)}
+		default:
+		}
+		if frame.ping {
+			c.pingSentAtNano.Store(time.Now().UnixNano())
+			err = c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout))
+		} else {
+			err = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err == nil {
+				err = c.conn.WriteMessage(websocket.TextMessage, frame.data)
+			}
+		}
+		if err != nil || terminal {
+			return
+		}
+	}
 }
 
 // TakePingSentAt returns and clears the send time of the last unanswered
@@ -160,13 +241,6 @@ func (c *watchTogetherRoomConn) WriteError(code, message string) {
 	})
 }
 
-func (c *watchTogetherRoomConn) writeRoomClosed(reason string) {
-	_ = c.WriteJSON(map[string]string{
-		"type":   "room_closed",
-		"reason": reason,
-	})
-}
-
 func NewWatchTogetherHandler(
 	service *watchtogether.Service,
 	scopeResolver WatchTogetherScopeResolver,
@@ -177,430 +251,6 @@ func NewWatchTogetherHandler(
 		ScopeResolver: scopeResolver,
 		TokenService:  tokenService,
 	}
-}
-
-func (h *WatchTogetherHandler) HandleCreateRoom(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	if userID == 0 || profileID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
-		return
-	}
-
-	var req createWatchTogetherRoomRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	room, err := h.Service.CreateRoom(r.Context(), watchtogether.CreateRoomInput{
-		HostUserID:    userID,
-		HostProfileID: profileID,
-		SelectionMode: watchtogether.RoomSelectionMode(req.SelectionMode),
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to create room")
-		return
-	}
-
-	snapshot, err := h.Service.Snapshot(r.Context(), room.ID, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load room")
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusCreated, response)
-}
-
-func (h *WatchTogetherHandler) HandleJoinRoom(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	if userID == 0 || profileID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
-		return
-	}
-
-	var req joinWatchTogetherRoomRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	room, err := h.Service.JoinRoom(r.Context(), watchtogether.JoinInput{
-		Code:      req.Code,
-		JoinToken: req.JoinToken,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrInvalidJoinRequest):
-			writeError(w, http.StatusBadRequest, "bad_request", "Room code or invite token is required")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrRoomClosed):
-			writeError(w, http.StatusGone, "gone", "Room is no longer active")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to join room")
-		}
-		return
-	}
-
-	snapshot, err := h.Service.Snapshot(r.Context(), room.ID, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load room")
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *WatchTogetherHandler) HandleGetRoom(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	if userID == 0 || profileID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
-		return
-	}
-
-	roomID := chi.URLParam(r, "room_id")
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-	snapshot, err := h.Service.Snapshot(r.Context(), roomID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrRoomClosed):
-			writeError(w, http.StatusGone, "gone", "Room is no longer active")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load room")
-		}
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *WatchTogetherHandler) HandleUpdateRoomPolicy(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	var req updateWatchTogetherPolicyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	snapshot, err := h.Service.UpdatePolicy(r.Context(), roomID, userID, profileID, req.GuestControlPolicy)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomForbidden):
-			writeError(w, http.StatusForbidden, "forbidden", "Only the host can update room policy")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to update room policy")
-		}
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *WatchTogetherHandler) HandleCloseRoom(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	if err := h.Service.CloseRoom(r.Context(), roomID, userID, profileID); err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomForbidden):
-			writeError(w, http.StatusForbidden, "forbidden", "Only the host can close the room")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to close room")
-		}
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *WatchTogetherHandler) HandleSelectRoomItem(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	var req selectWatchTogetherRoomItemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	snapshot, err := h.Service.SelectItem(r.Context(), roomID, userID, profileID, watchtogether.SelectItemInput{
-		ContentID: req.ContentID,
-		FileID:    req.FileID,
-		LibraryID: req.LibraryID,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrVoteRoomSelection):
-			writeError(w, http.StatusConflict, "vote_room_selection",
-				"This room votes for what plays; start the winning suggestion instead")
-		case errors.Is(err, watchtogether.ErrRoomForbidden):
-			writeError(w, http.StatusForbidden, "forbidden", "Only the host can start or switch room playback")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrRoomClosed):
-			writeError(w, http.StatusGone, "gone", "Room is no longer active")
-		case errors.Is(err, watchtogether.ErrInvalidSelection):
-			writeError(w, http.StatusBadRequest, "bad_request", "Content is not playable in this room")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to update room selection")
-		}
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
-}
-
-func (h *WatchTogetherHandler) HandleListSuggestions(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	suggestions, err := h.Service.ListSuggestions(r.Context(), roomID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrRoomClosed):
-			writeError(w, http.StatusGone, "gone", "Room is no longer active")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to list suggestions")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusOK, watchTogetherSuggestionsResponse{Suggestions: suggestions})
-}
-
-func (h *WatchTogetherHandler) HandleCreateSuggestion(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	var req createWatchTogetherSuggestionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if req.ContentID == "" || req.Title == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "content_id and title are required")
-		return
-	}
-
-	suggestions, err := h.Service.CreateSuggestion(r.Context(), roomID, userID, profileID, watchtogether.CreateSuggestionInput{
-		ContentID:   req.ContentID,
-		ContentType: req.ContentType,
-		Title:       req.Title,
-		Subtitle:    req.Subtitle,
-		PosterURL:   req.PosterURL,
-		Note:        req.Note,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrRoomClosed):
-			writeError(w, http.StatusGone, "gone", "Room is no longer active")
-		case errors.Is(err, watchtogether.ErrInvalidSelection):
-			writeError(w, http.StatusBadRequest, "bad_request", "Invalid content type")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to create suggestion")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, watchTogetherSuggestionsResponse{Suggestions: suggestions})
-}
-
-func (h *WatchTogetherHandler) HandleDeleteSuggestion(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-	suggestionID := chi.URLParam(r, "suggestion_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	suggestions, err := h.Service.DeleteSuggestion(r.Context(), roomID, suggestionID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrSuggestionNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Suggestion not found")
-		case errors.Is(err, watchtogether.ErrRoomForbidden):
-			writeError(w, http.StatusForbidden, "forbidden", "Only the host or suggester can delete a suggestion")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to delete suggestion")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusOK, watchTogetherSuggestionsResponse{Suggestions: suggestions})
-}
-
-func (h *WatchTogetherHandler) HandleVote(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-	suggestionID := chi.URLParam(r, "suggestion_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	suggestions, err := h.Service.Vote(r.Context(), roomID, suggestionID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrDuplicateVote):
-			writeError(w, http.StatusConflict, "conflict", "Already voted")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to vote")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusOK, watchTogetherSuggestionsResponse{Suggestions: suggestions})
-}
-
-func (h *WatchTogetherHandler) HandleUnvote(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-	suggestionID := chi.URLParam(r, "suggestion_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	suggestions, err := h.Service.Unvote(r.Context(), roomID, suggestionID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrNotVoted):
-			writeError(w, http.StatusConflict, "conflict", "Not voted")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to remove vote")
-		}
-		return
-	}
-
-	writeJSON(w, http.StatusOK, watchTogetherSuggestionsResponse{Suggestions: suggestions})
-}
-
-func (h *WatchTogetherHandler) HandlePromoteSuggestion(w http.ResponseWriter, r *http.Request) {
-	userID := apimw.GetUserID(r.Context())
-	profileID := apimw.GetProfileID(r.Context())
-	roomID := chi.URLParam(r, "room_id")
-
-	if err := h.validateRoomAccessToken(r, roomID, userID, profileID); err != nil {
-		writeError(w, http.StatusForbidden, "forbidden", "Room access token required")
-		return
-	}
-
-	var req promoteSuggestionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-	if req.SuggestionID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "suggestion_id is required")
-		return
-	}
-
-	snapshot, err := h.Service.PromoteSuggestion(r.Context(), roomID, req.SuggestionID, userID, profileID)
-	if err != nil {
-		switch {
-		case errors.Is(err, watchtogether.ErrRoomForbidden):
-			writeError(w, http.StatusForbidden, "forbidden", "Only the host can promote a suggestion")
-		case errors.Is(err, watchtogether.ErrNotVoteWinner):
-			writeError(w, http.StatusConflict, "not_vote_winner",
-				"This room votes for what plays; start the title that is winning")
-		case errors.Is(err, watchtogether.ErrNoVotesCast):
-			writeError(w, http.StatusConflict, "no_votes_cast",
-				"Nobody has voted yet")
-		// Promoting the winner is the sanctioned way into a vote room's
-		// selection, so this should not escape the service. Mapped anyway so a
-		// regression in that path reads as a conflict rather than a 500.
-		case errors.Is(err, watchtogether.ErrVoteRoomSelection):
-			writeError(w, http.StatusConflict, "vote_room_selection",
-				"This room votes for what plays; start the winning suggestion instead")
-		case errors.Is(err, watchtogether.ErrSuggestionNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Suggestion not found")
-		case errors.Is(err, watchtogether.ErrRoomNotFound):
-			writeError(w, http.StatusNotFound, "not_found", "Room not found")
-		case errors.Is(err, watchtogether.ErrInvalidSelection):
-			writeError(w, http.StatusBadRequest, "bad_request", "Suggested content is not playable")
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "Failed to promote suggestion")
-		}
-		return
-	}
-
-	response, err := h.buildRoomResponse(r.Context(), snapshot, userID, profileID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to issue room token")
-		return
-	}
-	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *WatchTogetherHandler) buildRoomResponse(
@@ -626,95 +276,29 @@ func (h *WatchTogetherHandler) buildRoomResponse(
 	return response, nil
 }
 
-func (h *WatchTogetherHandler) validateRoomAccessToken(
-	r *http.Request,
-	roomID string,
-	userID int,
-	profileID string,
-) error {
-	if h == nil || h.TokenService == nil {
-		return nil
-	}
-
-	claims, err := h.TokenService.Validate(r.URL.Query().Get("room_token"))
-	if err != nil {
-		return err
-	}
-	if claims.RoomID != roomID || claims.UserID != userID || claims.ProfileID != profileID {
-		return watchtogether.ErrRoomForbidden
-	}
-	return nil
-}
-
-func (h *WatchTogetherHandler) HandleRoomWebSocket(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.Service == nil || h.ScopeResolver == nil {
-		http.Error(w, "watch together unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	claims := apimw.GetClaims(r.Context())
-	if claims == nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	roomID := chi.URLParam(r, "room_id")
-	if roomID == "" {
-		http.Error(w, "room_id required", http.StatusBadRequest)
-		return
-	}
-
-	profileID := r.URL.Query().Get("profile_id")
-	if profileID == "" {
-		http.Error(w, "profile_id required", http.StatusBadRequest)
-		return
-	}
-	if err := h.validateRoomAccessToken(r, roomID, claims.UserID, profileID); err != nil {
-		http.Error(w, "room access token required", http.StatusForbidden)
-		return
-	}
-
-	_, err := h.ScopeResolver.Resolve(r.Context(), access.ResolveInput{
-		UserID:              claims.UserID,
-		SessionID:           claims.SessionID,
-		ProfileID:           profileID,
-		ProfileToken:        r.URL.Query().Get("profile_token"),
-		SkipPINVerification: claims.TokenType == auth.TokenTypeAPIKey,
-	})
-	if err != nil {
-		status := http.StatusForbidden
-		if errors.Is(err, access.ErrProfileNotFound) {
-			status = http.StatusNotFound
-		}
-		http.Error(w, "profile verification failed", status)
-		return
-	}
-
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
-	h.serveRoomConnection(r.Context(), conn, roomID, claims.UserID, profileID)
-}
-
 // serveRoomConnection preserves the existing room message and disconnect loop.
-func (h *WatchTogetherHandler) serveRoomConnection(parent context.Context, conn *websocket.Conn, roomID string, userID int, profileID string) {
-	realtimeConn := &watchTogetherRoomConn{conn: conn}
+// closeTransport ends the connection on the way out, before the room's own
+// writer is torn down, so a close frame the caller owes the peer is sent
+// while the transport is still open.
+func (h *WatchTogetherHandler) serveRoomConnection(parent context.Context, conn *websocket.Conn, roomID string, userID int, profileID string, closeTransport func()) {
+	realtimeConn := newWatchTogetherRoomConn(conn)
+	defer func() {
+		closeTransport()
+		_ = realtimeConn.Close()
+	}()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	reg, snapshot, err := h.Service.Connect(ctx, roomID, userID, profileID, realtimeConn)
+	reg, _, err := h.Service.Connect(ctx, roomID, userID, profileID, realtimeConn)
 	if err != nil {
 		// Terminal failures use room_closed so clients stop reconnecting
 		// instead of retrying a room that will never come back.
 		if errors.Is(err, watchtogether.ErrRoomNotFound) {
-			realtimeConn.writeRoomClosed("not_found")
+			_ = writeWebSocketJSON(conn, map[string]string{watchTogetherTypeKey: watchTogetherRoomClosed, watchTogetherReasonKey: watchTogetherNotFound})
 		} else if errors.Is(err, watchtogether.ErrRoomClosed) {
-			realtimeConn.writeRoomClosed("ended")
+			_ = writeWebSocketJSON(conn, map[string]string{watchTogetherTypeKey: watchTogetherRoomClosed, watchTogetherReasonKey: "ended"})
 		} else {
-			realtimeConn.WriteError("internal_error", "Failed to connect room socket")
+			writeWebSocketError(conn, "internal_error", "Failed to connect room socket")
 		}
 		return
 	}
@@ -735,17 +319,15 @@ func (h *WatchTogetherHandler) serveRoomConnection(parent context.Context, conn 
 	// Prime an RTT sample right away instead of waiting for the first tick.
 	_ = realtimeConn.WritePing()
 
-	if err := realtimeConn.WriteJSON(map[string]any{
-		"type": "snapshot",
-		"room": snapshot,
-	}); err != nil {
-		return
-	}
-
 	for {
-		_, data, err := conn.ReadMessage()
+		_, data, err := wsconn.ReadMessage(conn, wsMaxClientMessageBytes)
 		if err != nil {
 			return
+		}
+		if ctx.Err() != nil {
+			// The connection is ending: keep reading for the peer's close
+			// reply, but act on nothing more it sends.
+			continue
 		}
 
 		if err := h.handleRoomClientMessage(ctx, realtimeConn, reg, userID, profileID, data); err != nil {
@@ -798,9 +380,11 @@ func (h *WatchTogetherHandler) handleRoomClientMessage(
 			return errors.New("session_id is required")
 		}
 		_, err := h.Service.HandleStateReportForConnection(ctx, reg, userID, profileID, watchtogether.StateReport{
+			CommandID:       msg.CommandID,
 			SessionID:       msg.SessionID,
 			PositionSeconds: msg.PositionSeconds,
 			IsPaused:        msg.IsPaused,
+			IsReady:         msg.IsReady,
 		})
 		return err
 	case "ready":
@@ -812,6 +396,7 @@ func (h *WatchTogetherHandler) handleRoomClientMessage(
 			return errors.New("session_id is required")
 		}
 		_, err := h.Service.HandleReadyForConnection(ctx, reg, userID, profileID, watchtogether.StateReport{
+			CommandID:       msg.CommandID,
 			SessionID:       msg.SessionID,
 			PositionSeconds: msg.PositionSeconds,
 			IsPaused:        msg.IsPaused,
@@ -830,6 +415,13 @@ func (h *WatchTogetherHandler) handleRoomClientMessage(
 			PositionSeconds: msg.PositionSeconds,
 			IsPaused:        msg.IsPaused,
 		})
+		return err
+	case "lobby_ready":
+		var msg watchTogetherLobbyReadyMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		_, err := h.Service.HandleLobbyReadyForConnection(ctx, reg, userID, profileID, msg.Ready)
 		return err
 	case "ping":
 		var msg watchTogetherPingMessage

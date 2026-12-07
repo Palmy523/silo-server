@@ -21,6 +21,7 @@ type AdminAccountService interface {
 	UpdateAdminAccount(context.Context, int, int64, int64, models.UpdateUserInput) (int64, error)
 	DeleteAdminAccount(context.Context, int, int64, int64) error
 	ImpersonateAdminAccount(context.Context, int, string, string) (handlers.TokenPairView, error)
+	TransferAdminOwnership(context.Context, int) error
 	ListAdminAccountProfiles(context.Context, int) ([]handlers.AdminProfileView, error)
 }
 type AdminAccountInput struct {
@@ -51,45 +52,77 @@ type AdminAccountCapabilitiesOutput struct {
 
 type AdminAccountCapabilitiesOutputBody struct {
 	Capability
-	Available            bool `json:"available"`
-	GuardedConfiguration bool `json:"guarded_configuration"`
-	DefaultProfile       bool `json:"default_profile"`
-	ExactIdentityFilter  bool `json:"exact_identity_filter"`
-	AccessGroups         bool `json:"access_groups"`
+	Available                bool `json:"available"`
+	GuardedConfiguration     bool `json:"guarded_configuration"`
+	DefaultProfile           bool `json:"default_profile"`
+	ExactIdentityFilter      bool `json:"exact_identity_filter"`
+	AccessGroups             bool `json:"access_groups"`
+	ProfileLimits            bool `json:"profile_limits" doc:"Whether access groups and account policy overrides take max_profiles, the household profile limit; null on an account inherits its group's limit"`
+	PasswordResetLink        bool `json:"password_reset_link" doc:"Whether createAdminUserPasswordReset can return a link to share; needs the server's public URL"`
+	PasswordResetEmail       bool `json:"password_reset_email" doc:"Whether createAdminUserPasswordReset can email the link; needs the public URL and a configured mail server"`
+	OwnershipTransfer        bool `json:"ownership_transfer" doc:"Whether transferAdminUserOwnership can make another enabled admin the server Owner"`
+	AccountDevices           bool `json:"account_devices" doc:"Whether listAdminUserDevices can list an account's registered devices"`
+	LoginSessions            bool `json:"login_sessions" doc:"Whether administrators can inspect and revoke a user's login sessions; separate from playback sessions and device registrations"`
+	WatchSummary             bool `json:"watch_summary" doc:"Whether getAdminUserWatchSummary can total an account's finalized plays"`
+	AccountDownloads         bool `json:"account_downloads" doc:"Whether listAdminUserDownloads, getAdminUserDownloadSummary and listAdminUserDownloadSubscriptions are available"`
+	RequestUsage             bool `json:"request_usage" doc:"Whether getAdminRequestUserUsage can report an account's request quota use"`
+	PolicyDefaults           bool `json:"policy_defaults" doc:"Whether getAdminUserPolicyDefaults reports the policy an admin or a regular account with no access group uses for fields it does not override"`
+	ProfileAvatars           bool `json:"profile_avatars" doc:"Whether listAdminUserProfiles returns each profile's avatar, avatar_url and avatar_source as listProfiles does"`
+	ProfileSections          bool `json:"profile_sections" doc:"Whether listAdminUserProfileSectionOverrides, getAdminUserProfileSectionSettings, replaceAdminUserProfileSectionOverrides and resetAdminUserProfileSectionOverrides can read and change one profile's page layout"`
+	ProfileManagement        bool `json:"profile_management" doc:"Whether getAdminUserProfile, createAdminUserProfile, updateAdminUserProfile and deleteAdminUserProfile can read and change an account's profiles, including setting or removing a profile's PIN, and whether listAdminUserProfiles reports has_pin, is_primary and is_child"`
+	ProfileCollections       bool `json:"profile_collections" doc:"Whether the operations under /admin/users/{id}/profiles/{profile_id}/collections (listAdminUserProfileCollections and the rest) can read and change one profile's personal collections, their items, posters, imports and sort preferences, and list the server collections that profile can see"`
+	ProfileCatalog           bool `json:"profile_catalog" doc:"Whether listAdminUserProfileCatalogItems, queryAdminUserProfileCatalogItems, getAdminUserProfileCatalogFilters and getAdminUserProfileCatalogItem can search and read the catalog as one profile of an account sees it, with that profile's access and watch state. False without a pagination signing secret, which the catalog pages need; the filters and item reads work without one"`
+	ProfileLibraries         bool `json:"profile_libraries" doc:"Whether listAdminUserProfileLibraries lists the libraries one profile of an account sees, resolved by the server, with include_hidden and hidden_by_profile"`
+	SettingsEffective        bool `json:"settings_effective" doc:"Whether listAdminUserEffectiveSettings and resolveAdminUserEffectiveSettings resolve an account's or profile's effective settings, with server policy constraints"`
+	SettingsBatch            bool `json:"settings_batch" doc:"Whether updateAdminUserSettingValues stores and clears up to 200 setting values in one all-or-nothing request"`
+	SettingsFilters          bool `json:"settings_filters" doc:"Whether listAdminUserSettingValues takes the scope, profile_id and keys filters"`
+	NavigationShortcuts      bool `json:"navigation_shortcuts" doc:"Whether updateAdminUserProfileNavigationShortcut adds or removes one navigation shortcut of a profile"`
+	PluginSettings           bool `json:"plugin_settings" doc:"Whether listAdminUserPluginSettings, getAdminUserPluginSettings and updateAdminUserPluginSettings read and replace an account's plugin settings; secret values are withheld"`
+	ProfileSectionPreview    bool `json:"profile_section_preview" doc:"Whether previewAdminUserProfileSection previews a section definition as one profile of an account would see it"`
+	ProfileSectionBaseline   bool `json:"profile_section_baseline" doc:"Whether getAdminUserProfileSectionBaseline answers one profile's pre-override section baseline, with tokens bound to that profile; false when layout baseline signing is not configured"`
+	ProfileSectionVisibility bool `json:"profile_section_visibility" doc:"Whether getAdminUserProfileSectionSettings rows carry visible_to_profile"`
+	ProfileSectionValidation bool `json:"profile_section_validation" doc:"Whether replaceAdminUserProfileSectionOverrides refuses a row naming a collection the profile cannot see with 422 at that reference"`
+	ProfileAvatarWrites      bool `json:"profile_avatar_writes" doc:"Whether uploadAdminUserProfileAvatar and deleteAdminUserProfileAvatar upload and remove a profile's avatar"`
+	TitleAllowances          bool `json:"title_allowances" doc:"Whether the /admin/users/{id}/profiles/{profile_id}/allowed-titles and allowed-collections operations and listAdminUserTitleAllowanceProfiles read and change the titles and collections a profile is allowed above its limits. False on a server whose user store cannot keep allowances, where those operations answer 503"`
+	HomeDismissals           bool `json:"home_dismissals" doc:"Whether listAdminUserProfileHomeDismissals, dismissAdminUserProfileHomeItem and undismissAdminUserProfileHomeItem list, dismiss and restore a profile's Continue Watching and Next Up cards"`
 }
 
 type AdminAccountPolicyInput struct {
-	LibraryIDs               []ID    `json:"library_ids,omitempty" nullable:"true"`
-	MaxPlaybackQuality       *string `json:"max_playback_quality,omitempty" nullable:"true"`
-	MaxStreams               *int    `json:"max_streams,omitempty" nullable:"true" minimum:"0"`
-	MaxTranscodes            *int    `json:"max_transcodes,omitempty" nullable:"true" minimum:"0"`
-	TranscodeAllowed         *bool   `json:"transcode_allowed,omitempty" nullable:"true"`
-	AudioTranscodeAllowed    *bool   `json:"audio_transcode_allowed,omitempty" nullable:"true"`
-	DownloadAllowed          *bool   `json:"download_allowed,omitempty" nullable:"true"`
-	DownloadTranscodeAllowed *bool   `json:"download_transcode_allowed,omitempty" nullable:"true"`
-	RequestsAllowed          *bool   `json:"requests_allowed,omitempty" nullable:"true"`
-	AccessGroupID            *ID     `json:"access_group_id,omitempty" nullable:"true"`
+	LibraryIDs                 []ID    `json:"library_ids,omitempty" nullable:"true"`
+	MaxPlaybackQuality         *string `json:"max_playback_quality,omitempty" nullable:"true"`
+	MaxStreams                 *int    `json:"max_streams,omitempty" nullable:"true" minimum:"0"`
+	MaxTranscodes              *int    `json:"max_transcodes,omitempty" nullable:"true" minimum:"0"`
+	MaxRemoteStreamBitrateKbps *int    `json:"max_remote_stream_bitrate_kbps,omitempty" nullable:"true" minimum:"0"`
+	MaxLocalStreamBitrateKbps  *int    `json:"max_local_stream_bitrate_kbps,omitempty" nullable:"true" minimum:"0"`
+	MaxProfiles                *int    `json:"max_profiles,omitempty" nullable:"true" minimum:"1" doc:"Household profile limit override; null inherits the access group's limit"`
+	TranscodeAllowed           *bool   `json:"transcode_allowed,omitempty" nullable:"true"`
+	AudioTranscodeAllowed      *bool   `json:"audio_transcode_allowed,omitempty" nullable:"true"`
+	DownloadAllowed            *bool   `json:"download_allowed,omitempty" nullable:"true"`
+	DownloadTranscodeAllowed   *bool   `json:"download_transcode_allowed,omitempty" nullable:"true"`
+	RequestsAllowed            *bool   `json:"requests_allowed,omitempty" nullable:"true"`
+	AccessGroupID              *ID     `json:"access_group_id,omitempty" nullable:"true"`
 }
 type AdminAccountCreateBody struct {
 	AdminAccountPolicyInput
-	Username             string       `json:"username" minLength:"1" maxLength:"255"`
-	Email                string       `json:"email" minLength:"1" maxLength:"320"`
-	Password             string       `json:"password" minLength:"8" maxLength:"72"`
-	Role                 string       `json:"role" enum:"admin,user"`
-	Permissions          []Permission `json:"permissions,omitempty"`
-	MaxProfiles          *int         `json:"max_profiles,omitempty" minimum:"1"`
-	CreateDefaultProfile bool         `json:"create_default_profile"`
-	DefaultProfileName   string       `json:"default_profile_name,omitempty" maxLength:"100"`
+	Username              string       `json:"username" minLength:"1" maxLength:"255"`
+	Email                 string       `json:"email" minLength:"1" maxLength:"320"`
+	Password              string       `json:"password" minLength:"8" maxLength:"72"`
+	RequirePasswordChange bool         `json:"require_password_change,omitempty" doc:"Make password temporary: the account must choose a new one at its first sign-in before it can do anything else"`
+	Role                  string       `json:"role" enum:"admin,user"`
+	Permissions           []Permission `json:"permissions,omitempty"`
+	CreateDefaultProfile  bool         `json:"create_default_profile"`
+	DefaultProfileName    string       `json:"default_profile_name,omitempty" maxLength:"100"`
 }
 type AdminAccountUpdateBody struct {
 	AdminAccountPolicyInput
-	Username    *string      `json:"username,omitempty" minLength:"1" maxLength:"255"`
-	Email       *string      `json:"email,omitempty" minLength:"1" maxLength:"320"`
-	Password    *string      `json:"password,omitempty" minLength:"8" maxLength:"72"`
-	Role        *string      `json:"role,omitempty" enum:"admin,user"`
-	Permissions []Permission `json:"permissions,omitempty"`
-	MaxProfiles *int         `json:"max_profiles,omitempty" minimum:"1"`
-	Enabled     *bool        `json:"enabled,omitempty"`
+	Username              *string      `json:"username,omitempty" minLength:"1" maxLength:"255"`
+	Email                 *string      `json:"email,omitempty" minLength:"1" maxLength:"320"`
+	Password              *string      `json:"password,omitempty" minLength:"8" maxLength:"72" doc:"New local password. Setting one also turns the account's local password sign-in back on (password_login), for example to recover an account whose external sign-in provider is gone. Only the server Owner may set its own account's password while password_login is false for it (403 permission_denied otherwise)"`
+	RequirePasswordChange *bool        `json:"require_password_change,omitempty" doc:"Only with password: make it temporary, so the account must choose a new one at its next sign-in before it can do anything else. A password sent without it is not temporary"`
+	Role                  *string      `json:"role,omitempty" enum:"admin,user"`
+	Permissions           []Permission `json:"permissions,omitempty"`
+	Enabled               *bool        `json:"enabled,omitempty"`
+	BreakGlass            *bool        `json:"break_glass,omitempty" doc:"Make the admin account a break-glass account, which keeps local password sign-in while the server turns it off, or clear it. Only admins may hold it, and only the server Owner may set or clear it (403 permission_denied otherwise); clearing the last usable one while local password sign-in is off is 409 break_glass_required"`
 }
 type AdminAccountCreateInput struct {
 	Body    AdminAccountCreateBody
@@ -102,6 +135,9 @@ type AdminAccountUpdateInput struct {
 	Body        AdminAccountUpdateBody
 	RawBody     []byte
 }
+type AdminAccountTransferInput struct {
+	ID ID `path:"id"`
+}
 type AdminAccountImpersonateInput struct {
 	ID        ID     `path:"id"`
 	UserAgent string `header:"User-Agent"`
@@ -109,12 +145,17 @@ type AdminAccountImpersonateInput struct {
 type AdminAccountProfile struct {
 	ID   ID     `json:"id"`
 	Name string `json:"name"`
+	ProfileAvatar
+	HasPIN     bool            `json:"has_pin" doc:"Whether the profile is locked with a PIN"`
+	IsPrimary  bool            `json:"is_primary" doc:"The household parent (not the server admin role)"`
+	IsChild    bool            `json:"is_child"`
+	LastSeenAt NullableInstant `json:"last_seen_at" doc:"Latest time any device reported this profile; null when no device has"`
 }
 type AdminAccountProfilesOutput struct {
 	Body Collection[AdminAccountProfile]
 }
 
-var adminAccountNullable = map[string]bool{groupLibraryIDsField: true, "max_playback_quality": true, "max_streams": true, "max_transcodes": true, "transcode_allowed": true, "audio_transcode_allowed": true, "download_allowed": true, "download_transcode_allowed": true, "requests_allowed": true, "access_group_id": true}
+var adminAccountNullable = map[string]bool{groupLibraryIDsField: true, "max_playback_quality": true, "max_streams": true, "max_transcodes": true, "max_remote_stream_bitrate_kbps": true, "max_local_stream_bitrate_kbps": true, "max_profiles": true, "transcode_allowed": true, "audio_transcode_allowed": true, "download_allowed": true, "download_transcode_allowed": true, "requests_allowed": true, "access_group_id": true}
 
 func adminAccountID(id ID) (int, *Problem) {
 	n, err := strconv.Atoi(string(id))
@@ -127,6 +168,11 @@ func adminAccountTag(ctx context.Context, id int, revision, groupRevision int64)
 	return collectionEditorTag(ctx, "admin-account/group/"+strconv.FormatInt(groupRevision, 10), strconv.Itoa(id), revision)
 }
 func adminAccountError(err error) *Problem {
+	// A password the policy refused is a validation problem at the password
+	// member, as on every other path that sets a password.
+	if p, ok := passwordRuleProblem(err, "password"); ok {
+		return p
+	}
 	switch {
 	case errors.Is(err, auth.ErrNotFound):
 		return NewProblem(TypeNotFound, "Account not found.")
@@ -136,6 +182,8 @@ func adminAccountError(err error) *Problem {
 		return NewProblem(TypeConflict, "Username or email already exists.")
 	case errors.Is(err, auth.ErrAdminUserRevision):
 		return NewProblem(TypePreconditionFailed, "The account changed. Reload before saving.")
+	case errors.Is(err, auth.ErrSessionRevoked):
+		return NewProblem(TypeAuthenticationRequired, "Login session is no longer valid.")
 	case errors.Is(err, auth.ErrAlreadyImpersonating):
 		return NewProblem(TypeConflict, "Already impersonating an account.")
 	case errors.Is(err, auth.ErrImpersonationNotAllowed):
@@ -203,27 +251,46 @@ func (b AdminAccountPolicyInput) model(raw []byte) (models.UpdateUserInput, *Pro
 	}
 	present := func(k string) bool { _, ok := m[k]; return ok }
 	return models.UpdateUserInput{
-		LibraryIDs:               models.Optional[[]int]{Set: present(groupLibraryIDsField), Value: libraries},
-		MaxPlaybackQuality:       models.Optional[string]{Set: present("max_playback_quality"), Value: b.MaxPlaybackQuality},
-		MaxStreams:               models.Optional[int]{Set: present("max_streams"), Value: b.MaxStreams},
-		MaxTranscodes:            models.Optional[int]{Set: present("max_transcodes"), Value: b.MaxTranscodes},
-		TranscodeAllowed:         models.Optional[bool]{Set: present("transcode_allowed"), Value: b.TranscodeAllowed},
-		AudioTranscodeAllowed:    models.Optional[bool]{Set: present("audio_transcode_allowed"), Value: b.AudioTranscodeAllowed},
-		DownloadAllowed:          models.Optional[bool]{Set: present("download_allowed"), Value: b.DownloadAllowed},
-		DownloadTranscodeAllowed: models.Optional[bool]{Set: present("download_transcode_allowed"), Value: b.DownloadTranscodeAllowed},
-		RequestsAllowed:          models.Optional[bool]{Set: present("requests_allowed"), Value: b.RequestsAllowed},
-		AccessGroupID:            models.Optional[int64]{Set: present("access_group_id"), Value: group},
+		LibraryIDs:                 models.Optional[[]int]{Set: present(groupLibraryIDsField), Value: libraries},
+		MaxPlaybackQuality:         models.Optional[string]{Set: present("max_playback_quality"), Value: b.MaxPlaybackQuality},
+		MaxStreams:                 models.Optional[int]{Set: present("max_streams"), Value: b.MaxStreams},
+		MaxTranscodes:              models.Optional[int]{Set: present("max_transcodes"), Value: b.MaxTranscodes},
+		MaxRemoteStreamBitrateKbps: models.Optional[int]{Set: present("max_remote_stream_bitrate_kbps"), Value: b.MaxRemoteStreamBitrateKbps},
+		MaxLocalStreamBitrateKbps:  models.Optional[int]{Set: present("max_local_stream_bitrate_kbps"), Value: b.MaxLocalStreamBitrateKbps},
+		MaxProfiles:                models.Optional[int]{Set: present("max_profiles"), Value: b.MaxProfiles},
+		TranscodeAllowed:           models.Optional[bool]{Set: present("transcode_allowed"), Value: b.TranscodeAllowed},
+		AudioTranscodeAllowed:      models.Optional[bool]{Set: present("audio_transcode_allowed"), Value: b.AudioTranscodeAllowed},
+		DownloadAllowed:            models.Optional[bool]{Set: present("download_allowed"), Value: b.DownloadAllowed},
+		DownloadTranscodeAllowed:   models.Optional[bool]{Set: present("download_transcode_allowed"), Value: b.DownloadTranscodeAllowed},
+		RequestsAllowed:            models.Optional[bool]{Set: present("requests_allowed"), Value: b.RequestsAllowed},
+		AccessGroupID:              models.Optional[int64]{Set: present("access_group_id"), Value: group},
 	}, nil
 }
 func registerAdminAccounts(reg *Registry) {
-	Register(reg, adminAccountOperation(http.MethodGet, "/capabilities", "getAdminAccountCapabilities", false), func(_ context.Context, _ *CapabilityInput) (*AdminAccountCapabilitiesOutput, error) {
+	Register(reg, adminAccountOperation(http.MethodGet, "/capabilities", "getAdminAccountCapabilities", false), func(ctx context.Context, _ *CapabilityInput) (*AdminAccountCapabilitiesOutput, error) {
 		out := new(AdminAccountCapabilitiesOutput)
 		if svc := reg.deps.AdminAccounts; svc != nil {
 			out.Body.Available, out.Body.DefaultProfile = svc.AdminAccountCapabilities()
 			out.Body.GuardedConfiguration = out.Body.Available
+			out.Body.OwnershipTransfer = out.Body.Available
 		}
 		out.Body.AccessGroups = reg.deps.AdminAccessGroups != nil
+		out.Body.ProfileLimits = out.Body.AccessGroups
 		out.Body.ExactIdentityFilter = reg.deps.AdminUsers != nil
+		out.Body.AccountDevices = reg.deps.AdminAccountDevices != nil
+		out.Body.LoginSessions = reg.deps.AdminLoginSessions != nil && reg.deps.AdminLoginSessions.AdminLoginSessionsAvailable()
+		out.Body.WatchSummary = reg.deps.AdminWatchSummary != nil
+		out.Body.AccountDownloads = reg.deps.AdminAccountDownloads != nil
+		out.Body.RequestUsage = reg.deps.AdminRequestUsage != nil
+		out.Body.PolicyDefaults = true
+		out.Body.ProfileAvatars = reg.deps.AdminAccounts != nil
+		out.Body.ProfileSections = reg.deps.AdminAccounts != nil && reg.deps.ViewerAccess != nil && reg.deps.AdminProfileSections != nil
+		out.Body.ProfileManagement = reg.deps.AdminAccounts != nil && reg.deps.Profiles != nil
+		reg.adminProfileCapabilities(&out.Body)
+		if resets := reg.deps.PasswordResets; resets != nil {
+			caps := resets.PasswordResetCapabilities(ctx)
+			out.Body.PasswordResetLink, out.Body.PasswordResetEmail = caps.Link, caps.Email
+		}
 		return out, nil
 	})
 	get := adminAccountOperation(http.MethodGet, "/{id}", "getAdminUser", false)
@@ -252,12 +319,22 @@ func registerAdminAccounts(reg *Registry) {
 	})
 	create := adminAccountOperation(http.MethodPost, "", "createAdminUser", false)
 	create.DefaultStatus = 201
+	// A taken username or email, or an access group on a server without
+	// access groups, is 409; a default profile the user store cannot create
+	// in the same transaction is 501 capability_unsupported.
+	create.Errors = append(create.Errors, http.StatusConflict, http.StatusNotImplemented)
 	Register(reg, create, reg.createAdminAccount)
 	update := adminAccountOperation(http.MethodPut, "/{id}", "updateAdminUser", true)
 	update.DefaultStatus = 204
+	// A taken username or email is 409 conflict; demoting, disabling or
+	// clearing the last usable break-glass admin while local password
+	// sign-in is off is 409 break_glass_required.
+	update.Errors = append(update.Errors, http.StatusConflict)
 	Register(reg, update, reg.updateAdminAccount)
 	del := adminAccountOperation(http.MethodDelete, "/{id}", "deleteAdminUser", true)
 	del.DefaultStatus = 204
+	del.Description = "Deleting the last usable break-glass admin while local password sign-in is off (auth.local_password_login) is 409 break_glass_required."
+	del.Errors = append(del.Errors, http.StatusConflict)
 	Register(reg, del, func(ctx context.Context, in *AdminAccountInput) (*struct{}, error) {
 		id, rev, groupRev, p := reg.adminAccountGuard(ctx, *in)
 		if p != nil {
@@ -268,7 +345,11 @@ func registerAdminAccounts(reg *Registry) {
 		}
 		return &struct{}{}, nil
 	})
-	Register(reg, adminAccountOperation(http.MethodPost, "/{id}/impersonate", "impersonateAdminUser", false), func(ctx context.Context, in *AdminAccountImpersonateInput) (*TokenPairOutput, error) {
+	// Impersonating while already impersonating, or on a server without
+	// impersonation configured, is 409.
+	impersonate := adminAccountOperation(http.MethodPost, "/{id}/impersonate", "impersonateAdminUser", false)
+	impersonate.Errors = append(impersonate.Errors, http.StatusConflict)
+	Register(reg, impersonate, func(ctx context.Context, in *AdminAccountImpersonateInput) (*TokenPairOutput, error) {
 		svc, p := reg.adminAccounts()
 		if p != nil {
 			return nil, p
@@ -282,6 +363,28 @@ func registerAdminAccounts(reg *Registry) {
 			return nil, adminAccountError(err)
 		}
 		return &TokenPairOutput{Body: tokenPairFromView(view)}, nil
+	})
+	// Only the Owner, from a signed-in session, may make another enabled
+	// admin the Owner; the caller stays an admin.
+	transfer := adminAccountOperation(http.MethodPost, "/{id}/transfer-ownership", "transferAdminUserOwnership", false)
+	transfer.Summary = "Transfer server ownership to another enabled admin account."
+	transfer.Description = "Only the server Owner may call this, from a signed-in session: an API key or an impersonation session is refused with 403, like any caller that is not the Owner. The previous Owner stays an admin."
+	transfer.DefaultStatus = 204
+	// A target that is not another enabled admin is 422.
+	transfer.Errors = append(transfer.Errors, http.StatusUnprocessableEntity)
+	Register(reg, transfer, func(ctx context.Context, in *AdminAccountTransferInput) (*struct{}, error) {
+		svc, p := reg.adminAccounts()
+		if p != nil {
+			return nil, p
+		}
+		id, p := adminAccountID(in.ID)
+		if p != nil {
+			return nil, p
+		}
+		if err := svc.TransferAdminOwnership(ctx, id); err != nil {
+			return nil, adminAccountError(err)
+		}
+		return &struct{}{}, nil
 	})
 	Register(reg, adminAccountOperation(http.MethodGet, "/{id}/profiles", "listAdminUserProfiles", false), func(ctx context.Context, in *AdminAccountInput) (*AdminAccountProfilesOutput, error) {
 		svc, p := reg.adminAccounts()
@@ -298,7 +401,7 @@ func registerAdminAccounts(reg *Registry) {
 		}
 		items := make([]AdminAccountProfile, 0, len(rows))
 		for _, row := range rows {
-			items = append(items, AdminAccountProfile{ID: ID(row.ID), Name: row.Name})
+			items = append(items, AdminAccountProfile{ID: ID(row.ID), Name: row.Name, ProfileAvatar: profileAvatarOf(row.Avatar, row.AvatarURL, row.AvatarSource), HasPIN: row.HasPIN, IsPrimary: row.IsPrimary, IsChild: row.IsChild, LastSeenAt: nullableInstantOf(row.LastSeenAt)})
 		}
 		return &AdminAccountProfilesOutput{Body: Paginated(items, "")}, nil
 	})
@@ -315,7 +418,7 @@ func (reg *Registry) createAdminAccount(ctx context.Context, in *AdminAccountCre
 	if p != nil {
 		return nil, p
 	}
-	if p = reg.rejectUnknownLibraries(ctx, policy.LibraryIDs.Value); p != nil {
+	if p = reg.rejectUnknownLibraries(ctx, policy.LibraryIDs.Value, locationLibraryIDs); p != nil {
 		return nil, p
 	}
 	b := in.Body
@@ -333,7 +436,7 @@ func (reg *Registry) createAdminAccount(ctx context.Context, in *AdminAccountCre
 	if b.Permissions == nil {
 		permissions = nil
 	}
-	id, err := svc.CreateAdminAccount(ctx, auth.CreateAccountInput{User: models.CreateUserInput{Username: b.Username, Email: b.Email, Password: b.Password, Role: b.Role, Permissions: permissions, MaxProfiles: b.MaxProfiles, LibraryIDs: libraries, AccessGroupID: policy.AccessGroupID.Value, MaxPlaybackQuality: b.MaxPlaybackQuality, MaxStreams: b.MaxStreams, MaxTranscodes: b.MaxTranscodes, TranscodeAllowed: b.TranscodeAllowed, AudioTranscodeAllowed: b.AudioTranscodeAllowed, DownloadAllowed: b.DownloadAllowed, DownloadTranscodeAllowed: b.DownloadTranscodeAllowed, RequestsAllowed: b.RequestsAllowed}, DefaultProfile: auth.DefaultProfileOptions{Enabled: b.CreateDefaultProfile, Name: b.DefaultProfileName}})
+	id, err := svc.CreateAdminAccount(ctx, auth.CreateAccountInput{User: models.CreateUserInput{Username: b.Username, Email: b.Email, Password: b.Password, PasswordChangeRequired: b.RequirePasswordChange, Role: b.Role, Permissions: permissions, MaxProfiles: b.MaxProfiles, LibraryIDs: libraries, AccessGroupID: policy.AccessGroupID.Value, MaxPlaybackQuality: b.MaxPlaybackQuality, MaxStreams: b.MaxStreams, MaxTranscodes: b.MaxTranscodes, MaxRemoteStreamBitrateKbps: b.MaxRemoteStreamBitrateKbps, MaxLocalStreamBitrateKbps: b.MaxLocalStreamBitrateKbps, TranscodeAllowed: b.TranscodeAllowed, AudioTranscodeAllowed: b.AudioTranscodeAllowed, DownloadAllowed: b.DownloadAllowed, DownloadTranscodeAllowed: b.DownloadTranscodeAllowed, RequestsAllowed: b.RequestsAllowed}, DefaultProfile: auth.DefaultProfileOptions{Enabled: b.CreateDefaultProfile, Name: b.DefaultProfileName}})
 	if err != nil {
 		return nil, adminAccountError(err)
 	}
@@ -353,7 +456,7 @@ func (reg *Registry) updateAdminAccount(ctx context.Context, in *AdminAccountUpd
 	if p != nil {
 		return nil, p
 	}
-	if p = reg.rejectUnknownLibraries(ctx, input.LibraryIDs.Value); p != nil {
+	if p = reg.rejectUnknownLibraries(ctx, input.LibraryIDs.Value, locationLibraryIDs); p != nil {
 		return nil, p
 	}
 	b := in.Body
@@ -362,12 +465,17 @@ func (reg *Registry) updateAdminAccount(ctx context.Context, in *AdminAccountUpd
 			return nil, p
 		}
 	}
+	if b.RequirePasswordChange != nil && b.Password == nil {
+		return nil, NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
+			WithErrors(ProblemError{Location: locationBody + ".require_password_change", Code: codeInvalid, Detail: "Only a new password can be made temporary; send password with it."})
+	}
 	input.Username = b.Username
 	input.Email = b.Email
 	input.Password = b.Password
+	input.PasswordChangeRequired = b.RequirePasswordChange != nil && *b.RequirePasswordChange
 	input.Role = b.Role
 	input.Enabled = b.Enabled
-	input.MaxProfiles = b.MaxProfiles
+	input.BreakGlass = b.BreakGlass
 	var members map[string]json.RawMessage
 	_ = json.Unmarshal(in.RawBody, &members)
 	if _, ok := members["permissions"]; ok {

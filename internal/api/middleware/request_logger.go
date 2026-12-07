@@ -15,19 +15,27 @@ import (
 
 	"github.com/Silo-Server/silo-server/internal/activitylog"
 	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/database/queryattr"
 	"github.com/Silo-Server/silo-server/internal/httpstream"
 )
 
 func RequestLogger(nodeID string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			for _, prefix := range []string{"/api/v1/health", "/api/v1/ready", "/api/v1/admin/logs", APIv2Prefix} {
+			// Transcode nodes call /api/internal/nodes/ every second to report
+			// and ship their logs: machine traffic, and a logged log shipment
+			// would feed itself.
+			for _, prefix := range []string{"/api/v1/health", "/api/v1/ready", "/api/v1/admin/logs", APIv2Prefix, "/api/internal/nodes/"} {
 				if strings.HasPrefix(r.URL.Path, prefix) {
 					next.ServeHTTP(w, r)
 					return
 				}
 			}
 
+			ctx, db := queryattr.StartRequest(r.Context())
+			if db != nil {
+				r = r.WithContext(ctx)
+			}
 			start := time.Now()
 			wrapped := &requestStatusWriter{ResponseWriter: w, status: http.StatusOK}
 			lc := activitylog.GetLogContext(r.Context())
@@ -56,7 +64,7 @@ func RequestLogger(nodeID string) func(http.Handler) http.Handler {
 				"method", r.Method,
 				"path", activitylog.RedactSecretPathParams(r, r.URL.Path),
 				"path_pattern", pathPattern,
-				"status", wrapped.status,
+				"status", activitylog.RecordedStatus(r, wrapped.status, wrapped.wroteHeader),
 				"duration_ms", time.Since(start).Milliseconds(),
 				"client_ip", clientip.FromContext(r.Context()),
 				"user_agent", r.UserAgent(),
@@ -71,6 +79,7 @@ func RequestLogger(nodeID string) func(http.Handler) http.Handler {
 			if playbackLC.PlaybackSessionID != "" {
 				attrs = append(attrs, "playback_session_id", playbackLC.PlaybackSessionID)
 			}
+			attrs = append(attrs, db.LogAttrs()...)
 			slog.InfoContext(r.Context(), "api request", append([]any{"component", "api"}, attrs...)...)
 		})
 	}

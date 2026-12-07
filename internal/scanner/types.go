@@ -1,10 +1,24 @@
 package scanner
 
-// ScanResult contains the outcome of scanning a media folder.
+import (
+	"time"
+
+	"github.com/Silo-Server/silo-server/internal/markers"
+	"github.com/Silo-Server/silo-server/internal/models"
+)
+
+// ScanResult contains the outcome of scanning a media folder. Missing counts the
+// files this scan marked missing that were not yet marked when it loaded the
+// folder's files; files an earlier scan already marked, still inside the
+// removal grace period, are not counted again. Two scans of the same folder
+// that overlap in time can both count the same file.
 type ScanResult struct {
-	New                int
-	Updated            int
-	Unchanged          int
+	New       int
+	Updated   int
+	Unchanged int
+	// NoVideo counts files in a movie, series or mixed library that hold no
+	// video stream and were left out of the catalog.
+	NoVideo            int
 	Missing            int
 	FilesDeleted       int
 	MembershipsRemoved int
@@ -29,6 +43,9 @@ type ScanResult struct {
 	// the operator confirms cleanup or the files return.
 	SuspectEmptyRoots []string
 	RootObservations  []RootObservation
+	// Sidecars lists the local metadata sidecars (.nfo, artwork) in every
+	// directory a video scan read. It is nil for other library types.
+	Sidecars SidecarListing
 }
 
 // FileHints contains the OSHash gathered during scanning.
@@ -51,6 +68,12 @@ type ProbeData struct {
 	SubtitleTracks []SubtitleTrackInfo
 	Chapters       []ChapterInfo
 	FormatTags     map[string]string // format-level tags from ffprobe (title, artist, album, date, etc.)
+	// PreciseDuration is the fractional length in seconds of an audio-only
+	// file (0 otherwise), the value Duration truncates.
+	PreciseDuration float64
+	// AudioDetails is what the probe read about an audio-only file beyond
+	// the flat fields; nil for a file with a video stream.
+	AudioDetails *models.AudioFileDetails
 }
 
 // VideoTrackInfo describes a probed video track.
@@ -79,12 +102,18 @@ type VideoTrackInfo struct {
 	VideoRange          string
 	VideoRangeType      string
 	ColorRange          string
-	ColorPrimaries      string
-	ColorSpace          string
-	ColorTransfer       string
-	BitDepth            int
-	PixelFormat         string
-	ReferenceFrames     int
+	// FrameColorRange is the first decoded frame's range; see
+	// models.VideoTrack.FrameColorRange.
+	FrameColorRange string
+	ColorPrimaries  string
+	ColorSpace      string
+	ColorTransfer   string
+	BitDepth        int
+	PixelFormat     string
+	ReferenceFrames int
+	// HDR10PlusUnchecked marks a PQ track whose first frame was not read;
+	// see models.VideoTrack.HDR10PlusUnchecked.
+	HDR10PlusUnchecked bool
 }
 
 // AudioTrackInfo describes a probed audio track.
@@ -114,15 +143,18 @@ type SubtitleTrackInfo struct {
 	Forced           bool
 	Default          bool
 	HearingImpaired  bool
+	// IndexOnly is models.SubtitleTrack.IndexOnly.
+	IndexOnly bool
 }
 
 // ExternalSubtitleInfo describes a discovered sidecar subtitle file.
 type ExternalSubtitleInfo struct {
-	Path     string
-	Language string
-	Format   string // srt, vtt, ass, ssa, sub
-	Title    string
-	Forced   bool
+	Path            string
+	Language        string
+	Format          string // srt, vtt, ass, ssa, sub
+	Title           string
+	Forced          bool
+	HearingImpaired bool
 }
 
 // ChapterInfo describes an embedded chapter extracted from ffprobe.
@@ -144,18 +176,22 @@ type IntroCreditsMarkers struct {
 
 // MarkerUpdate is the narrow marker-only update payload shared by scanner and analyzers.
 type MarkerUpdate struct {
-	IntroStart        *float64
-	IntroEnd          *float64
-	CreditsStart      *float64
-	CreditsEnd        *float64
-	RecapStart        *float64
-	RecapEnd          *float64
-	PreviewStart      *float64
-	PreviewEnd        *float64
-	MarkersSource     string
-	MarkersProvider   *string
-	MarkersConfidence *float64
-	MarkersAlgorithm  string
+	Segments           []models.MarkerSegment
+	ExpectedFile       *models.MediaFile
+	DetectedAt         time.Time
+	RefreshedProviders []string
+	IntroStart         *float64
+	IntroEnd           *float64
+	CreditsStart       *float64
+	CreditsEnd         *float64
+	RecapStart         *float64
+	RecapEnd           *float64
+	PreviewStart       *float64
+	PreviewEnd         *float64
+	MarkersSource      string
+	MarkersProvider    *string
+	MarkersConfidence  *float64
+	MarkersAlgorithm   string
 
 	// Optional per-segment provenance overrides. When set for a segment,
 	// UpsertMarkers writes these source/provider/confidence/algorithm values
@@ -176,13 +212,50 @@ type SegmentProvenance struct {
 	Provider   *string
 	Confidence *float64
 	Algorithm  string
+	// Absent writes a tombstone for the segment: this provenance without
+	// bounds, saying the file has none of the kind.
+	Absent bool
 }
 
-// HasAnySegment reports whether the update would write at least one segment.
-// An update with no segment bounds set is a no-op and skipped by UpsertMarkers.
+// HasAnySegment reports whether the update supplies ranges or absent answers,
+// or refreshes a provider whose withdrawn ranges may need removal.
 func (u MarkerUpdate) HasAnySegment() bool {
-	return u.IntroStart != nil || u.IntroEnd != nil ||
+	for _, provenance := range []*SegmentProvenance{u.IntroProvenance, u.CreditsProvenance, u.RecapProvenance, u.PreviewProvenance} {
+		if provenance != nil && provenance.Absent {
+			return true
+		}
+	}
+	return len(u.Segments) > 0 || len(u.RefreshedProviders) > 0 || u.IntroStart != nil || u.IntroEnd != nil ||
 		u.CreditsStart != nil || u.CreditsEnd != nil ||
 		u.RecapStart != nil || u.RecapEnd != nil ||
 		u.PreviewStart != nil || u.PreviewEnd != nil
+}
+
+// MarkerUpdateFromPayload adapts provider results to the repository writer.
+func MarkerUpdateFromPayload(p markers.MarkerUpdatePayload) MarkerUpdate {
+	u := MarkerUpdate{
+		IntroStart: p.Intro.Start, IntroEnd: p.Intro.End,
+		CreditsStart: p.Credits.Start, CreditsEnd: p.Credits.End,
+		RecapStart: p.Recap.Start, RecapEnd: p.Recap.End,
+		PreviewStart: p.Preview.Start, PreviewEnd: p.Preview.End,
+		MarkersSource: p.SummarySource(), MarkersConfidence: p.SummaryConfidence(),
+		RefreshedProviders: p.RefreshedProviders,
+	}
+	for _, segment := range []struct {
+		payload markers.SegmentPayload
+		target  **SegmentProvenance
+	}{
+		{p.Intro, &u.IntroProvenance}, {p.Credits, &u.CreditsProvenance},
+		{p.Recap, &u.RecapProvenance}, {p.Preview, &u.PreviewProvenance},
+	} {
+		u.Segments = append(u.Segments, segment.payload.Ranges...)
+		if segment.payload.Present() || segment.payload.Absent() {
+			*segment.target = &SegmentProvenance{
+				Source: segment.payload.Source, Provider: segment.payload.Provider,
+				Confidence: segment.payload.Confidence, Algorithm: segment.payload.Algorithm,
+				Absent: segment.payload.Absent(),
+			}
+		}
+	}
+	return u
 }

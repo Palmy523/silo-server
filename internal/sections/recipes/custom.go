@@ -2,7 +2,7 @@ package recipes
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"time"
 )
 
@@ -31,17 +31,17 @@ func (c *customFilterRecipe) Validate(raw json.RawMessage) error {
 		return nil
 	}
 	var p CustomFilterParams
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeParams(c.typ, raw, &p); err != nil {
 		return err
 	}
 	// Filter, when present, must be a JSON object (not a scalar or array).
 	if len(p.Filter) > 0 {
 		var probe any
-		if err := json.Unmarshal(p.Filter, &probe); err != nil {
+		if err := decodeParams(c.typ, p.Filter, &probe); err != nil {
 			return err
 		}
 		if _, ok := probe.(map[string]any); !ok {
-			return fmt.Errorf("recipes: filter must be a JSON object, got %T", probe)
+			return errors.New("recipes: filter must be a JSON object")
 		}
 	}
 	return nil
@@ -49,14 +49,16 @@ func (c *customFilterRecipe) Validate(raw json.RawMessage) error {
 
 func (c *customFilterRecipe) Definition() RecipeDefinition {
 	return RecipeDefinition{
-		Type:      c.typ,
-		Category:  CategoryCustom,
-		AdminOnly: true,             // gated by sections.allow_profile_custom_sections at the API layer
-		Hidden:    c.typ == "genre", // legacy alias — keep resolvable, hide from UI
+		Type:     c.typ,
+		Category: CategoryCustom,
+		Hidden:   c.typ == legacyGenreType, // legacy alias — keep resolvable, hide from UI
 	}
 }
 
+// legacyGenreType is the old name of custom_filter, still resolvable.
+const legacyGenreType = "genre"
+
 func init() {
-	Register(&customFilterRecipe{typ: "genre", cacheTTL: 5 * time.Minute})
+	Register(&customFilterRecipe{typ: legacyGenreType, cacheTTL: 5 * time.Minute})
 	Register(&customFilterRecipe{typ: "custom_filter", cacheTTL: 5 * time.Minute})
 }

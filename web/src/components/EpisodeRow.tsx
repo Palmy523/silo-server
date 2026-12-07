@@ -2,8 +2,13 @@ import ViewTransitionLink from "@/components/ViewTransitionLink";
 import { Play, Star } from "lucide-react";
 import type { EpisodeListItem } from "@/api/types";
 import CardOverlays from "@/components/overlays/CardOverlays";
+import UnreadableFileBadge, { episodeFilesUnreadable } from "@/components/UnreadableFileBadge";
 import { useOverlayPrefs } from "@/hooks/useOverlayPrefs";
 import { overlayDataFromEpisodeListItem } from "@/lib/overlays";
+import { useT } from "@/i18n";
+import WatchProgressBar from "@/components/WatchProgressBar";
+import EpisodeRangeBadge from "@/components/EpisodeRangeBadge";
+import { episodeRangeCount, formatEpisodeNumberRange } from "@/lib/episodeRange";
 
 interface EpisodeRowProps {
   episode: EpisodeListItem;
@@ -13,7 +18,13 @@ interface EpisodeRowProps {
 }
 
 export default function EpisodeRow({ episode, rating, watched, progress }: EpisodeRowProps) {
+  const t = useT();
+  const fallbackTitle = t("web.detail.episodes.numbered", {
+    episode: episode.episode_number,
+  });
   const { prefs: overlayPrefs } = useOverlayPrefs();
+  const isRange = episodeRangeCount(episode) > 1;
+  const title = episode.title || fallbackTitle;
   const watchedState = watched ?? episode.user_data?.played ?? false;
   const derivedProgress =
     progress ??
@@ -38,8 +49,12 @@ export default function EpisodeRow({ episode, rating, watched, progress }: Episo
       }`}
     >
       {/* Episode number */}
-      <div className="text-muted-foreground/50 w-7 shrink-0 text-center text-sm font-semibold">
-        {episode.episode_number}
+      <div
+        className={`min-w-7 shrink-0 text-center text-sm font-semibold whitespace-nowrap ${
+          isRange ? "text-foreground" : "text-muted-foreground/50"
+        }`}
+      >
+        {formatEpisodeNumberRange(episode)}
       </div>
 
       {/* Thumbnail */}
@@ -47,7 +62,7 @@ export default function EpisodeRow({ episode, rating, watched, progress }: Episo
         {episode.still_url ? (
           <img
             src={episode.still_url}
-            alt={episode.title || `Episode ${episode.episode_number}`}
+            alt={title}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
             loading="lazy"
             decoding="async"
@@ -65,25 +80,13 @@ export default function EpisodeRow({ episode, rating, watched, progress }: Episo
             hasProgressBar={hasProgress}
           />
         )}
-        {hasProgress && (
-          <div className="absolute inset-x-2 bottom-1.5 h-[3px] overflow-hidden rounded-full bg-black/40">
-            <div
-              className="h-full rounded-full"
-              style={{
-                width: `${derivedProgress}%`,
-                background: "var(--primary)",
-              }}
-            />
-          </div>
-        )}
+        {hasProgress && <WatchProgressBar percent={derivedProgress} />}
       </div>
 
       {/* Info */}
       <div className="min-w-0 flex-1">
         <div className="mb-0.5 flex items-center gap-2">
-          <span className="text-foreground truncate text-sm font-semibold">
-            {episode.title || `Episode ${episode.episode_number}`}
-          </span>
+          <span className="text-foreground truncate text-sm font-semibold">{title}</span>
           {watchedState && (
             <svg
               className="text-success size-3.5 shrink-0"
@@ -98,10 +101,23 @@ export default function EpisodeRow({ episode, rating, watched, progress }: Episo
             </svg>
           )}
         </div>
-        <div className="text-muted-foreground text-xs">
+        <div className="text-muted-foreground flex flex-wrap items-center text-xs">
+          <EpisodeRangeBadge episode={episode} className="me-2" />
           {episode.air_date && <span>{episode.air_date}</span>}
-          {episode.air_date && episode.runtime > 0 && <span className="mx-1.5">&middot;</span>}
-          {episode.runtime > 0 && <span>{episode.runtime}m</span>}
+          {episode.air_date && episode.runtime > 0 && (
+            <span className="mx-1.5">{t("web.detail.separator.dot")}</span>
+          )}
+          {episode.runtime > 0 && (
+            <span>{t("web.detail.episodes.runtimeMinutes", { minutes: episode.runtime })}</span>
+          )}
+          {episodeFilesUnreadable(episode) && (
+            <>
+              {(episode.air_date || episode.runtime > 0) && (
+                <span className="mx-1.5">{t("web.detail.separator.dot")}</span>
+              )}
+              <UnreadableFileBadge />
+            </>
+          )}
         </div>
       </div>
 
@@ -109,7 +125,7 @@ export default function EpisodeRow({ episode, rating, watched, progress }: Episo
       {rating != null && (
         <div className="flex shrink-0 items-center gap-1">
           <Star className="text-primary size-3 fill-current" />
-          <span className="text-primary text-[13px] font-semibold">{rating.toFixed(1)}</span>
+          <span className="text-primary text-[0.8125rem] font-semibold">{rating.toFixed(1)}</span>
         </div>
       )}
     </ViewTransitionLink>

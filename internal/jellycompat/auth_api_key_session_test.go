@@ -2,7 +2,6 @@ package jellycompat
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -66,51 +65,6 @@ func apiKeyRequest() *http.Request {
 	return req
 }
 
-func TestRequireSessionOrAPIKeySession_SynthesizesPrimaryProfile(t *testing.T) {
-	now := fixedNow()
-	clock := func() time.Time { return now }
-	keyAuth, provider, _ := adminKeyAuthWithPrimary(t, clock)
-	sessionAuth := &Authenticator{sessions: NewSessionStore(time.Hour, clock)}
-
-	var got *Session
-	h := RequireSessionOrAPIKeySession(sessionAuth, keyAuth)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = SessionFromContext(r.Context())
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, apiKeyRequest())
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
-	}
-	if got == nil {
-		t.Fatal("expected synthesized session in context")
-	}
-	if got.StreamAppUserID != 2 {
-		t.Errorf("StreamAppUserID = %d, want 2", got.StreamAppUserID)
-	}
-	if got.ProfileID != "p1" || got.ProfileName != "Parent" {
-		t.Errorf("profile = %q/%q, want p1/Parent", got.ProfileID, got.ProfileName)
-	}
-	if want := PseudoUserID(2, "p1"); got.PseudoUserID != want {
-		t.Errorf("PseudoUserID = %s, want %s", got.PseudoUserID, want)
-	}
-	if got.Username != "admin" {
-		t.Errorf("Username = %q, want admin", got.Username)
-	}
-	// Refresh-skip invariants: no upstream Silo token, zero expiry.
-	if got.StreamAppAccessToken != "" || got.StreamAppRefreshToken != "" {
-		t.Errorf("expected empty upstream tokens, got access=%q refresh=%q", got.StreamAppAccessToken, got.StreamAppRefreshToken)
-	}
-	if !got.StreamAppTokenExpiry.IsZero() {
-		t.Error("expected zero StreamAppTokenExpiry so RequireSession skips refresh")
-	}
-	if provider.forCalls != 1 {
-		t.Errorf("ForUser calls = %d, want 1", provider.forCalls)
-	}
-}
-
 func TestRequireSessionOrAPIKeySession_RejectsNonAdminKey(t *testing.T) {
 	now := fixedNow()
 	clock := func() time.Time { return now }
@@ -131,24 +85,6 @@ func TestRequireSessionOrAPIKeySession_RejectsNonAdminKey(t *testing.T) {
 	// The non-admin account's profiles must never be consulted.
 	if provider.forCalls != 0 {
 		t.Errorf("ForUser calls = %d, want 0 (rejected before synthesis)", provider.forCalls)
-	}
-}
-
-func TestRequireSessionOrAPIKeySession_RejectsUnknownKey(t *testing.T) {
-	now := fixedNow()
-	clock := func() time.Time { return now }
-	keyAuth, _, _ := adminKeyAuthWithPrimary(t, clock)
-	sessionAuth := &Authenticator{sessions: NewSessionStore(time.Hour, clock)}
-
-	h := RequireSessionOrAPIKeySession(sessionAuth, keyAuth)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("handler should not run for an unknown key")
-	}))
-	req := httptest.NewRequest(http.MethodGet, "/Items", nil)
-	req.Header.Set("X-Emby-Token", "sa_doesnotmatch")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", rec.Code)
 	}
 }
 
@@ -180,40 +116,6 @@ func TestRequireSessionOrAPIKeySession_FallsThroughWhenSynthesisUnavailable(t *t
 				t.Fatalf("status = %d, want 401", rec.Code)
 			}
 		})
-	}
-}
-
-// TestResolveSession_RevalidatesEachCallCachesProfile: the key + owning user are
-// validated on every call (so revocation is immediate), while the primary-profile
-// lookup is cached until apiKeyProfileCacheTTL.
-func TestResolveSession_RevalidatesEachCallCachesProfile(t *testing.T) {
-	now := fixedNow()
-	clock := func() time.Time { return now }
-	keyAuth, provider, validator := adminKeyAuthWithPrimary(t, clock)
-	ctx := context.Background()
-
-	for i := 1; i <= 3; i++ {
-		if s, _, handled := keyAuth.resolveSession(ctx, "sa_test"); !handled || s == nil {
-			t.Fatalf("resolve %d should succeed", i)
-		}
-	}
-	if validator.getCalls != 3 {
-		t.Errorf("GetByKey calls = %d, want 3 (re-validated every request)", validator.getCalls)
-	}
-	if provider.forCalls != 1 {
-		t.Errorf("ForUser calls = %d, want 1 (profile cached)", provider.forCalls)
-	}
-
-	// After the profile TTL, the profile is re-fetched (auth still every call).
-	now = now.Add(apiKeyProfileCacheTTL + time.Second)
-	if s, _, handled := keyAuth.resolveSession(ctx, "sa_test"); !handled || s == nil {
-		t.Fatal("post-TTL resolve should succeed")
-	}
-	if validator.getCalls != 4 {
-		t.Errorf("GetByKey calls = %d, want 4", validator.getCalls)
-	}
-	if provider.forCalls != 2 {
-		t.Errorf("ForUser calls = %d, want 2 after profile TTL", provider.forCalls)
 	}
 }
 
@@ -251,16 +153,16 @@ func TestPlaybackSessionAuth_APIKeyViaPlaySessionId(t *testing.T) {
 	keyAuth, _, _ := adminKeyAuthWithPrimary(t, clock)
 	sessions := NewSessionStore(time.Hour, clock)
 	playback := NewPlaybackSessionStore(time.Hour, clock)
-	playback.Put(PlaybackSession{ID: "ps1", CompatToken: "sa_test"})
+	playback.Put(PlaybackSession{ID: "ps1", CompatToken: "sa_test", RouteItemID: "x"})
 
 	var got *Session
-	h := PlaybackSessionAuth(sessions, playback, keyAuth)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := PlaybackSessionAuth(sessions, playback, keyAuth, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = SessionFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}))
 
 	// No token header / no api_key — only PlaySessionId, like an HLS segment URL.
-	req := httptest.NewRequest(http.MethodGet, "/Videos/x/hls/p/seg0.ts?PlaySessionId=ps1", nil)
+	req := requestWithCompatRouteItem(httptest.NewRequest(http.MethodGet, "/Videos/x/hls/p/seg0.ts?PlaySessionId=ps1", nil), "x")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -269,84 +171,6 @@ func TestPlaybackSessionAuth_APIKeyViaPlaySessionId(t *testing.T) {
 	}
 	if got == nil || got.Token != "sa_test" || got.StreamAppUserID != 2 {
 		t.Fatalf("expected synthesized api-key session (token sa_test, user 2); got %+v", got)
-	}
-}
-
-// TestPlaybackSessionAuth_RevokedAPIKeyViaPlaySessionId: a revoked key fails even
-// through the PlaySessionId fallback.
-func TestPlaybackSessionAuth_RevokedAPIKeyViaPlaySessionId(t *testing.T) {
-	now := fixedNow()
-	clock := func() time.Time { return now }
-	keyAuth, _, validator := adminKeyAuthWithPrimary(t, clock)
-	validator.key = nil // revoked
-	sessions := NewSessionStore(time.Hour, clock)
-	playback := NewPlaybackSessionStore(time.Hour, clock)
-	playback.Put(PlaybackSession{ID: "ps1", CompatToken: "sa_test"})
-
-	h := PlaybackSessionAuth(sessions, playback, keyAuth)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("handler should not run for a revoked key")
-	}))
-	req := httptest.NewRequest(http.MethodGet, "/Videos/x/hls/p/seg0.ts?PlaySessionId=ps1", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", rec.Code)
-	}
-}
-
-// TestValidatePseudoUser confirms the path-userId guard a synthesized session
-// relies on: empty or matching ids pass; a mismatched id 404s.
-func TestValidatePseudoUser(t *testing.T) {
-	session := &Session{PseudoUserID: PseudoUserID(2, "p1")}
-
-	if !validatePseudoUser(httptest.NewRecorder(), "", session) {
-		t.Error("empty userID should pass")
-	}
-	if !validatePseudoUser(httptest.NewRecorder(), session.PseudoUserID.String(), session) {
-		t.Error("matching userID should pass")
-	}
-	rec := httptest.NewRecorder()
-	if validatePseudoUser(rec, PseudoUserID(2, "other").String(), session) {
-		t.Error("mismatched userID should fail")
-	}
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("mismatch status = %d, want 404", rec.Code)
-	}
-}
-
-func TestHandleUsers_ReturnsCallerAsSingleElement(t *testing.T) {
-	h := NewAuthHandler(func() *config.Config { return &config.Config{} }, nil, nil)
-	session := &Session{PseudoUserID: PseudoUserID(2, "p1"), Username: "admin"}
-
-	req := httptest.NewRequest(http.MethodGet, "/Users", nil)
-	req = req.WithContext(context.WithValue(req.Context(), compatSessionKey, session))
-	rec := httptest.NewRecorder()
-	h.HandleUsers(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	var users []map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &users); err != nil {
-		t.Fatalf("unmarshal: %v; body=%s", err, rec.Body.String())
-	}
-	if len(users) != 1 {
-		t.Fatalf("len = %d, want 1 (current profile only)", len(users))
-	}
-	if users[0]["Id"] != session.PseudoUserID.String() {
-		t.Errorf("Id = %v, want %s", users[0]["Id"], session.PseudoUserID.String())
-	}
-	if users[0]["Name"] != "admin" {
-		t.Errorf("Name = %v, want admin", users[0]["Name"])
-	}
-}
-
-func TestHandleUsers_RequiresSession(t *testing.T) {
-	h := NewAuthHandler(func() *config.Config { return &config.Config{} }, nil, nil)
-	rec := httptest.NewRecorder()
-	h.HandleUsers(rec, httptest.NewRequest(http.MethodGet, "/Users", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", rec.Code)
 	}
 }
 

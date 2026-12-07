@@ -28,6 +28,7 @@ function fileMarkersFromV2(markers: FileMarkers): FileMarkersResponse {
     credits: markerSegmentFromV2(markers.credits),
     recap: markerSegmentFromV2(markers.recap),
     preview: markerSegmentFromV2(markers.preview),
+    marker_segments: markers.marker_segments,
   };
 }
 
@@ -44,6 +45,24 @@ export async function setItemMarkers(itemId: string, update: SetMarkersRequest) 
   return fileMarkersFromV2(
     await v2("PUT /api/v2/markers/items/{item_id}", {
       path: { item_id: itemId },
+      body: markerUpdateToV2(update),
+    }),
+  );
+}
+
+export async function getFileMarkers(fileId: number, signal?: AbortSignal) {
+  return fileMarkersFromV2(
+    await v2("GET /api/v2/markers/files/{file_id}", {
+      path: { file_id: String(fileId) },
+      signal,
+    }),
+  );
+}
+
+export async function setFileMarkers(fileId: number, update: SetMarkersRequest) {
+  return fileMarkersFromV2(
+    await v2("PUT /api/v2/markers/files/{file_id}", {
+      path: { file_id: String(fileId) },
       body: markerUpdateToV2(update),
     }),
   );
@@ -67,6 +86,15 @@ export async function getItemMarkerHistory(id: string, limit: number, signal?: A
   return markerHistoryFromV2(
     await v2("GET /api/v2/admin/markers/items/{id}/history", {
       path: { id },
+      query: { limit },
+      signal,
+    }),
+  );
+}
+export async function getFileMarkerHistory(fileId: number, limit: number, signal?: AbortSignal) {
+  return markerHistoryFromV2(
+    await v2("GET /api/v2/admin/markers/files/{fileId}/history", {
+      path: { fileId: String(fileId) },
       query: { limit },
       signal,
     }),

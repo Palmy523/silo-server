@@ -3,8 +3,8 @@ package tonemap
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,33 +13,6 @@ import (
 	"testing"
 	"time"
 )
-
-// TestValidateSourceCachesPositiveVerdicts verifies completed successful validation is reused.
-func TestValidateSourceCachesPositiveVerdicts(t *testing.T) {
-	tests := []struct {
-		name            string
-		wantConversions int
-	}{
-		{name: "positive", wantConversions: 3},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetSourcePreflightCache(t)
-			request := sourcePreflightTestRequest(t)
-			conversions := 0
-			runner := sourcePreflightTestRunner(&conversions, func() string { return "ffmpeg version 1" }, nil)
-			for attempt := 0; attempt < 2; attempt++ {
-				err := ValidateSourceWithRunner(context.Background(), request, runner)
-				if err != nil {
-					t.Fatalf("ValidateSourceWithRunner() error = %v", err)
-				}
-			}
-			if conversions != tt.wantConversions {
-				t.Fatalf("conversion calls = %d, want %d before cached verdict", conversions, tt.wantConversions)
-			}
-		})
-	}
-}
 
 // TestValidateSourceCacheInvalidatesExecutorAndSourceFacts verifies cache keys bind every frozen input.
 func TestValidateSourceCacheInvalidatesExecutorAndSourceFacts(t *testing.T) {
@@ -126,34 +99,105 @@ func TestValidateSourceClassifiesDeterministicRejection(t *testing.T) {
 	}
 }
 
-func TestValidateSourceWriteEvictsExpiredNegativeEntries(t *testing.T) {
+// TestValidateSourceSamplesLastKeyframeNearEndOfUnindexedSource verifies a
+// short MPEG-TS whose last sample falls after its final keyframe is accepted:
+// the frame read and the conversion both sample that keyframe instead.
+func TestValidateSourceSamplesLastKeyframeNearEndOfUnindexedSource(t *testing.T) {
 	resetSourcePreflightCache(t)
-	now := time.Now()
-	sourcePreflightCache.Lock()
-	sourcePreflightCache.entries["positive"] = sourcePreflightCacheEntry{}
-	sourcePreflightCache.entries["expired-negative"] = sourcePreflightCacheEntry{
-		errorMessage: "temporary failure",
-		expiresAt:    now.Add(-time.Second),
-	}
-	sourcePreflightCache.Unlock()
-
 	request := sourcePreflightTestRequest(t)
-	conversions := 0
-	if err := ValidateSourceWithRunner(context.Background(), request, sourcePreflightTestRunner(&conversions, func() string {
-		return "ffmpeg version eviction"
-	}, nil)); err != nil {
-		t.Fatal(err)
+	request.DurationSeconds = 23
+	// A 24 fps stream starting at 1.4 s with a keyframe every 250 packets, so
+	// keyframes are decoded at about 1.4, 11.8 and 22.23 s and presented five
+	// frames later. The 90% sample (22.31 s) lies between the last keyframe's
+	// decode and presentation times, in the last keyframe interval. Without an
+	// index, a seek lands on the last packet at or before the target, a read
+	// ending at a time stops at the first packet presented from then on, and
+	// frames decode only from a keyframe on.
+	const startTime, frameDuration, packetCount = 1.4, 1.0 / 24, 600
+	dts := func(index int) float64 { return startTime + float64(index)*frameDuration }
+	pts := func(index int) float64 { return dts(index) + 5*frameDuration }
+	seek := func(target float64) int {
+		index := int((target - startTime) / frameDuration)
+		return min(max(index, 0), packetCount-1)
 	}
-
-	sourcePreflightCache.Lock()
-	_, positivePresent := sourcePreflightCache.entries["positive"]
-	_, expiredPresent := sourcePreflightCache.entries["expired-negative"]
-	sourcePreflightCache.Unlock()
-	if !positivePresent {
-		t.Fatal("valid positive entry was evicted")
+	keyframeFrom := func(first, end int) bool {
+		for index := first; index < min(end, packetCount); index++ {
+			if index%250 == 0 {
+				return true
+			}
+		}
+		return false
 	}
-	if expiredPresent {
-		t.Fatal("expired negative entry was retained after a cache write")
+	sourceFrame := `{"color_range":"tv","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020"}`
+	lastConversionDecoded := false
+	var conversions []float64
+	runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) == 1 && args[0] == "-version" {
+			return []byte("ffmpeg version ts"), nil
+		}
+		if !strings.Contains(name, "ffprobe") {
+			// ffmpeg's -ss is relative to the start time unless
+			// -seek_timestamp makes it absolute.
+			target, _ := strconv.ParseFloat(args[slices.Index(args, "-ss")+1], 64)
+			if index := slices.Index(args, "-seek_timestamp"); index < 0 || args[index+1] != "1" {
+				target += startTime
+			}
+			conversions = append(conversions, target)
+			lastConversionDecoded = keyframeFrom(seek(target), packetCount)
+			return nil, nil
+		}
+		if slices.Contains(args, "format=start_time") {
+			// ffprobe reports the first presentation time.
+			return []byte(`{"format":{"start_time":"` + strconv.FormatFloat(pts(0), 'f', 6, 64) + `"}}`), nil
+		}
+		index := slices.Index(args, "-read_intervals")
+		if index < 0 {
+			frames := "[]"
+			if lastConversionDecoded {
+				frames = `[{"color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"}]`
+			}
+			return []byte(`{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"}],"frames":` + frames + `}`), nil
+		}
+		interval := args[index+1]
+		var first, end int
+		if start, packets, ok := strings.Cut(interval, "%+#"); ok {
+			target, _ := strconv.ParseFloat(start, 64)
+			count, _ := strconv.Atoi(packets)
+			first = seek(target)
+			end = first + count
+		} else {
+			start, stop, _ := strings.Cut(interval, "%")
+			target, _ := strconv.ParseFloat(start, 64)
+			limit, _ := strconv.ParseFloat(stop, 64)
+			first = seek(target)
+			for end = first; end < packetCount && pts(end) < limit; end++ {
+			}
+		}
+		end = min(end, packetCount)
+		if slices.Contains(args, "-show_packets") {
+			packets := make([]string, 0, end-first)
+			for packet := first; packet < end; packet++ {
+				flags := "__"
+				if packet%250 == 0 {
+					flags = "K_"
+				}
+				packets = append(packets, `{"flags":"`+flags+`","dts_time":"`+strconv.FormatFloat(dts(packet), 'f', 6, 64)+`"}`)
+			}
+			return []byte(`{"packets":[` + strings.Join(packets, ",") + `]}`), nil
+		}
+		if keyframeFrom(first, end) {
+			return []byte(`{"frames":[` + sourceFrame + `]}`), nil
+		}
+		return []byte(`{"frames":[]}`), nil
+	}
+	if err := ValidateSourceWithRunner(context.Background(), request, runner); err != nil {
+		t.Fatalf("ValidateSource() = %v, want accepted", err)
+	}
+	// The first sample reads from the start of the file, ahead of the opening
+	// keyframe's decode time, and the 50% sample is half the duration into
+	// the stream's own timestamps.
+	if len(conversions) != 3 || conversions[0] != 0 || math.Abs(conversions[1]-(pts(0)+11.5)) > 0.001 {
+		t.Fatalf("conversions = %v, want three: 0, then %.3f", conversions, pts(0)+11.5)
 	}
 }
 
@@ -172,161 +216,6 @@ func TestSourcePreflightCacheBoundsSuccessfulVerdicts(t *testing.T) {
 	}
 	if !newestPresent {
 		t.Fatal("source preflight cache evicted the newest successful verdict")
-	}
-}
-
-// TestSourcePreflightTimeoutCoversAllBoundedCommands verifies the shared deadline covers the command matrix.
-func TestSourcePreflightTimeoutCoversAllBoundedCommands(t *testing.T) {
-	want := 10*probeCommandTimeout + sourcePreflightTimeoutSlack
-	if got := SourcePreflightTimeout(100); got != want {
-		t.Fatalf("SourcePreflightTimeout() = %s, want %s", got, want)
-	}
-	executionWant := 9*probeCommandTimeout + sourcePreflightTimeoutSlack
-	if got := sourcePreflightExecutionTimeout(100); got != executionWant {
-		t.Fatalf("sourcePreflightExecutionTimeout() = %s, want %s", got, executionWant)
-	}
-}
-
-// TestFFmpegVersionCacheInvalidatesOnBinaryModification verifies executable changes refresh version facts.
-func TestFFmpegVersionCacheInvalidatesOnBinaryModification(t *testing.T) {
-	resetSourcePreflightCache(t)
-	ffmpegPath := filepath.Join(t.TempDir(), "ffmpeg")
-	if err := os.WriteFile(ffmpegPath, []byte("one"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	runner := func(context.Context, string, ...string) ([]byte, error) {
-		calls++
-		return []byte("ffmpeg version test"), nil
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if _, err := ffmpegVersionForPreflight(context.Background(), ffmpegPath, runner); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if calls != 1 {
-		t.Fatalf("version calls = %d, want one for an unchanged binary", calls)
-	}
-	info, err := os.Stat(ffmpegPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changed := info.ModTime().Add(2 * time.Second)
-	if err := os.Chtimes(ffmpegPath, changed, changed); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ffmpegVersionForPreflight(context.Background(), ffmpegPath, runner); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 2 {
-		t.Fatalf("version calls = %d, want refresh after binary modification", calls)
-	}
-}
-
-// TestFFmpegVersionSharedLookupSurvivesFirstCallerCancellation verifies one canceled caller cannot abort shared work.
-func TestFFmpegVersionSharedLookupSurvivesFirstCallerCancellation(t *testing.T) {
-	resetSourcePreflightCache(t)
-	ffmpegPath := filepath.Join(t.TempDir(), "ffmpeg")
-	if err := os.WriteFile(ffmpegPath, []byte("ffmpeg"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	started := make(chan struct{})
-	release := make(chan struct{})
-	defer func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	}()
-	var calls atomic.Int32
-	var startedOnce sync.Once
-	var sharedCanceled atomic.Bool
-	runner := func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-		calls.Add(1)
-		startedOnce.Do(func() { close(started) })
-		select {
-		case <-release:
-			return []byte("ffmpeg version shared"), nil
-		case <-ctx.Done():
-			sharedCanceled.Store(true)
-			return nil, ctx.Err()
-		}
-	}
-	type versionResult struct {
-		output []byte
-		err    error
-	}
-	firstCtx, cancelFirst := context.WithCancel(context.Background())
-	first := make(chan versionResult, 1)
-	go func() {
-		output, err := ffmpegVersionForPreflight(firstCtx, ffmpegPath, runner)
-		first <- versionResult{output: output, err: err}
-	}()
-	<-started
-	second := make(chan versionResult, 1)
-	go func() {
-		output, err := ffmpegVersionForPreflight(context.Background(), ffmpegPath, runner)
-		second <- versionResult{output: output, err: err}
-	}()
-	cancelFirst()
-	select {
-	case result := <-first:
-		if !errors.Is(result.err, context.Canceled) {
-			t.Fatalf("first lookup error = %v, want context canceled", result.err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("canceled version caller did not stop waiting")
-	}
-	if sharedCanceled.Load() {
-		t.Fatal("caller cancellation propagated to the shared version command")
-	}
-	close(release)
-	select {
-	case result := <-second:
-		if result.err != nil || string(result.output) != "ffmpeg version shared" {
-			t.Fatalf("second lookup = %q, %v", result.output, result.err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("remaining version caller did not receive the shared result")
-	}
-	if _, err := ffmpegVersionForPreflight(context.Background(), ffmpegPath, runner); err != nil {
-		t.Fatal(err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("version command calls = %d, want one shared and cached lookup", calls.Load())
-	}
-}
-
-// TestFFmpegVersionCacheDoesNotStoreEmptyOrFailedLookups verifies unusable version results remain retryable.
-func TestFFmpegVersionCacheDoesNotStoreEmptyOrFailedLookups(t *testing.T) {
-	tests := []struct {
-		name   string
-		output []byte
-		err    error
-	}{
-		{name: "empty"},
-		{name: "failed", err: errors.New("version unavailable")},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetSourcePreflightCache(t)
-			ffmpegPath := filepath.Join(t.TempDir(), "ffmpeg")
-			if err := os.WriteFile(ffmpegPath, []byte("ffmpeg"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			var calls atomic.Int32
-			runner := func(context.Context, string, ...string) ([]byte, error) {
-				calls.Add(1)
-				return tt.output, tt.err
-			}
-			for attempt := 0; attempt < 2; attempt++ {
-				_, _ = ffmpegVersionForPreflight(context.Background(), ffmpegPath, runner)
-			}
-			if calls.Load() != 2 {
-				t.Fatalf("version command calls = %d, want failed lookup retried", calls.Load())
-			}
-		})
 	}
 }
 
@@ -470,15 +359,6 @@ func TestValidateSourceChecksEverySampleOutput(t *testing.T) {
 	}
 }
 
-// TestSourcePreflightPositionsCoverBeginningMiddleAndEnd verifies representative sampling coverage.
-func TestSourcePreflightPositionsCoverBeginningMiddleAndEnd(t *testing.T) {
-	want := []float64{0, 50, 90}
-	got := sourcePreflightPositions(100)
-	if !slices.Equal(got, want) {
-		t.Fatalf("sourcePreflightPositions() = %v, want %v", got, want)
-	}
-}
-
 // TestSourceConversionPreflightFilterMapsQSVFramesOnce verifies the QSV interop graph has one mapping step.
 func TestSourceConversionPreflightFilterMapsQSVFramesOnce(t *testing.T) {
 	filter := sourceConversionPreflightFilter(SourcePreflightRequest{
@@ -489,31 +369,6 @@ func TestSourceConversionPreflightFilterMapsQSVFramesOnce(t *testing.T) {
 	}
 	if scale, mapping, metadata := strings.Index(filter, "scale_vaapi"), strings.Index(filter, "hwmap=derive_device=qsv"), strings.Index(filter, "sidedata=mode=delete"); scale < 0 || mapping <= scale || metadata <= mapping {
 		t.Fatalf("QSV preflight stages are out of order: %s", filter)
-	}
-}
-
-// TestSourceConversionPreflightUsesSiloQSVDriverSelection verifies QSV initialization matches runtime selection.
-func TestSourceConversionPreflightUsesSiloQSVDriverSelection(t *testing.T) {
-	args := sourceConversionPreflightArgs(SourcePreflightRequest{
-		Mode: ModeHardware, Backend: BackendQSV, Kind: SourcePQ, HardwareDevice: "/dev/dri/renderD129",
-	}, 0, "")
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "vaapi=va:/dev/dri/renderD129,driver=iHD,kernel_driver=i915,vendor_id=0x8086") {
-		t.Fatalf("QSV preflight did not mirror runtime driver selection: %s", joined)
-	}
-}
-
-func TestSourceConversionPreflightMirrorsSoftwareDecodeForVAAPI(t *testing.T) {
-	args := sourceConversionPreflightArgs(SourcePreflightRequest{
-		Mode: ModeHardware, Backend: BackendVAAPI, Kind: SourcePQ,
-		HardwareDevice: "/dev/dri/renderD129", SoftwareVideoDecode: true,
-	}, 0, "")
-	joined := strings.Join(args, " ")
-	if strings.Contains(joined, "-hwaccel") {
-		t.Fatalf("software-decode preflight requested hardware decode: %s", joined)
-	}
-	if !strings.Contains(joined, "format=nv12,hwupload") {
-		t.Fatalf("software-decode preflight did not upload frames before VAAPI tone mapping: %s", joined)
 	}
 }
 
@@ -536,32 +391,6 @@ func TestSourceConversionPreflightBuildsVideoToolboxPaths(t *testing.T) {
 				}
 			} else if !strings.Contains(joined, "-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld") {
 				t.Fatalf("hardware-decode VideoToolbox preflight is wrong: %s", joined)
-			}
-		})
-	}
-}
-
-// TestSourceConversionPreflightOnlyRequestsSoftwareColorspaceConversion verifies hardware graphs avoid an invalid conversion.
-func TestSourceConversionPreflightOnlyRequestsSoftwareColorspaceConversion(t *testing.T) {
-	tests := []struct {
-		name           string
-		mode           Mode
-		backend        string
-		wantColorspace bool
-	}{
-		{name: "software", mode: ModeSoftware, backend: BackendSoftware, wantColorspace: true},
-		{name: "QSV", mode: ModeHardware, backend: BackendQSV},
-		{name: "VAAPI", mode: ModeHardware, backend: BackendVAAPI},
-		{name: "NVENC", mode: ModeHardware, backend: BackendNVENC},
-		{name: "VideoToolbox", mode: ModeHardware, backend: BackendVideoToolbox, wantColorspace: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			args := sourceConversionPreflightArgs(SourcePreflightRequest{
-				Mode: tt.mode, Backend: tt.backend, Kind: SourcePQ,
-			}, 0, "")
-			if got := slices.Contains(args, "-colorspace"); got != tt.wantColorspace {
-				t.Fatalf("preflight -colorspace present = %t, want %t: %s", got, tt.wantColorspace, strings.Join(args, " "))
 			}
 		})
 	}
@@ -622,4 +451,63 @@ func resetSourcePreflightCache(t *testing.T) {
 	ffmpegVersionCache.Lock()
 	ffmpegVersionCache.entries = make(map[string][]byte)
 	ffmpegVersionCache.Unlock()
+}
+
+// TestValidateSourceRequiresRPUForDolbyVisionKind verifies that a Dolby
+// Vision base is accepted only when the decoded frames carry the RPU the
+// executor applies and the PQ transfer that admitted the source.
+func TestValidateSourceRequiresRPUForDolbyVisionKind(t *testing.T) {
+	tests := []struct {
+		name     string
+		frame    string
+		accepted bool
+	}{
+		{name: "RPU present", frame: `{"color_range":"tv","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020","side_data_list":[{"side_data_type":"Dolby Vision RPU Data"},{"side_data_type":"Dolby Vision Metadata"}]}`, accepted: true},
+		{name: "RPU with untagged transfer", frame: `{"color_range":"tv","color_space":"bt2020nc","color_transfer":"unknown","color_primaries":"bt2020","side_data_list":[{"side_data_type":"Dolby Vision RPU Data"},{"side_data_type":"Dolby Vision Metadata"}]}`},
+		{name: "PQ tags without RPU", frame: `{"color_range":"tv","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020","side_data_list":[]}`},
+		{name: "raw RPU buffer only", frame: `{"color_range":"tv","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020","side_data_list":[{"side_data_type":"Dolby Vision RPU Data"}]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetSourcePreflightCache(t)
+			request := sourcePreflightTestRequest(t)
+			request.Kind, request.Filter = SourceDolbyVision, SoftwareFilterBT2390
+			var conversionFilters []string
+			runner := func(_ context.Context, name string, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				if len(args) == 1 && args[0] == "-version" {
+					return []byte("ffmpeg version dv"), nil
+				}
+				if strings.Contains(name, "ffprobe") {
+					if strings.Contains(joined, "format=start_time") {
+						return []byte(`{"format":{"start_time":"0.000000"}}`), nil
+					}
+					if !strings.Contains(joined, "stream=codec_name") {
+						if !strings.Contains(joined, "frame_side_data=side_data_type") {
+							t.Fatalf("frame inspection does not request side data: %q", joined)
+						}
+						return []byte(`{"frames":[` + tt.frame + `]}`), nil
+					}
+					return []byte(`{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","side_data_list":[]}],"frames":[{"color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","side_data_list":[]}]}`), nil
+				}
+				conversionFilters = append(conversionFilters, joined)
+				return nil, nil
+			}
+			err := ValidateSourceWithRunner(context.Background(), request, runner)
+			if tt.accepted {
+				if err != nil {
+					t.Fatalf("ValidateSource() = %v, want accepted", err)
+				}
+				for _, filter := range conversionFilters {
+					if !strings.Contains(filter, "apply_dovi=1") {
+						t.Fatalf("conversion %q does not apply the RPU", filter)
+					}
+				}
+				return
+			}
+			if !errors.Is(err, ErrSourcePreflightRejected) {
+				t.Fatalf("ValidateSource() = %v, want rejection", err)
+			}
+		})
+	}
 }

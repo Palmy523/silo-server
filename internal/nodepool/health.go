@@ -13,13 +13,22 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/Silo-Server/silo-server/internal/netaccess"
 )
 
 // healthResponse is the JSON response from a node's /health endpoint.
 type healthResponse struct {
 	Status     string `json:"status"`
 	ActiveJobs int    `json:"active_jobs"`
-	EgressKbps int    `json:"egress_kbps"`
+	// ActiveJobsByKind breaks ActiveJobs down by JobKind. It is stored with
+	// the resource sample (see marshalLastStats), so every API server's
+	// planner reads it from the node row without a column of its own. A node
+	// that predates job kinds omits it.
+	ActiveJobsByKind json.RawMessage `json:"active_jobs_by_kind"`
+	EgressKbps       int             `json:"egress_kbps"`
 	// CapabilitiesHash identifies the node's current hardware capability
 	// snapshot. A node that predates capability snapshots reports none, which
 	// is how the sweep tells "nothing changed" from "cannot say".
@@ -36,7 +45,48 @@ type healthResponse struct {
 	// Build is the node's own build identity, carried opaquely for the same
 	// reason as the sample: it is display data for the nodes dashboard.
 	Build json.RawMessage `json:"build"`
+	// Artifacts is the node's measurement of its prepared-download directory,
+	// carried opaquely like the sample; the downloads package reads it.
+	Artifacts json.RawMessage `json:"artifacts"`
+	// NetworkAccess is the node's report about the network access provider
+	// plugins running beside it, keyed by provider slug. Unlike the sample it
+	// is decoded here, because stream URL selection routes on it: an overlay
+	// client is handed the origin the matching provider reports on the proxy.
+	// Absent on a node that predates the field or runs no providers, which
+	// reads as "no overlay origins" — see CheckNode.
+	NetworkAccess netaccess.NodeNetworkAccess `json:"network_access,omitempty"`
+	// NodeControlVersion is the node control protocol a transcode node speaks
+	// (NodeControlVersion). A transcode node that omits it runs a binary from
+	// before nodes took their configuration and playback authority from the
+	// core: it answers health but can serve nothing the core sends it now.
+	NodeControlVersion int `json:"node_control_version"`
+	// KeyRejected is a transcode node saying the core refuses its signed
+	// calls: its key was replaced or the node deleted, so every call fails
+	// until it restarts with the current key, or its clock differs from the
+	// core's by more than the 30-second signature window.
+	KeyRejected bool `json:"key_rejected"`
 }
+
+// NodeControlVersion is the node control protocol version this build speaks:
+// a transcode node takes its configuration, playback authority and sources
+// from the core (internal/nodecontrol) and names this version in its health
+// answer. The core places work only on transcode nodes that name at least
+// this version.
+const NodeControlVersion = 1
+
+// Reasons a health check reports a node unhealthy (HealthReport.Reason).
+const (
+	// UnhealthyUnreachable is a node that did not answer 200 with a
+	// readable health body.
+	UnhealthyUnreachable = "unreachable"
+	// UnhealthyKeyRejected is a transcode node whose signed calls the core
+	// refuses: a replaced key, a deleted node, or a clock more than 30
+	// seconds off.
+	UnhealthyKeyRejected = "key_rejected"
+	// UnhealthyNodeControlMissing is a transcode node whose binary predates
+	// the node control protocol.
+	UnhealthyNodeControlMissing = "node_control_unsupported"
+)
 
 // maxHealthResponseBytes bounds a node's whole /health body.
 //
@@ -49,53 +99,155 @@ const maxHealthResponseBytes = 256 << 10
 
 // maxLastStatsBytes bounds the resource blob that is persisted and served.
 //
-// Past this, the stats are dropped and the health verdict is kept: whether a
-// node is alive routes streams, while its dashboard numbers do not, and an
+// Past this, the stats are dropped and the health verdict and the job
+// breakdown are kept: whether a node is alive and how many jobs of each kind it
+// runs route streams, while its dashboard numbers do not, and an
 // oversized blob would otherwise be rewritten into a jsonb column every sweep
 // and echoed to every admin listing nodes.
 const maxLastStatsBytes = 32 << 10
 
 // CheckNode pings a node's /health endpoint and returns its health status,
-// active job count, reported egress bandwidth, capability hash, and the opaque
-// resource-stats blob to persist (nil when the node reported none).
-func CheckNode(ctx context.Context, n *Node) (healthy bool, activeJobs, egressKbps int, capabilitiesHash string, lastStats []byte) {
-	client := &http.Client{Timeout: 5 * time.Second}
+// active job count, reported egress bandwidth, capability hash, the opaque
+// resource-stats blob to persist (nil when the node reported none), and the
+// node's network access report (nil when it reported none).
+//
+// A missing network_access field is a report of no providers, not "keep what
+// you had": the node either predates the field or runs no provider, and in
+// both cases no overlay client can reach it through one. Treating absence as
+// "unchanged" would let an origin from a previous build outlive the process
+// that served it, and the cost of clearing is only a fallback to the API
+// relay until the next 30 s sweep.
+func CheckNode(ctx context.Context, n *Node) (healthy bool, activeJobs, egressKbps int, capabilitiesHash string, lastStats []byte, networkAccess netaccess.NodeNetworkAccess) {
+	report := CheckNodeReport(ctx, n)
+	return report.Healthy, report.ActiveJobs, report.EgressKbps, report.CapabilitiesHash, report.LastStats, report.NetworkAccess
+}
+
+// HealthReport is one health check's full result: CheckNode's values plus the
+// node's drain state.
+type HealthReport struct {
+	Healthy          bool
+	ActiveJobs       int
+	EgressKbps       int
+	CapabilitiesHash string
+	LastStats        []byte
+	NetworkAccess    netaccess.NodeNetworkAccess
+	// DrainState comes from the status the node answered with. A node that did
+	// not answer, or predates draining, reports DrainStateNone.
+	DrainState DrainState
+	// Reason says why an unhealthy node is unhealthy (Unhealthy*); empty for
+	// a healthy one.
+	Reason string
+	// AskedAt is when the check's request was sent (CheckNodeReport). It is
+	// recorded as the node's last health check time: a reservation the planner
+	// made after it keeps counting until a later check (pendingReservations),
+	// even when the node answered before that start arrived (#5447). A start
+	// reserved before it but still on its way to the node is not in the
+	// report, and stops counting anyway; closing that needs the node to name
+	// the sessions it admitted.
+	AskedAt time.Time
+}
+
+// CheckedAt is the time to record the report as the node's last health check:
+// AskedAt, or now for a report that carries none.
+func (r HealthReport) CheckedAt() time.Time {
+	if r.AskedAt.IsZero() {
+		return time.Now()
+	}
+	return r.AskedAt
+}
+
+// CheckNodeReport is CheckNode returning the whole report. A node that did not
+// answer reports DrainStateNone. A transcode node that answers but refuses
+// work the core would send it, because the core refuses its key or its binary
+// predates the node control protocol, is unhealthy with its answer otherwise
+// kept, so the admin views still show its resources and build.
+func CheckNodeReport(ctx context.Context, n *Node) HealthReport {
+	askedAt := time.Now()
+	report := checkNodeReport(ctx, n)
+	report.AskedAt = askedAt
+	return report
+}
+
+var healthCheckClient = func() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		base = &http.Transport{}
+	}
+	t := base.Clone()
+	t.DialContext = NodeDialContext()
+	t.MaxIdleConnsPerHost = 32
+	return &http.Client{Transport: t, Timeout: 5 * time.Second, CheckRedirect: RefuseRedirects}
+}()
+
+func checkNodeReport(ctx context.Context, n *Node) HealthReport {
+	unreachable := HealthReport{DrainState: DrainStateNone, Reason: UnhealthyUnreachable}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, NodeEndpoint(n.URL, "/api/v1/health"), nil)
 	if err != nil {
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 
-	resp, err := client.Do(req)
+	resp, err := healthCheckClient.Do(req)
 	if err != nil {
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHealthResponseBytes+1))
 	if err != nil {
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 	if len(body) > maxHealthResponseBytes {
 		// Nothing in the body can be trusted to be well-formed at that size, so
 		// the node is treated as not answering rather than partially believed.
 		slog.WarnContext(ctx, "node health response too large to read", "component", "nodepool",
 			"id", n.ID, "name", n.Name, "url", n.URL, "limit_bytes", maxHealthResponseBytes)
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 
 	var hr healthResponse
 	if err := json.Unmarshal(body, &hr); err != nil {
-		return false, 0, 0, "", nil
+		return unreachable
 	}
 
-	return true, hr.ActiveJobs, hr.EgressKbps, hr.CapabilitiesHash, marshalLastStats(ctx, n, hr)
+	report := HealthReport{
+		Healthy:          true,
+		ActiveJobs:       hr.ActiveJobs,
+		EgressKbps:       hr.EgressKbps,
+		CapabilitiesHash: hr.CapabilitiesHash,
+		LastStats:        marshalLastStats(ctx, n, hr),
+		NetworkAccess:    hr.NetworkAccess.Normalized(),
+		DrainState:       drainStateOfHealthStatus(hr.Status),
+	}
+	if n.Type == NodeTypeTranscode {
+		switch {
+		case hr.NodeControlVersion < NodeControlVersion:
+			report.Healthy, report.Reason = false, UnhealthyNodeControlMissing
+		case hr.KeyRejected:
+			report.Healthy, report.Reason = false, UnhealthyKeyRejected
+		}
+	}
+	return report
+}
+
+// unhealthyDetail explains an unhealthy reason to the administrator reading
+// the log.
+func unhealthyDetail(reason string) string {
+	switch reason {
+	case UnhealthyKeyRejected:
+		return "the node reports that this server refuses its signed requests: either its key was replaced or the node deleted " +
+			"(restart it with its current key), or its clock differs from this server's by more than 30 seconds (fix its time sync)"
+	case UnhealthyNodeControlMissing:
+		return "the node runs a build older than this server; upgrade it to take work again"
+	default:
+		return "the node did not answer its health check"
+	}
 }
 
 // marshalLastStats packs a health response's resource fields and build
@@ -112,7 +264,9 @@ func marshalLastStats(ctx context.Context, n *Node, hr healthResponse) []byte {
 	attribution := trimJSONNull(hr.Attribution)
 	sampledAt := trimJSONNull(hr.SampledAt)
 	build := trimJSONNull(hr.Build)
-	if system == nil && gpu == nil && attribution == nil && build == nil {
+	artifacts := trimJSONNull(hr.Artifacts)
+	jobsByKind := trimJSONNull(hr.ActiveJobsByKind)
+	if system == nil && gpu == nil && attribution == nil && build == nil && artifacts == nil && jobsByKind == nil {
 		return nil
 	}
 	payload := struct {
@@ -121,7 +275,11 @@ func marshalLastStats(ctx context.Context, n *Node, hr healthResponse) []byte {
 		Attribution json.RawMessage `json:"attribution,omitempty"`
 		SampledAt   json.RawMessage `json:"sampled_at,omitempty"`
 		Build       json.RawMessage `json:"build,omitempty"`
-	}{System: system, GPU: gpu, Attribution: attribution, SampledAt: sampledAt, Build: build}
+		Artifacts   json.RawMessage `json:"artifacts,omitempty"`
+		// ActiveJobsByKind is read back by reportedJobsByKind: unlike the
+		// rest of the sample, transcode selection routes on it.
+		ActiveJobsByKind json.RawMessage `json:"active_jobs_by_kind,omitempty"`
+	}{System: system, GPU: gpu, Attribution: attribution, SampledAt: sampledAt, Build: build, Artifacts: artifacts, ActiveJobsByKind: jobsByKind}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return nil
@@ -130,6 +288,23 @@ func marshalLastStats(ctx context.Context, n *Node, hr healthResponse) []byte {
 		slog.WarnContext(ctx, "node resource sample too large to store", "component", "nodepool",
 			"id", n.ID, "name", n.Name, "url", n.URL,
 			"bytes", len(encoded), "limit_bytes", maxLastStatsBytes)
+		return routingStatsOnly(jobsByKind)
+	}
+	return encoded
+}
+
+// routingStatsOnly keeps the part of an oversized sample that routes work: the
+// job breakdown is a few dozen bytes, and dropping it with the dashboard
+// numbers would return every placement this node is eligible for to total
+// jobs. nil when there is none, or when it is itself too large.
+func routingStatsOnly(jobsByKind json.RawMessage) []byte {
+	if jobsByKind == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(struct {
+		ActiveJobsByKind json.RawMessage `json:"active_jobs_by_kind"`
+	}{jobsByKind})
+	if err != nil || len(encoded) > maxLastStatsBytes {
 		return nil
 	}
 	return encoded
@@ -228,15 +403,38 @@ type HealthChecker struct {
 	// a fetch that outlives the sweep that started it is not started again by
 	// the next sweep. Node ids are unique across both pools (one table).
 	capabilityRefreshInFlight sync.Map
+
+	// ctx is the context Start ran with; the rechecks started between sweeps
+	// end with it. Guarded by mu.
+	ctx context.Context
+	// broadcastUnreachable tells other API servers about a transcode node this
+	// one could not connect to. Guarded by mu.
+	broadcastUnreachable func(payload string)
+	// origin identifies this process in its unreachable-node announcements.
+	origin string
+	// recheckInterval separates the rechecks of a node marked unreachable;
+	// tests shorten it.
+	recheckInterval time.Duration
+	// rechecks tracks the recheck goroutines so tests can wait for them, and
+	// recheckInFlight holds the URLs being rechecked so repeated reports about
+	// one node share a single recheck.
+	rechecks        sync.WaitGroup
+	recheckInFlight sync.Map
+
+	// nodeChecks holds one lock per node id; see lockNodeCheck.
+	nodeChecksMu sync.Mutex
+	nodeChecks   map[int]*sync.Mutex
 }
 
 // NewHealthChecker creates a health checker for the given pools.
 func NewHealthChecker(proxyPool *ProxyPool, transcodePool *TranscodePool, repo *Repository) *HealthChecker {
 	return &HealthChecker{
-		proxyPool:     proxyPool,
-		transcodePool: transcodePool,
-		repo:          repo,
-		interval:      30 * time.Second,
+		proxyPool:       proxyPool,
+		transcodePool:   transcodePool,
+		repo:            repo,
+		interval:        30 * time.Second,
+		recheckInterval: unreachableRecheckInterval,
+		origin:          uuid.NewString(),
 	}
 }
 
@@ -299,6 +497,9 @@ func (hc *HealthChecker) hooks() (CapabilityFetcher, func(nodeURL string)) {
 
 // Start runs health checks in a background goroutine. Stops when ctx is cancelled.
 func (hc *HealthChecker) Start(ctx context.Context) {
+	hc.mu.Lock()
+	hc.ctx = ctx //nolint:fatcontext // stores the caller's ctx as is; nothing derives from hc.ctx here
+	hc.mu.Unlock()
 	go func() {
 		hc.checkAll(ctx)
 		ticker := time.NewTicker(hc.interval)
@@ -315,55 +516,93 @@ func (hc *HealthChecker) Start(ctx context.Context) {
 }
 
 // applyHealthFunc is a pool's copy-on-write health writer.
-type applyHealthFunc func(id int, checkedURL string, healthy bool, activeJobs, egressKbps int, advertisedHash string, lastStats []byte, checkedAt time.Time)
+type applyHealthFunc func(id int, checkedURL string, report HealthReport, checkedAt time.Time)
 
 // applyCapabilitiesFunc is a pool's copy-on-write capability writer.
 type applyCapabilitiesFunc func(id int, fetchedFrom string, capabilities []byte, hash string, refreshedAt time.Time, drift *string, driftBaseline []byte)
 
 func (hc *HealthChecker) checkAll(ctx context.Context) {
 	var wg sync.WaitGroup
-	check := func(n *Node, applyHealth applyHealthFunc, applyCapabilities applyCapabilitiesFunc) {
-		wg.Go(func() {
-			healthy, activeJobs, egressKbps, capabilitiesHash, lastStats := CheckNode(ctx, n)
-
-			// Publish the result through the pool lock so readers never see
-			// a Node struct mutated in place (the pool swaps in a copy). Fenced
-			// on the checked URL, like the database write below: the pool can be
-			// reloaded with a different worker on this id while the check runs.
-			applyHealth(n.ID, n.URL, healthy, activeJobs, egressKbps, capabilitiesHash, lastStats, time.Now())
-
-			if n.Healthy && !healthy {
-				slog.WarnContext(ctx, "stream node unhealthy", "component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL)
-			} else if !n.Healthy && healthy {
-				slog.InfoContext(ctx, "stream node recovered", "component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL)
-			}
-
-			if hc.repo != nil {
-				// Fenced on the URL that was checked: last_stats feeds transcode
-				// admission, so one worker's disk reading must never land on a
-				// row an administrator has since repointed at another.
-				if err := hc.repo.UpdateHealth(ctx, n.ID, n.URL, healthy, activeJobs, egressKbps, lastStats); err != nil {
-					if errors.Is(err, ErrNodeMoved) {
-						slog.InfoContext(ctx, "discarded a health result for a node that changed identity mid-check",
-							"component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL)
-					} else {
-						slog.ErrorContext(ctx, "failed to persist node health", "component", "nodepool", "id", n.ID, "error", err)
-					}
-				}
-			}
-
-			if healthy && capabilitiesHash != "" && capabilitiesHash != storedCapabilitiesHash(n) {
-				hc.startCapabilityRefresh(ctx, n, applyCapabilities)
-			}
-		})
-	}
 	for _, n := range hc.proxyPool.Nodes() {
-		check(n, hc.proxyPool.ApplyHealth, hc.proxyPool.ApplyCapabilities)
+		wg.Go(func() { hc.checkOne(ctx, n, hc.proxyPool.ApplyHealthReport, hc.proxyPool.ApplyCapabilities) })
 	}
 	for _, n := range hc.transcodePool.Nodes() {
-		check(n, hc.transcodePool.ApplyHealth, hc.transcodePool.ApplyCapabilities)
+		wg.Go(func() { hc.checkOne(ctx, n, hc.transcodePool.ApplyHealthReport, hc.transcodePool.ApplyCapabilities) })
 	}
 	wg.Wait()
+}
+
+// lockNodeCheck waits until no other health check of node id runs, and returns
+// the func that ends this one.
+func (hc *HealthChecker) lockNodeCheck(id int) func() {
+	hc.nodeChecksMu.Lock()
+	mu := hc.nodeChecks[id]
+	if mu == nil {
+		if hc.nodeChecks == nil {
+			hc.nodeChecks = make(map[int]*sync.Mutex)
+		}
+		mu = new(sync.Mutex)
+		hc.nodeChecks[id] = mu
+	}
+	hc.nodeChecksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// checkOne checks one pooled node and publishes the result to its pool and the
+// database.
+func (hc *HealthChecker) checkOne(ctx context.Context, n *Node, applyHealth applyHealthFunc, applyCapabilities applyCapabilitiesFunc) {
+	// One check per node at a time, from the sweep or a recheck, so the result
+	// written last is also the one asked for last: a sweep answer from before a
+	// node began draining cannot overwrite the recheck its announcement caused.
+	unlock := hc.lockNodeCheck(n.ID)
+	defer unlock()
+	hc.publishHealth(ctx, n, CheckNodeReport(ctx, n), applyHealth, applyCapabilities)
+}
+
+// publishHealth publishes one health check's result for n to its pool and the
+// database, both at the time the check was asked (HealthReport.AskedAt). The
+// caller holds n's check lock.
+func (hc *HealthChecker) publishHealth(ctx context.Context, n *Node, report HealthReport, applyHealth applyHealthFunc, applyCapabilities applyCapabilitiesFunc) {
+	healthy, capabilitiesHash := report.Healthy, report.CapabilitiesHash
+
+	// Publish the result through the pool lock so readers never see
+	// a Node struct mutated in place (the pool swaps in a copy). Fenced
+	// on the checked URL, like the database write below: the pool can be
+	// reloaded with a different worker on this id while the check runs.
+	applyHealth(n.ID, n.URL, report, report.CheckedAt())
+
+	if n.Healthy && !healthy {
+		slog.WarnContext(ctx, "stream node unhealthy", "component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL,
+			"reason", report.Reason, "detail", unhealthyDetail(report.Reason))
+	} else if !n.Healthy && healthy {
+		slog.InfoContext(ctx, "stream node recovered", "component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL)
+	}
+	if healthy && n.DrainState.normalized() != report.DrainState {
+		slog.InfoContext(ctx, "stream node drain state changed", "component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL,
+			"drain_state", report.DrainState, "active_jobs", report.ActiveJobs)
+	}
+
+	if hc.repo != nil {
+		// Fenced on the URL that was checked: last_stats feeds transcode
+		// admission, so one worker's disk reading must never land on a
+		// row an administrator has since repointed at another.
+		if err := hc.repo.UpdateHealthReport(ctx, n.ID, n.URL, report); err != nil {
+			if errors.Is(err, ErrNodeMoved) {
+				slog.InfoContext(ctx, "discarded a health result for a node that changed identity mid-check",
+					"component", "nodepool", "id", n.ID, "name", n.Name, "url", n.URL)
+			} else {
+				slog.ErrorContext(ctx, "failed to persist node health", "component", "nodepool", "id", n.ID, "error", err)
+			}
+		}
+	}
+
+	// A transcode node without a key cannot be asked for its report: the
+	// fetch would fail on every sweep until a key is issued.
+	keyless := n.Type != NodeTypeProxy && hc.transcodePool != nil && !hc.transcodePool.HasKey(n)
+	if healthy && !keyless && capabilitiesHash != "" && capabilitiesHash != storedCapabilitiesHash(n) {
+		hc.startCapabilityRefresh(ctx, n, applyCapabilities)
+	}
 }
 
 // startCapabilityRefresh runs one node's capability fetch off the sweep's
@@ -802,28 +1041,6 @@ func (d capabilityDrift) regressed() bool {
 // text column echoed to every admin listing nodes is not the place to trust
 // them.
 const maxCapabilityDriftNoteBytes = 512
-
-// persistedNote renders this refetch's regression for the
-// stream_nodes.capability_drift column, or nil when this refetch lost nothing.
-// nil is not by itself a reason to clear a note the node already carries — see
-// resolveDriftNote, which owns that decision.
-func (d capabilityDrift) persistedNote() *string {
-	if !d.regressed() {
-		return nil
-	}
-	parts := make([]string, 0, 3)
-	if len(d.lostBackends) > 0 {
-		parts = append(parts, "verified hardware backends lost: "+strings.Join(d.lostBackends, ", "))
-	}
-	if len(d.lostDevices) > 0 {
-		parts = append(parts, "render devices gone: "+strings.Join(d.lostDevices, ", "))
-	}
-	if d.previousResolved != d.resolved {
-		parts = append(parts, "resolved backend "+d.previousResolved+" -> "+d.resolved)
-	}
-	note := truncateDriftNote(strings.Join(parts, "; "))
-	return &note
-}
 
 // truncateDriftNote bounds a note to maxCapabilityDriftNoteBytes without ever
 // cutting a rune in half.

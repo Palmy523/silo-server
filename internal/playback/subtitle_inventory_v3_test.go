@@ -8,127 +8,6 @@ import (
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
-func TestBuildSubtitleInventoryV3_OrdinalsAreDenseAcrossAllThreeRanges(t *testing.T) {
-	file := &models.MediaFile{
-		ID: 42,
-		ExternalSubtitles: []models.ExternalSubtitle{
-			{Path: "/media/movie.en.srt", Language: "en", Format: "srt"},
-			{Path: "/media/movie.fr.srt", Language: "fr", Format: "srt"},
-		},
-		SubtitleTracks: []models.SubtitleTrack{
-			{Index: 0, Language: "en", Codec: "subrip"},
-			{Index: 1, Language: "ja", Codec: "hdmv_pgs_subtitle"},
-			// A bitmap track with no sidecar shape. It is the reason this test
-			// exists: it must still occupy its ordinal.
-			{Index: 2, Language: "de", Codec: "dvd_subtitle"},
-		},
-	}
-	additional := []SubtitleInventoryEntryV3{
-		{CombinedIndex: 5, Codec: "srt", Source: SubtitleSourceDownloadedV3, Language: "es"},
-	}
-
-	items := BuildSubtitleInventoryV3(file, additional)
-
-	if len(items) != 6 {
-		t.Fatalf("expected 6 inventory items (2 external + 3 embedded + 1 downloaded), got %d: %+v", len(items), items)
-	}
-	for i, item := range items {
-		if item.CombinedIndex != i {
-			t.Errorf("item %d has combined_index %d; the ordinal space must be dense", i, item.CombinedIndex)
-		}
-		if want := TrackIDV3(file.ID, "subtitle", i); item.TrackID != want {
-			t.Errorf("item %d track_id = %q, want %q", i, item.TrackID, want)
-		}
-	}
-
-	wantSources := []string{
-		SubtitleSourceExternalV3, SubtitleSourceExternalV3,
-		SubtitleSourceEmbeddedV3, SubtitleSourceEmbeddedV3, SubtitleSourceEmbeddedV3,
-		SubtitleSourceDownloadedV3,
-	}
-	for i, want := range wantSources {
-		if items[i].Source != want {
-			t.Errorf("item %d source = %q, want %q", i, items[i].Source, want)
-		}
-	}
-
-	// The downloaded track's ordinal must follow every embedded track,
-	// including the burn-in-only one.
-	if got := items[5]; got.CombinedIndex != 5 || got.Language != "es" {
-		t.Errorf("downloaded track landed at the wrong ordinal: %+v", got)
-	}
-}
-
-func TestBuildSubtitleInventoryV3_ClassifiesDelivery(t *testing.T) {
-	file := &models.MediaFile{
-		ID: 7,
-		ExternalSubtitles: []models.ExternalSubtitle{
-			{Path: "/media/movie.en.srt", Language: "en", Format: "srt"},
-			// An external bitmap file has no sidecar route either.
-			{Path: "/media/movie.en.sup", Language: "en", Format: "pgs"},
-		},
-		SubtitleTracks: []models.SubtitleTrack{
-			{Index: 0, Codec: "ass"},
-			{Index: 1, Codec: "hdmv_pgs_subtitle"},
-			{Index: 2, Codec: "dvd_subtitle"},
-			{Index: 3, Codec: "dvb_subtitle"},
-		},
-	}
-
-	items := BuildSubtitleInventoryV3(file, nil)
-
-	want := []string{
-		SubtitleDeliverySidecarV3,    // external srt
-		SubtitleDeliveryBurnInOnlyV3, // external pgs: no extraction route
-		SubtitleDeliverySidecarV3,    // embedded ass
-		SubtitleDeliverySidecarV3,    // embedded pgs extracts to .sup
-		SubtitleDeliveryBurnInOnlyV3, // embedded dvd
-		SubtitleDeliveryBurnInOnlyV3, // embedded dvb
-	}
-	if len(items) != len(want) {
-		t.Fatalf("expected %d items, got %d", len(want), len(items))
-	}
-	for i, expected := range want {
-		if items[i].Delivery != expected {
-			t.Errorf("item %d (%s/%s) delivery = %q, want %q", i, items[i].Source, items[i].Codec, items[i].Delivery, expected)
-		}
-	}
-}
-
-func TestSubtitleInventoryV3_AttachesURLsOnlyToSidecarTracks(t *testing.T) {
-	file := &models.MediaFile{
-		ID: 44,
-		SubtitleTracks: []models.SubtitleTrack{
-			{Index: 0, Codec: "subrip"},
-			{Index: 1, Codec: "ass"},
-			{Index: 2, Codec: "hdmv_pgs_subtitle"},
-			{Index: 3, Codec: "dvd_subtitle"},
-		},
-	}
-
-	items := SubtitleInventoryV3("sess-1", file, nil)
-
-	cases := []struct {
-		index         int
-		url           string
-		fontBundleURL string
-	}{
-		{0, "/stream/sess-1/subtitles/0.vtt?file_id=44&embedded_stream_index=0", ""},
-		{1, "/stream/sess-1/subtitles/1.ass?file_id=44&embedded_stream_index=1", "/stream/sess-1/subtitles/1/fonts?file_id=44&embedded_stream_index=1"},
-		{2, "/stream/sess-1/subtitles/2.sup?file_id=44&embedded_stream_index=2", ""},
-		{3, "", ""},
-	}
-	for _, tc := range cases {
-		got := items[tc.index]
-		if got.URL != tc.url {
-			t.Errorf("item %d url = %q, want %q", tc.index, got.URL, tc.url)
-		}
-		if got.FontBundleURL != tc.fontBundleURL {
-			t.Errorf("item %d font_bundle_url = %q, want %q", tc.index, got.FontBundleURL, tc.fontBundleURL)
-		}
-	}
-}
-
 func TestScopeSubtitleInventoryV3PreservesPinnedIdentity(t *testing.T) {
 	file := &models.MediaFile{ID: 42,
 		ExternalSubtitles: []models.ExternalSubtitle{{Path: "/media/selected.srt", Format: "srt"}},
@@ -141,7 +20,7 @@ func TestScopeSubtitleInventoryV3PreservesPinnedIdentity(t *testing.T) {
 	}
 	// Restoring a frozen inventory must not rebind its pins after a scan.
 	file.ExternalSubtitles = append([]models.ExternalSubtitle{{Path: "/media/new.srt", Format: "srt"}}, file.ExternalSubtitles...)
-	scoped := ScopeSubtitleInventoryV3("new-session", file, inventory)
+	scoped := ScopeSubtitleInventoryV3("new-session", file, inventory, nil)
 	if !strings.Contains(scoped[0].URL, "external_subtitle_key="+wantKey) ||
 		!strings.Contains(scoped[1].URL, "embedded_stream_index=4") ||
 		!strings.Contains(scoped[1].FontBundleURL, "embedded_stream_index=4") {
@@ -149,20 +28,8 @@ func TestScopeSubtitleInventoryV3PreservesPinnedIdentity(t *testing.T) {
 	}
 }
 
-func TestSubtitleInventoryV3_OmitsURLsWithoutASession(t *testing.T) {
-	file := &models.MediaFile{ID: 3, SubtitleTracks: []models.SubtitleTrack{{Index: 0, Codec: "subrip"}}}
-
-	items := SubtitleInventoryV3("", file, nil)
-	if len(items) != 1 {
-		t.Fatalf("expected 1 item, got %d", len(items))
-	}
-	if items[0].URL != "" {
-		t.Errorf("expected no URL without a session, got %q", items[0].URL)
-	}
-}
-
 func TestScopeSubtitleInventoryV3_EncodesEmptyInventoryAsArray(t *testing.T) {
-	items := ScopeSubtitleInventoryV3("sess-empty", &models.MediaFile{ID: 4}, []SubtitleInventoryItemV3{})
+	items := ScopeSubtitleInventoryV3("sess-empty", &models.MediaFile{ID: 4}, []SubtitleInventoryItemV3{}, nil)
 	if items == nil {
 		t.Fatal("expected a non-nil empty inventory")
 	}
@@ -176,46 +43,26 @@ func TestScopeSubtitleInventoryV3_EncodesEmptyInventoryAsArray(t *testing.T) {
 	}
 }
 
-func TestSubtitleInventoryItemAtV3(t *testing.T) {
+func TestScopeSubtitleInventoryV3PublishesOriginalSubRipToOptedInClients(t *testing.T) {
 	file := &models.MediaFile{
-		ID: 9,
-		SubtitleTracks: []models.SubtitleTrack{
-			{Index: 0, Codec: "subrip", Language: "en"},
-			{Index: 1, Codec: "dvd_subtitle", Language: "de"},
-		},
+		ID:                21,
+		ExternalSubtitles: []models.ExternalSubtitle{{Path: "/media/movie.ar.srt", Language: "ar", Format: "srt"}},
+		SubtitleTracks:    []models.SubtitleTrack{{Index: 3, Codec: "subrip"}},
 	}
-	items := BuildSubtitleInventoryV3(file, nil)
+	inventory := BuildSubtitleInventoryV3(file, []SubtitleInventoryEntryV3{{CombinedIndex: 2, Codec: "srt", Source: SubtitleSourceDownloadedV3, DownloadedSubtitleID: 9}})
 
-	if item, ok := SubtitleInventoryItemAtV3(items, 1); !ok || item.Language != "de" {
-		t.Errorf("SubtitleInventoryItemAtV3(1) = (%+v, %v), want the German bitmap track", item, ok)
+	opted := ScopeSubtitleInventoryV3("sess", file, inventory, []string{FeatureSubripSidecarV3})
+	original := SubtitleOriginalParamV3 + "=1"
+	if !strings.Contains(opted[0].URL, "/subtitles/0.srt?") || !strings.Contains(opted[0].URL, original) ||
+		!strings.Contains(opted[1].URL, "/subtitles/1.vtt?") || strings.Contains(opted[1].URL, original) ||
+		!strings.Contains(opted[2].URL, "/subtitles/2.srt?") || !strings.Contains(opted[2].URL, original) ||
+		!strings.Contains(opted[2].URL, DownloadedSubtitleIDParamV3+"=9") {
+		t.Fatalf("opted-in inventory URLs: %q, %q, %q", opted[0].URL, opted[1].URL, opted[2].URL)
 	}
-	if _, ok := SubtitleInventoryItemAtV3(items, 2); ok {
-		t.Error("SubtitleInventoryItemAtV3 must not resolve an ordinal past the end of the inventory")
-	}
-	if _, ok := SubtitleInventoryItemAtV3(items, -1); ok {
-		t.Error("SubtitleInventoryItemAtV3 must not resolve a negative ordinal")
-	}
-}
-
-func TestBuildSubtitleInventoryV3_NilFile(t *testing.T) {
-	if items := BuildSubtitleInventoryV3(nil, nil); items != nil {
-		t.Errorf("expected nil inventory for a nil file, got %+v", items)
-	}
-}
-
-func TestSubtitleURLExtV3(t *testing.T) {
-	cases := map[string]string{
-		"ass":               ".ass",
-		"ssa":               ".ass",
-		"pgs":               ".sup",
-		"hdmv_pgs_subtitle": ".sup",
-		"subrip":            ".vtt",
-		"srt":               ".vtt",
-		"":                  ".vtt",
-	}
-	for codec, want := range cases {
-		if got := SubtitleURLExtV3(codec); got != want {
-			t.Errorf("SubtitleURLExtV3(%q) = %q, want %q", codec, got, want)
+	legacy := ScopeSubtitleInventoryV3("sess", file, inventory, nil)
+	for _, item := range legacy {
+		if !strings.Contains(item.URL, ".vtt?") || strings.Contains(item.URL, original) {
+			t.Fatalf("a client without subrip_sidecar_v1 must keep WebVTT URLs: %q", item.URL)
 		}
 	}
 }

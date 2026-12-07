@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/Silo-Server/silo-server/internal/blobstore"
+	"github.com/Silo-Server/silo-server/internal/logredact"
 )
 
 var (
@@ -25,6 +28,9 @@ var (
 	// answers to. It is a client input problem, not an upstream failure, so the
 	// API layer answers 404 instead of 500.
 	ErrUnknownProvider = errors.New("unknown subtitle provider")
+	// ErrInvalidSubtitleID reports a provider result ID that is not in the
+	// shape the provider's search returns; no provider request was made.
+	ErrInvalidSubtitleID = errors.New("invalid subtitle id")
 )
 
 // Manager orchestrates subtitle search and download across providers.
@@ -32,17 +38,15 @@ type Manager struct {
 	mu        sync.RWMutex
 	providers map[string]Provider
 	repo      Repository
-	s3        S3Client
-	s3Bucket  string
+	blobs     BlobStore
 }
 
 // NewManager creates a new subtitle manager.
-func NewManager(repo Repository, s3 S3Client, s3Bucket string) *Manager {
+func NewManager(repo Repository, blobs BlobStore) *Manager {
 	return &Manager{
 		providers: make(map[string]Provider),
 		repo:      repo,
-		s3:        s3,
-		s3Bucket:  s3Bucket,
+		blobs:     blobs,
 	}
 }
 
@@ -114,7 +118,14 @@ func (m *Manager) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 
 			results, err := prov.Search(pctx, req)
 			if err != nil {
-				ch <- providerResult{warning: fmt.Sprintf("%s: %v", prov.Name(), err)}
+				// Provider errors can carry request URLs and upstream bodies, so
+				// callers only learn which provider failed; the detail is logged
+				// unless the caller has already gone away.
+				if ctx.Err() == nil {
+					slog.WarnContext(ctx, "subtitle provider search failed", "component", "subtitles", "provider", prov.Name(),
+						"error", logredact.SanitizeText(logredact.SanitizeURLError(err).Error()))
+				}
+				ch <- providerResult{warning: prov.Name() + ": search failed"}
 				return
 			}
 			ch <- providerResult{results: results}
@@ -150,21 +161,6 @@ func (m *Manager) Search(ctx context.Context, req SearchRequest) (*SearchRespons
 	return resp, nil
 }
 
-// SearchBridge returns the legacy provider language payload for the frozen v1
-// bridge while sharing the canonical search and scoring path.
-func (m *Manager) SearchBridge(ctx context.Context, req SearchRequest) (*SearchResponse, error) {
-	resp, err := m.Search(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	for i := range resp.Results {
-		if resp.Results[i].rawLanguage != "" {
-			resp.Results[i].Language = resp.Results[i].rawLanguage
-		}
-	}
-	return resp, nil
-}
-
 // DownloadRequest contains metadata from the search result the user selected.
 type DownloadRequest struct {
 	ProviderName    string
@@ -175,6 +171,8 @@ type DownloadRequest struct {
 	ReleaseName     string
 	Score           float64
 	HearingImpaired bool
+	// Target is the media file's episode, resolved by the server.
+	Target DownloadTarget
 }
 
 // StoreSubtitleRequest contains metadata and content for persisting a subtitle.
@@ -204,7 +202,7 @@ type UploadRequest struct {
 	Data               []byte
 }
 
-// Download fetches a subtitle from a provider and stores it in S3.
+// Download fetches a subtitle from a provider and stores its bytes.
 func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadedSubtitle, error) {
 	m.mu.RLock()
 	prov, ok := m.providers[req.ProviderName]
@@ -213,9 +211,14 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Downloade
 		return nil, fmt.Errorf("%w: %s", ErrUnknownProvider, req.ProviderName)
 	}
 
-	data, format, err := prov.Download(ctx, req.SubtitleID)
+	data, format, err := prov.Download(ctx, req.SubtitleID, req.Target)
 	if err != nil {
 		return nil, fmt.Errorf("download from %s: %w", req.ProviderName, err)
+	}
+	// Providers bound their own reads; this check keeps any provider from
+	// storing a subtitle larger than an upload may be.
+	if len(data) > MaxUploadSize {
+		return nil, fmt.Errorf("download from %s: %w: %d bytes, limit %d", req.ProviderName, ErrSubtitleTooLarge, len(data), MaxUploadSize)
 	}
 
 	return m.StoreSubtitle(ctx, StoreSubtitleRequest{
@@ -231,7 +234,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Downloade
 	})
 }
 
-// Upload stores a user-provided subtitle file in S3.
+// Upload stores a user-provided subtitle file.
 func (m *Manager) Upload(ctx context.Context, req UploadRequest) (*DownloadedSubtitle, error) {
 	if len(req.Data) == 0 {
 		return nil, fmt.Errorf("empty subtitle file")
@@ -244,8 +247,16 @@ func (m *Manager) Upload(ctx context.Context, req UploadRequest) (*DownloadedSub
 	if err != nil {
 		return nil, err
 	}
+	// Subtitles are served as UTF-8, so UTF-16 uploads are stored converted.
+	data := decodeUTF16WithBOM(req.Data)
+	if len(data) > MaxUploadSize {
+		return nil, fmt.Errorf("subtitle file exceeds maximum size of %d bytes", MaxUploadSize)
+	}
+	if err := ValidateSubtitleContent(format, data); err != nil {
+		return nil, err
+	}
 
-	detected, err := ResolveUploadLanguage(req.Filename, format, req.Data, req.Language, req.PreferUserLanguage)
+	detected, err := ResolveUploadLanguage(req.Filename, format, data, req.Language, req.PreferUserLanguage)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +275,7 @@ func (m *Manager) Upload(ctx context.Context, req UploadRequest) (*DownloadedSub
 		ReleaseName:     releaseName,
 		Score:           0,
 		HearingImpaired: req.HearingImpaired,
-		Data:            req.Data,
+		Data:            data,
 	})
 }
 
@@ -278,6 +289,9 @@ type SubtitleMetadataPatch struct {
 	Language        *string
 	ReleaseName     *string
 	HearingImpaired *bool
+	// Timing replaces the stored timing correction. It must pass
+	// ValidateTiming, and the subtitle format must support retiming.
+	Timing *Timing
 }
 
 // SubtitleRevisionConflict reports the current row after a guarded write loses a race.
@@ -302,6 +316,9 @@ func (m *Manager) StoreSubtitle(ctx context.Context, req StoreSubtitleRequest) (
 		return nil, fmt.Errorf("check duplicate: %w", err)
 	}
 	if existing != nil {
+		if err := m.restoreMissingObject(ctx, existing, req.Data); err != nil {
+			return nil, err
+		}
 		return existing, nil
 	}
 	// Legacy keys retain their old short digest. Verify actual bytes before
@@ -311,7 +328,7 @@ func (m *Manager) StoreSubtitle(ctx context.Context, req StoreSubtitleRequest) (
 		return nil, fmt.Errorf("check legacy duplicate: %w", err)
 	}
 	if legacy != nil && legacy.Language == req.Language {
-		data, err := m.s3.GetObject(ctx, m.s3Bucket, legacy.S3Key)
+		data, err := m.blobs.Get(ctx, legacy.S3Key)
 		if err != nil {
 			return nil, fmt.Errorf("verify legacy subtitle: %w", err)
 		}
@@ -320,8 +337,8 @@ func (m *Manager) StoreSubtitle(ctx context.Context, req StoreSubtitleRequest) (
 		}
 	}
 	sub.S3Key = fmt.Sprintf("subtitles/%d/%s.%s", req.MediaFileID, uuid.NewString(), req.Format)
-	if err := m.s3.PutObject(ctx, m.s3Bucket, sub.S3Key, req.Data); err != nil {
-		return nil, fmt.Errorf("upload to s3: %w", err)
+	if err := m.blobs.Put(ctx, sub.S3Key, req.Data); err != nil {
+		return nil, fmt.Errorf("store subtitle object: %w", err)
 	}
 	if err := m.repo.InsertDownloadedSubtitle(ctx, sub); err != nil {
 		if errors.Is(err, ErrSubtitleDuplicate) {
@@ -344,6 +361,23 @@ func (m *Manager) StoreSubtitle(ctx context.Context, req StoreSubtitleRequest) (
 	return sub, nil
 }
 
+// restoreMissingObject writes data back under a stored subtitle whose object
+// is gone, as after a restore that left provider downloads out of the
+// backup, so storing the same subtitle again repairs it instead of
+// returning a row with no content. The row's content hash matched data, so
+// the bytes are the row's own. Any other read result leaves the object
+// alone.
+func (m *Manager) restoreMissingObject(ctx context.Context, sub *DownloadedSubtitle, data []byte) error {
+	if _, err := m.blobs.Get(ctx, sub.S3Key); !errors.Is(err, blobstore.ErrNotFound) {
+		return nil
+	}
+	if err := m.blobs.Put(ctx, sub.S3Key, data); err != nil {
+		return fmt.Errorf("restore missing subtitle object: %w", err)
+	}
+	slog.InfoContext(ctx, "restored a missing subtitle object", "component", "subtitles", "subtitle_id", sub.ID, "object_key", sub.S3Key)
+	return nil
+}
+
 // UpdateDownloadedSubtitle changes metadata without moving immutable content.
 func (m *Manager) UpdateDownloadedSubtitle(ctx context.Context, id int, patch SubtitleMetadataPatch) (*DownloadedSubtitle, error) {
 	return m.UpdateDownloadedSubtitleWithRevision(ctx, id, patch, nil)
@@ -360,6 +394,15 @@ func (m *Manager) UpdateDownloadedSubtitleWithRevision(ctx context.Context, id i
 		return nil, ErrSubtitleNotFound
 	}
 	update := SubtitleMetadataUpdate{HearingImpaired: patch.HearingImpaired, ExpectedRevision: revision}
+	if patch.Timing != nil {
+		if err := ValidateTiming(*patch.Timing); err != nil {
+			return nil, err
+		}
+		if !SupportsRetime(sub.Format) {
+			return nil, fmt.Errorf("%w: %q", ErrTimingUnsupported, sub.Format)
+		}
+		update.Timing = new(patch.Timing.Normalized())
+	}
 	if patch.Language != nil {
 		language, err := NormalizeLanguageCode(*patch.Language)
 		if err != nil {
@@ -368,7 +411,7 @@ func (m *Manager) UpdateDownloadedSubtitleWithRevision(ctx context.Context, id i
 		update.Language = new(language)
 		// Backfill legacy content identity from bytes, never from the short key.
 		if sub.ContentSHA256 == "" {
-			data, err := m.s3.GetObject(ctx, m.s3Bucket, sub.S3Key)
+			data, err := m.blobs.Get(ctx, sub.S3Key)
 			if err != nil {
 				return nil, fmt.Errorf("fetch subtitle content: %w", err)
 			}
@@ -389,12 +432,12 @@ func (m *Manager) UpdateDownloadedSubtitleWithRevision(ctx context.Context, id i
 }
 
 func (m *Manager) cleanupSubtitleObject(ctx context.Context, key string) {
-	if err := m.s3.DeleteObject(ctx, m.s3Bucket, key); err != nil {
+	if err := m.blobs.Delete(ctx, key); err != nil {
 		slog.ErrorContext(ctx, "subtitle metadata removed; object cleanup needs reconciliation", "component", "subtitles", "object_key", key, "error", err)
 	}
 }
 
-// GetSubtitleContent loads a downloaded subtitle record and its S3 bytes.
+// GetSubtitleContent loads a downloaded subtitle record and its bytes.
 func (m *Manager) GetSubtitleContent(ctx context.Context, id int) (*DownloadedSubtitle, []byte, error) {
 	sub, err := m.repo.GetDownloadedSubtitle(ctx, id)
 	if err != nil {
@@ -404,7 +447,7 @@ func (m *Manager) GetSubtitleContent(ctx context.Context, id int) (*DownloadedSu
 		return nil, nil, ErrSubtitleNotFound
 	}
 
-	data, err := m.s3.GetObject(ctx, m.s3Bucket, sub.S3Key)
+	data, err := m.blobs.Get(ctx, sub.S3Key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch subtitle content: %w", err)
 	}
@@ -415,18 +458,4 @@ func (m *Manager) GetSubtitleContent(ctx context.Context, id int) (*DownloadedSu
 // file (used to enumerate offline subtitle assets).
 func (m *Manager) ListDownloadedSubtitles(ctx context.Context, mediaFileID int) ([]DownloadedSubtitle, error) {
 	return m.repo.ListDownloadedSubtitles(ctx, mediaFileID)
-}
-
-// DeleteSubtitle removes the database row, then attempts object cleanup.
-// Success means metadata is absent; object cleanup is best effort.
-func (m *Manager) DeleteSubtitle(ctx context.Context, id int) error {
-	sub, err := m.repo.DeleteDownloadedSubtitle(ctx, id)
-	if err != nil {
-		return fmt.Errorf("delete subtitle record: %w", err)
-	}
-	if sub == nil {
-		return nil
-	}
-	m.cleanupSubtitleObject(ctx, sub.S3Key)
-	return nil
 }

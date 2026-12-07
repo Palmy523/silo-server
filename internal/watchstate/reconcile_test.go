@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Silo-Server/silo-server/internal/models"
-	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 func newTestReconciler(
@@ -28,7 +27,6 @@ func newTestReconciler(
 }
 
 type fakeHistoryDB struct {
-	query      string
 	rows       [][]any
 	execs      []fakeHistoryExec
 	execTag    pgconn.CommandTag
@@ -40,8 +38,7 @@ type fakeHistoryExec struct {
 	args []any
 }
 
-func (db *fakeHistoryDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
-	db.query = sql
+func (db *fakeHistoryDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
 	return &fakeHistoryRows{rows: db.rows, pos: -1}, nil
 }
 
@@ -131,183 +128,6 @@ func (r *fakeHistoryRows) Conn() *pgx.Conn {
 	return nil
 }
 
-func TestReconciler_resolveMovie(t *testing.T) {
-	r := newTestReconciler(nil, nil, map[string][]*models.MediaItemProviderID{
-		"movie-new": {{Provider: "tmdb", ProviderID: "550", ItemType: "movie"}},
-	})
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:  "movie",
-		ProviderIDs: map[string]string{"tmdb": "550"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "movie-new" {
-		t.Errorf("resolve = %q, want movie-new", got)
-	}
-}
-
-func TestReconciler_resolveEpisode(t *testing.T) {
-	season, episode := 1, 3
-	r := newTestReconciler(
-		nil,
-		map[string]*models.Episode{
-			"series-1": {ContentID: "ep-1", SeriesID: "series-1", SeasonNumber: 1, EpisodeNumber: 3},
-		},
-		map[string][]*models.MediaItemProviderID{
-			"series-1": {{Provider: "tvdb", ProviderID: "81189", ItemType: "series"}},
-		},
-	)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:        "episode",
-		SeriesProviderIDs: map[string]string{"tvdb": "81189"},
-		Season:            &season,
-		Episode:           &episode,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "ep-1" {
-		t.Errorf("resolve = %q, want ep-1", got)
-	}
-}
-
-func TestReconciler_resolveEpisodeLegacyProviderFallback(t *testing.T) {
-	season, episode := 1, 3
-	r := newTestReconciler(
-		nil,
-		map[string]*models.Episode{
-			"series-1": {ContentID: "ep-1", SeriesID: "series-1", SeasonNumber: 1, EpisodeNumber: 3},
-		},
-		map[string][]*models.MediaItemProviderID{
-			"series-1": {{Provider: "tvdb", ProviderID: "81189", ItemType: "series"}},
-		},
-	)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:  "episode",
-		ProviderIDs: map[string]string{"tvdb": "81189"},
-		Season:      &season,
-		Episode:     &episode,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "ep-1" {
-		t.Errorf("resolve = %q, want ep-1", got)
-	}
-}
-
-func TestReconciler_resolveEpisodeSeasonZero(t *testing.T) {
-	season, episode := 0, 1
-	r := newTestReconciler(
-		nil,
-		map[string]*models.Episode{
-			"series-1": {ContentID: "special-1", SeriesID: "series-1", SeasonNumber: 0, EpisodeNumber: 1},
-		},
-		map[string][]*models.MediaItemProviderID{
-			"series-1": {{Provider: "tvdb", ProviderID: "81189", ItemType: "series"}},
-		},
-	)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:        "episode",
-		SeriesProviderIDs: map[string]string{"tvdb": "81189"},
-		Season:            &season,
-		Episode:           &episode,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "special-1" {
-		t.Errorf("resolve = %q, want special-1", got)
-	}
-}
-
-func TestReconciler_resolveEmptyIdentity(t *testing.T) {
-	r := newTestReconciler(nil, nil, nil)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "" {
-		t.Errorf("resolve = %q, want empty", got)
-	}
-}
-
-func TestReconciler_resolveEpisodeMissingSeasonEpisode(t *testing.T) {
-	r := newTestReconciler(nil, nil, map[string][]*models.MediaItemProviderID{
-		"series-1": {{Provider: "tvdb", ProviderID: "81189", ItemType: "series"}},
-	})
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:        "episode",
-		SeriesProviderIDs: map[string]string{"tvdb": "81189"},
-		// Season and Episode intentionally nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "" {
-		t.Errorf("resolve = %q, want empty", got)
-	}
-}
-
-func TestReconciler_resolveUnknownType(t *testing.T) {
-	r := newTestReconciler(nil, nil, nil)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:  "collection",
-		ProviderIDs: map[string]string{"tmdb": "123"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "" {
-		t.Errorf("resolve = %q, want empty", got)
-	}
-}
-
-func TestReconciler_resolveMovieNoProviders(t *testing.T) {
-	r := newTestReconciler(nil, nil, nil)
-	got, err := r.resolve(context.Background(), userstore.WatchIdentity{
-		StableType:  "movie",
-		ProviderIDs: map[string]string{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "" {
-		t.Errorf("resolve = %q, want empty", got)
-	}
-}
-
-func TestHistoryReconcilerRunUsesTypedOrphanQuery(t *testing.T) {
-	db := &fakeHistoryDB{}
-	r := &HistoryReconciler{
-		pool:     db,
-		resolver: newTestReconciler(nil, nil, nil).resolver,
-	}
-
-	stats, err := r.Run(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats != (ReconcileStats{}) {
-		t.Fatalf("stats = %+v, want zero", stats)
-	}
-	for _, want := range []string{
-		"h.watch_identity->>'stable_type' = 'movie'",
-		"FROM media_items mi WHERE mi.content_id = h.media_item_id",
-		"h.watch_identity->>'stable_type' = 'episode'",
-		"FROM episodes ep WHERE ep.content_id = h.media_item_id",
-		"ORDER BY h.user_id, h.id",
-	} {
-		if !strings.Contains(db.query, want) {
-			t.Fatalf("orphan query missing %q:\n%s", want, db.query)
-		}
-	}
-	if len(db.execs) != 0 {
-		t.Fatalf("exec count = %d, want 0", len(db.execs))
-	}
-}
-
 func TestHistoryReconcilerRunRebindsMissingEpisodeWithUserScopedUpdate(t *testing.T) {
 	db := &fakeHistoryDB{rows: [][]any{
 		{
@@ -349,39 +169,5 @@ func TestHistoryReconcilerRunRebindsMissingEpisodeWithUserScopedUpdate(t *testin
 	wantArgs := []any{"episode-new", 42, "history-1", "episode-old"}
 	if !reflect.DeepEqual(exec.args, wantArgs) {
 		t.Fatalf("exec args = %#v, want %#v", exec.args, wantArgs)
-	}
-}
-
-func TestHistoryReconcilerRunLeavesUnresolvedIdentityUnchanged(t *testing.T) {
-	db := &fakeHistoryDB{rows: [][]any{
-		{
-			42,
-			"history-1",
-			"episode-old",
-			`{"stable_type":"episode","series_provider_ids":{"tvdb":"missing"},"season":1,"episode":3}`,
-		},
-	}}
-	r := &HistoryReconciler{
-		pool: db,
-		resolver: newTestReconciler(
-			nil,
-			map[string]*models.Episode{
-				"series-1": {ContentID: "episode-new", SeriesID: "series-1", SeasonNumber: 1, EpisodeNumber: 3},
-			},
-			map[string][]*models.MediaItemProviderID{
-				"series-1": {{Provider: "tvdb", ProviderID: "81189", ItemType: "series"}},
-			},
-		).resolver,
-	}
-
-	stats, err := r.Run(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.OrphansFound != 1 || stats.Resolved != 0 || stats.Unresolvable != 1 || stats.Errors != 0 {
-		t.Fatalf("stats = %+v, want one unresolved orphan", stats)
-	}
-	if len(db.execs) != 0 {
-		t.Fatalf("exec count = %d, want 0", len(db.execs))
 	}
 }

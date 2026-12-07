@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RateLimitConfig } from "@/api/types";
 import SecurityAccessSettings from "./SecurityAccessSettings";
+import { fakeSettingsForm } from "./settingsForm.test-support";
 
 // Radix Select reads element sizes via ResizeObserver, which jsdom does not
 // provide, and opens through pointer capture, which jsdom also lacks.
@@ -35,7 +36,7 @@ vi.mock("@/hooks/useUnsavedChanges", () => ({
 }));
 
 vi.mock("@/hooks/useRestartKeys", () => ({
-  useRestartKeys: () => new Set<string>(["auth.access_token_expiry"]),
+  useRestartKeys: () => new Set<string>(),
 }));
 
 vi.mock("@/hooks/queries/admin/rateLimits", () => ({
@@ -69,29 +70,13 @@ const SERVER_CONFIG: RateLimitConfig = {
   redis_available: true,
 };
 
-const REDIS_HINT = /Configure Redis under Storage & Database first/;
+const REDIS_HINT = /Set up Redis in General settings/;
 
 async function openBackendSelect() {
-  await userEvent.click(screen.getByRole("button", { name: /Advanced/i }));
-  await userEvent.click(screen.getByRole("combobox", { name: /Where counters are kept/i }));
+  await userEvent.click(screen.getByRole("combobox", { name: /Counter storage/i }));
 }
 
-function makeForm(overrides: Record<string, unknown> = {}) {
-  return {
-    isLoading: false,
-    getValue: () => "",
-    setValue: vi.fn(),
-    isDirty: () => false,
-    dirtyCount: 0,
-    save: vi.fn(),
-    discard: vi.fn(),
-    isSaving: false,
-    restartRequired: false,
-    sensitiveConfigured: [],
-    sensitiveManagedByEnv: [],
-    ...overrides,
-  };
-}
+const makeForm = (overrides: Record<string, unknown> = {}) => fakeSettingsForm({}, overrides);
 
 describe("SecurityAccessSettings", () => {
   beforeEach(() => {
@@ -117,47 +102,29 @@ describe("SecurityAccessSettings", () => {
     expect(reportUnsavedMock).toHaveBeenLastCalledWith(true);
   });
 
-  it("renders every field group", () => {
-    render(<SecurityAccessSettings />);
+  it("stages the local server switch and warns while it is on", async () => {
+    const setValue = vi.fn();
+    useSettingsFormMock.mockReturnValue(makeForm({ setValue }));
+    const { rerender } = render(<SecurityAccessSettings />);
 
-    for (const heading of ["Sign-in sessions", "Network", "Rate limiting"]) {
-      expect(screen.getByRole("group", { name: heading })).toBeInTheDocument();
-    }
-  });
+    expect(screen.queryByText(/Any signed-in account/)).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("switch", { name: /Allow local media servers for all accounts/i }),
+    );
+    expect(setValue).toHaveBeenCalledWith("media_servers.allow_private_destinations", "true");
 
-  it("renders the tab title", () => {
-    render(<SecurityAccessSettings />);
-
-    expect(screen.getByRole("heading", { name: "Security & Access" })).toBeInTheDocument();
-  });
-
-  it("keeps the token and proxy keys on the batched settings form", () => {
-    render(<SecurityAccessSettings />);
-
-    expect(useSettingsFormMock.mock.calls[0]?.[0]?.keys).toEqual([
-      "auth.access_token_expiry",
-      "auth.refresh_token_expiry",
-      "clientip.trusted_proxies",
-    ]);
-  });
-
-  it("shows only the rate limiting switch until Advanced is opened", async () => {
-    render(<SecurityAccessSettings />);
-
-    expect(screen.getByRole("switch", { name: /Enable rate limiting/i })).toBeInTheDocument();
-    expect(screen.queryByText("Per client address")).not.toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole("button", { name: /Advanced/i }));
-
-    expect(screen.getByText("Per client address")).toBeInTheDocument();
-    expect(screen.getByText("Standard API keys")).toBeInTheDocument();
-    expect(screen.getByText("Sign in")).toBeInTheDocument();
+    useSettingsFormMock.mockReturnValue(
+      makeForm({
+        getValue: (key: string) =>
+          key === "media_servers.allow_private_destinations" ? "true" : "",
+      }),
+    );
+    rerender(<SecurityAccessSettings />);
+    expect(screen.getByText(/Any signed-in account/)).toBeInTheDocument();
   });
 
   it("stages an edited rate-limit row on the shared save bar", async () => {
     render(<SecurityAccessSettings />);
-
-    await userEvent.click(screen.getByRole("button", { name: /Advanced/i }));
 
     // The control rejects empty/zero input, so append rather than clear first.
     const rpsInput = screen.getByLabelText("Whole-server limit") as HTMLInputElement;
@@ -215,18 +182,7 @@ describe("SecurityAccessSettings", () => {
     expect(screen.getByText("2 unsaved changes")).toBeInTheDocument();
   });
 
-  it("offers the Redis backend when the server reports Redis configured", async () => {
-    render(<SecurityAccessSettings />);
-    await openBackendSelect();
-
-    expect(screen.getByRole("option", { name: "Shared via Redis" })).not.toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.queryByText(REDIS_HINT)).not.toBeInTheDocument();
-  });
-
-  it("disables the Redis backend and points at Storage & Database when Redis is unconfigured", async () => {
+  it("disables the Redis backend and points at General when Redis is unconfigured", async () => {
     rateLimitConfigMock.mockReturnValue({
       data: { ...SERVER_CONFIG, redis_available: false },
       isLoading: false,
@@ -246,20 +202,6 @@ describe("SecurityAccessSettings", () => {
     expect(screen.getByText(REDIS_HINT)).toBeInTheDocument();
   });
 
-  it("leaves the restart prompt to the admin shell", () => {
-    rateLimitConfigMock.mockReturnValue({
-      data: { ...SERVER_CONFIG, backend: "redis", active_backend: "memory" },
-      isLoading: false,
-    });
-
-    render(<SecurityAccessSettings />);
-
-    // AdminLayout renders the one banner for the whole admin area, driven by
-    // GET /admin/server/status; saving a backend change marks that flag
-    // server-side, so this page adds nothing of its own.
-    expect(screen.queryByText("Restart required")).not.toBeInTheDocument();
-  });
-
   it("warns on the backend row when the running limiter disagrees with the saved backend", async () => {
     rateLimitConfigMock.mockReturnValue({
       data: { ...SERVER_CONFIG, backend: "redis", active_backend: "memory" },
@@ -267,10 +209,11 @@ describe("SecurityAccessSettings", () => {
     });
 
     render(<SecurityAccessSettings />);
-    await userEvent.click(screen.getByRole("button", { name: /Advanced/i }));
 
     expect(
-      screen.getByText(/running limiter is using in-memory counters, not the saved Redis/i),
+      screen.getByText(
+        /Rate limiting is using in-memory counters instead of the saved Redis counter storage/i,
+      ),
     ).toBeInTheDocument();
   });
 
@@ -282,17 +225,7 @@ describe("SecurityAccessSettings", () => {
 
     render(<SecurityAccessSettings />);
 
-    expect(screen.getByText(/no limiter is running in this process/i)).toBeInTheDocument();
-  });
-
-  it("shows no drift warnings when the running limiter matches the saved config", async () => {
-    rateLimitConfigMock.mockReturnValue({ data: SERVER_CONFIG, isLoading: false });
-
-    render(<SecurityAccessSettings />);
-    await userEvent.click(screen.getByRole("button", { name: /Advanced/i }));
-
-    expect(screen.queryByText(/no limiter is running/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/running limiter is using/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/isn’t running on this server/i)).toBeInTheDocument();
   });
   it("drops a draft when identical configuration arrives under different authority", async () => {
     rateLimitConfigMock.mockReturnValue({

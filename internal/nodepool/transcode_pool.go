@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Silo-Server/silo-server/internal/netaccess"
 )
 
 // TranscodePool manages transcode nodes with least-connections selection.
@@ -12,6 +15,16 @@ import (
 type TranscodePool struct {
 	nodes []*Node
 	mu    sync.RWMutex
+	// unreachable holds the normalized URLs of nodes marked unreachable by
+	// MarkUnreachable. The mark has to outlive SetNodes, which the node
+	// configuration reconciliation calls every few seconds with the database
+	// rows, and those still carry the last sweep's verdict. A successful
+	// health result for the node, or the node leaving the pool, clears it.
+	unreachable map[string]struct{}
+	// keyCheck, when set, reports whether a node id has a usable key (the
+	// credential registry's HasKey). Without it each node's KeyIssued stands
+	// in, which only a pool reload updates.
+	keyCheck atomic.Pointer[func(nodeID int) bool]
 }
 
 // NewTranscodePool creates an empty transcode pool.
@@ -28,24 +41,71 @@ func NewTranscodePool() *TranscodePool {
 func (p *TranscodePool) SetNodes(nodes []*Node) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	present := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
 			n.URL = normalizeNodeURL(n.URL)
 			applyPhysicalGPUKeys(n)
+			present[n.URL] = struct{}{}
+			if _, marked := p.unreachable[n.URL]; marked {
+				n.Healthy = false
+			}
+		}
+	}
+	for url := range p.unreachable {
+		if _, ok := present[url]; !ok {
+			delete(p.unreachable, url)
 		}
 	}
 	p.nodes = nodes
 }
 
-// Acquire returns the healthy node with the fewest active jobs.
-// Returns nil if no healthy nodes are available.
+// SetKeyCheck makes the pool ask hasKey whether a node can be signed for.
+// Wire it to the credential registry's HasKey, which a missed
+// node_pool_changed event delays by one registry refresh at most.
+func (p *TranscodePool) SetKeyCheck(hasKey func(nodeID int) bool) {
+	p.keyCheck.Store(&hasKey)
+}
+
+// HasKey reports whether a request to n can be signed. A transcode node
+// without a key cannot be, so it takes no new work: it would only fail every
+// job sent to it, and as the node that never has a job it would otherwise win
+// least-loaded selection. It stays pooled, listed, and health-checked.
+func (p *TranscodePool) HasKey(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if p == nil {
+		return n.KeyIssued
+	}
+	if check := p.keyCheck.Load(); check != nil && *check != nil {
+		return (*check)(n.ID)
+	}
+	return n.KeyIssued
+}
+
+// KeyedNodes returns the pooled nodes a request can be signed for: the only
+// ones new work may go to.
+func (p *TranscodePool) KeyedNodes() []*Node {
+	nodes := p.Nodes()
+	keyed := nodes[:0]
+	for _, n := range nodes {
+		if p.HasKey(n) {
+			keyed = append(keyed, n)
+		}
+	}
+	return keyed
+}
+
+// Acquire returns the healthy node with the fewest active jobs that a request
+// can be signed for. Returns nil if no such node is available.
 func (p *TranscodePool) Acquire() *Node {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	var best *Node
 	for _, n := range p.nodes {
-		if !n.Healthy || !n.Enabled {
+		if !n.Healthy || !n.Enabled || !p.HasKey(n) {
 			continue
 		}
 		if best == nil || n.ActiveJobs < best.ActiveJobs {
@@ -86,10 +146,36 @@ func (p *TranscodePool) Nodes() []*Node {
 
 // ApplyHealth records a health check result by swapping the node for an
 // updated copy, keeping published *Node values immutable.
-func (p *TranscodePool) ApplyHealth(id int, checkedURL string, healthy bool, activeJobs, egressKbps int, advertisedHash string, lastStats []byte, checkedAt time.Time) {
+func (p *TranscodePool) ApplyHealth(id int, checkedURL string, healthy bool, activeJobs, egressKbps int, advertisedHash string, lastStats []byte, networkAccess netaccess.NodeNetworkAccess, checkedAt time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	applyNodeHealth(p.nodes, id, checkedURL, healthy, activeJobs, egressKbps, advertisedHash, lastStats, checkedAt)
+	applyNodeHealth(p.nodes, id, checkedURL, healthy, activeJobs, egressKbps, advertisedHash, lastStats, networkAccess, nil, checkedAt)
+	p.clearUnreachableLocked(id, checkedURL, healthy)
+}
+
+// ApplyHealthReport is ApplyHealth for a whole report, drain state included.
+func (p *TranscodePool) ApplyHealthReport(id int, checkedURL string, report HealthReport, checkedAt time.Time) {
+	drainState := report.DrainState.normalized()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	applyNodeHealth(p.nodes, id, checkedURL, report.Healthy, report.ActiveJobs, report.EgressKbps, report.CapabilitiesHash, report.LastStats, report.NetworkAccess, &drainState, checkedAt)
+	p.clearUnreachableLocked(id, checkedURL, report.Healthy)
+}
+
+// clearUnreachableLocked lifts the unreachable mark on checkedURL after a
+// healthy result. Cleared only by a result about the node now at that URL: a
+// late result for a removed or repointed node says nothing about its
+// replacement. The caller holds p.mu.
+func (p *TranscodePool) clearUnreachableLocked(id int, checkedURL string, healthy bool) {
+	if !healthy {
+		return
+	}
+	for _, n := range p.nodes {
+		if n != nil && n.ID == id && sameNodeURL(n.URL, checkedURL) {
+			delete(p.unreachable, normalizeNodeURL(checkedURL))
+			return
+		}
+	}
 }
 
 // ApplyCapabilities records a freshly fetched capability report by swapping the
@@ -136,7 +222,9 @@ func sameNodeURL(a, b string) bool {
 // by id alone would then write one worker's health — and the scratch fill
 // transcode admission reads — onto the replacement, and the database fence
 // downstream cannot undo that. The pool would stay wrong until a later sweep.
-func applyNodeHealth(nodes []*Node, id int, checkedURL string, healthy bool, activeJobs, egressKbps int, advertisedHash string, lastStats []byte, checkedAt time.Time) {
+//
+// A nil drainState leaves the node's drain state as it was.
+func applyNodeHealth(nodes []*Node, id int, checkedURL string, healthy bool, activeJobs, egressKbps int, advertisedHash string, lastStats []byte, networkAccess netaccess.NodeNetworkAccess, drainState *DrainState, checkedAt time.Time) {
 	for i, n := range nodes {
 		if n.ID != id || !sameNodeURL(n.URL, checkedURL) {
 			continue
@@ -158,6 +246,13 @@ func applyNodeHealth(nodes []*Node, id int, checkedURL string, healthy bool, act
 			clone.LastStats = append(json.RawMessage(nil), lastStats...)
 		} else {
 			clone.LastStats = nil
+		}
+		// Same rule for the network access report: a check that carried none
+		// clears it, so ClientURLFor never hands out an origin the node has
+		// stopped confirming. Cloned so the published copy is immutable.
+		clone.NetworkAccess = networkAccess.Normalized().Clone()
+		if drainState != nil {
+			clone.DrainState = *drainState
 		}
 		nodes[i] = &clone
 		return

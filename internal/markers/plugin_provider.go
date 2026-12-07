@@ -3,6 +3,7 @@ package markers
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,12 +52,25 @@ func (a *PluginResolverAdapter) MarkerProviderClient(ctx context.Context, instal
 	return a.inner.MarkerProviderClient(ctx, installationID, capabilityID)
 }
 
+func (a *PluginResolverAdapter) RefreshMarkerRuntime(installationID int) error {
+	if refresher, ok := a.inner.(interface{ RefreshMarkerRuntime(int) error }); ok {
+		return refresher.RefreshMarkerRuntime(installationID)
+	}
+	return nil
+}
+
 type PluginProviderOptions struct {
 	InstallationID      int
 	CapabilityID        string
 	DisplayName         string
 	PluginID            string
+	CacheRevision       string
 	RequiredExternalIDs []string
+	SupportsAmend       bool
+	SupportsAbsent      bool
+	// DefaultContributeEnabled records the manifest's
+	// default_contribute_enabled for the admin API.
+	DefaultContributeEnabled bool
 }
 
 // PluginProvider adapts a marker_provider.v1 plugin capability to Silo's
@@ -66,11 +80,63 @@ type PluginProvider struct {
 	capabilityID        string
 	displayName         string
 	pluginID            string
+	cacheRevision       string
 	requiredExternalIDs []string
+	supportsAmend       bool
+	supportsAbsent      bool
+	defaultContribute   bool
 	clientFactory       pluginMarkerClientFactory
 }
 
 var _ Submitter = (*PluginProvider)(nil)
+
+// ReadOnlyPluginProvider exposes only the fetch side of a marker plugin whose
+// capability declares supports_contribution=false. The plugin gRPC service has
+// submit methods whether or not the provider accepts contributions, so leaving
+// them off this wrapper makes the Submitter assertion used by contribution and
+// the admin API follow the manifest instead of the service shape.
+type ReadOnlyPluginProvider struct {
+	inner *PluginProvider
+}
+
+var (
+	_ Provider          = (*ReadOnlyPluginProvider)(nil)
+	_ DescribedProvider = (*ReadOnlyPluginProvider)(nil)
+)
+
+func NewReadOnlyPluginProvider(inner *PluginProvider) *ReadOnlyPluginProvider {
+	return &ReadOnlyPluginProvider{inner: inner}
+}
+
+func (p *ReadOnlyPluginProvider) ID() string {
+	if p == nil || p.inner == nil {
+		return ""
+	}
+	return p.inner.ID()
+}
+
+// CacheRevision keeps the plugin revision in the population cache identity and
+// in the reload check that decides whether the runtime needs refreshing.
+func (p *ReadOnlyPluginProvider) CacheRevision() string {
+	if p == nil || p.inner == nil {
+		return ""
+	}
+	return p.inner.CacheRevision()
+}
+
+func (p *ReadOnlyPluginProvider) ProviderDescription() ProviderDescriptor {
+	if p == nil || p.inner == nil {
+		return ProviderDescriptor{}
+	}
+	return p.inner.ProviderDescription()
+}
+
+func (p *ReadOnlyPluginProvider) FetchMarkers(ctx context.Context, req Request) (Result, error) {
+	if p == nil || p.inner == nil {
+		return Result{}, nil
+	}
+	return p.inner.FetchMarkers(ctx, req)
+}
 
 func NewPluginProvider(opts PluginProviderOptions, resolver pluginMarkerResolver) (*PluginProvider, error) {
 	if resolver == nil {
@@ -99,7 +165,11 @@ func NewPluginProviderWithClientFactory(opts PluginProviderOptions, clientFactor
 		capabilityID:        strings.TrimSpace(opts.CapabilityID),
 		displayName:         displayName,
 		pluginID:            strings.TrimSpace(opts.PluginID),
+		cacheRevision:       opts.CacheRevision,
 		requiredExternalIDs: requiredIDs,
+		supportsAmend:       opts.SupportsAmend,
+		supportsAbsent:      opts.SupportsAbsent,
+		defaultContribute:   opts.DefaultContributeEnabled,
 		clientFactory:       clientFactory,
 	}, nil
 }
@@ -115,25 +185,39 @@ func (p *PluginProvider) ID() string {
 	return PluginProviderID(p.installationID, p.capabilityID)
 }
 
+// CacheRevision identifies the plugin version and configuration behind cached
+// lookups. It contains configuration timestamps, never configuration values.
+func (p *PluginProvider) CacheRevision() string {
+	if p == nil {
+		return ""
+	}
+	return p.cacheRevision
+}
+
 func (p *PluginProvider) ProviderDescription() ProviderDescriptor {
 	if p == nil {
 		return ProviderDescriptor{}
 	}
 	return ProviderDescriptor{
-		ID:                   p.ID(),
-		DisplayName:          p.displayName,
-		SourceType:           ProviderSourcePlugin,
-		PluginID:             p.pluginID,
-		PluginInstallationID: p.installationID,
-		CapabilityID:         p.capabilityID,
+		ID:                       p.ID(),
+		DisplayName:              p.displayName,
+		SourceType:               ProviderSourcePlugin,
+		PluginID:                 p.pluginID,
+		PluginInstallationID:     p.installationID,
+		CapabilityID:             p.capabilityID,
+		DefaultContributeEnabled: p.defaultContribute,
 	}
 }
 
 func (p *PluginProvider) SubmissionRequirements() SubmissionRequirements {
-	if p == nil || len(p.requiredExternalIDs) == 0 {
+	if p == nil {
 		return SubmissionRequirements{}
 	}
-	return SubmissionRequirements{RequiredExternalIDs: append([]string(nil), p.requiredExternalIDs...)}
+	reqs := SubmissionRequirements{SupportsAmend: p.supportsAmend, SupportsAbsent: p.supportsAbsent}
+	if len(p.requiredExternalIDs) > 0 {
+		reqs.RequiredExternalIDs = append([]string(nil), p.requiredExternalIDs...)
+	}
+	return reqs
 }
 
 func (p *PluginProvider) FetchMarkers(ctx context.Context, req Request) (Result, error) {
@@ -145,11 +229,17 @@ func (p *PluginProvider) FetchMarkers(ctx context.Context, req Request) (Result,
 		return Result{}, err
 	}
 	response, err := client.FetchMarkers(ctx, &pluginv1.FetchMarkersRequest{
-		ItemType:        itemTypeName(req.Kind),
-		ExternalIds:     externalIDsProto(req.ExternalIDs),
-		SeasonNumber:    int32(req.SeasonNumber),
-		EpisodeNumber:   int32(req.EpisodeNumber),
-		DurationSeconds: req.Duration.Seconds(),
+		ItemType:           itemTypeName(req.Kind),
+		ExternalIds:        externalIDsProto(req.ExternalIDs),
+		SeasonNumber:       int32(req.SeasonNumber),  //nolint:gosec // integer columns in the catalog
+		EpisodeNumber:      int32(req.EpisodeNumber), //nolint:gosec // integer columns in the catalog
+		DurationSeconds:    req.Duration.Seconds(),
+		EpisodeExternalIds: episodeExternalIDsProto(req.EpisodeExternalIDs),
+		EpisodeNumbering:   req.EpisodeNumbering,
+		EpisodeTitle:       req.EpisodeTitle,
+		FileHash:           req.FileHash,
+		FileSize:           req.FileSize,
+		AcceptsAbsent:      true,
 	})
 	if err != nil {
 		return Result{}, pluginProviderError(p.ID(), err)
@@ -187,12 +277,21 @@ func (p *PluginProvider) SubmitMarker(ctx context.Context, req SubmissionRequest
 		return SubmissionResult{}, err
 	}
 	body := &pluginv1.SubmitMarkerRequest{
-		ItemType:        itemTypeName(req.Kind),
-		ExternalIds:     externalIDsProto(req.ExternalIDs),
-		SeasonNumber:    int32(req.SeasonNumber),
-		EpisodeNumber:   int32(req.EpisodeNumber),
-		Segment:         markerKindName(req.Segment),
-		DurationSeconds: req.Duration.Seconds(),
+		ItemType:           itemTypeName(req.Kind),
+		ExternalIds:        externalIDsProto(req.ExternalIDs),
+		SeasonNumber:       int32(req.SeasonNumber),  //nolint:gosec // integer columns in the catalog
+		EpisodeNumber:      int32(req.EpisodeNumber), //nolint:gosec // integer columns in the catalog
+		Segment:            markerKindName(req.Segment),
+		DurationSeconds:    req.Duration.Seconds(),
+		EpisodeExternalIds: episodeExternalIDsProto(req.EpisodeExternalIDs),
+		EpisodeNumbering:   req.EpisodeNumbering,
+		EpisodeTitle:       req.EpisodeTitle,
+		FileHash:           req.FileHash,
+		FileSize:           req.FileSize,
+		Source:             req.Source,
+		Algorithm:          req.Algorithm,
+		Confidence:         req.Confidence,
+		Absent:             req.Absent,
 	}
 	if req.Start != nil {
 		start := req.Start.Seconds()
@@ -250,6 +349,24 @@ func markerFromPluginSegment(segment *pluginv1.MarkerSegment, duration time.Dura
 	if !ok {
 		return Marker{}, false
 	}
+	// Confidence decides between providers, so a value that is not a valid
+	// 0-1 score (NaN, infinite, or out of range) counts as unrated, on an
+	// absent answer too.
+	confidence := segment.GetConfidence()
+	if math.IsNaN(confidence) || confidence < 0 || confidence > 1 {
+		confidence = 0
+	}
+	// An absent answer has no bounds. Read as a segment, the missing bounds
+	// would default to the whole file.
+	if segment.GetAbsent() {
+		return Marker{
+			Kind:            kind,
+			Absent:          true,
+			Confidence:      confidence,
+			SubmissionCount: int(segment.GetSubmissionCount()),
+			Algorithm:       strings.TrimSpace(segment.GetAlgorithm()),
+		}, true
+	}
 	start := time.Duration(0)
 	end := duration
 	if segment.StartSeconds != nil {
@@ -271,7 +388,7 @@ func markerFromPluginSegment(segment *pluginv1.MarkerSegment, duration time.Dura
 		Kind:            kind,
 		Start:           start,
 		End:             end,
-		Confidence:      segment.GetConfidence(),
+		Confidence:      confidence,
 		SubmissionCount: int(segment.GetSubmissionCount()),
 		Algorithm:       strings.TrimSpace(segment.GetAlgorithm()),
 	}, true
@@ -296,6 +413,15 @@ func externalIDsProto(ids map[string]string) *pluginv1.MarkerExternalIDs {
 	}
 }
 
+// episodeExternalIDsProto leaves the field unset for a movie or an episode
+// without its own IDs, as a host that predates the field would.
+func episodeExternalIDsProto(ids map[string]string) *pluginv1.MarkerExternalIDs {
+	if len(ids) == 0 {
+		return nil
+	}
+	return externalIDsProto(ids)
+}
+
 func itemTypeName(kind ItemKind) string {
 	switch kind {
 	case ItemKindEpisode:
@@ -310,13 +436,13 @@ func itemTypeName(kind ItemKind) string {
 func markerKindName(kind MarkerKind) string {
 	switch kind {
 	case MarkerKindIntro:
-		return "intro"
+		return models.MarkerSegmentIntro
 	case MarkerKindCredits:
-		return "credits"
+		return models.MarkerSegmentCredits
 	case MarkerKindRecap:
-		return "recap"
+		return models.MarkerSegmentRecap
 	case MarkerKindPreview:
-		return "preview"
+		return models.MarkerSegmentPreview
 	default:
 		return ""
 	}
@@ -324,13 +450,13 @@ func markerKindName(kind MarkerKind) string {
 
 func markerKindFromName(name string) (MarkerKind, bool) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "intro":
+	case models.MarkerSegmentIntro:
 		return MarkerKindIntro, true
-	case "credits":
+	case models.MarkerSegmentCredits:
 		return MarkerKindCredits, true
-	case "recap":
+	case models.MarkerSegmentRecap:
 		return MarkerKindRecap, true
-	case "preview":
+	case models.MarkerSegmentPreview:
 		return MarkerKindPreview, true
 	default:
 		return 0, false
@@ -372,13 +498,24 @@ func pluginProviderError(providerID string, err error) error {
 	if ok {
 		message = st.Message()
 	}
-	upstreamStatus, legacyHTTPConflict := pluginSubmissionHTTPStatus(message)
-	if (ok && st.Code() == codes.AlreadyExists) || (legacyHTTPConflict && upstreamStatus == http.StatusConflict) {
+	upstreamStatus, legacyHTTPStatus := pluginSubmissionHTTPStatus(message)
+	if (ok && st.Code() == codes.AlreadyExists) || (legacyHTTPStatus && upstreamStatus == http.StatusConflict) {
 		return &SubmissionConflictError{
 			Provider:   providerID,
 			HTTPStatus: http.StatusConflict,
 			Message:    err.Error(),
 		}
+	}
+	// InvalidArgument describes the request itself. FailedPrecondition and
+	// similar codes describe provider state, such as missing setup, and stay
+	// retryable.
+	if (ok && st.Code() == codes.InvalidArgument) ||
+		(legacyHTTPStatus && permanentSubmissionHTTPStatus(upstreamStatus)) {
+		invalid := &SubmissionInvalidError{Provider: providerID, Message: err.Error()}
+		if legacyHTTPStatus {
+			invalid.HTTPStatus = upstreamStatus
+		}
+		return invalid
 	}
 	if !ok || st.Code() != codes.ResourceExhausted {
 		return err
@@ -411,6 +548,18 @@ func pluginSubmissionHTTPStatus(message string) (int, bool) {
 		return 0, false
 	}
 	return code, true
+}
+
+// permanentSubmissionHTTPStatus reports upstream refusals of the submitted
+// item that retrying cannot fix. Timeouts, conflicts, and rate limits are
+// handled elsewhere or stay retryable.
+func permanentSubmissionHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 func PluginRequiredExternalIDsFromMetadata(metadata map[string]any) []string {
@@ -458,5 +607,82 @@ func PluginDefaultFetchPriorityFromMetadata(metadata map[string]any) (int, bool)
 		return parsed, err == nil
 	default:
 		return 0, false
+	}
+}
+
+// PluginContributionDefaults is the contribution configuration a marker
+// capability asks for when its provider config row is first created.
+type PluginContributionDefaults struct {
+	Enabled       bool
+	AutoLocal     bool
+	MinConfidence float64
+}
+
+// PluginContributionDefaultsFromMetadata reads default_contribute_enabled,
+// default_contribute_auto_local and default_contribute_min_confidence. Missing
+// or malformed keys keep contribution off with a 0.95 minimum, as before the
+// keys existed.
+func PluginContributionDefaultsFromMetadata(metadata map[string]any) PluginContributionDefaults {
+	defaults := PluginContributionDefaults{
+		Enabled:       pluginMetadataBool(metadata, "default_contribute_enabled", false),
+		AutoLocal:     pluginMetadataBool(metadata, "default_contribute_auto_local", false),
+		MinConfidence: 0.95,
+	}
+	if confidence, ok := pluginMetadataNumber(metadata, "default_contribute_min_confidence"); ok && confidence >= 0 && confidence <= 1 {
+		defaults.MinConfidence = confidence
+	}
+	return defaults
+}
+
+// PluginSupportsContributionFromMetadata reports whether a marker capability
+// accepts submissions. Existing manifests omit the key and keep the historical
+// submitter behavior; only an explicit false makes the provider fetch-only.
+func PluginSupportsContributionFromMetadata(metadata map[string]any) bool {
+	return pluginMetadataBool(metadata, "supports_contribution", true)
+}
+
+// PluginSupportsAmendFromMetadata reports whether a marker capability replaces
+// a server's earlier submission for the same file and kind, so the host may
+// resubmit a changed marker.
+func PluginSupportsAmendFromMetadata(metadata map[string]any) bool {
+	return pluginMetadataBool(metadata, "supports_amend", false)
+}
+
+// PluginSupportsAbsentFromMetadata reports whether a marker capability accepts
+// submissions saying an item has no segment of a kind.
+func PluginSupportsAbsentFromMetadata(metadata map[string]any) bool {
+	return pluginMetadataBool(metadata, "supports_absent", false)
+}
+
+func pluginMetadataNumber(metadata map[string]any, key string) (float64, bool) {
+	switch value := metadata[key].(type) {
+	case int:
+		return float64(value), true
+	case int32:
+		return float64(value), true
+	case int64:
+		return float64(value), true
+	case float64:
+		return value, true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func pluginMetadataBool(metadata map[string]any, key string, fallback bool) bool {
+	switch value := metadata[key].(type) {
+	case bool:
+		return value
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil {
+			return fallback
+		}
+		return parsed
+	default:
+		return fallback
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,11 +46,12 @@ type listBinding struct {
 	removeItems func(ctx context.Context, cfg ServerConfig, conn Connection, provider Provider, items []LocalFavorite) (result ExportResult, ok bool, err error)
 
 	// Local list operations against the per-user store.
-	localAdd    func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) error
+	// localAdd reports whether the item was new to the local list.
+	localAdd    func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) (bool, error)
 	localRemove func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string) error
 	localList   func(ctx context.Context, store userstore.UserStore, profileID string, limit, offset int) ([]listRow, error)
 
-	setLastSync     func(conn *Connection, at time.Time)
+	setLastSync     func(update *ConnectionSyncUpdate, at time.Time)
 	setImportCounts func(run *SyncRun, found, imported int)
 	setExportCounts func(run *SyncRun, found, sent int)
 	setRemovalCount func(run *SyncRun, removed int)
@@ -101,12 +103,12 @@ func (s *Service) favoritesBinding() listBinding {
 			res, err := remover.RemoveFavorites(ctx, cfg, conn, items)
 			return res, true, err
 		},
-		localAdd: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) error {
-			_, err := store.AddFavoriteAt(ctx, profileID, mediaItemID, at)
-			return err
+		localAdd: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) (bool, error) {
+			return store.AddFavoriteAt(ctx, profileID, mediaItemID, at)
 		},
 		localRemove: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string) error {
-			return store.RemoveFavorite(ctx, profileID, mediaItemID)
+			_, err := store.RemoveFavorite(ctx, profileID, mediaItemID)
+			return err
 		},
 		localList: func(ctx context.Context, store userstore.UserStore, profileID string, limit, offset int) ([]listRow, error) {
 			favorites, err := store.ListFavorites(ctx, profileID, limit, offset)
@@ -119,7 +121,7 @@ func (s *Service) favoritesBinding() listBinding {
 			}
 			return rows, nil
 		},
-		setLastSync: func(conn *Connection, at time.Time) { conn.LastFavoritesSyncAt = &at },
+		setLastSync: func(update *ConnectionSyncUpdate, at time.Time) { update.LastFavoritesSyncAt = &at },
 		setImportCounts: func(run *SyncRun, found, imported int) {
 			run.InboundFavoritesFound, run.InboundFavoritesImported = found, imported
 		},
@@ -170,12 +172,12 @@ func (s *Service) watchlistBinding() listBinding {
 			res, err := remover.RemoveWatchlist(ctx, cfg, conn, items)
 			return res, true, err
 		},
-		localAdd: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) error {
-			_, err := store.AddToWatchlistAt(ctx, profileID, mediaItemID, at)
-			return err
+		localAdd: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string, at time.Time) (bool, error) {
+			return store.AddToWatchlistAt(ctx, profileID, mediaItemID, at)
 		},
 		localRemove: func(ctx context.Context, store userstore.UserStore, profileID, mediaItemID string) error {
-			return store.RemoveFromWatchlist(ctx, profileID, mediaItemID)
+			_, err := store.RemoveFromWatchlist(ctx, profileID, mediaItemID)
+			return err
 		},
 		localList: func(ctx context.Context, store userstore.UserStore, profileID string, limit, offset int) ([]listRow, error) {
 			entries, err := store.ListWatchlist(ctx, profileID, limit, offset)
@@ -188,7 +190,7 @@ func (s *Service) watchlistBinding() listBinding {
 			}
 			return rows, nil
 		},
-		setLastSync: func(conn *Connection, at time.Time) { conn.LastWatchlistSyncAt = &at },
+		setLastSync: func(update *ConnectionSyncUpdate, at time.Time) { update.LastWatchlistSyncAt = &at },
 		setImportCounts: func(run *SyncRun, found, imported int) {
 			run.InboundWatchlistFound, run.InboundWatchlistImported = found, imported
 		},
@@ -225,6 +227,15 @@ type ImportListResult struct {
 	Unmatched int
 	Removed   int
 	Warnings  []string
+	// added counts the imported items that were new to the local list;
+	// Imported also counts the ones it already held.
+	added int
+}
+
+// changedLocalList reports whether the import added to or removed from the
+// local list.
+func (r ImportListResult) changedLocalList() bool {
+	return r.added > 0 || r.Removed > 0
 }
 
 // importList pulls the provider's list (favorites or watchlist) and mirrors it
@@ -249,48 +260,90 @@ func (s *Service) importList(ctx context.Context, conn Connection, cfg ServerCon
 	}
 	rows := batch.Rows
 	result := ImportListResult{Found: len(rows), Warnings: append([]string{}, batch.Warnings...)}
+	// Reconciling first lets a promoted title's library item, which takes
+	// over the title's row, receive a removal in this batch.
+	if err := s.reconcileLocalListTitles(ctx, conn, b); err != nil {
+		return result, err
+	}
 	existingByRemoteKey, err := s.listItemStatesByRemoteKey(ctx, conn.ID, b.kind, rows)
 	if err != nil {
 		return result, err
 	}
-	seenRemoteKeys := make(map[string]bool, len(rows))
-	states := make([]ListItemState, 0, len(rows))
+	removalsPending, pendingTitles, err := s.listItemsPendingRemoval(ctx, conn, b)
+	if err != nil {
+		return result, err
+	}
+	titlesSince, titlesWired, err := s.listTitlesSince(ctx, conn, b)
+	if err != nil {
+		return result, err
+	}
+	seenRemote := make(remoteListPresence, len(rows))
 	// orderedIDs records matched local ids in the order the provider returned
 	// them, so an order-providing list (e.g. MDBList watchlist) can mirror its
 	// sort locally.
 	orderedIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.Removed {
-			if err := s.applyRemoteListTombstone(ctx, conn, store, b, row, existingByRemoteKey, &result); err != nil {
+			unlisted, err := s.applyRemoteListTombstone(ctx, conn, store, b, row, existingByRemoteKey, &result)
+			if err != nil {
 				return result, err
+			}
+			// The provider no longer lists them, so a later row in this batch
+			// that lists one again is a new add, not the listing a pending
+			// local removal waits on.
+			for _, id := range unlisted {
+				delete(removalsPending, id)
 			}
 			continue
 		}
+		// The provider still lists the title even when the row matches no
+		// single library item, for example when two items carry its id. Its
+		// key format can differ from the one stored at export (Trakt keys
+		// shows by TVDB id first), so every id the row carries counts.
+		key := row.ProviderItemKey
+		if key == "" {
+			key = providerItemKeyForRemoteFavorite(row)
+		}
+		ids := []string{key, prefixedID("imdb", row.IMDbID), prefixedID("tmdb", row.TMDBID), prefixedID("tvdb", row.TVDBID)}
+		seenRemote.add(row.Kind, key, ids[1:]...)
 		match, reason, err := s.matcher.Match(ctx, row.HistoryRecord())
 		if err != nil {
 			return result, err
 		}
 		if match == nil {
+			kept, err := s.trackListTitle(ctx, conn, b, row, key, removalsPending, pendingTitles, titlesSince != nil, &result)
+			if err != nil {
+				return result, err
+			}
+			if kept {
+				continue
+			}
 			result.Unmatched++
 			if reason != "" {
 				result.Warnings = append(result.Warnings, reason)
 			}
 			continue
 		}
-		if err := b.localAdd(ctx, store, conn.ProfileID, match.MediaItemID, row.FavoritedAt); err != nil {
+		waits, err := s.waitsForMatchedListRemoval(ctx, conn, store, b, match.MediaItemID, row, ids, removalsPending, pendingTitles)
+		if err != nil {
 			return result, err
+		}
+		if waits {
+			continue
+		}
+		added, err := b.localAdd(ctx, store, conn.ProfileID, match.MediaItemID, row.FavoritedAt)
+		if err != nil {
+			return result, err
+		}
+		if added {
+			result.added++
 		}
 		orderedIDs = append(orderedIDs, match.MediaItemID)
 		result.Imported++
-		key := row.ProviderItemKey
-		if key == "" {
-			key = providerItemKeyForRemoteFavorite(row)
-		}
-		if key != "" {
-			seenRemoteKeys[key] = true
-		}
 		listedAt := row.FavoritedAt
-		states = append(states, ListItemState{
+		// Each entry is tracked as soon as it is added, so a run that fails on
+		// a later row leaves no entry the provider's removals can't reach.
+		if err := s.repo.UpsertListItemStates(ctx, []ListItemState{{
 			ConnectionID:     conn.ID,
 			ListKind:         b.kind,
 			MediaItemID:      match.MediaItemID,
@@ -302,13 +355,18 @@ func (s *Service) importList(ctx context.Context, conn Connection, cfg ServerCon
 			LocalPresent:     true,
 			LastSeenRemoteAt: &listedAt,
 			LastSeenLocalAt:  &listedAt,
-		})
-	}
-	if err := s.repo.UpsertListItemStates(ctx, states); err != nil {
-		return result, err
+		}}); err != nil {
+			return result, err
+		}
 	}
 	if !batch.Incremental {
-		if err := s.reconcileMissingRemoteListItems(ctx, conn, store, b, seenRemoteKeys, &result); err != nil {
+		if err := s.reconcileMissingRemoteListItems(ctx, conn, store, b, seenRemote, &result); err != nil {
+			return result, err
+		}
+	}
+	s.requestQueuedListTitles(ctx, conn, b, titlesSince)
+	if titlesWired && titlesSince == nil {
+		if err := s.repo.MarkWatchlistTitlesSince(ctx, conn.ID); err != nil {
 			return result, err
 		}
 	}
@@ -321,13 +379,45 @@ func (s *Service) importList(ctx context.Context, conn Connection, cfg ServerCon
 		}
 	}
 	now := s.now()
-	b.setLastSync(&conn, now)
-	conn.LastError = ""
-	conn.SyncCursors = mergeSyncCursors(conn.SyncCursors, batch.UpdatedCursors)
-	if _, err := s.repo.UpsertConnection(ctx, conn); err != nil {
+	update := flowSucceeded(now)
+	b.setLastSync(&update, now)
+	update.SyncCursors = batch.UpdatedCursors
+	if err := s.repo.UpdateConnectionSyncState(ctx, conn.ID, update); err != nil {
 		return result, err
 	}
 	return result, nil
+}
+
+// listItemsPendingRemoval maps each item whose local removal has not reached
+// the provider yet to when it left the local list, when removals sync. The
+// provider still lists these items, so an import must not add them back from
+// that listing: a failed removal retries later in the run, and a removal held
+// because another library item shares the key stays until that item leaves
+// too. titles maps each ID and provider key a pending row knows to the media
+// item IDs of the rows that know it (see pendingTitleKey), for a listing of
+// the title in its other form or under another TMDB ID. One title can have
+// several rows: a library item's, and one per TMDB ID it was listed under.
+func (s *Service) listItemsPendingRemoval(ctx context.Context, conn Connection, b listBinding) (pending map[string]time.Time, titles map[string][]string, err error) {
+	if !b.removalsEnabled(conn) {
+		return nil, nil, nil
+	}
+	states, err := s.repo.ListListItemStates(ctx, conn.ID, b.kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	pending = make(map[string]time.Time)
+	titles = make(map[string][]string)
+	for _, state := range states {
+		if !state.LocalPresent && state.RemotePresent {
+			var removedAt time.Time
+			if state.LastRemovedLocalAt != nil {
+				removedAt = *state.LastRemovedLocalAt
+			}
+			pending[state.MediaItemID] = removedAt
+			indexPendingTitle(titles, state)
+		}
+	}
+	return pending, titles, nil
 }
 
 func (s *Service) listItemStatesByRemoteKey(
@@ -335,7 +425,7 @@ func (s *Service) listItemStatesByRemoteKey(
 	connectionID string,
 	kind ListKind,
 	rows []RemoteFavorite,
-) (map[string]ListItemState, error) {
+) (map[string][]ListItemState, error) {
 	hasTombstone := false
 	for _, row := range rows {
 		if row.Removed {
@@ -350,67 +440,134 @@ func (s *Service) listItemStatesByRemoteKey(
 	if err != nil {
 		return nil, err
 	}
-	byRemoteKey := make(map[string]ListItemState, len(states))
+	// Several library items can share a key, such as two items for one title
+	// with the same IMDb id. A library item that took over title rows at
+	// promotion also answers to the keys and IDs those rows knew.
+	byRemoteKey := make(map[string][]ListItemState, len(states))
 	for _, state := range states {
-		if key := strings.TrimSpace(state.ProviderItemKey); key != "" {
-			byRemoteKey[key] = state
+		keys := []string{strings.TrimSpace(state.ProviderItemKey)}
+		if _, title := watchlistTitleFromListItemID(state.MediaItemID); !title {
+			keys = append(keys, state.TitleIDs...)
+		}
+		for i, key := range keys {
+			if key != "" && !slices.Contains(keys[:i], key) {
+				byRemoteKey[key] = append(byRemoteKey[key], state)
+			}
 		}
 	}
 	return byRemoteKey, nil
 }
 
+// applyRemoteListTombstone applies a provider removal to the rows with its key
+// and returns the media items it marked as no longer listed by the provider.
 func (s *Service) applyRemoteListTombstone(
 	ctx context.Context,
 	conn Connection,
 	store userstore.UserStore,
 	b listBinding,
 	row RemoteFavorite,
-	existingByRemoteKey map[string]ListItemState,
+	existingByRemoteKey map[string][]ListItemState,
 	result *ImportListResult,
-) error {
+) ([]string, error) {
 	key := strings.TrimSpace(row.ProviderItemKey)
-	state, ok := existingByRemoteKey[key]
-	if key == "" || !ok {
+	// Point into the map's rows so a later tombstone for the key in this
+	// batch sees them already removed.
+	existing := existingByRemoteKey[key]
+	var states []*ListItemState
+	for i := range existing {
+		if row.Kind == "" || existing[i].Kind == "" || existing[i].Kind == row.Kind {
+			states = append(states, &existing[i])
+		}
+	}
+	if key == "" || len(states) == 0 {
 		result.Warnings = append(result.Warnings, "watch sync provider returned an unknown list removal")
-		return nil
+		return nil, nil
+	}
+	// Copies of one title share a kind and all leave. A movie and a series
+	// with the same key are different titles, and a tombstone without a kind
+	// cannot say which one left.
+	if !sameListItemKind(states) {
+		result.Warnings = append(result.Warnings, "watch sync provider returned a list removal for "+key+" that matches more than one title")
+		return nil, nil
 	}
 	now := s.now()
-	if b.removalsEnabled(conn) && state.LocalPresent {
-		if err := b.localRemove(ctx, store, conn.ProfileID, state.MediaItemID); err != nil {
-			return err
+	unlisted := make([]string, 0, len(states))
+	for _, state := range states {
+		if b.removalsEnabled(conn) && state.LocalPresent {
+			if err := s.removeLocalListItem(ctx, store, conn, b, *state); err != nil {
+				return nil, err
+			}
+			// Counted once the local list changed, so a failed bookkeeping
+			// write below still reports the change.
+			result.Removed++
+			if err := s.repo.MarkListItemLocalRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
+				return nil, err
+			}
+			state.LocalPresent = false
 		}
-		if err := s.repo.MarkListItemLocalRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
-			return err
+		if err := s.repo.MarkListItemRemoteRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
+			return nil, err
 		}
-		result.Removed++
-		state.LocalPresent = false
+		state.RemotePresent = false
+		unlisted = append(unlisted, state.MediaItemID)
 	}
-	if err := s.repo.MarkListItemRemoteRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
-		return err
-	}
-	state.RemotePresent = false
-	existingByRemoteKey[key] = state
-	return nil
+	return unlisted, nil
 }
 
-func (s *Service) reconcileMissingRemoteListItems(ctx context.Context, conn Connection, store userstore.UserStore, b listBinding, seenRemoteKeys map[string]bool, result *ImportListResult) error {
+// sameListItemKind reports whether the rows name one kind of title. A row
+// without a kind matches any.
+func sameListItemKind(states []*ListItemState) bool {
+	kind := ""
+	for _, state := range states {
+		switch {
+		case state.Kind == "":
+		case kind == "":
+			kind = state.Kind
+		case state.Kind != kind:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) reconcileMissingRemoteListItems(ctx context.Context, conn Connection, store userstore.UserStore, b listBinding, seenRemote remoteListPresence, result *ImportListResult) error {
 	states, err := s.repo.ListListItemStates(ctx, conn.ID, b.kind)
 	if err != nil {
 		return err
 	}
-	now := s.now()
+	missing := make([]ListItemState, 0, len(states))
 	for _, state := range states {
-		if !state.RemotePresent || state.ProviderItemKey == "" || seenRemoteKeys[state.ProviderItemKey] {
+		if state.RemotePresent && state.ProviderItemKey != "" && !seenRemote.listed(state.Kind, state.ProviderItemKey) {
+			missing = append(missing, state)
+		}
+	}
+	heldIDs, err := s.heldTitleIDs(ctx, conn, b, missing)
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	for _, state := range missing {
+		// A title row, or a library item that took over one at promotion,
+		// stays while the provider lists the title under another of its IDs,
+		// and takes that listing's key so a removal reaches it.
+		ids := state.TitleIDs
+		if title, ok := watchlistTitleFromListItemID(state.MediaItemID); ok && heldIDs != nil {
+			ids = heldIDs[title]
+		}
+		if key, ok := seenRemote.listedKeyForAny(state.Kind, ids); ok {
+			if err := s.repo.SetListItemProviderKey(ctx, conn.ID, b.kind, state.MediaItemID, key); err != nil {
+				return err
+			}
 			continue
 		}
 		if b.removalsEnabled(conn) && state.LocalPresent {
-			if err := b.localRemove(ctx, store, conn.ProfileID, state.MediaItemID); err != nil {
-				return err
-			}
-			if err := s.repo.MarkListItemLocalRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
+			if err := s.removeLocalListItem(ctx, store, conn, b, state); err != nil {
 				return err
 			}
 			result.Removed++
+			if err := s.repo.MarkListItemLocalRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
+				return err
+			}
 		}
 		if err := s.repo.MarkListItemRemoteRemoved(ctx, conn.ID, b.kind, state.MediaItemID, now); err != nil {
 			return err
@@ -447,6 +604,13 @@ func (s *Service) exportList(ctx context.Context, conn Connection, cfg ServerCon
 		return result, err
 	}
 	result.Warnings = append(result.Warnings, warnings...)
+	titleItems, titleStates, err := s.localListTitles(ctx, conn, b)
+	if err != nil {
+		return result, err
+	}
+	result.LocalFound += len(titleItems)
+	items = append(items, titleItems...)
+	states = append(states, titleStates...)
 	if err := s.repo.UpsertListItemStates(ctx, states); err != nil {
 		return result, err
 	}
@@ -494,9 +658,8 @@ func (s *Service) exportList(ctx context.Context, conn Connection, cfg ServerCon
 			return result, err
 		}
 		now := s.now()
-		sent := exportResultSentSet(exportResult)
 		for _, item := range toSend {
-			if sent[item.MediaItemID] || sent[item.ProviderItemKey] {
+			if sent, _ := exportItemOutcome(exportResult, item.MediaItemID, item.ProviderItemKey); sent {
 				if err := s.repo.MarkListItemExported(ctx, conn.ID, b.kind, item.MediaItemID, now); err != nil {
 					return result, err
 				}
@@ -515,9 +678,9 @@ func (s *Service) exportList(ctx context.Context, conn Connection, cfg ServerCon
 		}
 	}
 	now := s.now()
-	b.setLastSync(&conn, now)
-	conn.LastError = ""
-	if _, err := s.repo.UpsertConnection(ctx, conn); err != nil {
+	update := flowSucceeded(now)
+	b.setLastSync(&update, now)
+	if err := s.repo.UpdateConnectionSyncState(ctx, conn.ID, update); err != nil {
 		return result, err
 	}
 	return result, nil
@@ -526,6 +689,9 @@ func (s *Service) exportList(ctx context.Context, conn Connection, cfg ServerCon
 // removePendingListItems pushes pending local removals to the provider (items
 // dropped locally but still present remotely).
 func (s *Service) removePendingListItems(ctx context.Context, conn Connection, cfg ServerConfig, provider Provider, b listBinding) (int, error) {
+	if err := s.reconcileLocalListTitles(ctx, conn, b); err != nil {
+		return 0, err
+	}
 	removed := 0
 	// Removal failures intentionally do not set last_error (which would strand
 	// the row from ListPendingListItemRemovals, since there is no per-run upsert
@@ -562,13 +728,11 @@ func (s *Service) removePendingListItems(ctx context.Context, conn Connection, c
 			return removed, err
 		}
 		now := s.now()
-		sent := exportResultSentSet(result)
 		for _, item := range items {
 			attempted[item.MediaItemID] = true
 			// Sent (removed) and NotFound (already absent remotely) both reconcile
 			// the row; true failures stay pending for the next run.
-			if sent[item.MediaItemID] || sent[item.ProviderItemKey] ||
-				containsString(result.NotFound, item.MediaItemID) || containsString(result.NotFound, item.ProviderItemKey) {
+			if sent, notFound := exportItemOutcome(result, item.MediaItemID, item.ProviderItemKey); sent || notFound {
 				if err := s.repo.MarkListItemRemoteRemoved(ctx, conn.ID, b.kind, item.MediaItemID, now); err != nil {
 					return removed, err
 				}
@@ -587,14 +751,7 @@ func (s *Service) localItemsFromRows(ctx context.Context, conn Connection, b lis
 			addedAtByID[row.MediaItemID] = addedAt
 		}
 	}
-	type listMediaResolver interface {
-		GetListMediaItems(ctx context.Context, mediaItemIDs []string) (map[string]LocalFavorite, error)
-	}
-	resolver, ok := s.repo.(listMediaResolver)
-	if !ok {
-		return nil, nil, nil, fmt.Errorf("list media resolver is not configured")
-	}
-	resolved, err := resolver.GetListMediaItems(ctx, ids)
+	resolved, err := s.resolveListMediaItems(ctx, ids)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -637,6 +794,20 @@ func (s *Service) localItemsFromRows(ctx context.Context, conn Connection, b lis
 	return items, states, warnings, nil
 }
 
+type listMediaResolver interface {
+	GetListMediaItems(ctx context.Context, mediaItemIDs []string) (map[string]LocalFavorite, error)
+}
+
+// resolveListMediaItems loads the identity (kind, title, external ids) of
+// movies and series by media item id. Unknown ids are absent from the result.
+func (s *Service) resolveListMediaItems(ctx context.Context, ids []string) (map[string]LocalFavorite, error) {
+	resolver, ok := s.repo.(listMediaResolver)
+	if !ok {
+		return nil, fmt.Errorf("list media resolver is not configured")
+	}
+	return resolver.GetListMediaItems(ctx, ids)
+}
+
 // HandleLocalListEvent mirrors a real-time local list change (add/remove of a
 // favorite or watchlist item) to the providers bound to that list kind. It is
 // fire-and-forget so the originating API request is never blocked on provider
@@ -677,11 +848,12 @@ func (s *Service) processLocalListEvent(ctx context.Context, event LocalListEven
 			s.recordLocalWatchEventError(ctx, conn, err)
 			continue
 		}
-		conn, err = s.refreshConnectionIfNeeded(ctx, provider, cfg, conn)
+		refreshed, err := s.refreshConnectionIfNeeded(ctx, provider, cfg, conn)
 		if err != nil {
 			s.recordLocalWatchEventError(ctx, conn, err)
 			continue
 		}
+		conn = refreshed
 		switch event.Change {
 		case ListChangeAdded:
 			if !b.capExport(provider.Capabilities()) {
@@ -700,7 +872,14 @@ func (s *Service) processLocalListEvent(ctx context.Context, event LocalListEven
 			if !b.removalsEnabled(conn) || !b.capRemove(provider.Capabilities()) {
 				continue
 			}
-			result, ok, err := b.removeItems(ctx, cfg, conn, provider, event.Items)
+			toRemove, err := s.listItemsReleasedLocally(ctx, conn, b, event.Items)
+			if err != nil {
+				return err
+			}
+			if len(toRemove) == 0 {
+				continue
+			}
+			result, ok, err := b.removeItems(ctx, cfg, conn, provider, toRemove)
 			if !ok {
 				continue
 			}
@@ -709,10 +888,8 @@ func (s *Service) processLocalListEvent(ctx context.Context, event LocalListEven
 				s.recordLocalWatchEventError(ctx, conn, err)
 				continue
 			}
-			sent := exportResultSentSet(result)
-			for _, item := range event.Items {
-				if sent[item.MediaItemID] || sent[item.ProviderItemKey] ||
-					containsString(result.NotFound, item.MediaItemID) || containsString(result.NotFound, item.ProviderItemKey) {
+			for _, item := range toRemove {
+				if sent, notFound := exportItemOutcome(result, item.MediaItemID, item.ProviderItemKey); sent || notFound {
 					if err := s.repo.MarkListItemRemoteRemoved(ctx, conn.ID, b.kind, item.MediaItemID, now); err != nil {
 						return err
 					}
@@ -721,6 +898,27 @@ func (s *Service) processLocalListEvent(ctx context.Context, event LocalListEven
 		}
 	}
 	return nil
+}
+
+// listItemsReleasedLocally drops the removed items whose provider key another
+// item on the local list still holds, since removing that key would take the
+// other item off the provider's list too. Their rows stay pending removal.
+func (s *Service) listItemsReleasedLocally(ctx context.Context, conn Connection, b listBinding, items []LocalFavorite) ([]LocalFavorite, error) {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.MediaItemID)
+	}
+	held, err := s.repo.ListListItemsWithSharedKeyHeld(ctx, conn.ID, b.kind, ids)
+	if err != nil {
+		return nil, err
+	}
+	released := make([]LocalFavorite, 0, len(items))
+	for _, item := range items {
+		if !held[item.MediaItemID] {
+			released = append(released, item)
+		}
+	}
+	return released, nil
 }
 
 func (s *Service) exportLocalListItems(ctx context.Context, conn Connection, cfg ServerConfig, provider Provider, b listBinding, items []LocalFavorite) error {
@@ -764,16 +962,14 @@ func (s *Service) exportLocalListItems(ctx context.Context, conn Connection, cfg
 		return err
 	}
 	now := s.now()
-	sent := exportResultSentSet(result)
 	for _, item := range toSend {
-		if sent[item.MediaItemID] || sent[item.ProviderItemKey] {
+		if sent, _ := exportItemOutcome(result, item.MediaItemID, item.ProviderItemKey); sent {
 			if err := s.repo.MarkListItemExported(ctx, conn.ID, b.kind, item.MediaItemID, now); err != nil {
 				return err
 			}
 		}
 	}
-	b.setLastSync(&conn, now)
-	conn.LastError = ""
-	_, err = s.repo.UpsertConnection(ctx, conn)
-	return err
+	update := flowSucceeded(now)
+	b.setLastSync(&update, now)
+	return s.repo.UpdateConnectionSyncState(ctx, conn.ID, update)
 }

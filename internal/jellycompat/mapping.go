@@ -1,17 +1,19 @@
 package jellycompat
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
-	"log/slog"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/config"
+	"github.com/Silo-Server/silo-server/internal/lang"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/ratingsources"
 )
 
 // allDetailFields is a sentinel passed to itemFromList so detail views include all fields.
@@ -27,6 +29,47 @@ type mapper struct {
 	codec          *ResourceIDCodec
 	serverID       string
 	imageTagSigner *imageTagSigner
+	// ratings decides which external ratings items carry beyond IMDb and
+	// TMDB, as on native title pages. Nil shows only those two.
+	ratings *shownRatings
+}
+
+// shownRatingsTTL is how long the compat mappers keep one read of the shown
+// rating sources, failed or not.
+const shownRatingsTTL = time.Second
+
+// shownRatings reads which rating sources the administrator shows, for the
+// compat mappers. A mapper has no request to read once for, and the policy
+// caches nothing while its reads fail, so a response would otherwise retry
+// the database once per item. Keeping each read for shownRatingsTTL bounds
+// that to one read per second.
+type shownRatings struct {
+	policy *ratingsources.Policy
+	now    func() time.Time
+
+	mu    sync.Mutex
+	sel   ratingsources.Selection
+	until time.Time
+}
+
+func newShownRatings(policy *ratingsources.Policy) *shownRatings {
+	return &shownRatings{policy: policy, now: time.Now}
+}
+
+// shows reports whether items carry ratings from source.
+func (s *shownRatings) shows(source string) bool {
+	if s == nil || s.policy == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.now().Before(s.until) {
+		s.sel = s.policy.Selection(context.Background())
+		// From when the read ended: a failed read can take the policy's
+		// whole timeout, and must not come back already expired.
+		s.until = s.now().Add(shownRatingsTTL)
+	}
+	return s.sel.Shows(source)
 }
 
 func newMapper(codec *ResourceIDCodec, cfg *config.Config) *mapper {
@@ -37,6 +80,12 @@ func newMapper(codec *ResourceIDCodec, cfg *config.Config) *mapper {
 		imageTagSecret = cfg.Auth.JWTSecret
 	}
 	return &mapper{codec: codec, serverID: serverID, imageTagSigner: newImageTagSigner(imageTagSecret)}
+}
+
+// displayPreferencesID is Jellyfin's DisplayPreferencesId for a view: the
+// view's GUID in "N" format (no hyphens).
+func displayPreferencesID(viewID string) string {
+	return strings.ReplaceAll(viewID, "-", "")
 }
 
 func (m *mapper) viewFromLibrary(library upstreamUserLibrary) baseItemDTO {
@@ -58,7 +107,10 @@ func (m *mapper) viewFromLibrary(library upstreamUserLibrary) baseItemDTO {
 		ServerID:       m.serverID,
 		CollectionType: libraryCollectionType(library.Type),
 		SortName:       strings.ToLower(library.Name),
-		ImageTags:      imgTags,
+		// Jellyfin clients key per-library view settings on this; Jellyfin
+		// for Android TV crashes reopening a library without it.
+		DisplayPreferencesID: displayPreferencesID(routeID),
+		ImageTags:            imgTags,
 		UserData: &itemUserDataDTO{
 			Key:    routeID,
 			ItemID: routeID,
@@ -93,8 +145,11 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 		ProductionYear:  item.Year,
 		OfficialRating:  item.ContentRating,
 		CommunityRating: item.RatingIMDB,
-		ImageTags:       map[string]string{},
-		UserData:        userDataDTO(m.codec.EncodeStringID(EncodedIDItem, item.ContentID), item.UserData, isFavorite, progress),
+		CriticRating:    m.criticRating(item.RatingRTCritic),
+		// Jellyfin 12 reports the item's own original language, uninherited.
+		OriginalLanguage: item.OriginalLanguage,
+		ImageTags:        map[string]string{},
+		UserData:         userDataDTO(m.codec.EncodeStringID(EncodedIDItem, item.ContentID), jellyfinIsFolder(item.Type), item.UserData, isFavorite, progress),
 	}
 
 	if mt := jellyfinMediaType(item.Type); mt != "" {
@@ -123,7 +178,9 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 	if item.SeasonCount != nil {
 		seasonCount := *item.SeasonCount
 		dto.ChildCount = seasonCount
-		dto.RecursiveItemCount = seasonCount
+		if item.EpisodeCount == nil {
+			dto.RecursiveItemCount = seasonCount
+		}
 		dto.SeasonCount = seasonCount
 	}
 	primaryPath, primaryThumbhash := listItemPrimaryImageSeedParts(item)
@@ -139,6 +196,16 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 	); tags != nil {
 		dto.BackdropImageTags = tags
 	}
+	// Advertise the logo as Jellyfin does, so clients that check ImageTags
+	// know it exists. Episodes carry no logo of their own; applySeriesImages
+	// points their ParentLogoItemId at the series instead.
+	if item.LogoURL != "" && item.Type != "episode" {
+		dto.ImageTags["Logo"] = m.imageTagSigner.Tag(
+			imageTagSeed(item.ContentID, "Logo", compatCardImageSize, item.LogoPath, "", item.UpdatedAt),
+			item.LogoURL,
+		)
+	}
+	m.applyExtraImageTags(&dto, item)
 	if ratio := primaryAspectRatio(item.Type); ratio != nil {
 		dto.PrimaryImageAspectRatio = ratio
 	}
@@ -165,6 +232,7 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 		dto.Studios = m.namePairs(item.Studios, EncodedIDStudio)
 	}
 	if allFields || fields["taglines"] {
+		dto.Taglines = []string{}
 		if item.Tagline != "" {
 			dto.Taglines = []string{item.Tagline}
 		}
@@ -173,10 +241,7 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 		dto.Tags = []string{}
 	}
 	if allFields || fields["productionlocations"] {
-		dto.ProductionLocations = append([]string{}, item.Countries...)
-	}
-	if allFields || fields["criticrating"] {
-		dto.CriticRating = item.RatingTMDB
+		dto.ProductionLocations = append([]string{}, lang.UniqueCountries(item.Countries)...)
 	}
 	if allFields || fields["mediasourcecount"] {
 		// The list path has no version data, so assume matched playable items
@@ -200,87 +265,24 @@ func (m *mapper) itemFromList(item upstreamListItem, isFavorite bool, progress *
 		dto.ImageBlurHashes = map[string]map[string]string{}
 		dto.LockedFields = []string{}
 		dto.Chapters = []map[string]any{}
-		dto.Trickplay = map[string]any{}
 		dto.MediaStreams = []mediaStreamDTO{}
 	}
 
 	return dto
 }
 
-// stubDetailPerson, stubDetailMediaSource, and stubDetailMediaStream are the
-// single placeholder elements injected into a list-mapped DTO by
-// stubDetailListFields when the client requested a detail-only Fields value
-// but the endpoint (currently Resume) deliberately skips the per-item
-// GetItemDetail fetch. Using a non-empty single-element slice keeps the
-// field present in JSON regardless of the omitempty tag, so strict client
-// deserializers see the same shape they'd get from a populated catalog
-// (every real item has at least one media source, stream, and cast/crew
-// entry — the empty-array case never happens in practice, so we should not
-// rely on omitempty doing anything useful for these fields).
-//
-// The values are minimal: each carries the required (non-omitempty) fields
-// only. Clients that consume this data downstream will see a single source
-// with a stub ID, a single Video stream at index 0, and a single placeholder
-// person. The stub is a FALLBACK, not a no-op: Infuse and SenPlayer build
-// their Continue Watching rows from the listing's MediaSources, so pages
-// within the detail-upgrade cap get real sources (upgradeProgressPageToDetail)
-// and only overflow/error entries see the stub — which must therefore still
-// look playable and serialize collections as empty, never null.
-var (
-	stubDetailPerson      = personDTO{ID: "0", Name: ""}
-	stubDetailMediaSource = mediaSourceDTO{ID: "0"}
-	stubDetailMediaStream = mediaStreamDTO{Index: 0, Type: "Video"}
-)
-
-// stubDetailListFields sets the four detail-only fields on a list-mapped DTO
-// to single-element placeholder slices when the client requested them via
-// Fields=People|Chapters|MediaStreams|MediaSources. Used by the Resume/NextUp
-// scan phase, which deliberately skips per-item GetItemDetail fanout; the
-// returned page is then re-mapped through the real detail path
-// (upgradeProgressPageToDetail), so these stubs reach clients only for
-// entries past the detail-upgrade cap or whose detail fetch failed.
-func stubDetailListFields(dto *baseItemDTO, fields map[string]bool) {
-	if len(fields) == 0 {
-		return
+// criticRating is Jellyfin's CriticRating, which clients render as the Rotten
+// Tomatoes percentage: the stored critic score, when the administrator shows
+// that source on title pages.
+func (m *mapper) criticRating(score *int) *float64 {
+	if score == nil || *score < 0 || *score > 100 {
+		return nil
 	}
-	if fields["people"] && dto.People == nil {
-		dto.People = []personDTO{stubDetailPerson}
+	if !m.ratings.shows(models.RatingSourceRTCritic) {
+		return nil
 	}
-	if fields["chapters"] && dto.Chapters == nil {
-		// Constructed fresh per call because map values are reference-typed
-		// and could be mutated by downstream code.
-		dto.Chapters = []map[string]any{{"Name": "", "StartPositionTicks": int64(0)}}
-	}
-	if fields["mediastreams"] && dto.MediaStreams == nil {
-		dto.MediaStreams = []mediaStreamDTO{stubDetailMediaStream}
-	}
-	if fields["mediasources"] && dto.MediaSources == nil {
-		// The stub must still look PLAYABLE: some clients (SenPlayer) decide
-		// whether to render a Resume row entry from the listing's
-		// MediaSources, and an all-false playability stub makes them drop
-		// every item. Keep the stub ID ("0" — never a registered media source
-		// owner) but mirror the shape detailMediaSourceDTO produces; the real
-		// source set is still refetched via /Items/{id}/PlaybackInfo on play.
-		src := stubDetailMediaSource
-		src.Protocol = "File"
-		src.Type = "Default"
-		src.VideoType = "VideoFile"
-		src.Name = dto.Name
-		src.RunTimeTicks = dto.RunTimeTicks
-		src.SupportsTranscoding = true
-		src.SupportsDirectStream = true
-		src.SupportsDirectPlay = true
-		src.SupportsProbing = true
-		src.TranscodingSubProtocol = "hls"
-		src.MediaStreams = []mediaStreamDTO{stubDetailMediaStream}
-		// Real servers never serialize these as JSON null (always []/{});
-		// strict client deserializers fail the whole response on a null
-		// array, which empties the Resume/NextUp rows entirely.
-		src.Formats = []string{}
-		src.RequiredHTTPHeaders = map[string]string{}
-		src.MediaAttachments = []map[string]any{}
-		dto.MediaSources = []mediaSourceDTO{src}
-	}
+	v := float64(*score)
+	return &v
 }
 
 // itemFromDetail maps a detail payload into a full baseItemDTO, including every
@@ -307,10 +309,12 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		Type:              item.Type,
 		Title:             item.Title,
 		SortTitle:         item.SortTitle,
+		OriginalLanguage:  item.OriginalLanguage,
 		Year:              item.Year,
 		Genres:            item.Genres,
 		ContentRating:     item.ContentRating,
 		RatingIMDB:        item.RatingIMDB,
+		RatingRTCritic:    item.RatingRTCritic,
 		Overview:          item.Overview,
 		PosterURL:         item.PosterURL,
 		BackdropURL:       item.BackdropURL,
@@ -318,6 +322,7 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		PosterThumbhash:   item.PosterThumbhash,
 		BackdropPath:      item.BackdropPath,
 		BackdropThumbhash: item.BackdropThumbhash,
+		LogoURL:           item.LogoURL,
 		LogoPath:          item.LogoPath,
 		UpdatedAt:         item.UpdatedAt,
 		SeasonCount:       item.SeasonCount,
@@ -332,28 +337,44 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		TmdbID:            item.TmdbID,
 		TvdbID:            item.TvdbID,
 		UserData:          item.UserData,
+		// Cached artwork paths that seed the image tags.
+		BannerPath:         item.BannerPath,
+		ThumbPath:          item.ThumbPath,
+		ClearArtPath:       item.ClearArtPath,
+		DiscPath:           item.DiscPath,
+		ExtraBackdropPaths: item.ExtraBackdropPaths,
 	}, isFavorite, progress, allDetailFields)
 
 	if wantField("people") {
 		dto.People = make([]personDTO, 0, len(item.Cast)+len(item.Crew))
 		for _, cast := range item.Cast {
 			personID, _ := strconv.ParseInt(cast.PersonID, 10, 64)
+			routeID := m.codec.EncodeIntID(EncodedIDPerson, personID)
+			var primaryTag string
+			if cast.PhotoURL != "" {
+				primaryTag = personPrimaryImageTag(m.imageTagSigner, routeID, cast.PhotoPath, cast.PhotoThumbhash)
+			}
 			dto.People = append(dto.People, personDTO{
-				ID:              m.codec.EncodeIntID(EncodedIDPerson, personID),
+				ID:              routeID,
 				Name:            cast.Name,
 				Role:            cast.Character,
 				Type:            "Actor",
-				PrimaryImageTag: tagValue(cast.PhotoURL),
+				PrimaryImageTag: primaryTag,
 			})
 		}
 		for _, crew := range item.Crew {
 			personID, _ := strconv.ParseInt(crew.PersonID, 10, 64)
+			routeID := m.codec.EncodeIntID(EncodedIDPerson, personID)
+			var primaryTag string
+			if crew.PhotoURL != "" {
+				primaryTag = personPrimaryImageTag(m.imageTagSigner, routeID, crew.PhotoPath, crew.PhotoThumbhash)
+			}
 			dto.People = append(dto.People, personDTO{
-				ID:              m.codec.EncodeIntID(EncodedIDPerson, personID),
+				ID:              routeID,
 				Name:            crew.Name,
 				Role:            crew.Job,
 				Type:            crew.Job,
-				PrimaryImageTag: tagValue(crew.PhotoURL),
+				PrimaryImageTag: primaryTag,
 			})
 		}
 	}
@@ -376,9 +397,8 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 	dto.OriginalTitle = firstNonEmpty(item.OriginalTitle, item.Title)
 	dto.SortName = firstNonEmpty(item.SortTitle, item.OriginalTitle, item.Title)
 	dto.ForcedSortName = dto.SortName
-	dto.CriticRating = item.RatingTMDB
 	dto.Studios = m.namePairs(item.Studios, EncodedIDStudio)
-	dto.ProductionLocations = append([]string{}, item.Countries...)
+	dto.ProductionLocations = append([]string{}, lang.UniqueCountries(item.Countries)...)
 	if item.Tagline != "" {
 		dto.Taglines = []string{item.Tagline}
 	}
@@ -406,7 +426,7 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		if len(firstVersion.VideoTracks) > 0 {
 			dto.Width = firstVersion.VideoTracks[0].Width
 			dto.Height = firstVersion.VideoTracks[0].Height
-			dto.IsHD = firstVersion.VideoTracks[0].Height >= 720 || firstVersion.VideoTracks[0].Width >= 1280
+			dto.IsHD = isHDVideo(firstVersion.VideoTracks[0])
 		}
 		routeItemID := m.codec.EncodeStringID(EncodedIDItem, item.ContentID)
 		wantMediaSources := wantField("mediasources")
@@ -414,27 +434,23 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		if wantMediaSources {
 			dto.MediaSources = make([]mediaSourceDTO, 0, len(item.Versions))
 		}
-		// Register every version's file ID as owned by this item, even when the
-		// caller didn't ask for MediaSources/MediaStreams. Skipping this breaks
-		// later /Items/{mediaSourceId} lookups (LookupMediaSourceOwner returns
-		// ok=false → 404) whenever the detail was first materialized through a
-		// list endpoint without those Fields.
-		for _, version := range item.Versions {
-			m.codec.RegisterMediaSourceOwner(int64(version.FileID), item.ContentID)
-			if !wantMediaSources && !wantMediaStreams {
-				continue
-			}
-			sourceID := m.codec.EncodeIntID(EncodedIDMediaSource, int64(version.FileID))
-			streams := buildMediaStreams(routeItemID, sourceID, version)
-			if wantMediaStreams {
-				dto.MediaStreams = append(dto.MediaStreams, streams...)
-			}
-			if wantMediaSources {
-				dto.MediaSources = append(dto.MediaSources, detailMediaSourceDTO(sourceID, version, streams))
+		if wantMediaSources || wantMediaStreams {
+			for _, version := range item.Versions {
+				sourceID := m.codec.EncodeIntID(EncodedIDMediaSource, int64(version.FileID))
+				streams := buildMediaStreams(routeItemID, sourceID, version)
+				if wantMediaStreams {
+					dto.MediaStreams = append(dto.MediaStreams, streams...)
+				}
+				if wantMediaSources {
+					dto.MediaSources = append(dto.MediaSources, detailMediaSourceDTO(sourceID, version, streams))
+				}
 			}
 		}
 		if wantField("chapters") {
 			dto.Chapters = compatChapters(firstVersion.Chapters, firstVersion.AddedAt)
+		}
+		if wantField("trickplay") {
+			dto.Trickplay = m.compatTrickplay(item.Versions)
 		}
 	} else if isPlayableItemType(item.Type) {
 		// Provider-metadata-only (unaired/missing) item: version data is
@@ -442,15 +458,66 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 		// itemFromList with Jellyfin's Virtual contract.
 		applyPlayableLocation(&dto, false)
 	}
-	slog.Info("jellycompat item detail mapped",
-		"content_id", item.ContentID,
-		"type", item.Type,
-		"is_folder", dto.IsFolder,
-		"media_type", dto.MediaType,
-		"versions", len(item.Versions),
-		"media_sources", len(dto.MediaSources),
-	)
+	// A requested MediaSources on a playable item without a present version
+	// is [], as in Jellyfin; series and seasons have no media sources.
+	if wantField("mediasources") && isPlayableItemType(item.Type) && dto.MediaSources == nil {
+		dto.MediaSources = []mediaSourceDTO{}
+	}
+	if !allFields {
+		dropUnrequestedEmptyLists(&dto, wantField)
+	}
 	return dto
+}
+
+// dropUnrequestedEmptyLists leaves an empty list field out of a list
+// response unless Fields asked for it. The detail mapping fills every list
+// field, and an empty one would otherwise be sent as [], which Jellyfin sends
+// only for requested fields. Non-empty values are left as they were.
+func dropUnrequestedEmptyLists(dto *baseItemDTO, wantField func(string) bool) {
+	if !wantField("genres") {
+		dto.Genres = nilIfEmpty(dto.Genres)
+		dto.GenreItems = nilIfEmpty(dto.GenreItems)
+	}
+	if !wantField("studios") {
+		dto.Studios = nilIfEmpty(dto.Studios)
+	}
+	if !wantField("tags") {
+		dto.Tags = nilIfEmpty(dto.Tags)
+	}
+	if !wantField("taglines") {
+		dto.Taglines = nilIfEmpty(dto.Taglines)
+	}
+	if !wantField("productionlocations") {
+		dto.ProductionLocations = nilIfEmpty(dto.ProductionLocations)
+	}
+	if !wantField("externalurls") {
+		dto.ExternalURLs = nilIfEmpty(dto.ExternalURLs)
+	}
+	if !wantField("remotetrailers") {
+		dto.RemoteTrailers = nilIfEmpty(dto.RemoteTrailers)
+	}
+	if !wantField("settings") {
+		dto.LockedFields = nilIfEmpty(dto.LockedFields)
+	}
+	if !wantField("people") {
+		dto.People = nilIfEmpty(dto.People)
+	}
+	if !wantField("chapters") {
+		dto.Chapters = nilIfEmpty(dto.Chapters)
+	}
+	if !wantField("mediasources") {
+		dto.MediaSources = nilIfEmpty(dto.MediaSources)
+	}
+	if !wantField("mediastreams") {
+		dto.MediaStreams = nilIfEmpty(dto.MediaStreams)
+	}
+}
+
+func nilIfEmpty[T any](values []T) []T {
+	if len(values) == 0 {
+		return nil
+	}
+	return values
 }
 
 func (m *mapper) seasonFromUpstream(season upstreamSeason, seriesID string, isFavorite bool) baseItemDTO {
@@ -463,7 +530,7 @@ func (m *mapper) seasonFromUpstream(season upstreamSeason, seriesID string, isFa
 		ImageTags:          map[string]string{},
 		SeriesID:           m.codec.EncodeStringID(EncodedIDItem, seriesID),
 		ParentID:           m.codec.EncodeStringID(EncodedIDItem, seriesID),
-		UserData:           userDataDTO(m.codec.EncodeStringID(EncodedIDSeason, season.ContentID), season.UserData, isFavorite, nil),
+		UserData:           userDataDTO(m.codec.EncodeStringID(EncodedIDSeason, season.ContentID), true, season.UserData, isFavorite, nil),
 		ChildCount:         season.EpisodeCount,
 		RecursiveItemCount: season.EpisodeCount,
 	}
@@ -488,7 +555,7 @@ func (m *mapper) episodeFromUpstream(ep upstreamEpisode, isFavorite bool, progre
 		RunTimeTicks: runtimeTicks(ep.DurationSeconds, ep.Runtime),
 		ImageTags:    map[string]string{},
 		SeriesName:   ep.SeriesTitle,
-		UserData:     userDataDTO(m.codec.EncodeStringID(EncodedIDItem, ep.ContentID), ep.UserData, isFavorite, progress),
+		UserData:     userDataDTO(m.codec.EncodeStringID(EncodedIDItem, ep.ContentID), false, ep.UserData, isFavorite, progress),
 	}
 	applyPlayableLocation(&dto, ep.HasMediaFiles == nil || *ep.HasMediaFiles)
 	dto.ProviderIDs = providerIDMap(ep.ImdbID, ep.TmdbID, ep.TvdbID)
@@ -518,11 +585,15 @@ type seriesImageSet struct {
 	BackdropURL       string
 	BackdropPath      string
 	BackdropThumbhash string
+	LogoURL           string
+	LogoPath          string
 	UpdatedAt         time.Time
 }
 
 // applySeriesImages sets series/parent image tags on an episode DTO so clients
-// can display the series poster and backdrop in Continue Watching / Next Up.
+// can display the series poster, backdrop and logo in Continue Watching / Next
+// Up and the player. Jellyfin points an episode's ParentLogoItemId at its
+// series; clients read the show logo from there, never from the episode.
 func (m *mapper) applySeriesImages(dto *baseItemDTO, series seriesImageSet) {
 	if dto.SeriesID == "" {
 		return
@@ -532,6 +603,10 @@ func (m *mapper) applySeriesImages(dto *baseItemDTO, series seriesImageSet) {
 			imageTagSeed(series.ContentID, "Primary", compatCardImageSize, series.PosterPath, series.PosterThumbhash, series.UpdatedAt),
 			series.PosterURL,
 		)
+		if dto.ParentPrimaryImageItemID == "" {
+			dto.ParentPrimaryImageItemID = dto.SeriesID
+			dto.ParentPrimaryImageTag = dto.SeriesPrimaryImageTag
+		}
 	}
 	if series.BackdropURL != "" {
 		tag := m.imageTagSigner.Tag(
@@ -543,15 +618,39 @@ func (m *mapper) applySeriesImages(dto *baseItemDTO, series seriesImageSet) {
 		dto.ParentThumbImageTag = tag
 		dto.ParentThumbItemID = dto.SeriesID
 	}
+	if series.LogoURL != "" {
+		// Seeded as the series' own ImageTags["Logo"] is, so both name one
+		// cached image.
+		dto.ParentLogoItemID = dto.SeriesID
+		dto.ParentLogoImageTag = m.imageTagSigner.Tag(
+			imageTagSeed(series.ContentID, "Logo", compatCardImageSize, series.LogoPath, "", series.UpdatedAt),
+			series.LogoURL,
+		)
+	}
 }
 
-func userDataDTO(itemID string, data *catalog.SeasonUserData, isFavorite bool, progress *upstreamProgress) *itemUserDataDTO {
+// applySeasonPrimaryImage points an episode's parent poster at its season,
+// as Jellyfin 12 does, when the season has a poster of its own. Otherwise the
+// series poster set by applySeriesImages stays the parent poster. The tag seed
+// matches seasonFromUpstream so the season image route accepts it.
+func (m *mapper) applySeasonPrimaryImage(dto *baseItemDTO, season seriesImageSet) {
+	if season.ContentID == "" || season.PosterURL == "" {
+		return
+	}
+	dto.ParentPrimaryImageItemID = m.codec.EncodeStringID(EncodedIDSeason, season.ContentID)
+	dto.ParentPrimaryImageTag = m.imageTagSigner.Tag(
+		imageTagSeed(season.ContentID, "Primary", compatCardImageSize, season.PosterPath, season.PosterThumbhash, season.UpdatedAt),
+		season.PosterURL,
+	)
+}
+
+func userDataDTO(itemID string, isFolder bool, data *catalog.SeasonUserData, isFavorite bool, progress *upstreamProgress) *itemUserDataDTO {
 	dto := &itemUserDataDTO{IsFavorite: isFavorite, ItemID: itemID, Key: itemID}
 
 	if data != nil {
 		pos := clampResumeSeconds(data.PositionSeconds, data.DurationSeconds)
 		dto.PlaybackPositionTicks = secondsToTicks(pos)
-		dto.PlayedPercentage = playedPercentage(pos, data.DurationSeconds, data.Played)
+		dto.PlayedPercentage = playedPercentage(pos, data.DurationSeconds)
 		dto.Played = data.Played
 		dto.UnplayedItemCount = data.UnplayedCount
 		if data.Played {
@@ -563,7 +662,7 @@ func userDataDTO(itemID string, data *catalog.SeasonUserData, isFavorite bool, p
 		pos := clampResumeSeconds(progress.PositionSeconds, progress.DurationSeconds)
 		played := dto.Played || progress.Completed
 		dto.PlaybackPositionTicks = secondsToTicks(pos)
-		dto.PlayedPercentage = playedPercentage(pos, progress.DurationSeconds, played)
+		dto.PlayedPercentage = playedPercentage(pos, progress.DurationSeconds)
 		dto.Played = played
 		if played {
 			dto.PlayCount = 1
@@ -571,18 +670,22 @@ func userDataDTO(itemID string, data *catalog.SeasonUserData, isFavorite bool, p
 		dto.LastPlayedDate = progress.UpdatedAt
 	}
 
+	// Jellyfin folders report the share of children played, so a played
+	// series or season reports 100.
+	if isFolder && dto.Played {
+		dto.PlayedPercentage = 100
+	}
+
 	return dto
 }
 
 // playedPercentage derives PlayedPercentage from the same clamped position
-// used for PlaybackPositionTicks so the two fields can never disagree. A
-// played item at rest (position 0, no resume point) reports 100 so clients
-// rendering progress from the DTO show it fully watched; a rewatch in flight
+// used for PlaybackPositionTicks so the two fields can never disagree. Like
+// Jellyfin, a video with no resume point reports 0, which omits the field,
+// even when it is played: clients that draw a bar for any positive value
+// would otherwise show a full bar on every watched item. A rewatch in flight
 // reports its live fraction.
-func playedPercentage(clampedPos, duration float64, played bool) float64 {
-	if played && clampedPos == 0 {
-		return 100
-	}
+func playedPercentage(clampedPos, duration float64) float64 {
 	if duration <= 0 {
 		return 0
 	}
@@ -679,6 +782,12 @@ func primaryAspectRatio(native string) *float64 {
 	default:
 		return nil
 	}
+}
+
+// isHDVideo reports Jellyfin's IsHD for a video track: 720 lines and up, as
+// Jellyfin 12 reports it (a 1280x536 scope encode is not HD there).
+func isHDVideo(track models.VideoTrack) bool {
+	return track.Height >= 720
 }
 
 func versionsHaveSubtitles(versions []catalog.FileVersion) bool {
@@ -846,6 +955,26 @@ func imageTagSeed(routeID, imageType, size, rawPath, thumbhash string, updatedAt
 	return strings.Join(parts, "\x00")
 }
 
+// personImageTagSeed is the signed-tag seed for a person headshot. Tags built
+// from it are minted only in responses that already passed a visible-credit
+// check, so a matching tag lets anonymous <img> requests (Jellyfin Web sends no
+// auth on image GETs) load the photo without a session. The photo path and
+// thumbhash change with the photo, so a replaced photo gets a new tag and the
+// old one stops authorizing it.
+func personImageTagSeed(routeID, photoPath, thumbhash string) string {
+	normalize := func(v string) string {
+		if v = strings.TrimSpace(v); v == "-" {
+			return ""
+		}
+		return v
+	}
+	return strings.Join([]string{"person", strings.TrimSpace(routeID), "primary", normalize(photoPath), normalize(thumbhash)}, "\x00")
+}
+
+func personPrimaryImageTag(signer *imageTagSigner, routeID, photoPath, thumbhash string) string {
+	return signer.Tag(personImageTagSeed(routeID, photoPath, thumbhash), "")
+}
+
 func tagValue(raw string) string {
 	if raw == "" {
 		return ""
@@ -903,7 +1032,7 @@ func detailMediaSourceDTO(sourceID string, version catalog.FileVersion, streams 
 		Formats:                             []string{strings.ToLower(version.Container)},
 		RequiredHTTPHeaders:                 map[string]string{},
 		MediaAttachments:                    []map[string]any{},
-		TranscodingSubProtocol:              "hls",
+		TranscodingSubProtocol:              compatStreamProtocolHTTP,
 		Bitrate:                             version.Bitrate * 1000,
 		DefaultAudioStreamIndex:             defaultAudioStreamIndex(version),
 		DefaultSubtitleStreamIndex:          defaultSubtitleStreamIndex(version),
@@ -911,31 +1040,44 @@ func detailMediaSourceDTO(sourceID string, version catalog.FileVersion, streams 
 	}
 }
 
+// Every compat user is a non-administrator (see userDTO), and only a viewer
+// who may curate metadata sees where a file lives or what it is called. So a
+// media source is named by its edition and quality, and its path is a stand-in
+// that keeps only the container's extension.
+
+// mediaSourceName names a version for a client's version picker: its edition,
+// then its resolution, video codec and dynamic range ("Extended - 2160p HEVC
+// HDR").
 func mediaSourceName(version catalog.FileVersion) string {
-	name := strings.TrimSpace(version.FileName)
-	if name == "" {
-		name = filepath.Base(version.FilePath)
+	var quality []string
+	for _, part := range []string{strings.TrimSpace(version.Resolution), strings.ToUpper(strings.TrimSpace(version.CodecVideo))} {
+		if part != "" {
+			quality = append(quality, part)
+		}
 	}
-	if name == "" {
-		return ""
+	if version.HDR {
+		quality = append(quality, "HDR")
 	}
-	ext := filepath.Ext(name)
-	return strings.TrimSuffix(name, ext)
+	parts := make([]string, 0, 2)
+	if edition := strings.TrimSpace(version.EditionRaw); edition != "" {
+		parts = append(parts, edition)
+	}
+	if len(quality) > 0 {
+		parts = append(parts, strings.Join(quality, " "))
+	}
+	return strings.Join(parts, " - ")
 }
 
+// compatMediaPath is a version's stand-in path, /silo/{file id}.{container}.
 func compatMediaPath(version catalog.FileVersion) string {
-	if strings.TrimSpace(version.FilePath) != "" {
-		return version.FilePath
-	}
-	name := mediaSourceName(version)
-	if name == "" {
+	if version.FileID <= 0 {
 		return ""
 	}
-	ext := strings.ToLower(strings.TrimSpace(version.Container))
-	if ext == "" {
-		return filepath.ToSlash(filepath.Join("/silo", name))
+	name := strconv.Itoa(version.FileID)
+	if ext := strings.ToLower(strings.TrimSpace(version.Container)); ext != "" {
+		name += "." + ext
 	}
-	return filepath.ToSlash(filepath.Join("/silo", name+"."+ext))
+	return "/silo/" + name
 }
 
 func formatCompatTime(value time.Time) string {
@@ -968,4 +1110,62 @@ func nonNilStrings(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// compatTrickplay is Jellyfin's Trickplay member: for each media source with
+// published seek-bar previews, its one width. Nil when no version has any.
+func (m *mapper) compatTrickplay(versions []catalog.FileVersion) map[string]map[string]trickplayInfoDTO {
+	var out map[string]map[string]trickplayInfoDTO
+	for _, version := range versions {
+		grid := version.Trickplay
+		if grid == nil {
+			continue
+		}
+		if out == nil {
+			out = map[string]map[string]trickplayInfoDTO{}
+		}
+		sourceID := m.codec.EncodeIntID(EncodedIDMediaSource, int64(version.FileID))
+		out[sourceID] = map[string]trickplayInfoDTO{strconv.Itoa(grid.Width): {
+			Width: grid.Width, Height: grid.Height, TileWidth: grid.TileColumns, TileHeight: grid.TileRows,
+			ThumbnailCount: grid.ThumbnailCount, Interval: grid.IntervalMS, Bandwidth: grid.Bandwidth,
+		}}
+	}
+	return out
+}
+
+// applyExtraImageTags advertises a movie's or series' banner, thumb, clear art
+// (Jellyfin's Art) and disc art in ImageTags, and its backdrops after the
+// primary in BackdropImageTags, so BackdropImageTags[i] names
+// /Items/{id}/Images/Backdrop/{i}. The tags are seeded by cached path, so they
+// change with the image, not with each presigned URL. Jellyfin clients fall
+// back to the backdrop for a thumb they are not offered.
+func (m *mapper) applyExtraImageTags(dto *baseItemDTO, item upstreamListItem) {
+	if item.Type != "movie" && item.Type != "series" {
+		return
+	}
+	for _, art := range []struct{ imageType, path string }{
+		{compatImageBanner, item.BannerPath},
+		{compatImageThumb, item.ThumbPath},
+		{compatImageArt, item.ClearArtPath},
+		{compatImageDisc, item.DiscPath},
+	} {
+		if art.path == "" {
+			continue
+		}
+		dto.ImageTags[art.imageType] = m.imageTagSigner.Tag(
+			imageTagSeed(item.ContentID, art.imageType, compatCardImageSize, art.path, "", item.UpdatedAt),
+			"",
+		)
+	}
+	// Without a primary there is no Backdrop/0, so the extra indexes would
+	// name the wrong images.
+	if len(dto.BackdropImageTags) == 0 {
+		return
+	}
+	for i, path := range item.ExtraBackdropPaths {
+		dto.BackdropImageTags = append(dto.BackdropImageTags, m.imageTagSigner.Tag(
+			imageTagSeed(item.ContentID, compatBackdropImageType+"/"+strconv.Itoa(i+1), compatCardImageSize, path, "", item.UpdatedAt),
+			"",
+		))
+	}
 }

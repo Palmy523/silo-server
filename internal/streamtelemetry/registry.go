@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,11 +80,17 @@ func NewRegistry(cfg Config, store SnapshotStore, logger *slog.Logger) *Registry
 	if cfg.PublisherEpoch == 0 {
 		cfg.PublisherEpoch = now().UnixNano()
 	}
+	cfg.NodeID = strings.Clone(cfg.NodeID)
+	cfg.PublisherID = strings.Clone(cfg.PublisherID)
 	if store == nil {
 		store = NewLocalStore()
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if !retainedConfigFits(cfg) {
+		cfg.Enabled = false
+		logger.Warn("stream telemetry disabled: internal retained-record bounds exceeded")
 	}
 	r := &Registry{cfg: cfg, store: store, logger: logger, seed: maphash.MakeSeed(), transfers: make(map[string]*transfer), stop: make(chan struct{}), done: make(chan struct{})}
 	for i := range r.shards {
@@ -94,6 +101,10 @@ func NewRegistry(cfg Config, store SnapshotStore, logger *slog.Logger) *Registry
 }
 
 func (r *Registry) Enabled() bool { return r != nil && r.cfg.Enabled }
+
+// Distributed reports that snapshots are published and read through Redis, so
+// the merged view covers every process; otherwise it holds only this one.
+func (r *Registry) Distributed() bool { return r != nil && r.cfg.Distributed }
 
 // ViewTTL exposes the resolved bounded-staleness window so the view cache can be
 // built from the config this registry already parsed, rather than reading and
@@ -125,7 +136,17 @@ func reserve(counter *atomic.Int64, max int64) bool {
 }
 
 func (r *Registry) begin(route MediaRoute, capture CaptureSet) *Observation {
+	capture = normalizeCapture(capture)
 	obs := newObservation(r, route, capture)
+	if !validText(route.Method, maxTagBytes) || !validText(route.Pattern, maxPatternBytes) || !validText(string(route.Role), maxTagBytes) || !validText(string(route.Class), maxTagBytes) {
+		obs.countingOnly = true
+		r.drop("invalid telemetry route metadata")
+		return obs
+	}
+	obs.route.Method = strings.Clone(route.Method)
+	obs.route.Pattern = strings.Clone(route.Pattern)
+	obs.route.Role = Role(strings.Clone(string(route.Role)))
+	obs.route.Class = Class(strings.Clone(string(route.Class)))
 	if reserve(&r.observationReservations, r.cfg.MaxObservations) {
 		obs.reserved = true
 	} else {
@@ -141,6 +162,14 @@ func (r *Registry) attach(obs *Observation, attachment Attachment) {
 	if obs.released || obs.countingOnly {
 		return
 	}
+	if !validAttachment(attachment) {
+		if obs.attachment == nil {
+			obs.countingOnly = true
+		}
+		r.drop("invalid telemetry attachment metadata")
+		return
+	}
+	attachment = cloneAttachment(attachment)
 	observedAt := obs.Capture.ReceivedAt
 	if observedAt.IsZero() {
 		observedAt = now()
@@ -264,7 +293,12 @@ func (r *Registry) attach(obs *Observation, attachment Attachment) {
 	if obs.Capture.UserAgent != "" {
 		s.userAgents.add(obs.Capture.UserAgent)
 	}
-	s.tokenIssuedSources[attachment.TokenIssuedAtSource]++
+	if obs.Capture.Transport.PathKind != "" {
+		s.transports.add(obs.Capture.Transport)
+	}
+	if !incrementBounded(s.tokenIssuedSources, attachment.TokenIssuedAtSource) {
+		r.drop("telemetry token source metadata omitted")
+	}
 	if !attachment.TokenIssuedAt.IsZero() {
 		s.tokenIssuedAts.add(attachment.TokenIssuedAt.UnixNano())
 	}
@@ -297,7 +331,9 @@ func (r *Registry) release(obs *Observation, outcome httpstream.StreamOutcome) {
 		t.bytesFolded += bytes
 		t.openObservations--
 		t.lastObservationEnd = now()
-		t.outcomes[outcome]++
+		if !incrementBounded(t.outcomes, outcome) {
+			r.drop("telemetry outcome metadata omitted")
+		}
 		delete(t.observations, obs.id)
 		t.mu.Unlock()
 	} else if target.session != nil {
@@ -307,7 +343,9 @@ func (r *Registry) release(obs *Observation, outcome httpstream.StreamOutcome) {
 		s.bytesFolded += bytes
 		s.openObservations--
 		s.lastObservationEnd = now()
-		s.outcomes[outcome]++
+		if !incrementBounded(s.outcomes, outcome) {
+			r.drop("telemetry outcome metadata omitted")
+		}
 		if activity := s.routes[routeID(obs.Capture.Method, obs.Capture.Pattern)]; activity != nil {
 			activity.Open--
 			activity.BytesFolded += bytes
@@ -350,14 +388,18 @@ func (r *Registry) truncatedAt(at time.Time) bool {
 	if last == 0 {
 		return false
 	}
-	window := r.cfg.Freshness
-	if window <= 0 {
-		window = defaultFreshness
-	}
 	if at.IsZero() {
 		at = now()
 	}
-	return at.Sub(time.Unix(0, last)) < window
+	return at.Sub(time.Unix(0, last)) < r.freshness()
+}
+
+// freshness is how long a published snapshot stays current.
+func (r *Registry) freshness() time.Duration {
+	if r.cfg.Freshness <= 0 {
+		return defaultFreshness
+	}
+	return r.cfg.Freshness
 }
 
 // maxPendingRealtimePerShard spreads the session budget over the shards so held
@@ -393,6 +435,11 @@ func (r *Registry) SetRealtimeConnection(sessionID string, connected bool) {
 	if r == nil || !r.cfg.Enabled || sessionID == "" {
 		return
 	}
+	if !validText(sessionID, maxIdentityBytes) {
+		r.drop("invalid telemetry realtime session id")
+		return
+	}
+	sessionID = strings.Clone(sessionID)
 	shard := r.shard(sessionID)
 	shard.Lock()
 	if s := shard.sessions[sessionID]; s != nil {
@@ -427,10 +474,21 @@ func (r *Registry) Start(ctx context.Context) {
 					return
 				case <-r.stop:
 					return
-				case sweepStart := <-ticker.C:
-					snapshot := r.sweep(sweepStart)
+				case <-ticker.C:
+					// Stamp the sweep when it runs, not with the tick: after a slow
+					// publish the queued tick is already old, and a snapshot dated
+					// with it would land stale.
+					snapshot := r.sweep(now())
 					snapshot.Sequence = r.sequence.Add(1)
-					if err := r.store.Publish(ctx, snapshot); err != nil {
+					// A publish that takes longer than Freshness lands a snapshot
+					// readers already treat as stale, so waiting longer buys
+					// nothing; without a deadline a stalled Redis connection blocks
+					// this loop and every later publish. The deadline only reaches
+					// the socket on a client with ContextTimeoutEnabled.
+					publishCtx, cancel := context.WithTimeout(ctx, r.freshness())
+					err := r.store.Publish(publishCtx, snapshot)
+					cancel()
+					if err != nil {
 						r.warnRateLimited("failed to publish stream telemetry snapshot", &r.lastPublishWarnUnixNano, "error", err)
 					}
 				}

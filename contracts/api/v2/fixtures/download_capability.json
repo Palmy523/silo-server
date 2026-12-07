@@ -1,5 +1,5 @@
 {
-  "revision": "1853df1e1f7083404c017150f6c9fdc89a2dd1d248ed46ca990c2643a0003c36",
+  "revision": "320314e115aea81028873c8f40b8929eb63c75e2b740032428b746a34aafa2af",
   "state": "available",
   "allowed": true,
   "bounded_creation": true,
@@ -13,11 +13,35 @@
   "proxy_delivery": false,
   "ordered_status": true,
   "quality_presets": [
-    "original"
+    "original",
+    "10mbps",
+    "2mbps"
   ],
-  "transcode_enabled": false,
-  "transcode_user_allowed": false,
+  "quality_options": [
+    {
+      "preset": "original"
+    },
+    {
+      "preset": "10mbps",
+      "bitrate_kbps": 10000,
+      "max_height": 1080
+    },
+    {
+      "preset": "2mbps",
+      "bitrate_kbps": 2000,
+      "max_height": 720
+    }
+  ],
+  "transcode_enabled": true,
+  "transcode_user_allowed": true,
   "season_download": false,
   "series_monitoring": false,
-  "monitoring_modes": []
+  "monitoring_modes": [],
+  "bulk_quality": true,
+  "monitor_quality": true,
+  "batch_version": true,
+  "preparation_progress": true,
+  "direct_download_links": false,
+  "prepare_again": true,
+  "revoked_removes_local": true
 }

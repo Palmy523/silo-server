@@ -13,6 +13,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"github.com/Silo-Server/silo-server/internal/auditmutation"
 	"github.com/Silo-Server/silo-server/internal/policy"
 )
 
@@ -50,8 +51,11 @@ var classes = map[Class]bool{
 const (
 	metaClass           = "silo.class"
 	metaPermission      = "silo.permission"
+	metaLibraryScoped   = "silo.library_scoped"
 	metaDemoRestricted  = "silo.demo_restricted"
+	metaSameOrigin      = "silo.same_origin"
 	metaProfileOptional = "silo.profile_optional"
+	metaHouseholdGate   = "silo.household_profile_gate"
 	metaMaxBodyBytes    = "silo.max_body_bytes"
 	metaRateLimitBucket = "silo.rate_limit_bucket"
 	metaGuarded         = "silo.guarded"
@@ -59,6 +63,8 @@ const (
 	metaCreateOnly      = "silo.create_only"
 	metaRetrySafety     = "silo.retry_safety"
 	metaDeprecation     = "silo.deprecation"
+	metaBlankBodyAbsent = "silo.blank_body_absent"
+	metaBodyNoMediaType = "silo.body_no_media_type"
 	// metaIdentityOnly marks an operation whose output declares an ETag: its
 	// responses are served identity-encoded (IdentityEncoded), so a request
 	// that forbids identity is refused up front (encodingGuard).
@@ -138,15 +144,42 @@ type Operation struct {
 	// engine's permissions. metadata_curation is item-scoped: its gate reads
 	// the {id} path parameter, so an operation naming it must declare one.
 	Permission string
+	// LibraryScoped runs the permission's library gate instead of its item
+	// gate, for an operation with no single target item, such as a listing.
+	// The gate records the caller's library scope (for metadata_curation,
+	// access.MetadataCurationScope) and the handler holds its results to it.
+	LibraryScoped bool
 	// DemoRestricted marks a mutation that demo mode refuses to non-admins.
 	// It is refused on reads and on ClassPublic, where no gate runs.
 	DemoRestricted bool
+	// SameOrigin is for an operation that acts on what the request itself is
+	// rather than on a credential it carries: its network identity, or a
+	// server with no administrator yet. Its preflight is not granted and its
+	// answers carry no CORS (cors.go), so a page on another origin can neither
+	// send it JSON nor read the answer, and its gate refuses a request whose
+	// Fetch Metadata names another site before any other gate, the rate
+	// limiter included.
+	SameOrigin bool
 	// ProfileOptional, on a ClassProfileScoped operation, accepts an absent
 	// X-Profile-Id: viewer access still resolves and judges a present header,
 	// but the profile-required gate is not run, as on the v1 routes whose
 	// group runs viewer access without RequireProfile (profiles, devices).
 	// The handler then decides what an account-scoped caller may do.
+	// An operation that reads or acts on catalog content also sets
+	// HouseholdProfileGate; any other is listed as exempt, with its reason,
+	// in TestHouseholdProfileGateCoversProfileOptionalOperations.
 	ProfileOptional bool
+	// HouseholdProfileGate narrows an absent X-Profile-Id on an operation
+	// that serves catalog content: when any profile on the account is
+	// PIN-protected or access-restricted (access.HouseholdRequiresProfile),
+	// the request is refused with the missing-header validation problem
+	// rather than answered at the account's own, broader limits. Accounts
+	// whose profiles are all unrestricted, and API keys, keep account scope.
+	// It is for a ProfileOptional ClassProfileScoped operation, or a
+	// ClassPermissionGated one, whose gates also accept an absent header.
+	// Capability probes, profile selection and account operations leave it
+	// unset: they must work before a profile is chosen.
+	HouseholdProfileGate bool
 	// MaxBodyBytes lowers this operation's structured-body cap; 0 takes
 	// MaxJSONBodyBytes. Set it here rather than on the embedded Huma
 	// operation: Register applies the framework's off-by-one convention and
@@ -201,6 +234,27 @@ type Operation struct {
 	// Deprecation retires the operation through the RFC 9745 / RFC 8594
 	// header flow (see Deprecation). Nil means not deprecated.
 	Deprecation *Deprecation
+	// BlankBodyIsAbsent, on an operation with an optional body, treats an
+	// empty or whitespace-only body as no body whatever its Content-Type. It
+	// is for an operation that gained an optional body after clients were
+	// already calling it bodiless, so those calls keep working; only a
+	// non-blank body must be application/json.
+	BlankBodyIsAbsent bool
+	// Audited opts a mutation outside /admin into domain audit rows: the
+	// account, permission and credential actions its service records through
+	// auditmutation (docs/admin-api.md, "Account and permission audit
+	// details"). Every /admin operation records them already; any other
+	// operation, and every v1 route, records request rows only.
+	Audited bool
+	// BodyMayLackMediaType accepts a body sent with no Content-Type header, for
+	// a client whose HTTP stack sends none. The operation must read and decode
+	// the body itself; a Content-Type that is present is still checked.
+	BodyMayLackMediaType bool
+}
+
+type routeKey struct {
+	method string
+	path   string
 }
 
 // Registry is the deterministic registration surface. Domain files call
@@ -208,9 +262,17 @@ type Operation struct {
 type Registry struct {
 	api  huma.API
 	deps Dependencies
+	// fromSnapshot is true while registering base routes against
+	// sharedRuntimeSchemas: it skips startup validation and base-only OpenAPI
+	// documentation passes (declaredResponseDescriptions,
+	// documentCapabilityScope, documentConcurrencyResponses) that already ran
+	// when building the snapshot and GenerateOpenAPI.
+	fromSnapshot bool
 
 	mu                      sync.Mutex
 	ops                     []Declared
+	sameOriginPaths         []string
+	routes                  map[routeKey]struct{}
 	publicCapabilitySchemas map[string]bool
 }
 
@@ -225,6 +287,7 @@ type Declared struct {
 	Conditional bool
 	CreateOnly  bool
 	RetrySafety RetrySafety
+	Audited     bool
 }
 
 // Declared lists every registered operation, sorted by method then path.
@@ -246,43 +309,47 @@ func (reg *Registry) Declared() []Declared {
 // not a request failure.
 func Register[I, O any](reg *Registry, op Operation, handler func(context.Context, *I) (*O, error)) {
 	handler = prepareCapabilityOperation(&op, handler)
-	if err := checkOperation(op); err != nil {
-		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	if op.Audited {
+		audited := handler
+		handler = func(ctx context.Context, in *I) (*O, error) {
+			return audited(auditmutation.WithDomainAudit(ctx), in)
+		}
 	}
 	var in I
-	if err := checkInput(reflect.TypeOf(in)); err != nil {
-		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
-	}
 	var out O
-	if err := checkEnums(reflect.TypeOf(out)); err != nil {
-		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
-	}
-	if err := checkConcurrencyShape(op, reflect.TypeOf(in), reflect.TypeOf(out)); err != nil {
-		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	inType := reflect.TypeOf(in)
+	outType := reflect.TypeOf(out)
+	if !reg.fromSnapshot {
+		validateRegistration(op, inType, outType)
 	}
 	if op.Metadata == nil {
 		op.Metadata = map[string]any{}
 	}
 	op.Metadata[metaClass] = op.Class
 	op.Metadata[metaPermission] = op.Permission
+	op.Metadata[metaLibraryScoped] = op.LibraryScoped
 	op.Metadata[metaDemoRestricted] = op.DemoRestricted
+	op.Metadata[metaSameOrigin] = op.SameOrigin
 	op.Metadata[metaProfileOptional] = op.ProfileOptional
+	op.Metadata[metaHouseholdGate] = op.HouseholdProfileGate
 	op.Metadata[metaRateLimitBucket] = op.RateLimitBucket
 	op.Metadata[metaGuarded] = op.Guarded
 	op.Metadata[metaConditional] = op.Conditional
 	op.Metadata[metaCreateOnly] = op.CreateOnly
 	op.Metadata[metaRetrySafety] = string(op.RetrySafety)
+	op.Metadata[metaBlankBodyAbsent] = op.BlankBodyIsAbsent
+	op.Metadata[metaBodyNoMediaType] = op.BodyMayLackMediaType
 	if op.Deprecation != nil {
 		op.Metadata[metaDeprecation] = op.Deprecation
 	}
-	op.Metadata[metaIdentityOnly] = op.GuardedReceipt || declaresHeader(reflect.TypeOf(out), etagField)
-	documentDeclaration(&op, reflect.TypeOf(in))
+	op.Metadata[metaIdentityOnly] = op.GuardedReceipt || declaresHeader(outType, etagField)
+	documentDeclaration(&op, inType)
 	limit := op.MaxBodyBytes
 	if limit == 0 {
 		limit = MaxJSONBodyBytes
 	}
 	op.Metadata[metaMaxBodyBytes] = limit
-	if name := multipartFormName(reflect.TypeOf(in)); name != "" {
+	if name := multipartFormName(inType); name != "" {
 		op.Metadata[metaFormSchema] = name
 	}
 	// Huma reads through a LimitReader and reports "too large" when the count
@@ -295,19 +362,59 @@ func Register[I, O any](reg *Registry, op Operation, handler func(context.Contex
 			op.BodyReadTimeout = reg.deps.bodyReadTimeout
 		}
 	}
-	reg.mu.Lock()
-	reg.ops = append(reg.ops, Declared{Method: op.Method, Path: op.Path, OperationID: op.OperationID, Class: op.Class,
-		Guarded: op.Guarded, Conditional: op.Conditional, CreateOnly: op.CreateOnly, RetrySafety: op.RetrySafety})
-	reg.mu.Unlock()
+	reg.recordDeclared(Declared{Method: op.Method, Path: op.Path, OperationID: op.OperationID, Class: op.Class,
+		Guarded: op.Guarded, Conditional: op.Conditional, CreateOnly: op.CreateOnly, RetrySafety: op.RetrySafety, Audited: op.Audited})
+	if op.SameOrigin {
+		reg.mu.Lock()
+		reg.sameOriginPaths = append(reg.sameOriginPaths, op.Path)
+		reg.mu.Unlock()
+	}
 	// Huma's defineErrors rewrites every status in Errors with the bare
 	// http.StatusText, and the registration's Responses map is shared with
 	// the copy it rewrites, so the declared descriptions are read first and
 	// restored after.
-	descriptions := declaredResponseDescriptions(op)
+	var descriptions map[string]string
+	if !reg.fromSnapshot {
+		descriptions = declaredResponseDescriptions(op)
+	}
 	huma.Register(reg.api, op.Operation, handler)
-	documentCapabilityScope(reg, op, reflect.TypeFor[O]())
-	documentDeclaredResponseDescriptions(reg.api.OpenAPI(), op, descriptions)
-	documentConcurrencyResponses(reg.api.OpenAPI(), op)
+	if !reg.fromSnapshot {
+		documentCapabilityScope(reg, op, outType)
+		documentDeclaredResponseDescriptions(reg.api.OpenAPI(), op, descriptions)
+		documentConcurrencyResponses(reg.api.OpenAPI(), op)
+	}
+}
+
+func validateRegistration(op Operation, inType, outType reflect.Type) {
+	if err := checkOperation(op); err != nil {
+		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	}
+	if err := checkInput(inType); err != nil {
+		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	}
+	if err := checkEnums(outType); err != nil {
+		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	}
+	if err := checkConcurrencyShape(op, inType, outType); err != nil {
+		panic(fmt.Sprintf("apiv2: %s: %v", op.OperationID, err))
+	}
+}
+
+func (reg *Registry) recordDeclared(d Declared) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	reg.ops = append(reg.ops, d)
+	if reg.routes == nil {
+		reg.routes = make(map[routeKey]struct{}, 256)
+	}
+	reg.routes[routeKey{method: d.Method, path: d.Path}] = struct{}{}
+}
+
+func (reg *Registry) hasDeclaredRoute(method, path string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	_, ok := reg.routes[routeKey{method: method, path: path}]
+	return ok
 }
 
 // multipartFormName returns the form type name of an input whose RawBody is
@@ -337,6 +444,9 @@ func checkOperation(op Operation) error {
 	if !strings.HasPrefix(op.Path, Prefix+"/") {
 		return fmt.Errorf("path %q must start with %s/", op.Path, Prefix)
 	}
+	if op.Audited && (!isMutatingMethod(op.Method) || strings.HasPrefix(op.Path, Prefix+"/admin/")) {
+		return fmt.Errorf("audited operations are mutations outside %s/admin, which records domain actions already", Prefix)
+	}
 	if strings.HasSuffix(op.Path, "/") {
 		return fmt.Errorf("path %q must not end with a slash", op.Path)
 	}
@@ -349,7 +459,10 @@ func checkOperation(op Operation) error {
 	if op.Permission != "" && !knownPermissions[op.Permission] {
 		return fmt.Errorf("permission %q is not a policy permission; a name the policy engine does not know decides nothing", op.Permission)
 	}
-	if op.Permission == policy.PermissionMetadataCuration && !declaresPathParam(op.Path, "id") {
+	if op.LibraryScoped && op.Permission != policy.PermissionMetadataCuration {
+		return fmt.Errorf("library scope is only defined for permission %s", policy.PermissionMetadataCuration)
+	}
+	if op.Permission == policy.PermissionMetadataCuration && !op.LibraryScoped && !declaresPathParam(op.Path, "id") {
 		return fmt.Errorf("permission %s is item scoped and its gate reads the {id} path parameter, "+
 			"but path %q declares none", policy.PermissionMetadataCuration, op.Path)
 	}
@@ -361,6 +474,9 @@ func checkOperation(op Operation) error {
 	}
 	if op.ProfileOptional && op.Class != ClassProfileScoped {
 		return fmt.Errorf("profile optional is only meaningful on class %s", ClassProfileScoped)
+	}
+	if op.HouseholdProfileGate && op.Class != ClassPermissionGated && (op.Class != ClassProfileScoped || !op.ProfileOptional) {
+		return fmt.Errorf("household profile gate narrows an absent X-Profile-Id; it needs a profile-optional %s or a %s operation", ClassProfileScoped, ClassPermissionGated)
 	}
 	if op.MaxBodyBytes < 0 {
 		return fmt.Errorf("max body bytes %d must not be negative", op.MaxBodyBytes)
@@ -713,6 +829,18 @@ func (reg *Registry) AllowedMethods(path string) []string {
 	}
 	sort.Strings(rest)
 	return append(out, rest...)
+}
+
+// sameOriginPath reports whether path is an instance of a SameOrigin
+// operation's path. Few operations set it, so the scan is cheap enough for
+// every request.
+func (reg *Registry) sameOriginPath(path string) bool {
+	for _, pattern := range reg.sameOriginPaths {
+		if pathMatches(pattern, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // pathMatches reports whether a concrete request path is an instance of a

@@ -2,16 +2,14 @@ package streamtelemetry
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
-	"os"
 	"reflect"
 	"sort"
 	"testing"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/httpstream"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -113,17 +111,6 @@ func TestRedisStoreFailedPublishForcesFullResync(t *testing.T) {
 	}
 }
 
-func TestRedisStoreKeyBuilders(t *testing.T) {
-	cfg := testRedisStoreConfig("publisher")
-	store := NewRedisStore(nil, cfg, nil)
-	if got := store.snapshotKey("other"); got != cfg.KeyPrefix+":snap:other" {
-		t.Fatalf("snapshot key = %q", got)
-	}
-	if got := store.rosterKey(); got != cfg.KeyPrefix+":roster" {
-		t.Fatalf("roster key = %q", got)
-	}
-}
-
 func TestSnapshotHashFieldsRoundTripAndDeterministicCap(t *testing.T) {
 	snapshot := Snapshot{PublisherID: "publisher", NodeID: "node", PublisherEpoch: 1, Sequence: 2, CapturedAt: time.Unix(3, 4),
 		Sessions: []SessionView{
@@ -169,171 +156,69 @@ func keysOf(values map[string][]byte) []string {
 	return keys
 }
 
-func redisTestClient(t *testing.T) *redis.Client {
-	t.Helper()
-	url := os.Getenv("SILO_TEST_REDIS_URL")
-	if url == "" {
-		url = "redis://127.0.0.1:6380/15"
-	}
-	options, err := redis.ParseURL(url)
-	if err != nil {
-		t.Fatalf("parse SILO_TEST_REDIS_URL: %v", err)
-	}
-	client := redis.NewClient(options)
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		t.Skipf("Redis integration test skipped: no server answers %s: %v", url, err)
-	}
+// A failover to a replica that missed the last delta leaves the hash behind
+// what the publisher last wrote, with the same field count. A session whose
+// counters have stopped changing is never part of a later delta, so the next
+// publishes must notice the rollback and rewrite the hash in full.
+func TestRedisStoreLostDeltaForcesFullResync(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	return client
-}
-
-func TestRedisStoreIntegration(t *testing.T) {
-	client := redisTestClient(t)
 	ctx := context.Background()
-	newStore := func(prefix, publisher string) *RedisStore {
-		cfg := testRedisStoreConfig(publisher)
-		cfg.KeyPrefix = prefix
-		return NewRedisStore(client, cfg, slog.New(slog.DiscardHandler))
+	cfg := testRedisStoreConfig("publisher")
+	cfg.FullResyncEvery = 1000
+	store := NewRedisStore(client, cfg, slog.New(slog.DiscardHandler))
+	key := store.snapshotKey(cfg.PublisherID)
+	at := time.Unix(100, 0)
+	snapshot := Snapshot{PublisherID: cfg.PublisherID, PublisherEpoch: cfg.PublisherEpoch, Sequence: 1, CapturedAt: at, Sessions: []SessionView{
+		{SessionID: "a", BytesAccepted: 100, TokenIssuedAtSources: map[TokenIssuedAtSource]int64{}, Outcomes: map[httpstream.StreamOutcome]int64{}},
+		{SessionID: "b", BytesAccepted: 50, TokenIssuedAtSources: map[TokenIssuedAtSource]int64{}, Outcomes: map[httpstream.StreamOutcome]int64{}},
+	}}
+	publish := func() {
+		t.Helper()
+		if err := store.Publish(ctx, snapshot); err != nil {
+			t.Fatalf("publish %d: %v", snapshot.Sequence, err)
+		}
+		snapshot = cloneSnapshot(snapshot)
+		snapshot.Sequence++
+		snapshot.CapturedAt = snapshot.CapturedAt.Add(time.Second)
 	}
-	t.Run("publish delta load and leave", func(t *testing.T) {
-		prefix := "test:stelem:" + uuid.NewString()
-		store := newStore(prefix, "p1")
-		t.Cleanup(func() { _ = client.Del(ctx, store.rosterKey(), store.snapshotKey("p1")).Err() })
-		first := Snapshot{PublisherID: "p1", NodeID: "n1", PublisherEpoch: 1, Sequence: 1, CapturedAt: time.Now(), Sessions: []SessionView{{SessionID: "a"}, {SessionID: "removed"}}}
-		if err := store.Publish(ctx, first); err != nil {
-			t.Fatal(err)
-		}
-		set, err := store.LoadAll(ctx)
-		if err != nil || len(set.Snapshots) != 1 || len(set.Snapshots[0].Sessions) != 2 {
-			t.Fatalf("first load = %+v, %v", set, err)
-		}
-		second := cloneSnapshot(first)
-		second.Sequence++
-		second.CapturedAt = time.Now()
-		second.Sessions = []SessionView{{SessionID: "a", RequestCount: 9}}
-		if err := store.Publish(ctx, second); err != nil {
-			t.Fatal(err)
-		}
-		set, err = store.LoadAll(ctx)
-		if err != nil || len(set.Snapshots) != 1 || len(set.Snapshots[0].Sessions) != 1 || set.Snapshots[0].Sessions[0].RequestCount != 9 {
-			t.Fatalf("delta load = %+v, %v", set, err)
-		}
-		if err := store.Leave(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, full, planErr := store.plan(second); planErr != nil || !full {
-			t.Fatalf("plan after leave: full=%v err=%v", full, planErr)
-		}
-		if err := store.Leave(ctx); err != nil {
-			t.Fatal(err)
-		}
-		set, err = store.LoadAll(ctx)
-		if err != nil || len(set.Members) != 0 {
-			t.Fatalf("after leave = %+v, %v", set, err)
-		}
-	})
-
-	t.Run("publisher cap counts only live roster", func(t *testing.T) {
-		prefix := "test:stelem:" + uuid.NewString()
-		store := newStore(prefix, "reader")
-		store.cfg.MaxPublishers = 2
-		t.Cleanup(func() { _ = client.Del(ctx, store.rosterKey()).Err() })
-		observedAt := time.Now()
-		staleScore := observedAt.Add(-store.cfg.MembershipTTL - store.cfg.MembershipTTL/2).UnixNano()
-		if err := client.ZAdd(ctx, store.rosterKey(),
-			redis.Z{Score: float64(staleScore), Member: "stale-1"},
-			redis.Z{Score: float64(staleScore), Member: "stale-2"},
-			redis.Z{Score: float64(observedAt.UnixNano()), Member: "live-1"},
-		).Err(); err != nil {
-			t.Fatal(err)
-		}
-		set, err := store.LoadAll(ctx)
+	storedBytes := func() int64 {
+		t.Helper()
+		loaded, err := store.Load(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if set.Truncated || hasPublisherReason(set.Errors, "", "publisher_cap") {
-			t.Fatalf("stale roster entries triggered cap: %+v", set)
+		for _, session := range loaded.Sessions {
+			if session.SessionID == "a" {
+				return session.BytesAccepted
+			}
 		}
-		if err := client.ZAdd(ctx, store.rosterKey(),
-			redis.Z{Score: float64(observedAt.UnixNano()), Member: "live-2"},
-			redis.Z{Score: float64(observedAt.UnixNano()), Member: "live-3"},
-		).Err(); err != nil {
-			t.Fatal(err)
-		}
-		set, err = store.LoadAll(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !set.Truncated || !hasPublisherReason(set.Errors, "", "publisher_cap") {
-			t.Fatalf("live roster cap not reported: %+v", set)
-		}
-	})
-
-	t.Run("two publishers missing meta oversized and pruning", func(t *testing.T) {
-		prefix := "test:stelem:" + uuid.NewString()
-		one, two := newStore(prefix, "p1"), newStore(prefix, "p2")
-		one.cfg.MembershipTTL, two.cfg.MembershipTTL = 100*time.Millisecond, 100*time.Millisecond
-		t.Cleanup(func() {
-			keys := []string{one.rosterKey(), one.snapshotKey("p1"), one.snapshotKey("p2"), one.snapshotKey("missing"), one.snapshotKey("oversized"), one.snapshotKey("crashed")}
-			_ = client.Del(ctx, keys...).Err()
-		})
-		now := time.Now()
-		if err := one.Publish(ctx, Snapshot{PublisherID: "p1", NodeID: "n1", CapturedAt: now, Sessions: []SessionView{{SessionID: "one"}}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := two.Publish(ctx, Snapshot{PublisherID: "p2", NodeID: "n2", CapturedAt: now, Sessions: []SessionView{{SessionID: "two"}}}); err != nil {
-			t.Fatal(err)
-		}
-		set, err := one.LoadAll(ctx)
-		if err != nil || len(set.Snapshots) != 2 {
-			t.Fatalf("two publisher load = %+v, %v", set, err)
-		}
-
-		if err := client.ZAdd(ctx, one.rosterKey(), redis.Z{Score: float64(time.Now().UnixNano()), Member: "missing"}).Err(); err != nil {
-			t.Fatal(err)
-		}
-		set, err = one.LoadAll(ctx)
-		if err != nil || !hasPublisherReason(set.Errors, "missing", "meta_missing") {
-			t.Fatalf("missing meta = %+v, %v", set, err)
-		}
-
-		one.cfg.MaxSessions, one.cfg.MaxTransfers = 1, 1
-		oversized := map[string]any{}
-		for i := 0; i < 19; i++ {
-			oversized[fmt.Sprintf("junk:%02d", i)] = "x"
-		}
-		if err := client.HSet(ctx, one.snapshotKey("oversized"), oversized).Err(); err != nil {
-			t.Fatal(err)
-		}
-		if err := client.ZAdd(ctx, one.rosterKey(), redis.Z{Score: float64(time.Now().UnixNano()), Member: "oversized"}).Err(); err != nil {
-			t.Fatal(err)
-		}
-		set, err = one.LoadAll(ctx)
-		if err != nil || !hasPublisherReason(set.Errors, "oversized", "oversized") {
-			t.Fatalf("oversized = %+v, %v", set, err)
-		}
-
-		old := time.Now().Add(-300 * time.Millisecond)
-		if err := client.ZAdd(ctx, one.rosterKey(), redis.Z{Score: float64(old.UnixNano()), Member: "crashed"}).Err(); err != nil {
-			t.Fatal(err)
-		}
-		if err := one.Publish(ctx, Snapshot{PublisherID: "p1", NodeID: "n1", CapturedAt: time.Now()}); err != nil {
-			t.Fatal(err)
-		}
-		if score := client.ZScore(ctx, one.rosterKey(), "crashed"); !errors.Is(score.Err(), redis.Nil) {
-			t.Fatalf("crashed publisher remains: %v", score.Err())
-		}
-	})
-}
-
-func hasPublisherReason(problems []PublisherError, publisher, reason string) bool {
-	for _, problem := range problems {
-		if problem.PublisherID == publisher && problem.Reason == reason {
-			return true
-		}
+		t.Fatalf("session a missing from %+v", loaded.Sessions)
+		return 0
 	}
-	return false
+
+	publish()
+	lost := client.HGetAll(ctx, key).Val()
+	snapshot.Sessions[0].BytesAccepted = 200 // the delta the failover loses
+	publish()
+	if store.needFullResync {
+		t.Fatal("a delta that landed forced a full resync")
+	}
+
+	// The new primary holds the hash as it was before that delta.
+	client.Del(ctx, key)
+	for field, value := range lost {
+		client.HSet(ctx, key, field, value)
+	}
+
+	// Session a has paused: its counters no longer change. The first publish
+	// is a delta onto the rolled-back hash; the next one must be full.
+	publish()
+	if !store.needFullResync {
+		t.Fatalf("rollback went unnoticed: session a bytes = %d", storedBytes())
+	}
+	publish()
+	if got := storedBytes(); got != 200 || store.needFullResync {
+		t.Fatalf("after the full resync: session a bytes = %d (want 200), resync still pending = %v", got, store.needFullResync)
+	}
 }

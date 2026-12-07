@@ -59,6 +59,8 @@ type SettingsContractCapabilities struct {
 	SupportsBatchedEffective bool     `json:"supports_batched_effective" doc:"Whether the effective resolver accepts a batch of keys" example:"true"`
 	SupportsIdempotentWrites bool     `json:"supports_idempotent_writes" doc:"Whether repeating a value write converges on the same state" example:"true"`
 	SupportsAtomicShortcuts  bool     `json:"supports_atomic_shortcuts" doc:"Whether navigation shortcut list mutations are atomic" example:"true"`
+	SupportsDeviceRename     bool     `json:"supports_device_rename" doc:"Whether updateDevice can give a device a custom name, which listDevices returns as custom_name" example:"true"`
+	SupportsOverlayImages    bool     `json:"supports_overlay_images" doc:"Whether this server keeps a card overlay image library: getOverlayConfig lists it and card overlay documents may name its images" example:"true"`
 }
 
 // SettingsContractCapabilitiesOutput is the getSettingsContractCapabilities
@@ -74,10 +76,12 @@ type SettingsContractCapabilitiesOutput struct {
 // QuickActionsEnabled are defaults for profiles that have not chosen; an
 // explicit profile setting overrides them either way.
 type OverlayConfig struct {
-	Enabled             bool   `json:"enabled" doc:"Whether card overlays are enabled server-wide" example:"true"`
-	Defaults            string `json:"defaults,omitempty" doc:"Administrator-chosen overlay defaults document; absent when none is set" example:"{\"badges\":true}"`
-	QuickActionsEnabled bool   `json:"quick_actions_enabled" doc:"Default for profiles that have not chosen whether cards show quick actions" example:"false"`
-	QuickActionsDefault string `json:"quick_actions_default" doc:"Default quick-action mode; one of the ui.card_quick_actions values in the settings contract" example:"both"`
+	Enabled               bool           `json:"enabled" doc:"Whether card overlays are enabled server-wide" example:"true"`
+	Defaults              string         `json:"defaults,omitempty" doc:"Administrator-chosen overlay defaults document; absent when none is set" example:"{\"badges\":true}"`
+	QuickActionsEnabled   bool           `json:"quick_actions_enabled" doc:"Default for profiles that have not chosen whether cards show quick actions" example:"false"`
+	QuickActionsDefault   string         `json:"quick_actions_default" doc:"Default quick-action mode; one of the ui.card_quick_actions values in the settings contract" example:"both"`
+	Images                []OverlayImage `json:"images" doc:"Images administrators uploaded for badges, in upload order; card overlay documents name them by ref"`
+	ImageUploadsAvailable bool           `json:"image_uploads_available" doc:"Whether this server has the asset storage uploadAdminOverlayImage needs" example:"true"`
 }
 
 // OverlayConfigOutput is the getOverlayConfig response.
@@ -133,7 +137,7 @@ type EffectiveSubtitleAppearanceInput struct {
 
 // SubtitleAppearanceDeviceOverride is the value a device stores.
 type SubtitleAppearanceDeviceOverride struct {
-	Value string `json:"value" required:"true" doc:"The subtitle appearance as a JSON document; the server validates only that it is JSON" example:"{\"fontSize\":\"xxlarge\"}"`
+	Value string `json:"value" required:"true" doc:"The subtitle appearance as a JSON document; it must satisfy the settings contract's subtitle-appearance schema" example:"{\"fontSize\":\"xxlarge\"}"`
 }
 
 // SubtitleAppearanceDeviceOverrideInput is the
@@ -434,6 +438,8 @@ func (reg *Registry) getSettingsContractCapabilities(ctx context.Context, _ *Cap
 		SupportsBatchedEffective: view.SupportsBatchedEffective,
 		SupportsIdempotentWrites: view.SupportsIdempotentWrites,
 		SupportsAtomicShortcuts:  view.SupportsAtomicShortcuts,
+		SupportsDeviceRename:     reg.deps.DeviceSettings != nil,
+		SupportsOverlayImages:    reg.deps.OverlayImages != nil,
 	}}, nil
 }
 
@@ -442,13 +448,16 @@ func (reg *Registry) getOverlayConfig(ctx context.Context, _ *struct{}) (*Overla
 		return nil, unavailable("settings")
 	}
 	view := reg.deps.Settings.OverlayConfig(ctx)
+	images, uploadsAvailable := reg.overlayImagesFor(ctx)
 	return &OverlayConfigOutput{
 		CacheControl: cachePrivateNoCache,
 		Body: OverlayConfig{
-			Enabled:             view.Enabled,
-			Defaults:            view.Defaults,
-			QuickActionsEnabled: view.QuickActionsEnabled,
-			QuickActionsDefault: view.QuickActionsDefault,
+			Enabled:               view.Enabled,
+			Defaults:              view.Defaults,
+			QuickActionsEnabled:   view.QuickActionsEnabled,
+			QuickActionsDefault:   view.QuickActionsDefault,
+			Images:                images,
+			ImageUploadsAvailable: uploadsAvailable,
 		},
 	}, nil
 }
@@ -473,8 +482,7 @@ func (reg *Registry) getEffectiveSubtitleAppearance(ctx context.Context, in *Eff
 	return &EffectiveSubtitleAppearanceOutput{Body: body}, nil
 }
 
-// updateSubtitleAppearanceDeviceOverride stores the override through the
-// same path as v1 PUT /settings/device/subtitle_appearance and answers with
+// updateSubtitleAppearanceDeviceOverride stores the override and answers with
 // the resolved appearance, the canonical representation after the write.
 func (reg *Registry) updateSubtitleAppearanceDeviceOverride(ctx context.Context, in *SubtitleAppearanceDeviceOverrideInput) (*EffectiveSubtitleAppearanceOutput, error) {
 	if reg.deps.Settings == nil {
@@ -850,7 +858,7 @@ type EffectiveSettingsQuery struct {
 	DeviceID       string   `query:"device_id" maxLength:"128" doc:"Another registered device of the profile to resolve for; absent means the declared device" example:"tv-1"`
 	LibraryIDs     []ID     `query:"library_ids,explode" maxItems:"200" doc:"Libraries whose profile_library values take part, one library_ids parameter per id" example:"[\"3\"]"`
 	SeriesIDs      []string `query:"series_ids,explode" maxItems:"200" doc:"Series whose profile_series values take part, one series_ids parameter per id" example:"[\"tv:12345\"]"`
-	ClientFamily   string   `header:"X-Silo-Client-Family" enum:"tv,mobile,tablet,desktop,web" doc:"The client family whose profile_client values take part; required when a requested key has that scope" example:"tv"`
+	ClientFamily   string   `header:"X-Silo-Client-Family" enum:"tv,mobile,tablet,desktop,web" doc:"The client family whose profile_client values take part; optional, and absence skips the profile_client layer" example:"tv"`
 	DeviceHeader   string   `header:"X-Silo-Device-Id" maxLength:"128" doc:"The client's stable device identifier; its profile_device values take part" example:"iphone-1"`
 	DeviceName     string   `header:"X-Silo-Device-Name" maxLength:"120" doc:"Optional display name recorded on the device registry" example:"Living room"`
 	DevicePlatform string   `header:"X-Silo-Device-Platform" maxLength:"40" doc:"Optional platform recorded on the device registry" example:"iOS"`
@@ -921,7 +929,7 @@ type EffectiveSettingsBatch struct {
 // profile_id, device_id, library_ids or series_ids parameters of
 // listEffectiveSettings; v1 read those on the batch route and ignored them.
 type EffectiveSettingsBatchTarget struct {
-	ClientFamily   string `header:"X-Silo-Client-Family" enum:"tv,mobile,tablet,desktop,web" doc:"The client family whose profile_client values take part; required when a requested key has that scope" example:"tv"`
+	ClientFamily   string `header:"X-Silo-Client-Family" enum:"tv,mobile,tablet,desktop,web" doc:"The client family whose profile_client values take part; optional, and absence skips the profile_client layer" example:"tv"`
 	DeviceHeader   string `header:"X-Silo-Device-Id" maxLength:"128" doc:"The client's stable device identifier; its profile_device values take part" example:"iphone-1"`
 	DeviceName     string `header:"X-Silo-Device-Name" maxLength:"120" doc:"Optional display name recorded on the device registry" example:"Living room"`
 	DevicePlatform string `header:"X-Silo-Device-Platform" maxLength:"40" doc:"Optional platform recorded on the device registry" example:"iOS"`
@@ -1111,15 +1119,11 @@ func (reg *Registry) listSettingValues(ctx context.Context, in *SettingValuesInp
 	}
 	items := make([]ExplicitSettingValue, 0, len(views))
 	for _, v := range views {
-		updatedAt, p := storedInstant(v.UpdatedAt)
+		item, p := explicitSettingValueOf(v)
 		if p != nil {
 			return nil, p
 		}
-		items = append(items, ExplicitSettingValue{
-			Key: v.Key, Scope: v.Scope, ProfileID: ID(v.ProfileID), ClientFamily: v.ClientFamily, DeviceID: v.DeviceID,
-			LibraryID: optionalIntID(v.LibraryID), SeriesID: v.SeriesID, IsSet: v.IsSet, Value: JSONValue(v.Value),
-			Revision: v.Revision, UpdatedAt: updatedAt,
-		})
+		items = append(items, item)
 	}
 	return &SettingValueCollectionOutput{Body: SettingValueCollection{
 		Collection: NewCollection(items), Revision: reg.deps.SettingValues.ContractRevision(),
@@ -1158,17 +1162,7 @@ func (reg *Registry) resolveEffectiveSettings(ctx context.Context, in *Effective
 		return nil, p
 	}
 	q := in.query(ctx, in.Body.Keys)
-	contexts := make([]handlers.EffectiveContextRequest, 0, len(in.Body.Contexts))
-	for _, c := range in.Body.Contexts {
-		req := handlers.EffectiveContextRequest{ContextID: c.ContextID, SeriesID: c.SeriesID}
-		if c.LibraryID != "" {
-			// The seam accepts a numeric string, which is what an ID is.
-			raw, _ := json.Marshal(string(c.LibraryID))
-			req.LibraryID = raw
-		}
-		contexts = append(contexts, req)
-	}
-	views, err := reg.deps.SettingValues.ResolveEffectiveSettingContexts(ctx, userID, q, contexts)
+	views, err := reg.deps.SettingValues.ResolveEffectiveSettingContexts(ctx, userID, q, effectiveContextRequests(in.Body.Contexts))
 	if err != nil {
 		return nil, settingValueProblem(err, map[string]string{fieldKeys: locationBodyKeys})
 	}

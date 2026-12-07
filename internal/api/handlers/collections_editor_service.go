@@ -29,7 +29,6 @@ type PersonalCollectionEditorView struct {
 	Revision   int64
 }
 type PersonalCollectionOrderView struct {
-	GroupID    *string
 	OrderedIDs []string
 	Revision   int64
 	HasMore    bool
@@ -40,6 +39,14 @@ type PersonalCollectionGroupEditorView struct {
 }
 
 func (h *CollectionHandler) PersonalCollectionEditor(ctx context.Context, userID int, profileID, id string) (PersonalCollectionEditorView, error) {
+	return h.PersonalCollectionEditorWithAccess(ctx, userID, profileID, id, AccessFilterFromContext(ctx, ""))
+}
+
+// PersonalCollectionEditorWithAccess is PersonalCollectionEditor for a
+// profile whose access filter the caller resolved (an administrator acting on
+// another account's profile): the item_count it carries is counted under
+// access.
+func (h *CollectionHandler) PersonalCollectionEditorWithAccess(ctx context.Context, userID int, profileID, id string, access catalog.AccessFilter) (PersonalCollectionEditorView, error) {
 	var out PersonalCollectionEditorView
 	store, err := h.storeProvider.ForUser(ctx, userID)
 	if err != nil {
@@ -53,7 +60,7 @@ func (h *CollectionHandler) PersonalCollectionEditor(ctx context.Context, userID
 	if err != nil {
 		return out, collectionPageError(err)
 	}
-	view, err := h.GetPersonalCollection(ctx, userID, profileID, id)
+	view, err := h.getPersonalCollection(ctx, userID, profileID, id, access)
 	if err != nil {
 		return out, err
 	}
@@ -65,15 +72,23 @@ func (h *CollectionHandler) PersonalCollectionEditor(ctx context.Context, userID
 		return out, collectionPageError(userstore.ErrCollectionChanged)
 	}
 	// This is the canonical editor representation. Presigned URLs are displayed
-	// from the collection listing and never participate in a strong validator.
-	view.PosterURL = ""
+	// from the collection listing and never participate in a strong validator,
+	// so the editor carries no poster of any kind. A collage's thumbhash goes
+	// too: the collage is built in the background and per viewer, so it
+	// changes without a revision.
+	if view.PosterIsCollage {
+		view.PosterThumbhash = ""
+	}
+	view.PosterURL, view.PosterIsCollage = "", false
 	out.Collection = view
 	out.Revision = rev
 	return out, nil
 }
 
-func (h *CollectionHandler) PersonalCollectionOrderEditor(ctx context.Context, userID int, profileID string, groupID *string) (PersonalCollectionOrderView, error) {
-	out := PersonalCollectionOrderView{GroupID: groupID, OrderedIDs: []string{}}
+// PersonalCollectionOrderEditor reads the profile's own collections in its
+// order.
+func (h *CollectionHandler) PersonalCollectionOrderEditor(ctx context.Context, userID int, profileID string) (PersonalCollectionOrderView, error) {
+	out := PersonalCollectionOrderView{OrderedIDs: []string{}}
 	store, err := h.storeProvider.ForUser(ctx, userID)
 	if err != nil {
 		return out, apiError(500, "internal_error", "Failed to access user store")
@@ -88,16 +103,15 @@ func (h *CollectionHandler) PersonalCollectionOrderEditor(ctx context.Context, u
 	if err != nil {
 		return out, err
 	}
-	view, err := h.ListPersonalCollections(ctx, userID, profileID)
+	// The order covers the profile's own collections, read from the store:
+	// it needs no member counts, so it never depends on resolving another
+	// owner's access. The store lists them first, in the profile's order.
+	collections, err := store.ListCollections(ctx, profileID)
 	if err != nil {
-		return out, err
+		return out, apiError(http.StatusInternalServerError, "internal_error", "Failed to list collections")
 	}
-	for _, c := range view.Collections {
-		same := c.GroupID == nil && groupID == nil
-		if c.GroupID != nil && groupID != nil {
-			same = *c.GroupID == *groupID
-		}
-		if same {
+	for _, c := range collections {
+		if c.CreatorProfileID == profileID {
 			out.OrderedIDs = append(out.OrderedIDs, c.ID)
 		}
 	}
@@ -159,6 +173,14 @@ func (h *CollectionHandler) PersonalCollectionGroupEditor(ctx context.Context, u
 	return PersonalCollectionGroupEditorView{}, apiError(http.StatusNotFound, "not_found", "Collection group not found")
 }
 func (h *CollectionHandler) PersonalCollectionItemsOrderEditor(ctx context.Context, userID int, profileID, id string) (PersonalCollectionOrderView, error) {
+	return h.PersonalCollectionItemsOrderEditorWithAccess(ctx, userID, profileID, id, AccessFilterFromContext(ctx, ""))
+}
+
+// PersonalCollectionItemsOrderEditorWithAccess is
+// PersonalCollectionItemsOrderEditor for a profile whose access filter the
+// caller resolved: the order is editable only when access reaches every item
+// in it.
+func (h *CollectionHandler) PersonalCollectionItemsOrderEditorWithAccess(ctx context.Context, userID int, profileID, id string, access catalog.AccessFilter) (PersonalCollectionOrderView, error) {
 	out := PersonalCollectionOrderView{OrderedIDs: []string{}}
 	store, c, err := h.personalCollectionStore(ctx, userID, profileID, id, true)
 	if err != nil {
@@ -198,7 +220,7 @@ func (h *CollectionHandler) PersonalCollectionItemsOrderEditor(ctx context.Conte
 		for _, item := range page.Items {
 			ids = append(ids, item.MediaItemID)
 		}
-		visible, err := reader.GetByIDsWithAccess(ctx, ids, AccessFilterFromContext(ctx, ""))
+		visible, err := reader.GetByIDsWithAccess(ctx, ids, access)
 		if err != nil {
 			return out, apiError(500, "internal_error", "Failed to validate collection items")
 		}
@@ -248,15 +270,15 @@ func reorderCollectionItemsWithRevision(ctx context.Context, s userstore.UserSto
 	}
 	return s.ReorderCollectionItems(ctx, id, ids)
 }
-func reorderCollectionsWithRevision(ctx context.Context, s userstore.UserStore, profile string, group *string, ids []string) error {
+func reorderCollectionsWithRevision(ctx context.Context, s userstore.UserStore, profile string, ids []string) error {
 	if expected := collectionExpectedRevision(ctx); expected != nil {
 		cas, e := mutationStore(s)
 		if e != nil {
 			return e
 		}
-		return cas.ReorderCollectionsIfRevision(ctx, profile, group, ids, *expected)
+		return cas.ReorderCollectionsIfRevision(ctx, profile, ids, *expected)
 	}
-	return s.ReorderCollections(ctx, profile, group, ids)
+	return s.ReorderCollections(ctx, profile, ids)
 }
 func updateCollectionGroupWithRevision(ctx context.Context, s userstore.UserStore, id string, name, slug *string, mode *userstore.GroupSortMode) (*userstore.CollectionGroup, error) {
 	if expected := collectionExpectedRevision(ctx); expected != nil {

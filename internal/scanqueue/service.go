@@ -22,9 +22,11 @@ import (
 const scanRunUnknown = "unknown"
 
 const (
-	defaultPollInterval      = 2 * time.Second
-	defaultHeartbeatInterval = 10 * time.Second
-	defaultStaleAfter        = 2 * time.Minute
+	defaultPollInterval        = 2 * time.Second
+	defaultMaxIdlePollInterval = 10 * time.Second
+	defaultHeartbeatInterval   = 10 * time.Second
+	defaultStaleCheckInterval  = 30 * time.Second
+	defaultStaleAfter          = 2 * time.Minute
 )
 
 type folderLoader interface {
@@ -46,8 +48,11 @@ type Service struct {
 	maxConcurrentLibraries int
 	maxConcurrentScoped    int
 	pollInterval           time.Duration
+	maxIdlePollInterval    time.Duration
 	heartbeatInterval      time.Duration
+	staleCheckInterval     time.Duration
 	staleAfter             time.Duration
+	wake                   chan struct{}
 	stop                   chan struct{}
 	stopOnce               sync.Once
 	runningMu              sync.Mutex
@@ -86,8 +91,11 @@ func NewService(
 		maxConcurrentLibraries: maxConcurrentLibraries,
 		maxConcurrentScoped:    maxConcurrentScoped,
 		pollInterval:           defaultPollInterval,
+		maxIdlePollInterval:    defaultMaxIdlePollInterval,
 		heartbeatInterval:      defaultHeartbeatInterval,
+		staleCheckInterval:     defaultStaleCheckInterval,
 		staleAfter:             defaultStaleAfter,
+		wake:                   make(chan struct{}, 1),
 		stop:                   make(chan struct{}),
 		runningCancels:         make(map[string]runningCancel),
 	}
@@ -99,9 +107,16 @@ func (s *Service) Start() {
 	}
 
 	go s.maintenanceLoop()
-	workerCount := s.maxConcurrentLibraries + s.maxConcurrentScoped
-	for i := 0; i < workerCount; i++ {
-		go s.workerLoop()
+	go s.dispatchLoop()
+}
+
+func (s *Service) wakeDispatcher() {
+	if s == nil || s.wake == nil {
+		return
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -134,26 +149,32 @@ func (s *Service) EnqueueScan(ctx context.Context, folderID int, mode, path, tri
 	if created {
 		s.publish(ctx, "scan.accepted", run)
 	}
+	if created || (run != nil && run.Status == StatusAccepted) {
+		s.wakeDispatcher()
+	}
 	return created, nil
 }
 
 func (s *Service) EnqueueScans(ctx context.Context, targets []scantrigger.Target) error {
-	_, _, err := s.enqueueScans(ctx, targets, nil)
+	_, err := s.enqueueScans(ctx, targets, nil)
 	return err
 }
 
-func (s *Service) EnqueueAutoscanScans(ctx context.Context, targets []scantrigger.Target, eventID int64) (int, int, error) {
+// EnqueueAutoscanScans enqueues targets linked to an autoscan event and
+// reports, per target and in order, which run covers it and whether that run
+// was created or an existing queued/running run for the same scope was reused.
+func (s *Service) EnqueueAutoscanScans(ctx context.Context, targets []scantrigger.Target, eventID int64) ([]scantrigger.EnqueueOutcome, error) {
 	return s.enqueueScans(ctx, targets, &eventID)
 }
 
-func (s *Service) enqueueScans(ctx context.Context, targets []scantrigger.Target, autoscanEventID *int64) (int, int, error) {
+func (s *Service) enqueueScans(ctx context.Context, targets []scantrigger.Target, autoscanEventID *int64) ([]scantrigger.EnqueueOutcome, error) {
 	if s == nil || s.repo == nil {
-		return 0, 0, fmt.Errorf("scan queue is not configured")
+		return nil, fmt.Errorf("scan queue is not configured")
 	}
 	inputs := make([]CreateInput, 0, len(targets))
 	for _, target := range targets {
 		if target.Folder == nil {
-			return 0, 0, fmt.Errorf("scan queue: target is missing folder")
+			return nil, fmt.Errorf("scan queue: target is missing folder")
 		}
 		inputs = append(inputs, CreateInput{
 			LibraryID:       target.Folder.ID,
@@ -165,19 +186,30 @@ func (s *Service) enqueueScans(ctx context.Context, targets []scantrigger.Target
 	}
 	runs, created, err := s.repo.CreateBatch(ctx, inputs)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	createdCount := 0
-	reusedCount := 0
+	outcomes := make([]scantrigger.EnqueueOutcome, 0, len(runs))
+	shouldWake := false
 	for i, run := range runs {
-		if i < len(created) && created[i] {
-			createdCount++
-			s.publish(ctx, "scan.accepted", run)
-		} else {
-			reusedCount++
+		outcome := scantrigger.EnqueueOutcome{Created: i < len(created) && created[i]}
+		if run != nil {
+			outcome.RunID = run.ID
+			// coalesceIntoActive owes a running run's scope one follow-up scan
+			// for queue-claimed triggers; that scan, not this run, covers it.
+			outcome.FollowUp = !outcome.Created && run.Status == StatusRunning && !isDirectTrigger(targets[i].Trigger)
 		}
+		if outcome.Created {
+			s.publish(ctx, "scan.accepted", run)
+		}
+		if outcome.Created || (run != nil && run.Status == StatusAccepted) {
+			shouldWake = true
+		}
+		outcomes = append(outcomes, outcome)
 	}
-	return createdCount, reusedCount, nil
+	if shouldWake {
+		s.wakeDispatcher()
+	}
+	return outcomes, nil
 }
 
 func (s *Service) CancelAcceptedByLibrary(ctx context.Context, libraryID int) (int, error) {
@@ -269,7 +301,11 @@ func (s *Service) listActive(ctx context.Context, limit int) ([]evt.ScanRun, err
 func (s *Service) maintenanceLoop() {
 	s.requeueStale()
 
-	ticker := time.NewTicker(s.heartbeatInterval)
+	interval := s.staleCheckInterval
+	if interval <= 0 {
+		interval = s.heartbeatInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -288,17 +324,16 @@ func (s *Service) requeueStale() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	staleBefore := time.Now().UTC().Add(-s.staleAfter)
 	// The two recoveries are independent: a failure to abandon stale direct runs
 	// must not disable requeueing of runs abandoned by a crashed queue worker.
-	if failed, err := s.repo.FailStaleDirect(ctx, staleBefore); err != nil {
+	if failed, err := s.repo.FailStaleDirect(ctx, s.staleAfter); err != nil {
 		slog.Warn("scan queue: failed to abandon stale direct runs", "error", err)
 	} else if failed > 0 {
 		workmetrics.Recovered("scan", int64(failed))
 		slog.Info("scan queue: failed abandoned direct runs", "count", failed)
 	}
 
-	requeued, err := s.repo.RequeueStaleRunning(ctx, staleBefore)
+	requeued, err := s.repo.RequeueStaleRunning(ctx, s.staleAfter)
 	if err != nil {
 		slog.Warn("scan queue: failed to requeue stale runs", "error", err)
 		return
@@ -306,45 +341,131 @@ func (s *Service) requeueStale() {
 	if requeued > 0 {
 		workmetrics.Recovered("scan", int64(requeued))
 		slog.Info("scan queue: requeued stale runs", "count", requeued)
+		s.wakeDispatcher()
 	}
 }
 
-func (s *Service) workerLoop() {
-	for {
+// stopped reports whether Stop() has been called or the application context
+// has ended. Unlike shuttingDown, it stops the dispatcher from claiming new
+// runs without treating in-flight scans as a process shutdown.
+func (s *Service) stopped() bool {
+	if s.appCtx != nil && s.appCtx.Err() != nil {
+		return true
+	}
+	select {
+	case <-s.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// dispatchLoop replaces N concurrent polling worker loops with one dispatcher
+// backed by a bounded worker semaphore. Local enqueues and worker completions
+// wake it immediately; when idle it backs off up to maxIdlePollInterval so an
+// empty queue does not keep multiple PostgreSQL connections warm.
+func (s *Service) dispatchLoop() {
+	workerCap := max(1, s.maxConcurrentLibraries+s.maxConcurrentScoped)
+	sem := make(chan struct{}, workerCap)
+
+	base := s.pollInterval
+	if base <= 0 {
+		base = defaultPollInterval
+	}
+	maxIdle := max(base, s.maxIdlePollInterval)
+	interval := base
+	woken := true
+	timer := time.NewTimer(interval)
+	timer.Stop()
+	defer timer.Stop()
+
+	for !s.stopped() {
+		// Wait directly for a worker slot when full; this never deadlocks even
+		// if s.wake is nil and ignores unrelated enqueues while full.
 		select {
 		case <-s.stop:
 			return
 		case <-s.appCtx.Done():
 			return
-		default:
+		case sem <- struct{}{}:
+		}
+		if s.stopped() {
+			<-sem
+			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		run, err := s.repo.ClaimNextAccepted(ctx, s.maxConcurrentLibraries, s.maxConcurrentScoped)
-		cancel()
-		if err != nil {
-			slog.Warn("scan queue: failed to claim run", "error", err)
-			s.wait()
+		claimedAny := false
+		holdingSlot := true
+		for !s.stopped() {
+			if !holdingSlot {
+				select {
+				case sem <- struct{}{}:
+					holdingSlot = true
+				default:
+					break
+				}
+				if !holdingSlot {
+					break
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			run, err := s.repo.ClaimNextAccepted(ctx, s.maxConcurrentLibraries, s.maxConcurrentScoped)
+			cancel()
+			if err != nil {
+				<-sem
+				holdingSlot = false
+				slog.Warn("scan queue: failed to claim run", "error", err)
+				break
+			}
+			if run == nil {
+				<-sem
+				holdingSlot = false
+				break
+			}
+
+			claimedAny = true
+			holdingSlot = false
+			go func(claimed *models.ScanRun) {
+				defer func() {
+					<-sem
+					s.wakeDispatcher()
+				}()
+				s.publish(context.Background(), "scan.started", claimed)
+				s.process(claimed)
+			}(run)
+		}
+		if holdingSlot {
+			<-sem
+		}
+		if s.stopped() {
+			return
+		}
+		if len(sem) == cap(sem) {
+			// Every slot is now busy; the top of the loop will block on sem.
+			interval = base
+			woken = true
 			continue
 		}
-		if run == nil {
-			s.wait()
-			continue
+
+		if claimedAny || woken {
+			interval = base
+		} else {
+			interval = min(interval*2, maxIdle)
 		}
-
-		s.publish(context.Background(), "scan.started", run)
-		s.process(run)
-	}
-}
-
-func (s *Service) wait() {
-	timer := time.NewTimer(s.pollInterval)
-	defer timer.Stop()
-
-	select {
-	case <-s.stop:
-	case <-s.appCtx.Done():
-	case <-timer.C:
+		woken = false
+		timer.Reset(interval)
+		select {
+		case <-s.stop:
+			return
+		case <-s.appCtx.Done():
+			return
+		case <-s.wake:
+			timer.Stop()
+			interval = base
+			woken = true
+		case <-timer.C:
+		}
 	}
 }
 
@@ -365,19 +486,29 @@ func (s *Service) process(run *models.ScanRun) {
 	ctx = libraryingest.WithProgressReporter(ctx, progressReporter.Report)
 
 	heartbeatStop := make(chan struct{})
-	go s.heartbeatLoop(ctx, run.ID, heartbeatStop)
-	defer close(heartbeatStop)
+	go s.heartbeatLoop(ctx, run, cancel, heartbeatStop)
+	// The heartbeat stops before the run's terminal write, so it cannot take
+	// that write for a lost claim.
+	stopHeartbeat := sync.OnceFunc(func() { close(heartbeatStop) })
+	defer stopHeartbeat()
 
 	folder, err := s.folders.GetByID(ctx, run.MediaFolderID)
 	switch {
 	case errors.Is(err, catalog.ErrFolderNotFound):
-		observation.Finish(s.cancelRun(run.ID))
+		stopHeartbeat()
+		observation.Finish(s.cancelRun(run))
+		return
+	case err != nil && s.shuttingDown():
+		stopHeartbeat()
+		observation.Finish(s.requeueRun(run))
 		return
 	case err != nil:
-		observation.Finish(s.failRun(run.ID, fmt.Errorf("load library for scan: %w", err)))
+		stopHeartbeat()
+		observation.Finish(s.failRun(run, fmt.Errorf("load library for scan: %w", err)))
 		return
 	case folder == nil || !folder.Enabled:
-		observation.Finish(s.cancelRun(run.ID))
+		stopHeartbeat()
+		observation.Finish(s.cancelRun(run))
 		return
 	}
 
@@ -388,17 +519,20 @@ func (s *Service) process(run *models.ScanRun) {
 	case ModeSubtree:
 		result, err = s.ingester.IngestSubtree(ctx, folder, run.Path)
 	case ModeFile:
-		result, err = s.ingester.IngestFile(ctx, folder, run.Path)
+		result, err = s.ingester.IngestFile(scantrigger.FileScanContext(ctx, run.Trigger), folder, run.Path)
 	default:
 		err = fmt.Errorf("unsupported scan mode %q", run.Mode)
 	}
+	stopHeartbeat()
 	switch {
+	case err != nil && s.shuttingDown():
+		observation.Finish(s.requeueRun(run))
 	case errors.Is(err, context.Canceled):
-		observation.Finish(s.cancelRun(run.ID))
+		observation.Finish(s.cancelRun(run))
 	case err != nil:
-		observation.Finish(s.failRun(run.ID, err))
+		observation.Finish(s.failRun(run, err))
 	default:
-		observation.Finish(s.completeRun(run.ID, result))
+		observation.Finish(s.completeRun(run, result))
 	}
 }
 
@@ -438,7 +572,7 @@ func (r *scanProgressReporter) Report(update libraryingest.ProgressUpdate) {
 	r.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	run, err := r.service.repo.UpdateProgress(ctx, r.run.ID, &current)
+	run, err := r.service.repo.UpdateProgress(ctx, r.run.ID, r.run.StartedAt, &current)
 	cancel()
 	if err != nil && !errors.Is(err, ErrScanRunNotFound) {
 		slog.Warn("scan queue: failed to persist scan progress", "scan_id", r.run.ID, "error", err)
@@ -481,7 +615,10 @@ func (s *Service) untrackRunning(runID string) {
 	delete(s.runningCancels, runID)
 }
 
-func (s *Service) heartbeatLoop(ctx context.Context, runID string, stop <-chan struct{}) {
+// heartbeatLoop keeps the worker's claim on run alive. When the run is no
+// longer that claim, because an admin canceled it on any replica or it was
+// requeued as stale, it stops the scan through stopScan.
+func (s *Service) heartbeatLoop(ctx context.Context, run *models.ScanRun, stopScan context.CancelFunc, stop <-chan struct{}) {
 	ticker := time.NewTicker(s.heartbeatInterval)
 	defer ticker.Stop()
 
@@ -493,59 +630,148 @@ func (s *Service) heartbeatLoop(ctx context.Context, runID string, stop <-chan s
 			return
 		case <-ticker.C:
 			touchCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			err := s.repo.TouchHeartbeat(touchCtx, runID)
+			err := s.repo.TouchHeartbeat(touchCtx, run.ID, run.StartedAt)
 			cancel()
-			if err != nil && !errors.Is(err, ErrScanRunNotFound) {
-				slog.WarnContext(ctx, "scan queue: failed to touch heartbeat", "component", "scanqueue", "scan_id", runID, "error", err)
+			if errors.Is(err, ErrScanRunNotFound) {
+				select {
+				case <-stop:
+					// The worker's own terminal write ended the claim.
+					return
+				default:
+				}
+				slog.InfoContext(ctx, "scan queue: stopping scan whose run was canceled or requeued", "component", "scanqueue", "scan_id", run.ID)
+				stopScan()
+				return
+			}
+			if err != nil {
+				slog.WarnContext(ctx, "scan queue: failed to touch heartbeat", "component", "scanqueue", "scan_id", run.ID, "error", err)
 			}
 		}
 	}
 }
 
-func (s *Service) cancelRun(runID string) string {
+func (s *Service) cancelRun(claimed *models.ScanRun) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	run, changed, err := s.repo.MarkCancelled(ctx, runID)
+	run, err := s.repo.CancelClaim(ctx, claimed.ID, claimed.StartedAt)
+	if errors.Is(err, ErrScanRunNotFound) {
+		return s.claimLost(ctx, claimed)
+	}
 	if err != nil {
-		slog.Warn("scan queue: failed to mark cancelled", "scan_id", runID, "error", err)
+		slog.Warn("scan queue: failed to mark canceled", "scan_id", claimed.ID, "error", err)
+		return scanRunUnknown
+	}
+	s.publish(context.Background(), "scan.cancelled", run)
+	return run.Status
+}
+
+// claimLost ends an attempt whose terminal write found the run no longer
+// running under its claim: an admin canceled it, it was requeued as stale and
+// perhaps claimed again, or its library was deleted. The run belongs to that
+// cancel or claim, so nothing is published.
+func (s *Service) claimLost(ctx context.Context, claimed *models.ScanRun) string {
+	slog.InfoContext(ctx, "scan queue: leaving a run that is no longer this worker's claim",
+		"scan_id", claimed.ID,
+		"library_id", claimed.MediaFolderID,
+	)
+	run, err := s.repo.GetByID(ctx, claimed.ID)
+	if err != nil {
+		return scanRunUnknown
+	}
+	return claimOutcome(run, claimed)
+}
+
+// claimOutcome is an attempt's outcome from its run's current row: the run's
+// status while it still carries the attempt's claim, for example after an
+// admin cancel, and unknown once it was requeued or claimed again.
+func claimOutcome(run, claimed *models.ScanRun) string {
+	if run == nil || run.StartedAt == nil || claimed.StartedAt == nil || !run.StartedAt.Equal(*claimed.StartedAt) {
+		return scanRunUnknown
+	}
+	return run.Status
+}
+
+// shuttingDown reports whether the process is stopping. Shutdown cancels every
+// running scan through the app context, so a run that ends with an error
+// after that was cut short, not stopped by a cancel or a failure of its own.
+func (s *Service) shuttingDown() bool {
+	return s.appCtx.Err() != nil
+}
+
+// requeueRun returns a run interrupted by shutdown to the queue, with its owed
+// follow-up, so the next process (or another replica) scans it again. Ending it
+// there would lose it for good: the stale-run requeue only revives
+// running rows, and only a finished run enqueues its follow-up. If the write
+// does not land before the process exits, the row stays running and the
+// stale-run requeue recovers it instead.
+func (s *Service) requeueRun(claimed *models.ScanRun) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	run, changed, err := s.repo.Requeue(ctx, claimed.ID, claimed.StartedAt)
+	if err != nil {
+		slog.Warn("scan queue: failed to requeue scan interrupted by shutdown", "scan_id", claimed.ID, "error", err)
 		return scanRunUnknown
 	}
 	if changed {
-		s.publish(context.Background(), "scan.cancelled", run)
+		slog.Info("scan queue: requeued scan interrupted by shutdown", "scan_id", run.ID, "library_id", run.MediaFolderID)
+		s.publish(context.Background(), "scan.accepted", run)
 	}
-	if run == nil {
-		return scanRunUnknown
-	}
-	return run.Status
+	return claimOutcome(run, claimed)
 }
 
-func (s *Service) failRun(runID string, runErr error) string {
+func (s *Service) failRun(claimed *models.ScanRun, runErr error) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	run, err := s.repo.Fail(ctx, runID, errString(runErr))
+	run, followUp, err := s.repo.FailWithFollowUp(ctx, claimed.ID, claimed.StartedAt, errString(runErr))
+	if errors.Is(err, ErrScanRunNotFound) {
+		return s.claimLost(ctx, claimed)
+	}
 	if err != nil {
-		slog.Warn("scan queue: failed to mark failed", "scan_id", runID, "error", err)
+		slog.Warn("scan queue: failed to mark failed", "scan_id", claimed.ID, "error", err)
 		return scanRunUnknown
 	}
 	s.publish(context.Background(), "scan.failed", run)
+	s.publishFollowUp(run, followUp)
 	if run == nil {
 		return scanRunUnknown
 	}
 	return run.Status
 }
 
-func (s *Service) completeRun(runID string, result *libraryingest.Result) string {
+// publishFollowUp announces the follow-up scan a finished run enqueued for a
+// request that was coalesced into it while it was running.
+func (s *Service) publishFollowUp(finished, followUp *models.ScanRun) {
+	if followUp == nil {
+		return
+	}
+	slog.Info("scan queue: enqueued follow-up scan for request coalesced into running scan",
+		"scan_id", followUp.ID,
+		"finished_scan_id", finished.ID,
+		"library_id", followUp.MediaFolderID,
+		"mode", followUp.Mode,
+		"path", followUp.Path,
+		"trigger", followUp.Trigger,
+	)
+	s.publish(context.Background(), "scan.accepted", followUp)
+}
+
+func (s *Service) completeRun(claimed *models.ScanRun, result *libraryingest.Result) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	run, err := s.repo.Complete(ctx, runID, scanResultFromIngest(result))
+	run, followUp, err := s.repo.CompleteWithFollowUp(ctx, claimed.ID, claimed.StartedAt, scanResultFromIngest(result))
+	if errors.Is(err, ErrScanRunNotFound) {
+		return s.claimLost(ctx, claimed)
+	}
 	if err != nil {
-		slog.Warn("scan queue: failed to mark completed", "scan_id", runID, "error", err)
+		slog.Warn("scan queue: failed to mark completed", "scan_id", claimed.ID, "error", err)
 		return scanRunUnknown
 	}
 	s.publish(context.Background(), "scan.completed", run)
+	s.publishFollowUp(run, followUp)
 	if run == nil {
 		return scanRunUnknown
 	}
@@ -593,9 +819,6 @@ func scanResultFromIngest(result *libraryingest.Result) *evt.ScanRunResult {
 		MatchedFiles:           result.MatchedFiles,
 		RetriedItems:           result.RetriedItems,
 		StillUnmatchedWarnings: result.StillUnmatchedWarnings,
-	}
-	if result.Skipped {
-		resp.Skipped = 1
 	}
 	if result.ScanResult != nil {
 		resp.New = result.ScanResult.New

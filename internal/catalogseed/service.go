@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,9 +16,11 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
 
+	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/idgen"
 	"github.com/Silo-Server/silo-server/internal/lang"
@@ -30,6 +33,9 @@ var (
 	ErrUnsupportedBundleVersion = errors.New("unsupported catalog seed version")
 	ErrInvalidConflictMode      = errors.New("invalid catalog seed conflict mode")
 	ErrInvalidBundle            = errors.New("invalid catalog seed bundle")
+	// ErrReadingSource reports that reading the bundle's source failed
+	// partway, for example a storage read that was cut off.
+	ErrReadingSource = errors.New("reading catalog seed source")
 )
 
 type UnmatchedRootsError struct {
@@ -47,7 +53,18 @@ type Service struct {
 	pool       *pgxpool.Pool
 	personRepo *catalog.PersonRepository
 	recsRepo   *recommendations.Repo
+	// embeddingModel is the configured embedding model. Imports keep only
+	// bundle embeddings from the locked model, or from this one when no lock
+	// exists yet.
+	embeddingModel string
+	// libraryCreated sets up each library an import created, as creating a
+	// library in the editor does. It runs after the import commits.
+	libraryCreated LibraryCreatedFunc
 }
+
+// LibraryCreatedFunc adds what a new library starts with beyond its catalog,
+// such as its Home rows.
+type LibraryCreatedFunc func(ctx context.Context, libraryID int, name, libraryType string) error
 
 func NewService(pool *pgxpool.Pool, personRepo *catalog.PersonRepository, recsRepo *recommendations.Repo) *Service {
 	if personRepo == nil {
@@ -59,6 +76,47 @@ func NewService(pool *pgxpool.Pool, personRepo *catalog.PersonRepository, recsRe
 	return &Service{pool: pool, personRepo: personRepo, recsRepo: recsRepo}
 }
 
+// WithEmbeddingModel sets the configured embedding model and returns the
+// service. Without it, an import into an installation with no embedding lock
+// keeps none of the bundle's embeddings.
+func (s *Service) WithEmbeddingModel(model string) *Service {
+	if s != nil {
+		s.embeddingModel = strings.TrimSpace(model)
+	}
+	return s
+}
+
+// WithLibraryCreated sets the setup that each library an import creates gets
+// once the import commits, and returns the service.
+func (s *Service) WithLibraryCreated(fn LibraryCreatedFunc) *Service {
+	if s != nil {
+		s.libraryCreated = fn
+	}
+	return s
+}
+
+// createdLibrary is a library an import created, by its local ID.
+type createdLibrary struct {
+	id                int
+	name, libraryType string
+}
+
+// setUpCreatedLibraries runs the library setup for the libraries a committed
+// import created. The catalog is already in place, so a failure is logged
+// rather than failing the import, and a canceled request does not stop it: a
+// later import finds the library and does not create it again.
+func (s *Service) setUpCreatedLibraries(ctx context.Context, created []createdLibrary) {
+	if s.libraryCreated == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	for _, library := range created {
+		if err := s.libraryCreated(ctx, library.id, library.name, library.libraryType); err != nil {
+			slog.WarnContext(ctx, "set up library created by catalog import", "component", "catalogseed", "library_id", library.id, "error", err)
+		}
+	}
+}
+
 func (s *Service) Export(ctx context.Context, opts ExportOptions) ([]byte, error) {
 	var raw bytes.Buffer
 	if _, err := s.ExportToWriter(ctx, &raw, opts, nil); err != nil {
@@ -68,10 +126,21 @@ func (s *Service) Export(ctx context.Context, opts ExportOptions) ([]byte, error
 }
 
 func (s *Service) Import(ctx context.Context, data []byte, opts ImportOptions) (*ImportResult, error) {
-	return s.ImportWithProgress(ctx, data, opts, nil)
+	return s.ImportReader(ctx, bytes.NewReader(data), opts, nil)
 }
 
 func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts ImportOptions, progress func(ImportProgress)) (*ImportResult, error) {
+	return s.ImportReader(ctx, bytes.NewReader(data), opts, progress)
+}
+
+// ImportReader imports the gzipped bundle read from r. It decodes the bundle
+// one record at a time, so neither the gzip nor the raw JSON stays in memory,
+// builds insert rows one batch at a time, and drops each section of the bundle
+// once it is written. Memory still grows with the decoded bundle, which is
+// held until validation passes and its sections are written.
+//
+//nolint:funlen,gocyclo // both write paths as they were before reading moved to a stream; splitting them is separate work
+func (s *Service) ImportReader(ctx context.Context, r io.Reader, opts ImportOptions, progress func(ImportProgress)) (*ImportResult, error) {
 	if opts.ConflictMode == "" {
 		opts.ConflictMode = ConflictModeSkipExisting
 	}
@@ -91,7 +160,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	}
 
 	reportProgress("Reading catalog bundle", 0, 0)
-	bundle, err := decodeBundle(data)
+	bundle, err := decodeBundle(r)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +206,15 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	}
 
 	result := &ImportResult{}
+	embeddings, err := s.acceptedEmbeddings(ctx, tx, bundle.Embeddings)
+	if err != nil {
+		return nil, err
+	}
+	result.EmbeddingsSkipped = len(bundle.Embeddings) - len(embeddings)
+	bundle.Embeddings = nil
+	currentWork += result.EmbeddingsSkipped
 	folderIDMap := make(map[int]int, len(libraries))
+	var createdLibraries []createdLibrary
 	for _, library := range libraries {
 		localID, created, matched, importErr := importLibrary(ctx, tx, library, opts.ConflictMode == ConflictModeOverwrite)
 		if importErr != nil {
@@ -146,6 +223,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 		folderIDMap[library.ExportedID] = localID
 		if created {
 			result.LibrariesCreated++
+			createdLibraries = append(createdLibraries, createdLibrary{id: localID, name: library.Name, libraryType: library.Type})
 		}
 		if matched {
 			result.LibrariesMatched++
@@ -156,21 +234,6 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 
 	if emptyTarget {
 		// Empty-target fast path: use COPY protocol for maximum throughput.
-		itemRows := make([][]any, 0, len(bundle.Items))
-		for _, item := range bundle.Items {
-			studios, networks, countries, keywords := itemRecordStringArrays(item)
-			itemRows = append(itemRows, []any{
-				item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
-				item.ContentRating, item.Runtime, item.Overview, item.Tagline,
-				item.RatingIMDB, item.RatingTMDB, item.RatingRTCritic, item.RatingRTAudience,
-				item.ImdbID, item.TmdbID, item.TvdbID,
-				item.PosterPath, item.PosterThumbhash, item.BackdropPath, item.BackdropThumbhash, item.LogoPath,
-				item.MetadataS3Path, item.MetadataEtag, item.SeasonCount,
-				studios, networks, countries, keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
-				item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
-				item.CreatedAt, item.UpdatedAt,
-			})
-		}
 		if err := copyInsertBatches(ctx, tx, "media_items",
 			[]string{
 				"content_id", "type", "title", "sort_title", "original_title", "year", "genres",
@@ -182,8 +245,10 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 				"studios", "networks", "countries", "keywords", "original_language", "release_date", "first_air_date", "last_air_date", "air_time", "air_timezone",
 				"matched_at", "last_refreshed", "refresh_failures", "locked_fields", "status",
 				"created_at", "updated_at",
+				"content_rating_age",
+				"advisory_age", "advisory_source",
 			},
-			itemRows, func(processed int) {
+			bundle.Items, rowsOf(itemRow), func(processed int) {
 				currentWork += processed
 				reportProgress("Importing catalog items", currentWork, totalWork)
 			}); err != nil {
@@ -199,49 +264,55 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 			itemStates[item.ContentID] = true
 		}
 
+		if err := importTMDBRatingSources(ctx, tx, bundle.Items, itemStates, bundle.Manifest.TMDBRatingSources); err != nil {
+			return nil, err
+		}
+		bundle.Items = nil
+
 		reportProgress("Importing people", currentWork, totalWork)
 		if err := s.replacePeople(ctx, tx, bundle.People, itemStates, ConflictModeOverwrite, result); err != nil {
 			return nil, err
 		}
-		if err := s.importEmbeddings(ctx, tx, bundle.Embeddings, true, result, func(processed int) {
+		bundle.People = nil
+		if err := s.importEmbeddings(ctx, tx, embeddings, true, result, func(processed int) {
 			currentWork += processed
 			reportProgress("Importing embeddings", currentWork, totalWork)
 		}); err != nil {
 			return nil, err
 		}
-		if err := catalog.EnqueueSearchIndexUpserts(ctx, tx, catalogSeedSearchUpsertIDs(itemStates, bundle.Embeddings, nil, nil)); err != nil {
+		if err := catalog.EnqueueSearchIndexUpserts(ctx, tx, catalogSeedSearchUpsertIDs(itemStates, embeddings, nil, nil)); err != nil {
 			return nil, fmt.Errorf("enqueueing catalog search seed import updates: %w", err)
 		}
 		currentWork++
 		reportProgress("Importing embeddings", currentWork, totalWork)
 
-		seasonRows := make([][]any, 0, len(bundle.Seasons))
+		// Child sections are filtered in place: the bundle belongs to this
+		// import, and a filtered copy would double each section.
+		seasons := bundle.Seasons[:0]
 		seasonIDs := make(map[string]struct{}, len(bundle.Seasons))
 		for _, season := range bundle.Seasons {
 			if _, ok := itemIDs[season.SeriesID]; !ok {
 				continue // skip orphan season
 			}
 			seasonIDs[season.ContentID] = struct{}{}
-			seasonRows = append(seasonRows, []any{
-				season.ContentID, season.SeriesID, season.SeasonNumber, season.Title, season.Overview, season.AirDate,
-				season.PosterPath, season.PosterThumbhash, season.MetadataS3Path, season.MetadataEtag,
-				season.CreatedAt, season.UpdatedAt,
-			})
+			seasons = append(seasons, season)
 		}
 		if err := copyInsertBatches(ctx, tx, "seasons",
 			[]string{
 				"content_id", "series_id", "season_number", "title", "overview", "air_date",
-				"poster_path", "poster_thumbhash", "metadata_s3_path", "metadata_etag", "created_at", "updated_at",
+				"poster_path", "poster_thumbhash", "metadata_s3_path", "metadata_etag", "created_at", "updated_at", "locked_fields",
+				"original_title", "tagline", "imdb_id", "tmdb_id", "tvdb_id",
 			},
-			seasonRows, func(processed int) {
+			seasons, rowsOf(seasonRow), func(processed int) {
 				currentWork += processed
 				reportProgress("Importing seasons", currentWork, totalWork)
 			}); err != nil {
 			return nil, err
 		}
-		result.SeasonsCreated = len(seasonRows)
+		result.SeasonsCreated = len(seasons)
+		bundle.Seasons = nil
 
-		episodeRows := make([][]any, 0, len(bundle.Episodes))
+		episodes := bundle.Episodes[:0]
 		episodeIDs := make(map[string]struct{}, len(bundle.Episodes))
 		for _, episode := range bundle.Episodes {
 			// Skip episodes whose series or season doesn't exist.
@@ -254,28 +325,26 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 				}
 			}
 			episodeIDs[episode.ContentID] = struct{}{}
-			episodeRows = append(episodeRows, []any{
-				episode.ContentID, episode.SeriesID, nullableString(episode.SeasonID), episode.SeasonNumber, episode.EpisodeNumber,
-				episode.Title, episode.Overview, episode.AirDate, episode.Runtime, episode.RatingIMDB, episode.RatingTMDB,
-				episode.StillPath, episode.StillThumbhash, episode.MetadataS3Path, episode.MetadataEtag,
-				episode.CreatedAt, episode.UpdatedAt,
-			})
+			episodes = append(episodes, episode)
 		}
+		dropRepeatedEpisodeProviderIDs(episodes)
 		if err := copyInsertBatches(ctx, tx, "episodes",
 			[]string{
 				"content_id", "series_id", "season_id", "season_number", "episode_number",
 				"title", "overview", "air_date", "runtime", "rating_imdb", "rating_tmdb",
-				"still_path", "still_thumbhash", "metadata_s3_path", "metadata_etag", "created_at", "updated_at",
+				"still_path", "still_thumbhash", "metadata_s3_path", "metadata_etag", "created_at", "updated_at", "locked_fields",
+				"sort_title", "original_title", "tagline", "imdb_id", "tmdb_id", "tvdb_id",
 			},
-			episodeRows, func(processed int) {
+			episodes, rowsOf(episodeCopyRow), func(processed int) {
 				currentWork += processed
 				reportProgress("Importing episodes", currentWork, totalWork)
 			}); err != nil {
 			return nil, err
 		}
-		result.EpisodesCreated = len(episodeRows)
+		result.EpisodesCreated = len(episodes)
+		bundle.Episodes = nil
 
-		rewrittenFiles := make([]FileRecord, 0, len(bundle.Files))
+		rewrittenFiles := bundle.Files[:0]
 		for _, file := range bundle.Files {
 			// Skip files referencing non-existent items or episodes.
 			if file.ContentID != "" {
@@ -295,33 +364,6 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 			rewritten.MediaFolderID = folderIDMap[file.MediaFolderID]
 			rewrittenFiles = append(rewrittenFiles, rewritten)
 		}
-		fileRows := make([][]any, 0, len(rewrittenFiles))
-		for _, file := range rewrittenFiles {
-			videoTracksJSON, jsonErr := json.Marshal(file.VideoTracks)
-			if jsonErr != nil {
-				return nil, fmt.Errorf("marshaling video tracks for %s: %w", file.FilePath, jsonErr)
-			}
-			audioTracksJSON, jsonErr := json.Marshal(file.AudioTracks)
-			if jsonErr != nil {
-				return nil, fmt.Errorf("marshaling audio tracks for %s: %w", file.FilePath, jsonErr)
-			}
-			subtitleTracksJSON, jsonErr := json.Marshal(file.SubtitleTracks)
-			if jsonErr != nil {
-				return nil, fmt.Errorf("marshaling subtitle tracks for %s: %w", file.FilePath, jsonErr)
-			}
-			externalSubtitlesJSON, jsonErr := json.Marshal(file.ExternalSubtitles)
-			if jsonErr != nil {
-				return nil, fmt.Errorf("marshaling external subtitles for %s: %w", file.FilePath, jsonErr)
-			}
-			fileRows = append(fileRows, []any{
-				nullableString(file.ContentID), nullableString(file.EpisodeID), nilIfZero(file.SeasonNumber), nilIfZero(file.EpisodeNumber),
-				file.MediaFolderID, file.FilePath, file.FileSize, nullableString(file.FileHash),
-				file.CodecVideo, file.CodecAudio, file.Resolution, nilIfZero(file.AudioChannels), file.HDR, file.Container,
-				nilIfZero(file.Duration), nilIfZero(file.Bitrate), videoTracksJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON,
-				file.IntroStart, file.IntroEnd, file.CreditsStart, file.CreditsEnd,
-				nullableString(file.ProbeSource), file.ProbeUpdatedAt, file.MissingSince, file.CreatedAt, file.UpdatedAt,
-			})
-		}
 		if err := copyInsertBatches(ctx, tx, "media_files",
 			[]string{
 				"content_id", "episode_id", "season_number", "episode_number",
@@ -331,37 +373,42 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 				"intro_start", "intro_end", "credits_start", "credits_end",
 				"probe_source", "probe_updated_at", "missing_since", "created_at", "updated_at",
 			},
-			fileRows, func(processed int) {
+			rewrittenFiles, rowsOf(fileCopyRow), func(processed int) {
 				currentWork += processed
 				reportProgress("Importing media files", currentWork, totalWork)
 			}); err != nil {
 			return nil, err
 		}
 		result.FilesCreated = len(rewrittenFiles)
+		bundle.Files = nil
 
-		linkRows := make([][]any, 0, len(bundle.LibraryLinks))
+		links := bundle.LibraryLinks[:0]
 		for _, link := range bundle.LibraryLinks {
 			if _, ok := itemIDs[link.ContentID]; !ok {
 				continue
 			}
-			linkRows = append(linkRows, []any{
-				link.ContentID, folderIDMap[link.MediaFolderID], link.FirstSeenAt,
-			})
+			link.MediaFolderID = folderIDMap[link.MediaFolderID]
+			links = append(links, link)
 		}
 		if err := copyInsertBatches(ctx, tx, "media_item_libraries",
 			[]string{"content_id", "media_folder_id", "first_seen_at"},
-			linkRows, func(processed int) {
+			links, rowsOf(libraryLinkRow), func(processed int) {
 				currentWork += processed
 				reportProgress("Linking items to libraries", currentWork, totalWork)
 			}); err != nil {
 			return nil, err
 		}
-		result.LinksCreated = len(linkRows)
+		result.LinksCreated = len(links)
+		bundle.LibraryLinks = nil
 
 		reportProgress("Finalizing catalog import", currentWork, totalWork)
+		if err := reconcileEpisodeMemberships(ctx, tx, importedFolderIDs(folderIDMap), result.FilesCreated); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("committing catalog seed import: %w", err)
 		}
+		s.setUpCreatedLibraries(ctx, createdLibraries)
 
 		reportProgress("Catalog import completed", totalWork, totalWork)
 		return result, nil
@@ -379,32 +426,34 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	result.ItemsUpdated = itemsUpdated
 	result.Skipped += itemsSkipped
 
+	if err := importTMDBRatingSources(ctx, tx, bundle.Items, itemStates, bundle.Manifest.TMDBRatingSources); err != nil {
+		return nil, err
+	}
+	bundle.Items = nil
+
 	reportProgress("Importing people", currentWork, totalWork)
 	if err := s.replacePeople(ctx, tx, bundle.People, itemStates, opts.ConflictMode, result); err != nil {
 		return nil, fmt.Errorf("replacing people: %w", err)
 	}
-	if err := s.importEmbeddings(ctx, tx, bundle.Embeddings, false, result, func(processed int) {
+	bundle.People = nil
+	if err := s.importEmbeddings(ctx, tx, embeddings, false, result, func(processed int) {
 		currentWork += processed
 		reportProgress("Importing embeddings", currentWork, totalWork)
 	}); err != nil {
 		return nil, fmt.Errorf("importing embeddings: %w", err)
 	}
+	// Search updates are enqueued once, after the last section; each section
+	// adds its IDs once written, so it can be dropped.
+	searchIDs := catalogSeedSearchUpsertIDs(itemStates, embeddings, nil, nil)
 
 	// Batch import seasons.
-	seasonRows := make([][]any, 0, len(bundle.Seasons))
-	for _, season := range bundle.Seasons {
-		seasonRows = append(seasonRows, []any{
-			season.ContentID, season.SeriesID, season.SeasonNumber, season.Title, season.Overview, season.AirDate,
-			season.PosterPath, season.PosterThumbhash, season.MetadataS3Path, season.MetadataEtag,
-			season.CreatedAt, season.UpdatedAt,
-		})
-	}
-	seasonCounts, err := executeUpsertBatches(ctx, tx, `
+	seasonCounts, err := executeUpsertChunks(ctx, tx, `
 		INSERT INTO seasons (
 			content_id, series_id, season_number, title, overview, air_date,
-			poster_path, poster_thumbhash, metadata_s3_path, metadata_etag, created_at, updated_at
+			poster_path, poster_thumbhash, metadata_s3_path, metadata_etag, created_at, updated_at, locked_fields,
+			original_title, tagline, imdb_id, tmdb_id, tvdb_id
 		) VALUES `,
-		seasonRows, 12, nil,
+		bundle.Seasons, rowsOf(seasonRow), 18, nil,
 		` ON CONFLICT (content_id) DO NOTHING`,
 		`
 		ON CONFLICT (content_id) DO UPDATE SET
@@ -417,7 +466,13 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 			poster_thumbhash = EXCLUDED.poster_thumbhash,
 			metadata_s3_path = EXCLUDED.metadata_s3_path,
 			metadata_etag = EXCLUDED.metadata_etag,
-			updated_at = EXCLUDED.updated_at`,
+			updated_at = EXCLUDED.updated_at,
+			locked_fields = EXCLUDED.locked_fields,
+			original_title = EXCLUDED.original_title,
+			tagline = EXCLUDED.tagline,
+			imdb_id = EXCLUDED.imdb_id,
+			tmdb_id = EXCLUDED.tmdb_id,
+			tvdb_id = EXCLUDED.tvdb_id`,
 		opts.ConflictMode, func(processed int) {
 			currentWork += processed
 			reportProgress("Importing seasons", currentWork, totalWork)
@@ -428,24 +483,17 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	result.SeasonsCreated = seasonCounts.Created
 	result.SeasonsUpdated = seasonCounts.Updated
 	result.Skipped += seasonCounts.Skipped
+	bundle.Seasons = nil
 
 	// Batch import episodes.
-	episodeRows := make([][]any, 0, len(bundle.Episodes))
-	for _, episode := range bundle.Episodes {
-		episodeRows = append(episodeRows, []any{
-			episode.ContentID, episode.SeriesID, nullableString(episode.SeasonID), episode.SeasonNumber, episode.EpisodeNumber,
-			episode.Title, episode.Overview, episode.AirDate, episode.Runtime, episode.RatingIMDB, episode.RatingTMDB,
-			episode.StillPath, episode.StillThumbhash, episode.MetadataS3Path, episode.MetadataEtag,
-			episode.CreatedAt, episode.UpdatedAt,
-		})
-	}
-	episodeCounts, err := executeUpsertBatches(ctx, tx, `
+	episodeCounts, err := executeUpsertChunks(ctx, tx, `
 		INSERT INTO episodes (
 			content_id, series_id, season_id, season_number, episode_number,
 			title, overview, air_date, runtime, rating_imdb, rating_tmdb,
-			still_path, still_thumbhash, metadata_s3_path, metadata_etag, created_at, updated_at
+			still_path, still_thumbhash, metadata_s3_path, metadata_etag, created_at, updated_at, locked_fields,
+			sort_title, original_title, tagline
 		) VALUES `,
-		episodeRows, 17, nil,
+		bundle.Episodes, rowsOf(episodeRow), 21, nil,
 		` ON CONFLICT (content_id) DO NOTHING`,
 		`
 		ON CONFLICT (content_id) DO UPDATE SET
@@ -463,7 +511,11 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 			still_thumbhash = EXCLUDED.still_thumbhash,
 			metadata_s3_path = EXCLUDED.metadata_s3_path,
 			metadata_etag = EXCLUDED.metadata_etag,
-			updated_at = EXCLUDED.updated_at`,
+			updated_at = EXCLUDED.updated_at,
+			locked_fields = EXCLUDED.locked_fields,
+			sort_title = EXCLUDED.sort_title,
+			original_title = EXCLUDED.original_title,
+			tagline = EXCLUDED.tagline`,
 		opts.ConflictMode, func(processed int) {
 			currentWork += processed
 			reportProgress("Importing episodes", currentWork, totalWork)
@@ -474,45 +526,21 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	result.EpisodesCreated = episodeCounts.Created
 	result.EpisodesUpdated = episodeCounts.Updated
 	result.Skipped += episodeCounts.Skipped
+	if err := importEpisodeProviderIDs(ctx, tx, bundle.Episodes); err != nil {
+		return nil, err
+	}
+	bundle.Episodes = nil
 
-	// Rewrite file paths and batch import files.
-	rewrittenFiles := make([]FileRecord, 0, len(bundle.Files))
-	for _, file := range bundle.Files {
+	// Rewrite file paths in place and batch import files.
+	for i, file := range bundle.Files {
 		rewritten, rewriteErr := rewriteFileRecord(file, rewrites, folderPaths)
 		if rewriteErr != nil {
 			return nil, rewriteErr
 		}
 		rewritten.MediaFolderID = folderIDMap[file.MediaFolderID]
-		rewrittenFiles = append(rewrittenFiles, rewritten)
+		bundle.Files[i] = rewritten
 	}
-	fileRows := make([][]any, 0, len(rewrittenFiles))
-	for _, file := range rewrittenFiles {
-		videoTracksJSON, jsonErr := json.Marshal(file.VideoTracks)
-		if jsonErr != nil {
-			return nil, fmt.Errorf("marshaling video tracks for %s: %w", file.FilePath, jsonErr)
-		}
-		audioTracksJSON, jsonErr := json.Marshal(file.AudioTracks)
-		if jsonErr != nil {
-			return nil, fmt.Errorf("marshaling audio tracks for %s: %w", file.FilePath, jsonErr)
-		}
-		subtitleTracksJSON, jsonErr := json.Marshal(file.SubtitleTracks)
-		if jsonErr != nil {
-			return nil, fmt.Errorf("marshaling subtitle tracks for %s: %w", file.FilePath, jsonErr)
-		}
-		externalSubtitlesJSON, jsonErr := json.Marshal(file.ExternalSubtitles)
-		if jsonErr != nil {
-			return nil, fmt.Errorf("marshaling external subtitles for %s: %w", file.FilePath, jsonErr)
-		}
-		fileRows = append(fileRows, []any{
-			nullableString(file.ContentID), nullableString(file.EpisodeID), nilIfZero(file.SeasonNumber), nilIfZero(file.EpisodeNumber),
-			file.MediaFolderID, file.FilePath, file.FileSize, nullableString(file.FileHash),
-			file.CodecVideo, file.CodecAudio, file.Resolution, nilIfZero(file.AudioChannels), file.HDR, file.Container,
-			nilIfZero(file.Duration), nilIfZero(file.Bitrate), string(videoTracksJSON), string(audioTracksJSON), string(subtitleTracksJSON), string(externalSubtitlesJSON),
-			file.IntroStart, file.IntroEnd, file.CreditsStart, file.CreditsEnd,
-			nullableString(file.ProbeSource), file.ProbeUpdatedAt, file.MissingSince, file.CreatedAt, file.UpdatedAt,
-		})
-	}
-	fileCounts, err := executeUpsertBatches(ctx, tx, `
+	fileCounts, err := executeUpsertChunks(ctx, tx, `
 		INSERT INTO media_files (
 			content_id, episode_id, season_number, episode_number,
 			media_folder_id, file_path, file_size, file_hash,
@@ -521,7 +549,7 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 			intro_start, intro_end, credits_start, credits_end,
 			probe_source, probe_updated_at, missing_since, created_at, updated_at
 		) VALUES `,
-		fileRows, 29,
+		bundle.Files, rowsOf(fileUpsertRow), 29,
 		map[int]string{16: "::jsonb", 17: "::jsonb", 18: "::jsonb", 19: "::jsonb"},
 		` ON CONFLICT (file_path) DO NOTHING`,
 		`
@@ -563,16 +591,17 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	result.FilesCreated = fileCounts.Created
 	result.FilesUpdated = fileCounts.Updated
 	result.Skipped += fileCounts.Skipped
+	searchIDs = append(searchIDs, catalogSeedSearchUpsertIDs(nil, nil, bundle.Files, nil)...)
+	bundle.Files = nil
 
 	// Batch import library links.
-	linkRows := make([][]any, 0, len(bundle.LibraryLinks))
-	for _, link := range bundle.LibraryLinks {
-		linkRows = append(linkRows, []any{link.ContentID, folderIDMap[link.MediaFolderID], link.FirstSeenAt})
+	for i := range bundle.LibraryLinks {
+		bundle.LibraryLinks[i].MediaFolderID = folderIDMap[bundle.LibraryLinks[i].MediaFolderID]
 	}
-	linksAffected, err := executeInsertBatchesCounted(ctx, tx, `
+	linksAffected, err := executeInsertChunksCounted(ctx, tx, `
 		INSERT INTO media_item_libraries (content_id, media_folder_id, first_seen_at)
 		VALUES `,
-		linkRows, 3, nil,
+		bundle.LibraryLinks, rowsOf(libraryLinkRow), 3, nil,
 		` ON CONFLICT (content_id, media_folder_id) DO NOTHING`,
 		func(processed int) {
 			currentWork += processed
@@ -583,18 +612,320 @@ func (s *Service) ImportWithProgress(ctx context.Context, data []byte, opts Impo
 	}
 	result.LinksCreated = int(linksAffected)
 
-	if err := catalog.EnqueueSearchIndexUpserts(ctx, tx, catalogSeedSearchUpsertIDs(itemStates, bundle.Embeddings, bundle.Files, bundle.LibraryLinks)); err != nil {
+	searchIDs = append(searchIDs, catalogSeedSearchUpsertIDs(nil, nil, nil, bundle.LibraryLinks)...)
+	bundle.LibraryLinks = nil
+	searchIDs = dedupeStrings(searchIDs)
+	sort.Strings(searchIDs)
+	if err := catalog.EnqueueSearchIndexUpserts(ctx, tx, searchIDs); err != nil {
 		return nil, fmt.Errorf("enqueueing catalog search seed import updates: %w", err)
 	}
 	currentWork++
 	reportProgress("Finalizing catalog import", currentWork, totalWork)
+	if err := reconcileEpisodeMemberships(ctx, tx, importedFolderIDs(folderIDMap), result.FilesCreated+result.FilesUpdated); err != nil {
+		return nil, err
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("committing catalog seed import: %w", err)
 	}
+	s.setUpCreatedLibraries(ctx, createdLibraries)
 
 	reportProgress("Catalog import completed", totalWork, totalWork)
 	return result, nil
+}
+
+// itemRow is an item's media_items values, in column order.
+func itemRow(item ItemRecord) []any {
+	studios, networks, countries, keywords := itemRecordStringArrays(item)
+	contentRatingAge := access.StoredRating(item.ContentRating)
+	advisoryAge, advisorySource := models.AdvisoryColumns(item.Type, item.AdvisoryAge, item.AdvisorySource)
+	return []any{
+		item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
+		item.ContentRating, item.Runtime, item.Overview, item.Tagline,
+		item.RatingIMDB, item.RatingTMDB, item.RatingRTCritic, item.RatingRTAudience,
+		item.ImdbID, item.TmdbID, item.TvdbID,
+		item.PosterPath, item.PosterThumbhash, item.BackdropPath, item.BackdropThumbhash, item.LogoPath,
+		item.MetadataS3Path, item.MetadataEtag, item.SeasonCount,
+		studios, networks, countries, keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
+		item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
+		item.CreatedAt, item.UpdatedAt,
+		contentRatingAge,
+		advisoryAge, advisorySource,
+	}
+}
+
+// seasonRow is a season's seasons values, in column order.
+func seasonRow(season SeasonRecord) []any {
+	return []any{
+		season.ContentID, season.SeriesID, season.SeasonNumber, season.Title, season.Overview, season.AirDate,
+		season.PosterPath, season.PosterThumbhash, season.MetadataS3Path, season.MetadataEtag,
+		season.CreatedAt, season.UpdatedAt, cloneInts(season.LockedFields),
+		season.OriginalTitle, season.Tagline, season.ImdbID, season.TmdbID, season.TvdbID,
+	}
+}
+
+// episodeRow is an episode's episodes values, in column order.
+func episodeRow(episode EpisodeRecord) []any {
+	return []any{
+		episode.ContentID, episode.SeriesID, nullableString(episode.SeasonID), episode.SeasonNumber, episode.EpisodeNumber,
+		episode.Title, episode.Overview, episode.AirDate, episode.Runtime, episode.RatingIMDB, episode.RatingTMDB,
+		episode.StillPath, episode.StillThumbhash, episode.MetadataS3Path, episode.MetadataEtag,
+		episode.CreatedAt, episode.UpdatedAt, cloneInts(episode.LockedFields),
+		episode.SortTitle, episode.OriginalTitle, episode.Tagline,
+	}
+}
+
+// episodeCopyRow is an episode's episodes values for COPY into an empty
+// catalog, where its provider IDs cannot collide with another episode's.
+func episodeCopyRow(episode EpisodeRecord) []any {
+	return append(episodeRow(episode), episode.ImdbID, episode.TmdbID, episode.TvdbID)
+}
+
+// episodeProviderIDColumns names each episode provider ID column and the
+// bundle field that fills it.
+var episodeProviderIDColumns = []struct {
+	name string
+	id   func(*EpisodeRecord) *string
+}{
+	{"imdb_id", func(e *EpisodeRecord) *string { return &e.ImdbID }},
+	{"tmdb_id", func(e *EpisodeRecord) *string { return &e.TmdbID }},
+	{"tvdb_id", func(e *EpisodeRecord) *string { return &e.TvdbID }},
+}
+
+// dropRepeatedEpisodeProviderIDs clears every provider ID that more than one
+// of episodes carries. Each is unique across episodes, so the bundle cannot
+// keep it on any of them, and it is left out rather than failing the import.
+func dropRepeatedEpisodeProviderIDs(episodes []EpisodeRecord) {
+	for _, column := range episodeProviderIDColumns {
+		uses := map[string]int{}
+		for i := range episodes {
+			if id := *column.id(&episodes[i]); id != "" {
+				uses[id]++
+			}
+		}
+		for i := range episodes {
+			if id := column.id(&episodes[i]); uses[*id] > 1 {
+				*id = ""
+			}
+		}
+	}
+}
+
+// importEpisodeProviderIDs writes the bundle's episode provider IDs to the
+// episodes this import wrote. Each ID is unique across episodes, so one that
+// another episode already holds, or that the bundle gives two episodes, is
+// left out rather than failing the import.
+func importEpisodeProviderIDs(ctx context.Context, tx pgx.Tx, episodes []EpisodeRecord) error {
+	dropRepeatedEpisodeProviderIDs(episodes)
+	written, err := episodesWrittenInTx(ctx, tx, episodes)
+	if err != nil {
+		return err
+	}
+	for _, column := range episodeProviderIDColumns {
+		var contentIDs, ids []string
+		for i := range episodes {
+			if id := *column.id(&episodes[i]); id != "" && written[episodes[i].ContentID] {
+				contentIDs = append(contentIDs, episodes[i].ContentID)
+				ids = append(ids, id)
+			}
+		}
+		update := `
+			UPDATE episodes e SET ` + column.name + ` = s.id
+			FROM unnest($1::text[], $2::text[]) AS s(content_id, id)
+			WHERE e.content_id = s.content_id
+			  AND e.` + column.name + ` <> s.id
+			  AND NOT EXISTS (SELECT 1 FROM episodes o WHERE o.` + column.name + ` = s.id AND o.` + column.name + ` <> '')`
+		for start := 0; start < len(ids); start += copyBatchSize {
+			end := min(start+copyBatchSize, len(ids))
+			if err := updateEpisodeProviderIDs(ctx, tx, update, contentIDs[start:end], ids[start:end]); err != nil {
+				return fmt.Errorf("importing episode %s: %w", column.name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// episodesWrittenInTx returns which of episodes carrying a provider ID this
+// transaction inserted or updated, so a skip_existing import leaves existing
+// episodes as they were. It reads xmin before any provider ID update: a row
+// an update rewrites in a savepoint takes the savepoint's xid.
+func episodesWrittenInTx(ctx context.Context, tx pgx.Tx, episodes []EpisodeRecord) (map[string]bool, error) {
+	var contentIDs []string
+	for i := range episodes {
+		if e := &episodes[i]; e.ImdbID != "" || e.TmdbID != "" || e.TvdbID != "" {
+			contentIDs = append(contentIDs, e.ContentID)
+		}
+	}
+	written := make(map[string]bool, len(contentIDs))
+	for start := 0; start < len(contentIDs); start += copyBatchSize {
+		rows, err := tx.Query(ctx, `
+			SELECT content_id FROM episodes
+			WHERE content_id = ANY($1::text[]) AND xmin = pg_current_xact_id()::xid`,
+			contentIDs[start:min(start+copyBatchSize, len(contentIDs))])
+		if err != nil {
+			return nil, fmt.Errorf("finding imported episodes: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, fmt.Errorf("finding imported episodes: %w", err)
+		}
+		for _, id := range ids {
+			written[id] = true
+		}
+	}
+	return written, nil
+}
+
+// updateEpisodeProviderIDs runs one batch of importEpisodeProviderIDs in a
+// savepoint. NOT EXISTS cannot see an ID that another transaction has given
+// an episode but not committed; once that commits, the unique index rejects
+// the batch. A retry sees the new owner and leaves that ID out instead of
+// failing the whole import.
+func updateEpisodeProviderIDs(ctx context.Context, tx pgx.Tx, update string, contentIDs, ids []string) error {
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+			_, err := sp.Exec(ctx, update, contentIDs, ids)
+			return err
+		})
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		if !ok || pgErr.Code != "23505" || attempt == attempts {
+			return err
+		}
+	}
+}
+
+// bulkImportFiles is the number of imported files from which an import
+// refreshes the planner's statistics before its membership work.
+const bulkImportFiles = 10_000
+
+// reconcileEpisodeMemberships adds and removes the episode memberships the
+// imported files imply and recomputes the series columns that depend on them.
+// A bulk import has just written its rows in this transaction, while the
+// planner still has the statistics from before it, which can be sized for a
+// small fraction of those rows: the recompute then read every membership once
+// per series, most of a 100,000-episode import. ANALYZE in the transaction
+// counts the transaction's own rows. It runs even when the import wrote no
+// files, so importing a catalog again restores memberships an earlier import
+// left out.
+func reconcileEpisodeMemberships(ctx context.Context, tx pgx.Tx, folderIDs []int, importedFiles int) error {
+	bulk := importedFiles >= bulkImportFiles
+	if bulk {
+		if _, err := tx.Exec(ctx, "ANALYZE media_items, episodes, media_files, episode_libraries"); err != nil {
+			return fmt.Errorf("analyzing imported catalog tables: %w", err)
+		}
+	}
+	changed, err := catalog.ReconcileEpisodeMembershipsInTx(ctx, tx, folderIDs)
+	if err != nil || len(changed) == 0 {
+		return err
+	}
+	if bulk {
+		if _, err := tx.Exec(ctx, "ANALYZE episode_libraries"); err != nil {
+			return fmt.Errorf("analyzing episode library membership: %w", err)
+		}
+	}
+	return catalog.RecomputeSeriesEpisodeMembershipDenorms(ctx, tx, changed)
+}
+
+// importedFolderIDs returns the local IDs of the libraries an import wrote.
+func importedFolderIDs(folderIDMap map[int]int) []int {
+	ids := make([]int, 0, len(folderIDMap))
+	for _, id := range folderIDMap {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	return ids
+}
+
+// fileCopyRow is a file's media_files values for COPY, in column order.
+func fileCopyRow(file FileRecord) []any {
+	videoTracksJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON := fileTracksJSON(file)
+	return []any{
+		nullableString(file.ContentID), nullableString(file.EpisodeID), nilIfZero(file.SeasonNumber), nilIfZero(file.EpisodeNumber),
+		file.MediaFolderID, file.FilePath, file.FileSize, nullableString(file.FileHash),
+		file.CodecVideo, file.CodecAudio, file.Resolution, nilIfZero(file.AudioChannels), file.HDR, file.Container,
+		nilIfZero(file.Duration), nilIfZero(file.Bitrate), videoTracksJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON,
+		file.IntroStart, file.IntroEnd, file.CreditsStart, file.CreditsEnd,
+		nullableString(file.ProbeSource), file.ProbeUpdatedAt, file.MissingSince, file.CreatedAt, file.UpdatedAt,
+	}
+}
+
+// fileUpsertRow is a file's media_files values for INSERT, in column order,
+// with its track JSON as text for the statement to cast to jsonb.
+func fileUpsertRow(file FileRecord) []any {
+	videoTracksJSON, audioTracksJSON, subtitleTracksJSON, externalSubtitlesJSON := fileTracksJSON(file)
+	return []any{
+		nullableString(file.ContentID), nullableString(file.EpisodeID), nilIfZero(file.SeasonNumber), nilIfZero(file.EpisodeNumber),
+		file.MediaFolderID, file.FilePath, file.FileSize, nullableString(file.FileHash),
+		file.CodecVideo, file.CodecAudio, file.Resolution, nilIfZero(file.AudioChannels), file.HDR, file.Container,
+		nilIfZero(file.Duration), nilIfZero(file.Bitrate), string(videoTracksJSON), string(audioTracksJSON), string(subtitleTracksJSON), string(externalSubtitlesJSON),
+		file.IntroStart, file.IntroEnd, file.CreditsStart, file.CreditsEnd,
+		nullableString(file.ProbeSource), file.ProbeUpdatedAt, file.MissingSince, file.CreatedAt, file.UpdatedAt,
+	}
+}
+
+// fileTracksJSON marshals a file's track lists for their jsonb columns. The
+// record types hold only strings, integers, and booleans, so marshaling them
+// cannot fail.
+func fileTracksJSON(file FileRecord) (video, audio, subtitles, external []byte) {
+	video, _ = json.Marshal(file.VideoTracks)
+	audio, _ = json.Marshal(file.AudioTracks)
+	subtitles, _ = json.Marshal(file.SubtitleTracks)
+	external, _ = json.Marshal(file.ExternalSubtitles)
+	return video, audio, subtitles, external
+}
+
+// libraryLinkRow is a link's media_item_libraries values, in column order.
+// The link's folder must already be the local one.
+func libraryLinkRow(link LibraryLinkRecord) []any {
+	return []any{link.ContentID, link.MediaFolderID, link.FirstSeenAt}
+}
+
+// rowsOf returns a builder for the rows of a batch of records.
+func rowsOf[T any](row func(T) []any) func([]T) [][]any {
+	return func(records []T) [][]any {
+		rows := make([][]any, 0, len(records))
+		for _, record := range records {
+			rows = append(rows, row(record))
+		}
+		return rows
+	}
+}
+
+// inChunks calls fn with consecutive chunks of at most size records.
+func inChunks[T any](records []T, size int, fn func(chunk []T) error) error {
+	for start := 0; start < len(records); start += size {
+		if err := fn(records[start:min(start+size, len(records))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// executeUpsertChunks is executeUpsertBatches over records, building only one
+// batch of rows at a time.
+func executeUpsertChunks[T any](ctx context.Context, tx pgx.Tx, prefix string, records []T, buildRows func([]T) [][]any, columnsPerRow int, casts map[int]string, skipSuffix, upsertSuffix string, mode ConflictMode, onBatch func(processed int)) (batchUpsertCounts, error) {
+	var total batchUpsertCounts
+	err := inChunks(records, catalogImportBatchSize, func(chunk []T) error {
+		counts, err := executeUpsertBatches(ctx, tx, prefix, buildRows(chunk), columnsPerRow, casts, skipSuffix, upsertSuffix, mode, onBatch)
+		total.Created += counts.Created
+		total.Updated += counts.Updated
+		total.Skipped += counts.Skipped
+		return err
+	})
+	return total, err
+}
+
+// executeInsertChunksCounted is executeInsertBatchesCounted over records,
+// building only one batch of rows at a time.
+func executeInsertChunksCounted[T any](ctx context.Context, tx pgx.Tx, prefix string, records []T, buildRows func([]T) [][]any, columnsPerRow int, casts map[int]string, suffix string, onBatch func(processed int)) (int64, error) {
+	var total int64
+	err := inChunks(records, catalogImportBatchSize, func(chunk []T) error {
+		affected, err := executeInsertBatchesCounted(ctx, tx, prefix, buildRows(chunk), columnsPerRow, casts, suffix, onBatch)
+		total += affected
+		return err
+	})
+	return total, err
 }
 
 func (s *Service) exportFolders(ctx context.Context, libraryIDs []int) ([]LibraryRecord, error) {
@@ -650,7 +981,8 @@ func (s *Service) loadSeasons(ctx context.Context, seriesID string) ([]SeasonRec
 	rows, err := s.pool.Query(ctx, `
 		SELECT content_id, series_id, season_number, title, overview,
 			air_date, poster_path, poster_thumbhash, metadata_s3_path, metadata_etag,
-			created_at, updated_at
+			created_at, updated_at, locked_fields,
+			original_title, tagline, imdb_id, tmdb_id, tvdb_id
 		FROM seasons
 		WHERE series_id = $1
 		ORDER BY season_number ASC`, seriesID)
@@ -675,6 +1007,12 @@ func (s *Service) loadSeasons(ctx context.Context, seriesID string) ([]SeasonRec
 			&record.MetadataEtag,
 			&record.CreatedAt,
 			&record.UpdatedAt,
+			&record.LockedFields,
+			&record.OriginalTitle,
+			&record.Tagline,
+			&record.ImdbID,
+			&record.TmdbID,
+			&record.TvdbID,
 		); err != nil {
 			return nil, fmt.Errorf("scanning season for %s: %w", seriesID, err)
 		}
@@ -688,7 +1026,8 @@ func (s *Service) loadEpisodes(ctx context.Context, seriesID string) ([]EpisodeR
 		SELECT content_id, series_id, season_id, season_number, episode_number,
 			title, overview, air_date, runtime, rating_imdb, rating_tmdb,
 			still_path, still_thumbhash, metadata_s3_path, metadata_etag,
-			created_at, updated_at
+			created_at, updated_at, locked_fields,
+			sort_title, original_title, tagline
 		FROM episodes
 		WHERE series_id = $1
 		ORDER BY season_number ASC, episode_number ASC`, seriesID)
@@ -719,6 +1058,10 @@ func (s *Service) loadEpisodes(ctx context.Context, seriesID string) ([]EpisodeR
 			&record.MetadataEtag,
 			&record.CreatedAt,
 			&record.UpdatedAt,
+			&record.LockedFields,
+			&record.SortTitle,
+			&record.OriginalTitle,
+			&record.Tagline,
 		); err != nil {
 			return nil, fmt.Errorf("scanning episode for %s: %w", seriesID, err)
 		}
@@ -745,6 +1088,8 @@ func itemToRecord(item *models.MediaItem) ItemRecord {
 		Year:              item.Year,
 		Genres:            cloneStrings(item.Genres),
 		ContentRating:     item.ContentRating,
+		AdvisoryAge:       item.AdvisoryAge,
+		AdvisorySource:    item.AdvisorySource,
 		Runtime:           item.Runtime,
 		Overview:          item.Overview,
 		Tagline:           item.Tagline,
@@ -826,23 +1171,138 @@ func encodeBundle(bundle Bundle) ([]byte, error) {
 	return raw.Bytes(), nil
 }
 
-func decodeBundle(data []byte) (*Bundle, error) {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+// decodeBundle reads a gzipped bundle from r. json.Decoder.Decode buffers a
+// whole JSON value before decoding it, so the bundle is walked one top-level
+// key and one section record at a time instead: decoding it in one call would
+// hold the raw JSON, several times the size of the gzip, beside the records.
+func decodeBundle(r io.Reader) (*Bundle, error) {
+	// A failure of the source itself, such as a storage read cut off midway,
+	// says nothing about the bundle, so it is reported apart from one.
+	source := &readErrorRecorder{r: r}
+	gz, err := gzip.NewReader(source)
 	if err != nil {
-		return nil, fmt.Errorf("%w: opening catalog seed bundle: %v", ErrInvalidBundle, err)
+		if source.err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrReadingSource, source.err)
+		}
+		return nil, fmt.Errorf("%w: opening catalog seed bundle: %v", ErrInvalidBundle, err) //nolint:errorlint // the sentinel is the verdict on an uploaded bundle; the decode error is only reported
 	}
 	defer gz.Close()
 
-	payload, err := io.ReadAll(gz)
-	if err != nil {
-		return nil, fmt.Errorf("%w: reading catalog seed bundle: %v", ErrInvalidBundle, err)
-	}
-
+	unpacked := &readErrorRecorder{r: gz}
 	var bundle Bundle
-	if err := json.Unmarshal(payload, &bundle); err != nil {
-		return nil, fmt.Errorf("%w: decoding catalog seed bundle: %v", ErrInvalidBundle, err)
+	if err := decodeBundleJSON(json.NewDecoder(unpacked), &bundle); err != nil {
+		if source.err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrReadingSource, source.err)
+		}
+		if unpacked.err != nil {
+			return nil, fmt.Errorf("%w: reading catalog seed bundle: %v", ErrInvalidBundle, unpacked.err) //nolint:errorlint // the sentinel is the verdict on an uploaded bundle; the decode error is only reported
+		}
+		return nil, fmt.Errorf("%w: decoding catalog seed bundle: %v", ErrInvalidBundle, err) //nolint:errorlint // the sentinel is the verdict on an uploaded bundle; the decode error is only reported
 	}
 	return &bundle, nil
+}
+
+// readErrorRecorder remembers the first error other than io.EOF from r, so a
+// failing source or a corrupt gzip stream is not reported as bad JSON.
+type readErrorRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (rr *readErrorRecorder) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && rr.err == nil {
+		rr.err = err
+	}
+	return n, err
+}
+
+// decodeBundleJSON decodes the bundle object from dec as json.Unmarshal
+// would: keys match fields case-insensitively, unknown keys are skipped, a
+// null section is nil, and nothing but whitespace may follow the object.
+func decodeBundleJSON(dec *json.Decoder, bundle *Bundle) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case nil:
+		// A null bundle decodes to an empty one.
+	case json.Delim('{'):
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyToken.(string)
+			switch {
+			case strings.EqualFold(key, "manifest"):
+				err = dec.Decode(&bundle.Manifest)
+			case strings.EqualFold(key, "libraries"):
+				err = decodeSection(dec, &bundle.Libraries)
+			case strings.EqualFold(key, "items"):
+				err = decodeSection(dec, &bundle.Items)
+			case strings.EqualFold(key, "people"):
+				err = decodeSection(dec, &bundle.People)
+			case strings.EqualFold(key, "embeddings"):
+				err = decodeSection(dec, &bundle.Embeddings)
+			case strings.EqualFold(key, "seasons"):
+				err = decodeSection(dec, &bundle.Seasons)
+			case strings.EqualFold(key, "episodes"):
+				err = decodeSection(dec, &bundle.Episodes)
+			case strings.EqualFold(key, "files"):
+				err = decodeSection(dec, &bundle.Files)
+			case strings.EqualFold(key, "library_links"):
+				err = decodeSection(dec, &bundle.LibraryLinks)
+			default:
+				err = dec.Decode(&json.RawMessage{})
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("catalog seed bundle is %v, not an object", tok)
+	}
+	// Reading to the end also makes gzip verify the stream's checksum.
+	if tok, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected %v after the catalog seed bundle", tok)
+	}
+	return nil
+}
+
+// decodeSection decodes one bundle section, a JSON array, record by record.
+func decodeSection[T any](dec *json.Decoder, records *[]T) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		*records = nil
+		return nil
+	}
+	if tok != json.Delim('[') {
+		return fmt.Errorf("catalog seed section is %v, not an array", tok)
+	}
+	out := []T{}
+	for dec.More() {
+		var record T
+		if err := dec.Decode(&record); err != nil {
+			return err
+		}
+		out = append(out, record)
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	*records = out
+	return nil
 }
 
 func prepareLibraries(records []LibraryRecord, rewrites []PathRewrite) ([]LibraryRecord, map[int][]string, []string, error) {
@@ -881,15 +1341,7 @@ func validateFileRoots(files []FileRecord, folderPaths map[int][]string, rewrite
 	for _, file := range files {
 		rewritten, matched := rewritePath(file.FilePath, rewrites)
 		rewritten = normalizePath(rewritten)
-		paths := folderPaths[file.MediaFolderID]
-		ok := false
-		for _, root := range paths {
-			if hasPathPrefix(rewritten, root) {
-				ok = true
-				break
-			}
-		}
-		if !ok {
+		if !underAnyRoot(rewritten, folderPaths[file.MediaFolderID]) {
 			if matched {
 				unmatched = append(unmatched, rewritten)
 			} else {
@@ -910,6 +1362,10 @@ func rewriteFileRecord(file FileRecord, rewrites []PathRewrite, folderPaths map[
 	if !filepath.IsAbs(file.FilePath) {
 		return FileRecord{}, fmt.Errorf("catalog seed file path %q is not absolute after rewrite", file.FilePath)
 	}
+	roots := folderPaths[file.MediaFolderID]
+	if !underAnyRoot(file.FilePath, roots) {
+		return FileRecord{}, &UnmatchedRootsError{Roots: []string{file.FilePath}}
+	}
 	for i := range file.ExternalSubtitles {
 		if file.ExternalSubtitles[i].Path == "" {
 			continue
@@ -919,16 +1375,24 @@ func rewriteFileRecord(file FileRecord, rewrites []PathRewrite, folderPaths map[
 		if !filepath.IsAbs(file.ExternalSubtitles[i].Path) {
 			return FileRecord{}, fmt.Errorf("catalog seed subtitle path %q is not absolute after rewrite", file.ExternalSubtitles[i].Path)
 		}
-	}
-
-	paths := folderPaths[file.MediaFolderID]
-	for _, root := range paths {
-		if hasPathPrefix(file.FilePath, root) {
-			return file, nil
+		// Playback reads and serves a sidecar from its stored path, so one
+		// outside the library would hand any server-readable file to viewers.
+		// The scanner only records sidecars beside the video.
+		if !underAnyRoot(file.ExternalSubtitles[i].Path, roots) {
+			return FileRecord{}, &UnmatchedRootsError{Roots: []string{file.ExternalSubtitles[i].Path}}
 		}
 	}
 
-	return FileRecord{}, &UnmatchedRootsError{Roots: []string{file.FilePath}}
+	return file, nil
+}
+
+func underAnyRoot(path string, roots []string) bool {
+	for _, root := range roots {
+		if hasPathPrefix(path, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func importLibrary(ctx context.Context, tx pgx.Tx, library LibraryRecord, overwrite bool) (localID int, created bool, matched bool, err error) {
@@ -1043,6 +1507,8 @@ func isEmptyCatalogImportTarget(ctx context.Context, tx pgx.Tx) (bool, error) {
 func bulkInsertItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, onBatch func(processed int)) error {
 	rows := make([][]any, 0, len(items))
 	for _, item := range items {
+		contentRatingAge := access.StoredRating(item.ContentRating)
+		advisoryAge, advisorySource := models.AdvisoryColumns(item.Type, item.AdvisoryAge, item.AdvisorySource)
 		rows = append(rows, []any{
 			item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
 			item.ContentRating, item.Runtime, item.Overview, item.Tagline,
@@ -1053,6 +1519,8 @@ func bulkInsertItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, onBatch
 			item.Studios, item.Networks, item.Countries, item.Keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
 			item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
 			item.CreatedAt, item.UpdatedAt,
+			contentRatingAge,
+			advisoryAge, advisorySource,
 		})
 	}
 
@@ -1066,10 +1534,12 @@ func bulkInsertItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, onBatch
 			metadata_s3_path, metadata_etag, season_count,
 			studios, networks, countries, keywords, original_language, release_date, first_air_date, last_air_date, air_time, air_timezone,
 			matched_at, last_refreshed, refresh_failures, locked_fields, status,
-			created_at, updated_at
+			created_at, updated_at,
+			content_rating_age,
+			advisory_age, advisory_source
 		) VALUES `,
 		rows,
-		43,
+		46,
 		nil,
 		"",
 		onBatch,
@@ -1185,6 +1655,46 @@ func (s *Service) replacePeople(ctx context.Context, tx pgx.Tx, people []PersonR
 	return nil
 }
 
+// acceptedEmbeddings returns the bundle embeddings from this installation's
+// embedding model: the locked model, read inside the import transaction, or
+// the configured model when nothing is locked yet. Vectors from another model
+// live in another space, and recommendations and search would compare them
+// with this model's vectors. The backfill embeds the skipped items instead.
+// The import never writes the lock: a bundle carries neither the base URL nor
+// the source dimensions a lock records.
+func (s *Service) acceptedEmbeddings(ctx context.Context, tx pgx.Tx, records []EmbeddingRecord) ([]EmbeddingRecord, error) {
+	if len(records) == 0 {
+		return records, nil
+	}
+	// Held until the import commits, so a reset cannot delete embeddings and
+	// the lock between this read and the inserts; a reset running now is
+	// waited for.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, recommendations.EmbeddingWritersLock); err != nil {
+		return nil, fmt.Errorf("waiting for an embeddings reset: %w", err)
+	}
+	model := s.embeddingModel
+	lock, err := recommendations.ReadEmbeddingLock(ctx, tx)
+	if err != nil {
+		return nil, fmt.Errorf("reading embedding lock for import: %w", err)
+	}
+	if lock != nil {
+		model = lock.Model
+	}
+	return embeddingsForModel(records, model), nil
+}
+
+// embeddingsForModel returns the records whose model is model. An empty model
+// matches nothing.
+func embeddingsForModel(records []EmbeddingRecord, model string) []EmbeddingRecord {
+	accepted := make([]EmbeddingRecord, 0, len(records))
+	for _, rec := range records {
+		if model != "" && rec.Model == model {
+			accepted = append(accepted, rec)
+		}
+	}
+	return accepted
+}
+
 // embeddingImportBatchSize is larger than the general batch size because
 // embeddings only have 4 columns (4 × 5000 = 20,000 params, well within the 65,535 limit).
 const embeddingImportBatchSize = 5000
@@ -1203,28 +1713,15 @@ func (s *Service) importEmbeddings(ctx context.Context, tx pgx.Tx, embeddings []
 		}
 	}
 
-	rows := make([][]any, 0, len(embeddings))
 	for _, rec := range embeddings {
-		padded := rec.Embedding
-		if len(padded) > recommendations.CanonicalEmbeddingDimensions {
+		if len(rec.Embedding) > recommendations.CanonicalEmbeddingDimensions {
 			return fmt.Errorf(
 				"embedding vector length %d exceeds canonical dimension %d for media item %s",
-				len(padded),
+				len(rec.Embedding),
 				recommendations.CanonicalEmbeddingDimensions,
 				rec.MediaItemID,
 			)
 		}
-		if len(padded) < recommendations.CanonicalEmbeddingDimensions {
-			p := make([]float32, recommendations.CanonicalEmbeddingDimensions)
-			copy(p, padded)
-			padded = p
-		}
-		rows = append(rows, []any{
-			rec.MediaItemID,
-			pgvector.NewVector(padded),
-			rec.Model,
-			rec.CanonicalText,
-		})
 	}
 
 	batchCallback := func(processed int) {
@@ -1246,8 +1743,8 @@ func (s *Service) importEmbeddings(ctx context.Context, tx pgx.Tx, embeddings []
 			    updated_at     = NOW()`
 	}
 
-	for start := 0; start < len(rows); start += embeddingImportBatchSize {
-		end := min(start+embeddingImportBatchSize, len(rows))
+	for start := 0; start < len(embeddings); start += embeddingImportBatchSize {
+		end := min(start+embeddingImportBatchSize, len(embeddings))
 
 		var builder strings.Builder
 		builder.WriteString(`
@@ -1259,7 +1756,14 @@ func (s *Service) importEmbeddings(ctx context.Context, tx pgx.Tx, embeddings []
 				builder.WriteString(", ")
 			}
 			builder.WriteString(buildValuesClause(len(args)+1, 4, nil))
-			args = append(args, rows[rowIndex]...)
+			rec := embeddings[rowIndex]
+			padded := rec.Embedding
+			if len(padded) < recommendations.CanonicalEmbeddingDimensions {
+				p := make([]float32, recommendations.CanonicalEmbeddingDimensions)
+				copy(p, padded)
+				padded = p
+			}
+			args = append(args, rec.MediaItemID, pgvector.NewVector(padded), rec.Model, rec.CanonicalText)
 		}
 		builder.WriteString(suffix)
 
@@ -1516,27 +2020,22 @@ const copyBatchSize = 10000
 
 // copyInsertBatches uses PostgreSQL's COPY protocol for fast bulk loading.
 // Much faster than multi-row INSERT as it bypasses query parsing/planning.
-// Only suitable for empty tables (no ON CONFLICT support).
-func copyInsertBatches(ctx context.Context, tx pgx.Tx, table string, columns []string, rows [][]any, onBatch func(int)) error {
-	if len(rows) == 0 {
-		return nil
-	}
-
-	for start := 0; start < len(rows); start += copyBatchSize {
-		end := min(start+copyBatchSize, len(rows))
-		_, err := tx.CopyFrom(ctx,
+// Only suitable for empty tables (no ON CONFLICT support). It builds each
+// batch's rows from records only when that batch is sent.
+func copyInsertBatches[T any](ctx context.Context, tx pgx.Tx, table string, columns []string, records []T, buildRows func([]T) [][]any, onBatch func(int)) error {
+	return inChunks(records, copyBatchSize, func(chunk []T) error {
+		if _, err := tx.CopyFrom(ctx,
 			pgx.Identifier{table},
 			columns,
-			pgx.CopyFromRows(rows[start:end]),
-		)
-		if err != nil {
+			pgx.CopyFromRows(buildRows(chunk)),
+		); err != nil {
 			return fmt.Errorf("copy into %s: %w", table, err)
 		}
 		if onBatch != nil {
-			onBatch(end - start)
+			onBatch(len(chunk))
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func buildValuesClause(base, columns int, casts map[int]string) string {
@@ -1892,6 +2391,59 @@ func lookupFolderIDsByPaths(ctx context.Context, tx pgx.Tx, paths []string) ([]i
 	return ids, rows.Err()
 }
 
+// importTMDBRatingSources writes the TMDB rating source of each item the
+// import created or overwrote; a trigger derives the TMDB vote pair discovery
+// rows rank by from it. When the bundle carries sources (bundleHasSources),
+// an overwritten item without one loses its stale source; an older bundle
+// leaves it in place. Items the import left alone keep theirs.
+func importTMDBRatingSources(ctx context.Context, tx pgx.Tx, items []ItemRecord, itemStates map[string]bool, bundleHasSources bool) error {
+	var changed, providers []string
+	// ids is never nil, so an import with no TMDB sources binds an empty
+	// array (and clears every changed item's source) rather than NULL.
+	ids := []string{}
+	var scores []float64
+	var votes []*int64
+	for _, item := range items {
+		if !itemStates[item.ContentID] {
+			continue
+		}
+		changed = append(changed, item.ContentID)
+		if source := item.TMDBRating; source != nil {
+			ids = append(ids, item.ContentID)
+			scores = append(scores, source.Score)
+			votes = append(votes, source.Votes)
+			providers = append(providers, source.Provider)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if bundleHasSources {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM media_item_rating_sources
+			WHERE source = 'tmdb' AND content_id = ANY($1::text[]) AND content_id <> ALL($2::text[])`,
+			changed, ids); err != nil {
+			return fmt.Errorf("clearing imported tmdb rating sources: %w", err)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO media_item_rating_sources (content_id, source, score, votes, provider)
+		SELECT s.content_id, 'tmdb', s.score, s.votes, s.provider
+		FROM unnest($1::text[], $2::double precision[], $3::bigint[], $4::text[]) AS s(content_id, score, votes, provider)
+		ON CONFLICT (content_id, source) DO UPDATE SET
+			score = EXCLUDED.score,
+			votes = EXCLUDED.votes,
+			provider = EXCLUDED.provider,
+			updated_at = now()`,
+		ids, scores, votes, providers); err != nil {
+		return fmt.Errorf("importing tmdb rating sources: %w", err)
+	}
+	return nil
+}
+
 // batchImportItems inserts items in multi-row batches with ON CONFLICT handling.
 // Returns a map of content_id → changed (true if created or updated) for people import,
 // plus aggregate created/updated/skipped counts.
@@ -1901,25 +2453,7 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 		return itemStates, 0, 0, 0, nil
 	}
 
-	rows := make([][]any, 0, len(items))
-	contentIDs := make([]string, 0, len(items))
-	for _, item := range items {
-		studios, networks, countries, keywords := itemRecordStringArrays(item)
-		contentIDs = append(contentIDs, item.ContentID)
-		rows = append(rows, []any{
-			item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
-			item.ContentRating, item.Runtime, item.Overview, item.Tagline,
-			item.RatingIMDB, item.RatingTMDB, item.RatingRTCritic, item.RatingRTAudience,
-			item.ImdbID, item.TmdbID, item.TvdbID,
-			item.PosterPath, item.PosterThumbhash, item.BackdropPath, item.BackdropThumbhash, item.LogoPath,
-			item.MetadataS3Path, item.MetadataEtag, item.SeasonCount,
-			studios, networks, countries, keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
-			item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
-			item.CreatedAt, item.UpdatedAt,
-		})
-	}
-
-	const colCount = 43
+	const colCount = 46
 	prefix := `
 		INSERT INTO media_items (
 			content_id, type, title, sort_title, original_title, year, genres,
@@ -1930,7 +2464,9 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 			metadata_s3_path, metadata_etag, season_count,
 			studios, networks, countries, keywords, original_language, release_date, first_air_date, last_air_date, air_time, air_timezone,
 			matched_at, last_refreshed, refresh_failures, locked_fields, status,
-			created_at, updated_at
+			created_at, updated_at,
+			content_rating_age,
+			advisory_age, advisory_source
 		) VALUES `
 
 	var suffix string
@@ -1979,12 +2515,15 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 			refresh_failures = EXCLUDED.refresh_failures,
 			locked_fields = EXCLUDED.locked_fields,
 			status = EXCLUDED.status,
+			content_rating_age = EXCLUDED.content_rating_age,
+			advisory_age = EXCLUDED.advisory_age,
+			advisory_source = EXCLUDED.advisory_source,
 			updated_at = EXCLUDED.updated_at
 		RETURNING content_id, (xmax = 0)`
 	}
 
-	for start := 0; start < len(rows); start += catalogImportBatchSize {
-		end := min(start+catalogImportBatchSize, len(rows))
+	for start := 0; start < len(items); start += catalogImportBatchSize {
+		end := min(start+catalogImportBatchSize, len(items))
 
 		var builder strings.Builder
 		builder.WriteString(prefix)
@@ -1994,7 +2533,7 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 				builder.WriteString(", ")
 			}
 			builder.WriteString(buildValuesClause(len(args)+1, colCount, nil))
-			args = append(args, rows[rowIndex]...)
+			args = append(args, itemRow(items[rowIndex])...)
 		}
 		builder.WriteString(suffix)
 
@@ -2018,7 +2557,8 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 			if queryErr = queryRows.Err(); queryErr != nil {
 				return nil, 0, 0, 0, fmt.Errorf("iterating imported items: %w", queryErr)
 			}
-			for _, cid := range contentIDs[start:end] {
+			for _, item := range items[start:end] {
+				cid := item.ContentID
 				if _, ok := createdSet[cid]; ok {
 					itemStates[cid] = true
 					created++
@@ -2057,6 +2597,12 @@ func batchImportItems(ctx context.Context, tx pgx.Tx, items []ItemRecord, mode C
 }
 
 func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMode) (created bool, updated bool, skipped bool, err error) {
+	// Derived beside the raw rating so an imported catalog answers a
+	// content-rating ceiling without waiting for a re-scan. access.Normalize is
+	// the only ladder; content_rating keeps the verbatim string, which is what
+	// re-derives the matched system if anything ever needs it.
+	contentRatingAge := access.StoredRating(item.ContentRating)
+	advisoryAge, advisorySource := models.AdvisoryColumns(item.Type, item.AdvisoryAge, item.AdvisorySource)
 	if mode == ConflictModeSkipExisting {
 		tag, execErr := tx.Exec(ctx, `
 			INSERT INTO media_items (
@@ -2068,7 +2614,9 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 				metadata_s3_path, metadata_etag, season_count,
 				studios, networks, countries, keywords, original_language, release_date, first_air_date, last_air_date, air_time, air_timezone,
 				matched_at, last_refreshed, refresh_failures, locked_fields, status,
-				created_at, updated_at
+				created_at, updated_at,
+				content_rating_age,
+				advisory_age, advisory_source
 			) VALUES (
 				$1, $2, $3, $4, $5, $6, $7,
 				$8, $9, $10, $11,
@@ -2078,7 +2626,9 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 				$24, $25, $26,
 				$27, $28, $29, $30, $31, $32, $33, $34, $35, $36,
 				$37, $38, $39, $40, $41,
-				$42, $43
+				$42, $43,
+				$44,
+				$45, $46
 			)
 			ON CONFLICT (content_id) DO NOTHING`,
 			item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
@@ -2090,6 +2640,8 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 			item.Studios, item.Networks, item.Countries, item.Keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
 			item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
 			item.CreatedAt, item.UpdatedAt,
+			contentRatingAge,
+			advisoryAge, advisorySource,
 		)
 		if execErr != nil {
 			return false, false, false, fmt.Errorf("importing item %s: %w", item.ContentID, execErr)
@@ -2107,7 +2659,9 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 			metadata_s3_path, metadata_etag, season_count,
 			studios, networks, countries, keywords, original_language, release_date, first_air_date, last_air_date, air_time, air_timezone,
 			matched_at, last_refreshed, refresh_failures, locked_fields, status,
-			created_at, updated_at
+			created_at, updated_at,
+			content_rating_age,
+			advisory_age, advisory_source
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11,
@@ -2117,7 +2671,9 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 			$24, $25, $26,
 			$27, $28, $29, $30, $31, $32, $33, $34, $35, $36,
 			$37, $38, $39, $40, $41,
-			$42, $43
+			$42, $43,
+			$44,
+			$45, $46
 		)
 		ON CONFLICT (content_id) DO UPDATE SET
 			type = EXCLUDED.type,
@@ -2160,6 +2716,9 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 			refresh_failures = EXCLUDED.refresh_failures,
 			locked_fields = EXCLUDED.locked_fields,
 			status = EXCLUDED.status,
+			content_rating_age = EXCLUDED.content_rating_age,
+			advisory_age = EXCLUDED.advisory_age,
+			advisory_source = EXCLUDED.advisory_source,
 			updated_at = EXCLUDED.updated_at
 		RETURNING (xmax = 0)`,
 		item.ContentID, item.Type, item.Title, item.SortTitle, item.OriginalTitle, item.Year, item.Genres,
@@ -2171,6 +2730,8 @@ func importItem(ctx context.Context, tx pgx.Tx, item ItemRecord, mode ConflictMo
 		item.Studios, item.Networks, item.Countries, item.Keywords, item.OriginalLanguage, item.ReleaseDate, item.FirstAirDate, item.LastAirDate, item.AirTime, item.AirTimezone,
 		item.MatchedAt, item.LastRefreshed, item.RefreshFailures, item.LockedFields, item.Status,
 		item.CreatedAt, item.UpdatedAt,
+		contentRatingAge,
+		advisoryAge, advisorySource,
 	).Scan(&created)
 	if err != nil {
 		return false, false, false, fmt.Errorf("upserting item %s: %w", item.ContentID, err)
@@ -2484,7 +3045,7 @@ func nonNilStrings(values []string) []string {
 }
 
 func cloneInts(values []int) []int {
-	if values == nil {
+	if len(values) == 0 {
 		return []int{}
 	}
 	return append([]int(nil), values...)

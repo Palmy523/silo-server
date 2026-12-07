@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
+	"github.com/Silo-Server/silo-server/internal/models"
 )
 
 func (reg *Registry) getAdminSectionCapabilities(ctx context.Context, _ *CapabilityInput) (*AdminSectionCapabilitiesOutput, error) {
@@ -12,7 +13,7 @@ func (reg *Registry) getAdminSectionCapabilities(ctx context.Context, _ *Capabil
 		return out, nil
 	}
 	caps := reg.deps.AdminSections.AdminSectionCapabilities(ctx)
-	out.Body = AdminSectionCapabilities{Available: true, ResetProfiles: caps.ResetProfiles, Preview: caps.Preview}
+	out.Body = AdminSectionCapabilities{Available: true, ResetProfiles: caps.ResetProfiles, Preview: caps.Preview, WebOnly: true}
 	return out, nil
 }
 
@@ -83,14 +84,30 @@ func (reg *Registry) previewAdminSection(ctx context.Context, in *AdminSectionPr
 	if err != nil {
 		return nil, adminSectionError(err)
 	}
-	out := AdminSectionPreviewResult{Collection: NewCollection([]CatalogItem{}), TotalCount: value.TotalCount}
+	return &AdminSectionPreviewOutput{Body: reg.adminSectionPreviewResultOf(ctx, value)}, nil
+}
+
+// adminSectionPreviewResultOf maps a preview sample onto the wire.
+func (reg *Registry) adminSectionPreviewResultOf(ctx context.Context, value handlers.AdminSectionPreviewResult) AdminSectionPreviewResult {
+	out := AdminSectionPreviewResult{Collection: NewCollection([]CatalogItem{}), TotalCount: value.TotalCount, Collections: sectionCollectionCardsOf(value.Collections)}
+	sel := reg.ratingSelection(ctx)
 	for _, item := range value.Items {
 		if item == nil {
 			continue
 		}
 		// Preview models carry internal artwork storage keys, not public URLs.
-		// Expose the stable catalog card fields, without serializing storage state.
-		out.Items = append(out.Items, CatalogItem{ContentID: item.ContentID, Type: item.Type, Title: item.Title, PlayContentID: item.PlayContentID, Year: item.Year, Runtime: item.Runtime, Genres: NonNil(item.Genres), Keywords: NonNil(item.Keywords), Studios: item.Studios, Networks: item.Networks, ContentRating: item.ContentRating, Status: item.Status, ShowStatus: item.ShowStatus, RatingIMDB: item.RatingIMDB, RatingTMDB: item.RatingTMDB, RatingRTCritic: item.RatingRTCritic, RatingRTAudience: item.RatingRTAudience, OriginalLanguage: item.OriginalLanguage, Overview: item.Overview, ReleaseDate: item.ReleaseDate, LastAirDate: item.LastAirDate, PosterThumbhash: item.PosterThumbhash, BackdropThumbhash: item.BackdropThumbhash})
+		// Expose the stable catalog card fields and the poster the service
+		// presigned, without serializing storage state.
+		out.Items = append(out.Items, withShownRatings(CatalogItem{ContentID: item.ContentID, Type: item.Type, Title: item.Title, PlayContentID: item.PlayContentID, Year: item.Year, Runtime: item.Runtime, Genres: NonNil(item.Genres), Keywords: NonNil(item.Keywords), Studios: item.Studios, Networks: item.Networks, ContentRating: item.ContentRating, AdvisoryAge: item.AdvisoryAge, AdvisorySource: item.AdvisorySource, Status: item.Status, ShowStatus: item.ShowStatus, EpisodeLabels: item.EpisodeLabels, AirDate: previewCardAirDate(item), RatingIMDB: item.RatingIMDB, RatingTMDB: item.RatingTMDB, RatingRTCritic: item.RatingRTCritic, RatingRTAudience: item.RatingRTAudience, OriginalLanguage: item.OriginalLanguage, Overview: item.Overview, ReleaseDate: calendarDatePtr(item.ReleaseDate), LastAirDate: calendarDatePtr(item.LastAirDate), PosterURL: value.PosterURLs[item.ContentID], PosterThumbhash: item.PosterThumbhash, BackdropThumbhash: item.BackdropThumbhash}, sel))
 	}
-	return &AdminSectionPreviewOutput{Body: out}, nil
+	return out
+}
+
+// previewCardAirDate is a preview episode card's air date (an episode row's
+// release date), sent only for a date-labeled series, as on section cards.
+func previewCardAirDate(item *models.MediaItem) *string {
+	if item.Type != "episode" || item.EpisodeLabels == "" {
+		return nil
+	}
+	return calendarDatePtr(item.ReleaseDate)
 }

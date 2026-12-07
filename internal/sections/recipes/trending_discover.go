@@ -7,11 +7,12 @@ import (
 )
 
 // TrendingDiscoverParams configures the trending_discover section: external
-// global trending pulled from a single source (TMDB or Trakt), mixing movies +
-// series in one list, matched to titles already in the library.
+// global trending pulled from TMDB, matched to titles already in the library.
+// The feed mixes movies and series; FilterType narrows a row to one of them.
 type TrendingDiscoverParams struct {
-	Source string `json:"source"` // "tmdb" | "trakt"
-	Window string `json:"window"` // "day" | "week" (TMDB only; ignored by Trakt)
+	Source     string `json:"source"`                // "tmdb"
+	Window     string `json:"window"`                // "day" | "week"
+	FilterType string `json:"filter_type,omitempty"` // "" (both) | "movie" | "series"
 }
 
 type trendingDiscoverRecipe struct{}
@@ -28,18 +29,23 @@ func (trendingDiscoverRecipe) Validate(raw json.RawMessage) error {
 		return nil
 	}
 	var p TrendingDiscoverParams
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeParams("trending_discover", raw, &p); err != nil {
 		return err
 	}
 	switch p.Source {
-	case "", "tmdb", "trakt":
+	case "", "tmdb":
 	default:
-		return errors.New(`trending_discover: source must be "tmdb" or "trakt"`)
+		return errors.New(`trending_discover: source must be "tmdb"`)
 	}
 	switch p.Window {
 	case "", "day", "week":
 	default:
 		return errors.New(`trending_discover: window must be "day" or "week"`)
+	}
+	switch p.FilterType {
+	case "", "movie", "series":
+	default:
+		return errors.New(`trending_discover: filter_type must be "movie" or "series"`)
 	}
 	return nil
 }
@@ -51,7 +57,6 @@ func (trendingDiscoverRecipe) Definition() RecipeDefinition {
 		Presets: []GalleryPreset{
 			{Key: "tdisc_tmdb_day", DisplayName: "TMDB Trending Today", Icon: "🔥", DescriptionShort: "Today's trending movies & shows from TMDB, matched to your library.", DefaultParams: json.RawMessage(`{"source":"tmdb","window":"day"}`)},
 			{Key: "tdisc_tmdb_week", DisplayName: "TMDB Trending This Week", Icon: "🔥", DescriptionShort: "This week's trending movies & shows from TMDB, matched to your library.", DefaultParams: json.RawMessage(`{"source":"tmdb","window":"week"}`)},
-			{Key: "tdisc_trakt", DisplayName: "Trakt Trending", Icon: "📈", DescriptionShort: "Trending movies & shows on Trakt, matched to your library.", DefaultParams: json.RawMessage(`{"source":"trakt","window":"week"}`)},
 		},
 	}
 }

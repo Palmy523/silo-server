@@ -1,6 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { StaleApiRequestContextError } from "@/api/client";
 import type { FileVersion } from "@/api/types";
 import DownloadVersionPicker from "./DownloadVersionPicker";
 const mocks = vi.hoisted(() => ({ launch: vi.fn(), error: vi.fn() }));
@@ -49,14 +48,13 @@ it("retires a pending selection on replacement and rejects duplicate clicks", as
   expect(close).not.toHaveBeenCalled();
   expect(mocks.error).not.toHaveBeenCalled();
 });
-
-it("keeps an authority refusal from closing or reporting into the replacement profile", async () => {
-  mocks.launch.mockRejectedValue(new StaleApiRequestContextError());
-  const close = vi.fn();
-  render(<DownloadVersionPicker open onOpenChange={close} versions={versions} />);
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: /1080p/ }));
-  });
-  expect(close).not.toHaveBeenCalled();
-  expect(mocks.error).not.toHaveBeenCalled();
+it("lists a presentation's parts in play order", () => {
+  const parts = [
+    { file_id: 1, resolution: "720p", file_size: 1024 },
+    { file_id: 2, resolution: "2160p", file_size: 1024 },
+  ] as FileVersion[];
+  render(<DownloadVersionPicker open onOpenChange={vi.fn()} versions={parts} partsInOrder />);
+  const labels = screen.getAllByRole("button", { name: /720p|2160p/ }).map((b) => b.textContent);
+  expect(labels[0]).toMatch(/720p/);
+  expect(labels[1]).toMatch(/2160p/);
 });

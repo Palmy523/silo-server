@@ -25,6 +25,7 @@ import {
   librariesFromV2,
   libraryCreateToV2,
   libraryFromV2,
+  libraryRealtimeMonitoringFromV2,
   libraryRootFromV2,
   metadataMatchQueueStatusFromV2,
   mountCheckFromV2,
@@ -34,9 +35,16 @@ import {
   staleMediaIDFromV2,
   unmatchedItemFromV2,
 } from "@/api/v2/libraries";
-import { v2, V2ProblemError, type V2Body, type V2Result } from "@/api/v2/request";
+import {
+  v2,
+  problemFieldDetail,
+  V2ProblemError,
+  type V2Body,
+  type V2Result,
+} from "@/api/v2/request";
 import { adminKeys, libraryKeys } from "../keys";
 import { toast } from "sonner";
+import { t } from "@/i18n";
 import type { LibraryReorderEntry } from "@/pages/adminLibraryOrder";
 import { usePageActivity } from "@/hooks/usePageActivity";
 
@@ -90,11 +98,46 @@ export function fetchAdminLibraries(signal?: AbortSignal): Promise<Library[]> {
   return v2("GET /api/v2/libraries", { signal }).then(librariesFromV2);
 }
 
-export function useAdminLibraries() {
+export function useAdminLibraries({ enabled = true }: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: adminKeys.libraries(),
     queryFn: ({ signal }) => fetchAdminLibraries(signal),
     staleTime: ADMIN_STALE_TIME,
+    enabled,
+  });
+}
+
+/**
+ * Per-library real-time monitoring status. Only the admin library screens
+ * read it. A node refreshes its report every minute and writes a state change
+ * immediately, so the query polls while the page is active. Library create,
+ * update, and delete invalidate it through the shared admin libraries prefix.
+ */
+export function useLibraryRealtimeMonitoring() {
+  const pageActivity = usePageActivity();
+
+  return useQuery({
+    queryKey: adminKeys.libraryRealtimeMonitoring(),
+    queryFn: ({ signal }) =>
+      v2("GET /api/v2/libraries/realtime-monitoring", { signal }).then(
+        libraryRealtimeMonitoringFromV2,
+      ),
+    staleTime: 0,
+    refetchInterval: pageActivity.canApplyRealtimeUpdates ? 30_000 : false,
+  });
+}
+
+/**
+ * Library feature detection: `realtime_monitoring` says the server offers the
+ * status above, `trickplay` that it makes seek previews.
+ */
+export function useLibraryCapabilities(enabled = true) {
+  return useQuery({
+    queryKey: adminKeys.libraryCapabilities(),
+    queryFn: ({ signal }) => v2("GET /api/v2/libraries/capabilities", { signal }),
+    staleTime: Infinity,
+    retry: false,
+    enabled,
   });
 }
 
@@ -110,7 +153,9 @@ export function useReorderLibraries() {
       queryClient.invalidateQueries({ queryKey: libraryKeys.all });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to reorder libraries");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.reorderFailed"),
+      );
     },
   });
 }
@@ -134,6 +179,7 @@ export function useSkippedLibraryRoots({
       return {
         roots: page.items.map(skippedRootFromV2),
         nextCursor: page.page?.has_more ? page.page.next_cursor : undefined,
+        total: page.total,
       };
     },
     initialPageParam: undefined as string | undefined,
@@ -144,7 +190,7 @@ export function useSkippedLibraryRoots({
 }
 
 /** Page size of the library roots listing. */
-export const LIBRARY_ROOTS_PAGE_LIMIT = 50;
+const LIBRARY_ROOTS_PAGE_LIMIT = 50;
 
 export interface LibraryRootsPage {
   roots: LibraryRoot[];
@@ -225,10 +271,12 @@ export function useUpsertLibraryRootOverride() {
       queryClient.invalidateQueries({
         queryKey: ["admin", "libraries", "roots", variables.library_id],
       });
-      toast.success("Root override saved");
+      toast.success(t("web.admin.libraries.toast.rootOverrideSaved"));
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save root override");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.rootOverrideSaveFailed"),
+      );
     },
   });
 }
@@ -244,10 +292,14 @@ export function useDeleteLibraryRootOverride() {
       queryClient.invalidateQueries({
         queryKey: ["admin", "libraries", "roots", variables.library_id],
       });
-      toast.success("Root override removed");
+      toast.success(t("web.admin.libraries.toast.rootOverrideRemoved"));
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to remove root override");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t("web.admin.libraries.toast.rootOverrideRemoveFailed"),
+      );
     },
   });
 }
@@ -258,6 +310,8 @@ export interface StaleMediaIDsPage {
   staleIDs: StaleMediaID[];
   /** Cursor of the next page, or undefined on the last page. */
   nextCursor: string | undefined;
+  /** Stale IDs matching the filter across every page, for the section header. */
+  total: number;
 }
 
 /**
@@ -280,6 +334,7 @@ export async function fetchStaleMediaIDsPage(
   return {
     staleIDs: page.items.map(staleMediaIDFromV2),
     nextCursor: page.page?.has_more && page.page.next_cursor ? page.page.next_cursor : undefined,
+    total: page.total,
   };
 }
 
@@ -310,34 +365,20 @@ export function flattenStaleMediaIDs(
   return data?.pages.flatMap((page) => page.staleIDs) ?? [];
 }
 
-export function useRematchStaleMediaID() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (contentId: string) =>
-      v2("POST /api/v2/libraries/stale-ids/{content_id}/rematch", {
-        path: { content_id: contentId },
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: adminKeys.staleMediaIDs() });
-      toast.success("Re-match started");
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Re-match failed");
-    },
-  });
-}
-
 export function useCreateLibrary() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateLibraryRequest): Promise<Library> =>
       v2("POST /api/v2/libraries", { body: libraryCreateToV2(body) }).then(libraryFromV2),
-    onSuccess: () => {
-      toast.success("Library created");
+    onSuccess: (_created, body) => {
+      toast.success(t("web.admin.libraries.toast.libraryCreated"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
+      if (body.trickplay_enabled !== undefined) {
+        queryClient.invalidateQueries({ queryKey: adminKeys.trickplayLibraries() });
+      }
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save");
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.saveFailed"));
     },
   });
 }
@@ -353,12 +394,15 @@ export function useUpdateLibrary() {
       body: V2Body<"PATCH /api/v2/libraries/{id}">;
     }): Promise<Library> =>
       v2("PATCH /api/v2/libraries/{id}", { path: { id: String(id) }, body }).then(libraryFromV2),
-    onSuccess: () => {
-      toast.success("Library updated");
+    onSuccess: (_updated, { body }) => {
+      toast.success(t("web.admin.libraries.toast.libraryUpdated"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
+      if (body.trickplay_enabled !== undefined || body.enabled !== undefined) {
+        queryClient.invalidateQueries({ queryKey: adminKeys.trickplayLibraries() });
+      }
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save");
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.saveFailed"));
     },
   });
 }
@@ -369,12 +413,12 @@ export function useDeleteLibrary() {
     mutationFn: (id: number): Promise<AdminJob> =>
       v2("DELETE /api/v2/libraries/{id}", { path: { id: String(id) } }).then(adminJobFromV2),
     onSuccess: () => {
-      toast.success("Library deletion started");
+      toast.success(t("web.admin.libraries.toast.deletionStarted"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("delete_library") });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to delete");
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.deleteFailed"));
     },
   });
 }
@@ -387,11 +431,17 @@ export function useCheckLibraryMount() {
         mountCheckFromV2,
       ),
     onSuccess: (data) => {
-      toast.success(data.healthy ? "Mount check passed" : "Mount check found unreachable roots");
+      toast.success(
+        data.healthy
+          ? t("web.admin.libraries.toast.mountCheckPassed")
+          : t("web.admin.libraries.toast.mountCheckUnreachable"),
+      );
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Mount check failed");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.mountCheckFailed"),
+      );
     },
   });
 }
@@ -405,10 +455,10 @@ export function useScanAllLibraries() {
         retryAuthentication: false,
       }),
     onSuccess: () => {
-      toast.success("Full ingest scan started for all libraries");
+      toast.success(t("web.admin.libraries.toast.scanAllStarted"));
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Scan failed");
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.scanFailed"));
     },
   });
 }
@@ -540,32 +590,14 @@ export function useRetryLibraryMetadataMatchQueue() {
         path: { id: String(id) },
       }),
     onSuccess: (_data, id) => {
-      toast.success("Metadata matcher backlog queued");
+      toast.success(t("web.admin.libraries.toast.matcherBacklogQueued"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraryMatchQueueStatuses() });
       queryClient.invalidateQueries({ queryKey: adminKeys.libraryMatchQueueDetail(id) });
     },
     onError: (err) => {
       toast.error(
-        err instanceof Error ? err.message : "Failed to rebuild metadata matcher backlog",
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.matcherBacklogFailed"),
       );
-    },
-  });
-}
-
-export function useCancelLibraryMetadataMatchQueue() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (id: number) =>
-      v2("POST /api/v2/libraries/{id}/metadata-match-queue/cancel", {
-        path: { id: String(id) },
-      }),
-    onSuccess: (_data, id) => {
-      toast.success("Metadata matcher backlog cancelled");
-      queryClient.invalidateQueries({ queryKey: adminKeys.libraryMatchQueueStatuses() });
-      queryClient.invalidateQueries({ queryKey: adminKeys.libraryMatchQueueDetail(id) });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to cancel metadata matcher backlog");
     },
   });
 }
@@ -608,13 +640,15 @@ export function useSetLibraryProviders() {
         body: providerChainToV2(body.levels),
       }),
     onSuccess: (_data, variables) => {
-      toast.success("Provider chain updated");
+      toast.success(t("web.admin.libraries.toast.providerChainUpdated"));
       queryClient.invalidateQueries({
         queryKey: adminKeys.libraryProviders(variables.id),
       });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to update provider chain");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.providerChainFailed"),
+      );
     },
   });
 }
@@ -630,11 +664,13 @@ export function useUploadLibraryPoster() {
       return libraryFromV2(library);
     },
     onSuccess: () => {
-      toast.success("Library poster updated");
+      toast.success(t("web.admin.libraries.toast.posterUpdated"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to upload poster");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.posterUploadFailed"),
+      );
     },
   });
 }
@@ -645,24 +681,39 @@ export function useDeleteLibraryPoster() {
     mutationFn: (id: number) =>
       v2("DELETE /api/v2/libraries/{id}/poster", { path: { id: String(id) } }),
     onSuccess: () => {
-      toast.success("Library poster removed");
+      toast.success(t("web.admin.libraries.toast.posterRemoved"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to remove poster");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.posterRemoveFailed"),
+      );
     },
   });
+}
+
+// quick refreshes only stale items; full refreshes every item in the library.
+export type LibraryRefreshMode = "quick" | "full";
+
+export interface RefreshLibraryMetadataVariables {
+  id: number;
+  mode: LibraryRefreshMode;
 }
 
 export function useRefreshLibraryMetadata() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (id: number): Promise<AdminJob> =>
+    mutationFn: ({ id, mode }: RefreshLibraryMetadataVariables): Promise<AdminJob> =>
       v2("POST /api/v2/libraries/{id}/refresh-metadata", {
         path: { id: String(id) },
+        body: { mode },
       }).then(adminJobFromV2),
-    onSuccess: () => {
-      toast.success("Metadata refresh queued");
+    onSuccess: (_job, { mode }) => {
+      toast.success(
+        mode === "full"
+          ? t("web.admin.libraries.toast.fullRefreshQueued")
+          : t("web.admin.libraries.toast.refreshQueued"),
+      );
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("library_refresh") });
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("__all") });
     },
@@ -675,7 +726,9 @@ export function useRefreshLibraryMetadata() {
         queryClient.invalidateQueries({ queryKey: adminKeys.jobs("__all") });
         return;
       }
-      toast.error(err instanceof Error ? err.message : "Refresh failed");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.refreshFailed"),
+      );
     },
   });
 }
@@ -688,12 +741,14 @@ export function useCancelAdminJob() {
         adminJobFromV2,
       ),
     onSuccess: () => {
-      toast.success("Cancellation requested");
+      toast.success(t("web.admin.libraries.toast.cancellationRequested"));
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("library_refresh") });
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("__all") });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to cancel job");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.cancelJobFailed"),
+      );
     },
   });
 }
@@ -710,16 +765,19 @@ export interface UnmatchedLibraryItemsPage {
 /**
  * Fetches one page of the unmatched-item listing; `cursor` is the previous
  * page's `nextCursor`. The search is server-side and spans the whole table.
+ * With `ignored` set it pages the items an admin ignored instead.
  */
 export async function fetchUnmatchedLibraryItemsPage(
   search: string,
   cursor?: string,
   signal?: AbortSignal,
+  ignored = false,
 ): Promise<UnmatchedLibraryItemsPage> {
   const result = await v2("GET /api/v2/libraries/unmatched-items", {
     query: {
       limit: UNMATCHED_PAGE_SIZE,
       ...(search ? { q: search } : {}),
+      ...(ignored ? { ignored: true } : {}),
       ...(cursor === undefined ? {} : { cursor }),
     },
     signal,
@@ -733,15 +791,17 @@ export async function fetchUnmatchedLibraryItemsPage(
 }
 
 /**
- * Pages the unmatched-item listing by cursor. The loaded pages keep their
- * cursors, so opening page N costs one request and a refetch refreshes the
- * loaded pages in place instead of walking the chain from the first page.
+ * Pages the unmatched-item listing by cursor, or with `ignored` the items an
+ * admin ignored. The loaded pages keep their cursors, so opening page N costs
+ * one request and a refetch refreshes the loaded pages in place instead of
+ * walking the chain from the first page.
  */
-export function useUnmatchedLibraryItems(search = "") {
+export function useUnmatchedLibraryItems(search = "", ignored = false) {
   const trimmed = search.trim();
   return useInfiniteQuery({
-    queryKey: adminKeys.unmatchedItems(trimmed),
-    queryFn: ({ pageParam, signal }) => fetchUnmatchedLibraryItemsPage(trimmed, pageParam, signal),
+    queryKey: adminKeys.unmatchedItems(trimmed, ignored),
+    queryFn: ({ pageParam, signal }) =>
+      fetchUnmatchedLibraryItemsPage(trimmed, pageParam, signal, ignored),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.nextCursor,
     staleTime: ADMIN_STALE_TIME,
@@ -749,6 +809,71 @@ export function useUnmatchedLibraryItems(search = "") {
 }
 
 export { UNMATCHED_PAGE_SIZE };
+
+export interface UnmatchedItemIgnoreVariables {
+  contentId: string;
+  title: string;
+  /** True ignores the item; false restores it to the unmatched list. */
+  ignored: boolean;
+}
+
+function setUnmatchedItemIgnored({ contentId, ignored }: UnmatchedItemIgnoreVariables) {
+  const path = { content_id: contentId };
+  return ignored
+    ? v2("PUT /api/v2/libraries/unmatched-items/{content_id}/ignore", { path })
+    : v2("DELETE /api/v2/libraries/unmatched-items/{content_id}/ignore", { path });
+}
+
+/**
+ * Marks an unmatched item as intentionally unmatched, so it leaves the list
+ * and automatic matching leaves it alone, or restores an ignored one. The
+ * success toast offers Undo, which flips the item back.
+ */
+export function useSetUnmatchedItemIgnored() {
+  const queryClient = useQueryClient();
+  const refresh = () => queryClient.invalidateQueries({ queryKey: adminKeys.unmatchedItems() });
+
+  const undoMutation = useMutation({
+    mutationFn: (variables: UnmatchedItemIgnoreVariables) =>
+      setUnmatchedItemIgnored({ ...variables, ignored: !variables.ignored }),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.undoFailed"));
+    },
+    onSettled: refresh,
+  });
+
+  return useMutation({
+    mutationFn: setUnmatchedItemIgnored,
+    onError: (err, variables) => {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : variables.ignored
+            ? t("web.admin.libraries.toast.ignoreFailed")
+            : t("web.admin.libraries.toast.restoreFailed"),
+      );
+    },
+    onSuccess: (_data, variables) => {
+      toast.success(
+        variables.ignored
+          ? t("web.admin.libraries.toast.ignored", { title: variables.title })
+          : t("web.admin.libraries.toast.restored", { title: variables.title }),
+        {
+          description: variables.ignored
+            ? t("web.admin.libraries.toast.ignoredDescription")
+            : t("web.admin.libraries.toast.restoredDescription"),
+          action: {
+            label: t("web.admin.libraries.toast.undo"),
+            onClick: () => undoMutation.mutate(variables),
+          },
+        },
+      );
+    },
+    // Refresh after a failure too: a 409 means the item was matched since the
+    // list loaded, so its row is stale either way.
+    onSettled: refresh,
+  });
+}
 
 export function useConfirmEmptyRootCleanup() {
   const queryClient = useQueryClient();
@@ -758,11 +883,13 @@ export function useConfirmEmptyRootCleanup() {
         path: { id: String(id) },
       }),
     onSuccess: () => {
-      toast.success("Deletion confirmed for the next empty-root scan");
+      toast.success(t("web.admin.libraries.toast.cleanupConfirmed"));
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to confirm cleanup");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.cleanupConfirmFailed"),
+      );
     },
   });
 }
@@ -821,7 +948,7 @@ export function useCreateCatalogExportJob() {
     retry: false,
     mutationFn: (body?: CatalogSeedExportRequest) => createCatalogExportJob(body),
     onSuccess: () => {
-      toast.success("Catalog export queued");
+      toast.success(t("web.admin.libraries.toast.exportQueued"));
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("catalog_export") });
     },
     onError: (err) => {
@@ -830,7 +957,9 @@ export function useCreateCatalogExportJob() {
         queryClient.invalidateQueries({ queryKey: adminKeys.jobs("catalog_export") });
         return;
       }
-      toast.error(err instanceof Error ? err.message : "Failed to queue catalog export");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.exportQueueFailed"),
+      );
     },
   });
 }
@@ -841,11 +970,13 @@ export function usePublishCatalogExportJob() {
     retry: false,
     mutationFn: (id: string) => publishCatalogExportJob(id),
     onSuccess: () => {
-      toast.success("Seven-day download link saved");
+      toast.success(t("web.admin.libraries.toast.exportLinkSaved"));
       queryClient.invalidateQueries({ queryKey: adminKeys.jobs("catalog_export") });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to publish catalog export");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.libraries.toast.exportPublishFailed"),
+      );
     },
   });
 }
@@ -863,12 +994,21 @@ export function useImportCatalogSeed() {
     },
     onSuccess: (payload) => {
       if (payload.mode === "job") {
-        toast.success("Catalog import queued");
+        toast.success(t("web.admin.libraries.toast.importQueued"));
         queryClient.invalidateQueries({ queryKey: adminKeys.jobs("catalog_import") });
         return;
       }
       toast.success(
-        `Catalog imported: ${payload.result.items_created} items, ${payload.result.files_created} files`,
+        t("web.admin.libraries.toast.imported", {
+          items: t("web.admin.libraries.toast.importedItems", {
+            count: payload.result.items_created,
+            count_text: payload.result.items_created,
+          }),
+          files: t("web.admin.libraries.toast.importedFiles", {
+            count: payload.result.files_created,
+            count_text: payload.result.files_created,
+          }),
+        }),
       );
       queryClient.invalidateQueries({ queryKey: adminKeys.libraries() });
     },
@@ -877,10 +1017,10 @@ export function useImportCatalogSeed() {
         err instanceof V2ProblemError &&
         err.problem.errors?.some((error) => error.code === "path_rewrite_required")
       ) {
-        toast.error([err.message, ...err.problem.errors.map((error) => error.detail)].join(" "));
+        toast.error([err.message, ...err.problem.errors.map(problemFieldDetail)].join(" "));
         return;
       }
-      toast.error(err instanceof Error ? err.message : "Failed to import catalog seed");
+      toast.error(err instanceof Error ? err.message : t("web.admin.libraries.toast.importFailed"));
     },
   });
 }

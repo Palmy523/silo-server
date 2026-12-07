@@ -32,7 +32,6 @@ func TestHLSSegmentErrorResponse(t *testing.T) {
 		wantCode   string
 	}{
 		{"segment not found", playback.ErrSegmentNotFound, http.StatusNotFound, "NotFound"},
-		{"transcode failed", playback.ErrTranscodeFailed, http.StatusNotFound, "NotFound"},
 		{"tone-map source changed", tonemap.ErrSourceRevisionChanged, http.StatusUnsupportedMediaType, "TranscodeUnsupported"},
 		{"tone-map validation unavailable", playback.ErrToneMapSourceValidationUnavailable, http.StatusServiceUnavailable, "TranscodeUnavailable"},
 		{"tone-map executor unavailable", playback.ErrToneMapExecutorUnavailable, http.StatusServiceUnavailable, "TranscodeUnavailable"},
@@ -129,6 +128,67 @@ func TestHandleHLSSegmentRollsBackSessionWhenToneMapReconstructionFails(t *testi
 	}
 }
 
+func TestHandleAudioV2HLSSegmentRejectsLiveRuntimeForDifferentAudioFacts(t *testing.T) {
+	version := testCompatVersion()
+	version.AudioTracks[0].Channels = 2
+	version.AudioTracks[1].Channels = 6
+	stereo := testCompatSource(NewResourceIDCodec(), version)
+	stereo.SelectedAudioStreamIndex = intPtr(len(version.VideoTracks))
+	inputPath := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(inputPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := NewPlaybackSessionStore(time.Hour, nil)
+	store.Put(PlaybackSession{
+		ID: "play-v2", CompatToken: "compat-token", RouteItemID: "item", UpstreamSessionID: "upstream-1",
+		UpstreamPlayMethod: "transcode", MediaSources: []PlaybackMediaSource{stereo},
+		RoutingAssignment: compatLocalVideoAPIRoutingAssignment(),
+	})
+	sessions := playback.NewSessionManager(0, 0)
+	sessions.RegisterReconstructed(&playback.Session{
+		ID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: version.FileID, PlayMethod: playback.PlayTranscode,
+	})
+	handler := &PlaybackHandler{
+		playbackStore: store,
+		sessionMgr:    sessions,
+		fileResolver:  testCompatFileResolver{file: &models.MediaFile{ID: version.FileID, FilePath: inputPath}},
+		TranscodeDir:  t.TempDir(),
+		FFmpegPath:    writeCompatTestFFmpeg(t),
+		HWAccel:       playback.HWAccelNone,
+		tm:            keyedTranscodeManager(),
+	}
+	handler.tm.Sessions = sessions
+	live, err := handler.ensureTranscodeSession(t.Context(), "play-v2", "upstream-1", stereo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = live.Close() })
+	if err := store.Update("play-v2", func(current *PlaybackSession) error {
+		current.MediaSources[0].SelectedAudioStreamIndex = intPtr(len(version.VideoTracks) + 1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/Videos/item/audio-v2/hls/play-v2/0.ts?MediaSourceId="+stereo.ID, nil)
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("id", "item")
+	routeCtx.URLParams.Add("playlistId", "play-v2")
+	routeCtx.URLParams.Add("segmentId", "0")
+	routeCtx.URLParams.Add("segmentContainer", "ts")
+	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
+	ctx = context.WithValue(ctx, compatSessionKey, &Session{Token: "compat-token", StreamAppUserID: 7})
+	recorder := httptest.NewRecorder()
+	handler.HandleAudioV2HLSSegment(recorder, req.WithContext(ctx))
+
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"Error":"TranscodeUnavailable"`) {
+		t.Fatalf("response = %d %s, want live-recipe mismatch 503", recorder.Code, recorder.Body.String())
+	}
+	if opts := live.Opts(); opts.AudioTrackIndex != 0 || opts.SourceAudioChannels != 0 {
+		t.Fatalf("mismatched runtime was mutated: track %d channels %d", opts.AudioTrackIndex, opts.SourceAudioChannels)
+	}
+}
+
 func TestHandleAudioV2HLSSegmentDoesNotReconstructStaleAudioRecipe(t *testing.T) {
 	version := testCompatVersion()
 	version.AudioTracks[0].Channels = 2
@@ -190,66 +250,5 @@ func TestHandleAudioV2HLSSegmentDoesNotReconstructStaleAudioRecipe(t *testing.T)
 	persisted, _ := store.Get("play-v2")
 	if persisted.Recipe == nil || persisted.Recipe.AudioTrackIndex != 0 || persisted.Recipe.SourceAudioChannels != 0 {
 		t.Fatalf("stale recipe was partially adopted or rewritten: %#v", persisted.Recipe)
-	}
-}
-
-func TestHandleAudioV2HLSSegmentRejectsLiveRuntimeForDifferentAudioFacts(t *testing.T) {
-	version := testCompatVersion()
-	version.AudioTracks[0].Channels = 2
-	version.AudioTracks[1].Channels = 6
-	stereo := testCompatSource(NewResourceIDCodec(), version)
-	stereo.SelectedAudioStreamIndex = intPtr(len(version.VideoTracks))
-	inputPath := filepath.Join(t.TempDir(), "movie.mkv")
-	if err := os.WriteFile(inputPath, []byte("video"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store := NewPlaybackSessionStore(time.Hour, nil)
-	store.Put(PlaybackSession{
-		ID: "play-v2", CompatToken: "compat-token", RouteItemID: "item", UpstreamSessionID: "upstream-1",
-		UpstreamPlayMethod: "transcode", MediaSources: []PlaybackMediaSource{stereo},
-		RoutingAssignment: compatLocalVideoAPIRoutingAssignment(),
-	})
-	sessions := playback.NewSessionManager(0, 0)
-	sessions.RegisterReconstructed(&playback.Session{
-		ID: "upstream-1", UserID: 7, ProfileID: "profile-1", MediaFileID: version.FileID, PlayMethod: playback.PlayTranscode,
-	})
-	handler := &PlaybackHandler{
-		playbackStore: store,
-		sessionMgr:    sessions,
-		fileResolver:  testCompatFileResolver{file: &models.MediaFile{ID: version.FileID, FilePath: inputPath}},
-		TranscodeDir:  t.TempDir(),
-		FFmpegPath:    writeCompatTestFFmpeg(t),
-		HWAccel:       playback.HWAccelNone,
-		tm:            playback.NewTranscodeManager(),
-	}
-	handler.tm.Sessions = sessions
-	live, err := handler.ensureTranscodeSession(t.Context(), "play-v2", "upstream-1", stereo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = live.Close() })
-	if err := store.Update("play-v2", func(current *PlaybackSession) error {
-		current.MediaSources[0].SelectedAudioStreamIndex = intPtr(len(version.VideoTracks) + 1)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/Videos/item/audio-v2/hls/play-v2/0.ts?MediaSourceId="+stereo.ID, nil)
-	routeCtx := chi.NewRouteContext()
-	routeCtx.URLParams.Add("id", "item")
-	routeCtx.URLParams.Add("playlistId", "play-v2")
-	routeCtx.URLParams.Add("segmentId", "0")
-	routeCtx.URLParams.Add("segmentContainer", "ts")
-	ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
-	ctx = context.WithValue(ctx, compatSessionKey, &Session{Token: "compat-token", StreamAppUserID: 7})
-	recorder := httptest.NewRecorder()
-	handler.HandleAudioV2HLSSegment(recorder, req.WithContext(ctx))
-
-	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"Error":"TranscodeUnavailable"`) {
-		t.Fatalf("response = %d %s, want live-recipe mismatch 503", recorder.Code, recorder.Body.String())
-	}
-	if opts := live.Opts(); opts.AudioTrackIndex != 0 || opts.SourceAudioChannels != 0 {
-		t.Fatalf("mismatched runtime was mutated: track %d channels %d", opts.AudioTrackIndex, opts.SourceAudioChannels)
 	}
 }

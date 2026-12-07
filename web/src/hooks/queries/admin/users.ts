@@ -1,11 +1,14 @@
 import {
   listAdminSettingValues,
-  setAdminSettingValue,
-  deleteAdminSettingValue,
   captureAdminSettingAuthority,
 } from "@/api/v2/adminAccountSettings";
-import { listAdminDevices, getAdminDevice } from "@/api/v2/adminDevices";
-import { V2ProblemError } from "@/api/v2/request";
+import { requireAdminAuthority } from "@/api/v2/adminAuthority";
+import {
+  listAdminDevices,
+  getAdminDevice,
+  resetAdminDeviceLearnedLimit,
+} from "@/api/v2/adminDevices";
+import { readableErrorText, V2ProblemError } from "@/api/v2/request";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { captureProfileRequestContext } from "@/api/client";
@@ -14,19 +17,41 @@ import {
   adminUserScope,
   captureAdminUserAuthority,
   listAdminUsers,
-  getAdminUser,
+  getAdminUserSnapshot,
+  isStrongTag,
   createAdminUser,
   updateAdminUser,
   deleteAdminUser,
   impersonateAdminUser,
+  issueAdminPasswordReset,
+  transferAdminUserOwnership,
   getAdminUserCapabilities,
+  getAdminUserPolicyDefaults,
   type AdminUserEditor,
 } from "@/api/v2/adminUsers";
 export { adminUserFromV2 } from "@/api/v2/adminUsers";
 import { SETTING_DEFINITIONS, SETTING_KEYS, type SettingKey } from "@/lib/settingsContract";
 import { adminKeys } from "../keys";
+import {
+  ACCOUNT_DEVICES_QUERY,
+  ACCOUNT_SETTINGS_QUERY,
+  adminUsersKey,
+  invalidateAdminDeviceOverrideCounts,
+} from "./userKeys";
+import { refusedOffline, toastSettingWriteError } from "../settingWriteOffline";
+import {
+  adminSettingWriteOptions,
+  deleteAdminSettingValue,
+  setAdminSettingValue,
+} from "./adminSettingWrites";
 import { useAdminUserProfiles } from "./history";
+import {
+  MIRRORED_SETTING_KEYS,
+  withSavedSettingRow,
+  type AdminSettingValueRow,
+} from "./mirroredSettings";
 import { toast } from "sonner";
+import { t } from "@/i18n";
 
 const ADMIN_STALE_TIME = 30_000;
 
@@ -66,12 +91,13 @@ export interface AdminSettingIdentity {
   seriesId?: string;
 }
 
-/** One non-device setting row, string-valued for the admin controls. */
+/** One stored setting row at any scope, string-valued for the admin controls. */
 export interface AdminUserSettingEntry {
   key: string;
   scope: AdminSettingScope;
   profile_id?: string;
   client_family?: AdminSettingClientFamily;
+  device_id?: string;
   library_id?: number;
   series_id?: string;
   value: string;
@@ -114,7 +140,7 @@ export function settingValueFromString(key: string, raw: string): unknown {
     case "number": {
       const parsed = Number(trimmed);
       if (!Number.isFinite(parsed)) {
-        throw new Error(`${key}: "${raw}" is not a number`);
+        throw new Error(t("web.common.settingValue.notANumber", { key, raw }));
       }
       return definition.type === "integer" ? Math.trunc(parsed) : parsed;
     }
@@ -122,7 +148,7 @@ export function settingValueFromString(key: string, raw: string): unknown {
       try {
         return JSON.parse(trimmed) as unknown;
       } catch {
-        throw new Error(`${key}: the value must be valid JSON`);
+        throw new Error(t("web.common.settingValue.invalidJson", { key }));
       }
     default:
       // Strings, enums and language tags travel as themselves; so does a key
@@ -132,11 +158,16 @@ export function settingValueFromString(key: string, raw: string): unknown {
   }
 }
 
+const adminUserSettingValuesKey = (
+  authority: Parameters<typeof adminUserScope>[0],
+  userId: number,
+) => [...adminUsersKey(adminUserScope(authority)), ACCOUNT_SETTINGS_QUERY, userId];
+
 /** Every explicit canonical value the target user has stored, all scopes. */
 function useAdminUserSettingValues(userId: number) {
   const authority = captureProfileRequestContext();
   return useQuery({
-    queryKey: [...adminUsersKey(adminUserScope(authority)), "settings", userId],
+    queryKey: adminUserSettingValuesKey(authority, userId),
     queryFn: async () => {
       const response = await listAdminSettingValues(
         userId,
@@ -155,15 +186,92 @@ function invalidateAdminDeviceCaches(
   userId: number,
   authority: ReturnType<typeof captureAdminSettingAuthority>,
 ) {
-  // Device overrides derive from the canonical values list, which lives under
-  // the userSettings key.
-  queryClient.invalidateQueries({
-    queryKey: [...adminUsersKey(adminUserScope(authority)), "settings", userId],
-  });
-  queryClient.invalidateQueries({ queryKey: adminKeys.devices() });
+  // Device overrides derive from the canonical values list; Admin › Devices
+  // (and each device's detail) and the account's device card count them.
+  void invalidateAdminDeviceOverrideCounts(queryClient, adminUserScope(authority), userId);
 }
 
-export const adminUsersKey = (scope = adminUserScope()) => [...adminKeys.users(), scope];
+/** A Preferences write to a device-level value changes the device counts too. */
+function invalidateAfterPreferenceWrite(
+  queryClient: ReturnType<typeof useQueryClient>,
+  authority: ReturnType<typeof captureAdminSettingAuthority>,
+  userId: number,
+  identity: AdminSettingIdentity,
+) {
+  if (identity.scope === "profile_device") {
+    invalidateAdminDeviceCaches(queryClient, userId, authority);
+  } else {
+    queryClient.invalidateQueries({ queryKey: adminUserSettingValuesKey(authority, userId) });
+  }
+}
+
+// A 404 (removed elsewhere first) succeeds like a 204: only while the sending profile is active.
+const deleteAdminSettingValueIfPresent = (
+  ...args: Required<Parameters<typeof deleteAdminSettingValue>>
+) =>
+  deleteAdminSettingValue(...args).catch((err: unknown) => {
+    if (!(err instanceof V2ProblemError && err.status === 404)) throw err;
+    requireAdminAuthority(args[3]);
+  });
+
+/**
+ * Takes removed setting rows out of the cached settings list before the
+ * removal settles. The Preferences tab and a reopened subtitle appearance
+ * editor read their rows and override flags from that list, so they can't
+ * wait on a refetch that may be slow, skipped or fail: they would offer the
+ * deleted values back.
+ */
+async function dropAdminSettingRows(
+  queryClient: ReturnType<typeof useQueryClient>,
+  authority: ReturnType<typeof captureAdminSettingAuthority>,
+  userId: number,
+  identity: AdminSettingIdentity,
+  removedKeys: readonly string[],
+) {
+  if (removedKeys.length === 0) return;
+  const keys = new Set(
+    removedKeys.flatMap((key) => {
+      const mirror = MIRRORED_SETTING_KEYS[key];
+      return mirror ? [key, mirror] : [key];
+    }),
+  );
+  // useAdminUserDeviceSettings reports a missing id as "".
+  const same = (a: string | number | null | undefined, b: string | number | undefined) =>
+    String(a ?? "") === String(b ?? "");
+  const settingsKey = adminUserSettingValuesKey(authority, userId);
+  await queryClient.cancelQueries({ queryKey: settingsKey });
+  queryClient.setQueryData<AdminSettingValueRow[]>(settingsKey, (rows) =>
+    rows?.filter(
+      (row) =>
+        !(
+          row.scope === identity.scope &&
+          same(row.profile_id, identity.profileId) &&
+          same(row.client_family, identity.clientFamily) &&
+          same(row.device_id, identity.deviceId) &&
+          same(row.library_id, identity.libraryId) &&
+          same(row.series_id, identity.seriesId) &&
+          keys.has(row.key)
+        ),
+    ),
+  );
+}
+
+/** Takes reset device overrides out of the cached settings list. */
+function dropAdminDeviceOverrideRows(
+  queryClient: ReturnType<typeof useQueryClient>,
+  authority: ReturnType<typeof captureAdminSettingAuthority>,
+  target: { userId: number; profileId: string; deviceId: string; keys: readonly string[] },
+) {
+  return dropAdminSettingRows(
+    queryClient,
+    authority,
+    target.userId,
+    { scope: "profile_device", profileId: target.profileId, deviceId: target.deviceId },
+    target.keys,
+  );
+}
+
+export { ACCOUNT_DEVICES_QUERY, adminUsersKey };
 export async function fetchAllAdminUsers(signal?: AbortSignal): Promise<AdminUser[]> {
   return listAdminUsers(captureAdminUserAuthority(), signal);
 }
@@ -177,16 +285,23 @@ export function useAdminUsers() {
     staleTime: ADMIN_STALE_TIME,
   });
 }
+/** Whether the signed-in account is the server Owner, read from the account list. */
+export function useViewerIsOwner(viewerId: number | undefined): boolean {
+  const { data } = useAdminUsers();
+  return data?.some((u) => u.id === viewerId && u.is_owner) ?? false;
+}
 export function useAdminUser(id: number) {
   const context = captureProfileRequestContext();
   const query = useQuery({
     queryKey: [...adminUsersKey(adminUserScope(context)), "detail", id],
-    queryFn: () => getAdminUser(id, context ?? captureAdminUserAuthority()),
+    queryFn: () => getAdminUserSnapshot(id, context ?? captureAdminUserAuthority()),
     enabled: context !== null && Number.isSafeInteger(id) && id > 0,
     retry: false,
     staleTime: ADMIN_STALE_TIME,
   });
-  return { ...query, editor: query.data, data: query.data?.user };
+  // A proxy that strips the ETag leaves the account readable but not editable.
+  const editor = query.data && isStrongTag(query.data.etag) ? query.data : undefined;
+  return { ...query, editor, data: query.data?.user };
 }
 export function useAdminUserCapabilities() {
   const context = captureProfileRequestContext();
@@ -196,6 +311,17 @@ export function useAdminUserCapabilities() {
     enabled: context !== null,
     retry: false,
     staleTime: ADMIN_STALE_TIME,
+  });
+}
+// The values change only with a server upgrade.
+export function useAdminPolicyDefaults() {
+  const context = captureProfileRequestContext();
+  return useQuery({
+    queryKey: [...adminKeys.policyDefaults(), adminUserScope(context)],
+    queryFn: () => getAdminUserPolicyDefaults(context ?? captureAdminUserAuthority()),
+    enabled: context !== null,
+    retry: false,
+    staleTime: Infinity,
   });
 }
 export function useCreateUser() {
@@ -243,26 +369,43 @@ export function useDeleteUser() {
 }
 
 /**
- * The target user's non-device settings: everything the settings tab shows.
- * Device overrides live in useAdminUserDeviceSettings, matching the old
- * two-endpoint split the UI is built around.
+ * How many settings the account stores, split into account/profile scopes and
+ * per-device overrides. Reads only this account's values, unlike
+ * useAdminUserDeviceSettings, which also loads every device to name them.
+ */
+export function useAdminUserSettingCounts(userId: number) {
+  const values = useAdminUserSettingValues(userId);
+  return useMemo(() => {
+    const rows = values.data ?? [];
+    const device = rows.filter((row) => row.scope === "profile_device").length;
+    return {
+      account: rows.length - device,
+      device,
+      isLoading: values.isLoading,
+      isError: values.isError,
+    };
+  }, [values.data, values.isLoading, values.isError]);
+}
+
+/**
+ * Every setting the target user stores, at every scope (device rows included),
+ * from this account's own values alone: no device or fleet reads.
  */
 export function useAdminUserSettings(userId: number) {
   const values = useAdminUserSettingValues(userId);
   const data = useMemo<AdminUserSettingEntry[]>(
     () =>
-      (values.data ?? [])
-        .filter((row) => row.scope !== "profile_device")
-        .map((row) => ({
-          key: row.key,
-          scope: row.scope,
-          profile_id: row.profile_id,
-          client_family: row.client_family,
-          library_id: row.library_id,
-          series_id: row.series_id,
-          value: settingValueToString(row.value),
-          updated_at: row.updated_at,
-        })),
+      (values.data ?? []).map((row) => ({
+        key: row.key,
+        scope: row.scope,
+        profile_id: row.profile_id,
+        client_family: row.client_family,
+        device_id: row.device_id,
+        library_id: row.library_id,
+        series_id: row.series_id,
+        value: settingValueToString(row.value),
+        updated_at: row.updated_at,
+      })),
     [values.data],
   );
   return { data, isLoading: values.isLoading, isError: values.isError };
@@ -272,7 +415,7 @@ export function useUpdateAdminUserSetting() {
   const queryClient = useQueryClient();
   const authority = captureAdminSettingAuthority();
   return useMutation({
-    retry: false,
+    ...adminSettingWriteOptions,
     mutationFn: async ({
       userId,
       key,
@@ -286,13 +429,11 @@ export function useUpdateAdminUserSetting() {
     }) =>
       setAdminSettingValue(userId, key, identity, settingValueFromString(key, value), authority),
     onSuccess: (_data, variables) => {
-      toast.success("User setting updated");
-      queryClient.invalidateQueries({
-        queryKey: [...adminUsersKey(adminUserScope(authority)), "settings", variables.userId],
-      });
+      toast.success(t("web.admin.common.users.settingUpdated"));
+      invalidateAfterPreferenceWrite(queryClient, authority, variables.userId, variables.identity);
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save setting");
+      toastSettingWriteError(err, t("web.admin.common.users.settingSaveFailed"));
     },
   });
 }
@@ -301,7 +442,7 @@ export function useDeleteAdminUserSetting() {
   const queryClient = useQueryClient();
   const authority = captureAdminSettingAuthority();
   return useMutation({
-    retry: false,
+    ...adminSettingWriteOptions,
     mutationFn: async ({
       userId,
       key,
@@ -317,16 +458,21 @@ export function useDeleteAdminUserSetting() {
         await setAdminSettingValue(userId, key, identity, { items: [] }, authority);
         return;
       }
-      await deleteAdminSettingValue(userId, key, identity, authority);
+      await deleteAdminSettingValueIfPresent(userId, key, identity, authority);
     },
-    onSuccess: (_data, variables) => {
-      toast.success("User setting reset");
-      queryClient.invalidateQueries({
-        queryKey: [...adminUsersKey(adminUserScope(authority)), "settings", variables.userId],
-      });
+    onSuccess: async (_data, variables) => {
+      toast.success(t("web.admin.common.users.settingReset"));
+      // A shortcut reset stores an empty document rather than deleting the
+      // row, so that row stays until the refetch brings the stored value.
+      if (variables.key !== SETTING_KEYS.NAV_SHORTCUTS) {
+        await dropAdminSettingRows(queryClient, authority, variables.userId, variables.identity, [
+          variables.key,
+        ]);
+      }
+      invalidateAfterPreferenceWrite(queryClient, authority, variables.userId, variables.identity);
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to reset setting");
+      toastSettingWriteError(err, t("web.admin.common.users.settingResetFailed"));
     },
   });
 }
@@ -399,7 +545,7 @@ export function useUpdateAdminUserDeviceSetting() {
   const queryClient = useQueryClient();
   const authority = captureAdminSettingAuthority();
   return useMutation({
-    retry: false,
+    ...adminSettingWriteOptions,
     mutationFn: async ({
       userId,
       profileId,
@@ -420,15 +566,24 @@ export function useUpdateAdminUserDeviceSetting() {
         settingValueFromString(key, value),
         authority,
       ),
-    onSuccess: (_data, variables) => {
-      toast.success("Device override updated");
+    onSuccess: async (stored, variables) => {
+      toast.success(t("web.admin.common.users.deviceOverrideUpdated"));
+      // Put the stored row in the cached list before the save settles: the
+      // subtitle appearance editor builds each save on that row, and a
+      // reopened editor starts from it, so it can't wait on a refetch that may
+      // be slow, skipped (the list isn't on screen) or fail.
+      const settingsKey = adminUserSettingValuesKey(authority, variables.userId);
+      await queryClient.cancelQueries({ queryKey: settingsKey });
+      queryClient.setQueryData<AdminSettingValueRow[]>(settingsKey, (rows) =>
+        rows ? withSavedSettingRow(rows, stored) : rows,
+      );
       invalidateAdminDeviceCaches(queryClient, variables.userId, authority);
       queryClient.invalidateQueries({
         queryKey: adminKeys.deviceDetail(variables.userId, variables.deviceId),
       });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save device override");
+      toastSettingWriteError(err, t("web.admin.common.users.deviceOverrideSaveFailed"));
     },
   });
 }
@@ -437,8 +592,8 @@ export function useDeleteAdminUserDeviceSetting() {
   const queryClient = useQueryClient();
   const authority = captureAdminSettingAuthority();
   return useMutation({
-    retry: false,
-    mutationFn: ({
+    ...adminSettingWriteOptions,
+    mutationFn: async ({
       userId,
       profileId,
       deviceId,
@@ -449,21 +604,25 @@ export function useDeleteAdminUserDeviceSetting() {
       deviceId: string;
       key: string;
     }) =>
-      deleteAdminSettingValue(
+      deleteAdminSettingValueIfPresent(
         userId,
         key,
         { scope: "profile_device", profileId, deviceId },
         authority,
       ),
-    onSuccess: (_data, variables) => {
-      toast.success("Device override reset");
+    onSuccess: async (_data, variables) => {
+      toast.success(t("web.admin.common.users.deviceOverrideReset"));
+      await dropAdminDeviceOverrideRows(queryClient, authority, {
+        ...variables,
+        keys: [variables.key],
+      });
       invalidateAdminDeviceCaches(queryClient, variables.userId, authority);
       queryClient.invalidateQueries({
         queryKey: adminKeys.deviceDetail(variables.userId, variables.deviceId),
       });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to reset override");
+      toastSettingWriteError(err, t("web.admin.common.users.deviceOverrideResetFailed"));
     },
   });
 }
@@ -478,7 +637,7 @@ export function useDeleteAllAdminUserDeviceSettingsForDevice() {
   const queryClient = useQueryClient();
   const authority = captureAdminSettingAuthority();
   return useMutation({
-    retry: false,
+    ...adminSettingWriteOptions,
     mutationFn: async ({
       userId,
       profileId,
@@ -490,8 +649,17 @@ export function useDeleteAllAdminUserDeviceSettingsForDevice() {
       deviceId: string;
       keys: readonly string[];
     }) => {
+      // One delete clears both halves of a mirrored pair, so send it once: a
+      // second delete would erase a save made after the first one landed.
+      const sent = new Set<string>();
+      const deletes = keys.filter((key) => {
+        const mirror = MIRRORED_SETTING_KEYS[key];
+        if (sent.has(key) || (mirror !== undefined && sent.has(mirror))) return false;
+        sent.add(key);
+        return true;
+      });
       let completed = 0;
-      for (const key of keys) {
+      for (const key of deletes) {
         try {
           await deleteAdminSettingValue(
             userId,
@@ -499,21 +667,37 @@ export function useDeleteAllAdminUserDeviceSettingsForDevice() {
             { scope: "profile_device", profileId, deviceId },
             authority,
           );
-          completed++;
         } catch (err) {
-          if (err instanceof V2ProblemError && err.status === 404) {
-            completed++;
-            continue;
+          // Refused offline before the first delete went out: nothing changed.
+          if (completed === 0 && refusedOffline(err)) throw err;
+          if (!(err instanceof V2ProblemError && err.status === 404)) {
+            // A failure without a readable reason (no connection) gets none: the
+            // count already says how far the reset got.
+            throw new Error(
+              t("web.admin.common.users.resetAllStopped", {
+                count: deletes.length,
+                count_text: deletes.length,
+                completed: completed,
+                reason: readableErrorText(err, ""),
+              }).trimEnd(),
+            );
           }
-          throw new Error(
-            `Reset stopped after ${completed} of ${keys.length} overrides. Reload the settings before continuing. ${err instanceof Error ? err.message : "The remaining override could not be reset."}`,
-          );
         }
+        completed++;
+        // Drop each row as its delete lands, not when the loop ends: a key
+        // reset before a later failure is gone too, and a save made while the
+        // rest of the loop runs must not be dropped with it.
+        await dropAdminDeviceOverrideRows(queryClient, authority, {
+          userId,
+          profileId,
+          deviceId,
+          keys: [key],
+        });
       }
       return { completed };
     },
     onSuccess: (_data, variables) => {
-      toast.success("All device overrides reset");
+      toast.success(t("web.admin.common.users.resetAllDone"));
       invalidateAdminDeviceCaches(queryClient, variables.userId, authority);
       queryClient.invalidateQueries({
         queryKey: adminKeys.deviceDetail(variables.userId, variables.deviceId),
@@ -521,7 +705,7 @@ export function useDeleteAllAdminUserDeviceSettingsForDevice() {
     },
     onError: (err, variables) => {
       invalidateAdminDeviceCaches(queryClient, variables.userId, authority);
-      toast.error(err instanceof Error ? err.message : "Failed to reset device");
+      toastSettingWriteError(err, t("web.admin.common.users.resetAllFailed"));
     },
   });
 }
@@ -545,6 +729,37 @@ export function useAdminDeviceDetail(userId: number, deviceId: string, enabled =
   });
 }
 
+/** Issues a password reset link. Not retried: each call replaces the
+ * account's link, and a delivery the server could not confirm is reported,
+ * not repeated. */
+export function useIssuePasswordReset() {
+  return useMutation({
+    retry: false,
+    mutationFn: ({ id, delivery }: { id: number; delivery: "email" | "link" }) =>
+      issueAdminPasswordReset(id, delivery),
+    gcTime: 0,
+  });
+}
+
+/** Makes another enabled admin the server Owner, then refreshes the account list
+ * so the Owner badge and the actions it gates follow. */
+export function useTransferOwnership() {
+  const client = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: ({
+      id,
+      profileContext,
+    }: {
+      id: number;
+      profileContext: ReturnType<typeof captureAdminUserAuthority>;
+    }) => transferAdminUserOwnership(id, profileContext),
+    onSuccess: (_data, { profileContext }) => {
+      void client.invalidateQueries({ queryKey: adminUsersKey(adminUserScope(profileContext)) });
+    },
+  });
+}
+
 export function useImpersonateUser() {
   return useMutation({
     retry: false,
@@ -556,5 +771,28 @@ export function useImpersonateUser() {
       profileContext: ReturnType<typeof captureAdminUserAuthority>;
     }) => impersonateAdminUser(id, profileContext),
     gcTime: 0,
+  });
+}
+
+export function useResetAdminDeviceLearnedLimit() {
+  const queryClient = useQueryClient();
+  const authority = captureAdminUserAuthority();
+  return useMutation({
+    retry: false,
+    mutationFn: ({
+      userId,
+      deviceId,
+      connectionId,
+    }: {
+      userId: number;
+      deviceId: string;
+      connectionId: string;
+    }) => resetAdminDeviceLearnedLimit(userId, deviceId, connectionId, authority),
+    // Returned so the button stays disabled until the refreshed detail lands.
+    onSuccess: (_data, variables) =>
+      queryClient.invalidateQueries({
+        queryKey: adminKeys.deviceDetail(variables.userId, variables.deviceId),
+      }),
+    onError: () => toast.error(t("web.admin.common.users.clearLearnedLimitFailed")),
   });
 }

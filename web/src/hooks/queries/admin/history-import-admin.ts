@@ -20,6 +20,7 @@ import type {
 } from "@/api/types";
 import { adminKeys } from "../keys";
 import { toast } from "sonner";
+import { t } from "@/i18n";
 
 // --- Mappings ---
 
@@ -42,13 +43,15 @@ export function useCreateAdminMapping() {
     retry: false,
     mutationFn: (body: CreateHistoryImportMappingRequest) => createAdminImportMapping(body),
     onSuccess: (_data, variables) => {
-      toast.success("User mapping created");
+      toast.success(t("web.admin.historyImport.toast.mappingCreated"));
       queryClient.invalidateQueries({
         queryKey: adminKeys.historyImportMappings(variables.source_id),
       });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to create mapping");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.mappingCreateFailed"),
+      );
     },
   });
 }
@@ -67,11 +70,13 @@ export function useUpdateAdminMapping() {
       etag?: string;
     }) => updateAdminImportMapping(id, body, etag),
     onSuccess: () => {
-      toast.success("Mapping updated");
+      toast.success(t("web.admin.historyImport.toast.mappingUpdated"));
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportMappings"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to update mapping");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.mappingUpdateFailed"),
+      );
     },
   });
 }
@@ -82,31 +87,38 @@ export function useDeleteAdminMapping() {
     retry: false,
     mutationFn: ({ id, etag }: { id: number; etag?: string }) => deleteAdminImportMapping(id, etag),
     onSuccess: () => {
-      toast.success("Mapping deleted");
+      toast.success(t("web.admin.historyImport.toast.mappingDeleted"));
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportMappings"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to delete mapping");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.mappingDeleteFailed"),
+      );
     },
   });
 }
 
 // --- Runs ---
 
+/** A mapping or source to import, with an optional lookback window in hours. */
+export type AdminRunStart = { id: number; lookbackHours?: number };
+
 export function useCreateAdminRunForMapping() {
   const queryClient = useQueryClient();
   const scope = adminImportScope();
   return useMutation({
     retry: false,
-    mutationFn: createAdminImportRun,
+    mutationFn: ({ id, lookbackHours }: AdminRunStart) => createAdminImportRun(id, lookbackHours),
     onSuccess: (run) => {
       queryClient.setQueryData([...adminKeys.historyImportAdminRun(run.id), scope], run);
-      toast.success("Import queued");
+      toast.success(t("web.admin.historyImport.toast.importQueued"));
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportAdminRuns"] });
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportMappings"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to start import");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.importStartFailed"),
+      );
     },
   });
 }
@@ -116,7 +128,7 @@ export function useAdminBulkRun() {
   const scope = adminImportScope();
   return useMutation({
     retry: false,
-    mutationFn: bulkAdminImportRuns,
+    mutationFn: ({ id, lookbackHours }: AdminRunStart) => bulkAdminImportRuns(id, lookbackHours),
     onSuccess: (data) => {
       for (const outcome of data.outcomes)
         if (outcome.run)
@@ -125,15 +137,35 @@ export function useAdminBulkRun() {
             outcome.run,
           );
       toast.success(
-        `${data.accepted} queued, ${data.active} already active, ${data.failed} failed`,
+        t("web.admin.historyImport.toast.bulkQueued", {
+          accepted: data.accepted,
+          active: data.active,
+          failed: data.failed,
+        }),
       );
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportAdminRuns"] });
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportMappings"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to start bulk import");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.bulkStartFailed"),
+      );
     },
   });
+}
+
+/**
+ * How often an admin runs list polls: while a run it shows is active, at the
+ * shortest Retry-After those runs gave; not after an error or with none
+ * active. Realtime refreshes leave a list that is polling to its poll.
+ */
+export function adminImportRunsPollInterval(state: {
+  status: string;
+  data?: { pages?: { items: AdminImportRun[] }[] };
+}): number | false {
+  if (state.status === "error") return false;
+  const active = (state.data?.pages?.flatMap((page) => page.items) ?? []).filter(importRunActive);
+  return active.length ? Math.min(...active.map((run) => run.retryAfterMs ?? 5000)) : false;
 }
 
 export function useAdminHistoryImportRuns(sourceId?: number, enabled = true) {
@@ -149,7 +181,7 @@ export function useAdminHistoryImportRuns(sourceId?: number, enabled = true) {
     queryFn: async ({ pageParam }) => {
       const profileContext = importAuthority();
       if (adminImportScope() !== scope)
-        throw new Error("The active profile changed. Reload imports.");
+        throw new Error(t("web.admin.historyImport.toast.profileChanged"));
       const page = await getAdminImportRunsPage(sourceId, pageParam, profileContext);
       const items = await Promise.all(
         page.items.map(async (run) => {
@@ -167,13 +199,7 @@ export function useAdminHistoryImportRuns(sourceId?: number, enabled = true) {
       last.nextCursor && !params.includes(last.nextCursor) ? last.nextCursor : undefined,
     retry: false,
     staleTime: 5000,
-    refetchInterval: (query) => {
-      if (query.state.status === "error") return false;
-      const active = (query.state.data?.pages.flatMap((page) => page.items) ?? []).filter(
-        importRunActive,
-      );
-      return active.length ? Math.min(...active.map((run) => run.retryAfterMs ?? 5000)) : false;
-    },
+    refetchInterval: (query) => adminImportRunsPollInterval(query.state),
   });
   return {
     data: query.data?.pages.flatMap((page) => page.items),
@@ -182,20 +208,6 @@ export function useAdminHistoryImportRuns(sourceId?: number, enabled = true) {
     fetchNextPage: query.fetchNextPage,
     isFetchingNextPage: query.isFetchingNextPage,
   };
-}
-export function useAdminHistoryImportRun(id: string | undefined) {
-  const queryClient = useQueryClient();
-  const key = [...adminKeys.historyImportAdminRun(id), adminImportScope()];
-  return useQuery({
-    queryKey: key,
-    queryFn: () => getAdminImportRun(id!, queryClient.getQueryData<AdminImportRun>(key)?.location),
-    enabled: !!id,
-    retry: false,
-    refetchInterval: (query) =>
-      query.state.status !== "error" && query.state.data && importRunActive(query.state.data)
-        ? (query.state.data.retryAfterMs ?? 5000)
-        : false,
-  });
 }
 
 export function useCancelAdminRun() {
@@ -206,11 +218,17 @@ export function useCancelAdminRun() {
     mutationFn: cancelAdminImportRun,
     onSuccess: (run) => {
       queryClient.setQueryData([...adminKeys.historyImportAdminRun(run.id), scope], run);
-      toast.success(importRunActive(run) ? "Cancellation requested" : "Run canceled");
+      toast.success(
+        importRunActive(run)
+          ? t("web.admin.historyImport.toast.cancelRequested")
+          : t("web.admin.historyImport.toast.runCanceled"),
+      );
       queryClient.invalidateQueries({ queryKey: ["admin", "historyImportAdminRuns"] });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to cancel run");
+      toast.error(
+        err instanceof Error ? err.message : t("web.admin.historyImport.toast.cancelFailed"),
+      );
     },
   });
 }

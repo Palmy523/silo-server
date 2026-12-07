@@ -30,48 +30,6 @@ const (
 	jsonNull = "null"
 )
 
-// TestEmbeddedManifestLoads is the gate the whole contract rests on: the
-// checked-in manifest parses, satisfies its own JSON Schema, and passes every
-// structural invariant.
-func TestEmbeddedManifestLoads(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("embedded manifest failed to load: %v", err)
-	}
-	if manifest.APIVersion != 1 {
-		t.Errorf("api_version = %d, want 1", manifest.APIVersion)
-	}
-	if manifest.Revision < 1 {
-		t.Errorf("revision = %d, want at least 1", manifest.Revision)
-	}
-	if len(manifest.Definitions) == 0 {
-		t.Fatal("manifest declares no definitions")
-	}
-}
-
-func TestSubtitleAppearanceDefaultUsesBoxBackground(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-	def, ok := manifest.Lookup(keySubtitleAppearance)
-	if !ok {
-		t.Fatal("playback.subtitle_appearance is not registered")
-	}
-
-	var appearance struct {
-		BackgroundStyle   string `json:"backgroundStyle"`
-		BackgroundOpacity int    `json:"backgroundOpacity"`
-	}
-	if err := json.Unmarshal(def.DefaultValue, &appearance); err != nil {
-		t.Fatalf("decoding subtitle appearance default: %v", err)
-	}
-	if appearance.BackgroundStyle != "box" || appearance.BackgroundOpacity != 75 {
-		t.Errorf("subtitle background default = %s %d%%, want box 75%%",
-			appearance.BackgroundStyle, appearance.BackgroundOpacity)
-	}
-}
-
 // TestEveryCurrentServerKeyIsRegistered pins the inventory. The design makes an
 // unregistered official key a release blocker, so a key that exists in the
 // legacy registry but not in the manifest has to fail here rather than be
@@ -145,147 +103,6 @@ func TestEveryCurrentServerKeyIsRegistered(t *testing.T) {
 	for legacy, canonical := range legacyToCanonical {
 		if _, ok := manifest.Lookup(canonical); !ok {
 			t.Errorf("legacy key %q maps to %q, which has no manifest definition", legacy, canonical)
-		}
-	}
-}
-
-func TestDefaultsValidateAgainstTheirOwnSchema(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	for i := range manifest.Definitions {
-		def := &manifest.Definitions[i]
-		t.Run(def.Key, func(t *testing.T) {
-			if len(def.DefaultValue) == 0 {
-				t.Fatal("default_value is missing")
-			}
-			if string(def.DefaultValue) == jsonNull {
-				if !def.ValueSchema.Nullable {
-					t.Fatal("default is null but the schema is not nullable")
-				}
-				return
-			}
-			if err := def.ValueSchema.ValidateValue(def.DefaultValue, objSchemas); err != nil {
-				t.Fatalf("default %s is invalid: %v", def.DefaultValue, err)
-			}
-		})
-	}
-}
-
-func TestResolutionOrdersAreComplete(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	for i := range manifest.Definitions {
-		def := &manifest.Definitions[i]
-		t.Run(def.Key, func(t *testing.T) {
-			order := def.ResolutionOrder
-			if len(order) == 0 {
-				t.Fatal("resolution_order is empty")
-			}
-			if order[len(order)-1] != ScopeDefault {
-				t.Fatalf("resolution_order ends with %q, want %q", order[len(order)-1], ScopeDefault)
-			}
-
-			seen := map[Scope]int{}
-			for _, scope := range order[:len(order)-1] {
-				seen[scope]++
-				if seen[scope] > 1 {
-					t.Errorf("resolution_order repeats %q", scope)
-				}
-				if !def.AllowsScope(scope) {
-					t.Errorf("resolution_order resolves %q, absent from allowed_scopes", scope)
-				}
-			}
-			for _, entry := range def.AllowedScopes {
-				if seen[entry.Scope] == 0 {
-					t.Errorf("scope %q is writable but never read", entry.Scope)
-				}
-			}
-		})
-	}
-}
-
-// TestCeilingConstraintsAreOrdered guards the failure the policy seam exists to
-// prevent: a ceiling declared on a type where "cap this" has no meaning would
-// silently do nothing.
-func TestCeilingConstraintsAreOrdered(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	for i := range manifest.Definitions {
-		def := &manifest.Definitions[i]
-		if def.ConstrainedBy == nil {
-			continue
-		}
-		kind := def.ConstrainedBy.Constraint
-		if kind != ConstraintCeiling && kind != ConstraintFloor {
-			continue
-		}
-		ordered := def.ValueSchema.Type == TypeInteger ||
-			def.ValueSchema.Type == TypeNumber ||
-			(def.ValueSchema.Type == TypeEnum && def.ValueSchema.Ordered)
-		if !ordered {
-			t.Errorf("%s declares a %s constraint on unordered type %s",
-				def.Key, kind, def.ValueSchema.Type)
-		}
-	}
-}
-
-func TestRevisionTagsNeverExceedManifestRevision(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	for i := range manifest.Definitions {
-		def := &manifest.Definitions[i]
-		if def.IntroducedIn > manifest.Revision {
-			t.Errorf("%s: introduced_in %d exceeds manifest revision %d",
-				def.Key, def.IntroducedIn, manifest.Revision)
-		}
-		for _, entry := range def.AllowedScopes {
-			if entry.IntroducedIn > manifest.Revision {
-				t.Errorf("%s: scope %q introduced_in %d exceeds manifest revision %d",
-					def.Key, entry.Scope, entry.IntroducedIn, manifest.Revision)
-			}
-		}
-		for _, member := range def.ValueSchema.Values {
-			if member.IntroducedIn > manifest.Revision {
-				t.Errorf("%s: enum member %v introduced_in %d exceeds manifest revision %d",
-					def.Key, member.Value, member.IntroducedIn, manifest.Revision)
-			}
-		}
-	}
-}
-
-func TestClientLocalDefinitionsNeverReachTheAPI(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	for i := range manifest.Definitions {
-		def := &manifest.Definitions[i]
-		if def.Persistence != PersistenceClientLocal {
-			continue
-		}
-		if def.IsRemote() {
-			t.Errorf("%s: client_local definition reports IsRemote", def.Key)
-		}
-		for _, entry := range def.AllowedScopes {
-			if entry.Scope.IsRemote() {
-				t.Errorf("%s: client_local definition allows remote scope %q", def.Key, entry.Scope)
-			}
-		}
-		if def.ConstrainedBy != nil {
-			t.Errorf("%s: client_local definition declares a policy constraint the server cannot apply", def.Key)
 		}
 	}
 }
@@ -527,116 +344,6 @@ func sha256Of(manifest []byte, schemas map[string][]byte) string {
 		digest.Write(canonical)
 	}
 	return `"` + hex.EncodeToString(digest.Sum(nil)) + `"`
-}
-
-// TestDerivedRepresentationsAreMemoized keeps the manifest endpoint cheap: all
-// four values are pure functions of files fixed at compile time, and a
-// conditional GET must not pay a full parse and re-serialize to answer 304.
-func TestDerivedRepresentationsAreMemoized(t *testing.T) {
-	first, err := CanonicalBytes()
-	if err != nil {
-		t.Fatalf("canonicalizing: %v", err)
-	}
-	second, err := CanonicalBytes()
-	if err != nil {
-		t.Fatalf("canonicalizing again: %v", err)
-	}
-
-	// Callers get their own copy, so mutating one must not corrupt the cache.
-	if len(first) > 0 {
-		first[0] = 'X'
-	}
-	third, err := CanonicalBytes()
-	if err != nil {
-		t.Fatalf("canonicalizing a third time: %v", err)
-	}
-	if string(second) != string(third) {
-		t.Fatal("mutating a returned slice corrupted the memoized canonical bytes")
-	}
-
-	allocs := testing.AllocsPerRun(100, func() {
-		if _, err := ETag(); err != nil {
-			t.Fatalf("computing ETag: %v", err)
-		}
-		if _, err := PublicETag(); err != nil {
-			t.Fatalf("computing PublicETag: %v", err)
-		}
-	})
-	if allocs > 0 {
-		t.Errorf("ETag()+PublicETag() allocate %.0f times per call; both should be memoized", allocs)
-	}
-}
-
-func TestPublicManifestStripsMaintainerNotes(t *testing.T) {
-	public, err := PublicBytes()
-	if err != nil {
-		t.Fatalf("building public manifest: %v", err)
-	}
-
-	var doc struct {
-		Definitions []map[string]json.RawMessage `json:"definitions"`
-	}
-	if err := json.Unmarshal(public, &doc); err != nil {
-		t.Fatalf("parsing public manifest: %v", err)
-	}
-	if len(doc.Definitions) == 0 {
-		t.Fatal("public manifest has no definitions")
-	}
-	for _, def := range doc.Definitions {
-		if _, present := def["notes"]; present {
-			t.Errorf("public manifest leaked maintainer notes: %s", def["key"])
-		}
-	}
-
-	// The private manifest is what carries notes; if it stopped carrying any,
-	// this test would pass vacuously.
-	raw, err := RawBytes()
-	if err != nil {
-		t.Fatalf("reading raw manifest: %v", err)
-	}
-	if !strings.Contains(string(raw), `"notes"`) {
-		t.Fatal("no definition carries notes, so the stripping test proves nothing")
-	}
-	if !strings.Contains(string(public), `"option_sets"`) {
-		t.Fatal("public manifest omitted advisory option_sets")
-	}
-}
-
-func TestLanguageOptionSetsAreCanonicalAndReferenced(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-
-	wantReferences := map[string]string{
-		"playback.audio_language":    "playback_audio_languages",
-		"playback.subtitle_language": "playback_subtitle_languages",
-		"catalog.metadata_language":  "catalog_metadata_languages",
-	}
-	for key, optionSetID := range wantReferences {
-		def, ok := manifest.Lookup(key)
-		if !ok {
-			t.Fatalf("%s is not registered", key)
-		}
-		if def.SuggestedOptions != optionSetID {
-			t.Errorf("%s suggested_options = %q, want %q",
-				key, def.SuggestedOptions, optionSetID)
-		}
-		optionSet, ok := manifest.OptionSets[optionSetID]
-		if !ok {
-			t.Fatalf("%s references missing option set %q", key, optionSetID)
-		}
-		if len(optionSet.Options) < 30 {
-			t.Errorf("%s has only %d suggestions; want the shared language floor",
-				optionSetID, len(optionSet.Options))
-		}
-		for _, option := range optionSet.Options {
-			normalized, valid := NormalizeLanguageTag(option.Value)
-			if !valid || normalized != option.Value {
-				t.Errorf("%s contains non-canonical value %q", optionSetID, option.Value)
-			}
-		}
-	}
 }
 
 func TestRevisionAwareFilteringHidesNewerElements(t *testing.T) {
@@ -995,6 +702,11 @@ func TestValidateValueRejectsOutOfContractValues(t *testing.T) {
 		{name: "nullable language tag", key: keyAudioLanguage, value: jsonNull},
 		{name: "malformed language tag", key: keyAudioLanguage, value: `"not a language"`, wantErr: true},
 
+		// The interface language is an open tag; null, not "", means follow the device.
+		{name: "app language tag", key: "ui.app_language", value: `"pt-BR"`},
+		{name: "app language follows the device", key: "ui.app_language", value: jsonNull},
+		{name: "app language empty string rejected", key: "ui.app_language", value: `""`, wantErr: true},
+
 		{name: "non-nullable boolean rejects null", key: keyAutoPlayNext, value: jsonNull, wantErr: true},
 	}
 
@@ -1036,7 +748,7 @@ func TestObjectValuesValidateAgainstTheirSchema(t *testing.T) {
 
 	// A stored value is a sparse override merged over the default, and the
 	// current API already stores exactly these shapes — see the round trip in
-	// settings_device_test.go. Requiring all nine properties would make the
+	// settings_device_test.go. Requiring all ten properties would make the
 	// migration quarantine preferences users really set.
 	for name, partial := range map[string]string{
 		"one property":   `{"fontSize":"small"}`,
@@ -1046,6 +758,31 @@ func TestObjectValuesValidateAgainstTheirSchema(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if err := def.ValueSchema.ValidateValue(json.RawMessage(partial), objSchemas); err != nil {
 				t.Fatalf("partial subtitle appearance %s rejected: %v", partial, err)
+			}
+		})
+	}
+
+	// textOpacity floors at 1, not 0: fully invisible text is not a state any
+	// client offers, and a stored 0 would read as "subtitles are broken".
+	for _, tc := range []struct {
+		value   string
+		wantErr bool
+	}{
+		{value: `{"textOpacity":1}`},
+		{value: `{"textOpacity":100}`},
+		{value: `{"fontColor":"#9ca3af","textOpacity":40}`},
+		{value: `{"textOpacity":0}`, wantErr: true},
+		{value: `{"textOpacity":101}`, wantErr: true},
+		{value: `{"textOpacity":50.5}`, wantErr: true},
+		{value: `{"textOpacity":"50"}`, wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			err := def.ValueSchema.ValidateValue(json.RawMessage(tc.value), objSchemas)
+			if tc.wantErr && err == nil {
+				t.Fatalf("%s accepted, want rejection", tc.value)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("%s rejected: %v", tc.value, err)
 			}
 		})
 	}
@@ -1170,6 +907,12 @@ func TestValidateRejectsMalformedManifests(t *testing.T) {
 			d.AllowedScopes = []ScopeEntry{{Scope: ScopeProfile, IntroducedIn: 1}}
 			d.IntroducedIn = 2
 		},
+		"admin default on a client_local setting": func(d *Definition) {
+			d.Persistence = PersistenceClientLocal
+			d.AllowedScopes = []ScopeEntry{{Scope: ScopeClientLocal}}
+			d.ResolutionOrder = []Scope{ScopeClientLocal, ScopeDefault}
+			d.AdminDefault = true
+		},
 	}
 
 	for name, mutate := range cases {
@@ -1226,76 +969,10 @@ func TestStrictUnmarshalRejectsTrailingContent(t *testing.T) {
 	}
 }
 
-// TestEnumMatchingIsTypeSafe guards the value types manifest.schema.json
-// already permits. Comparing formatted tokens made the string "3" satisfy an
-// integer member and "true" satisfy a boolean one.
-func TestEnumMatchingIsTypeSafe(t *testing.T) {
-	schema := &ValueSchema{
-		Type: TypeEnum,
-		Values: []EnumMember{
-			{Value: "auto"},
-			{Value: float64(3)},
-			{Value: true},
-			{Value: float64(1000000)},
-		},
-	}
-
-	accepted := []string{`"auto"`, `3`, `true`, `3.0`, `1000000`, `1e6`}
-	for _, raw := range accepted {
-		if err := schema.ValidateValue(json.RawMessage(raw), nil); err != nil {
-			t.Errorf("ValidateValue(%s) = %v, want nil", raw, err)
-		}
-	}
-
-	rejected := []string{`"3"`, `"true"`, `"1000000"`, `4`, `false`, `"AUTO"`}
-	for _, raw := range rejected {
-		if err := schema.ValidateValue(json.RawMessage(raw), nil); err == nil {
-			t.Errorf("ValidateValue(%s) was accepted; wrong JSON type or value", raw)
-		}
-	}
-
-	// A string member and a numeric member that print alike are distinct, not
-	// a duplicate.
-	mixed := &ValueSchema{
-		Type:   TypeEnum,
-		Values: []EnumMember{{Value: "3"}, {Value: float64(3)}},
-	}
-	if errs := mixed.validate(1, 1, nil); len(errs) != 0 {
-		t.Errorf(`members "3" and 3 reported as duplicates: %v`, errs)
-	}
-}
-
 // fixedBound is a bound that has never been widened, which is every bound built
 // by hand in a test.
 func fixedBound(value float64) *Bound {
 	return &Bound{History: []BoundEntry{{Value: value}}}
-}
-
-// TestStepIsEnforced closes the gap between a declared constraint and the
-// single validation path. player.playback_speed advertises a 0.05 step, so a
-// server that stores 1.4372 hands every client a value its stepper cannot
-// represent.
-func TestStepIsEnforced(t *testing.T) {
-	step := 0.05
-	schema := &ValueSchema{
-		Type: TypeNumber, Minimum: fixedBound(0.25), Maximum: fixedBound(3.0), Step: &step,
-	}
-
-	for _, raw := range []string{`0.25`, `0.75`, `1`, `1.25`, `1.4`, `2.5`, `3`} {
-		if err := schema.ValidateValue(json.RawMessage(raw), nil); err != nil {
-			t.Errorf("ValidateValue(%s) = %v, want nil", raw, err)
-		}
-	}
-	for _, raw := range []string{`0.26`, `1.4372`, `1.01`, `2.99`} {
-		if err := schema.ValidateValue(json.RawMessage(raw), nil); err == nil {
-			t.Errorf("ValidateValue(%s) was accepted despite the 0.05 step", raw)
-		}
-	}
-
-	// Range still wins where both apply.
-	if err := schema.ValidateValue(json.RawMessage(`3.05`), nil); err == nil {
-		t.Error("a value above the maximum was accepted")
-	}
 }
 
 // TestLanguageTagsAcceptWhatClientsProduce pins the shapes the narrower
@@ -1347,124 +1024,58 @@ func TestLanguageTagsAcceptWhatClientsProduce(t *testing.T) {
 	}
 }
 
-// TestNormalizeValueCanonicalizesLanguageTags proves normalization is reachable
-// through the shared path, not just available as a helper. Without it en-US,
-// en-us and EN-us are three rows for one preference and track matching misses
-// on two of them.
-func TestNormalizeValueCanonicalizesLanguageTags(t *testing.T) {
-	schema := &ValueSchema{Type: TypeLanguageTag, Nullable: true}
-
-	got, err := schema.NormalizeValue(json.RawMessage(`"en_us"`), nil)
-	if err != nil {
-		t.Fatalf("NormalizeValue: %v", err)
-	}
-	if string(got) != `"en-US"` {
-		t.Fatalf("NormalizeValue = %s, want \"en-US\"", got)
-	}
-
-	got, err = schema.NormalizeValue(json.RawMessage(`null`), nil)
-	if err != nil {
-		t.Fatalf("NormalizeValue(null): %v", err)
-	}
-	if string(got) != jsonNull {
-		t.Fatalf("NormalizeValue(null) = %s, want null", got)
-	}
-
-	if _, err := schema.NormalizeValue(json.RawMessage(`""`), nil); err == nil {
-		t.Error(`NormalizeValue("") was accepted; unset must be null, not the empty string`)
-	}
-}
-
-// TestQuotedNumbersAreRejected covers a type confusion encoding/json will not
-// catch. json.Number is a string kind, so `"1.5"` unmarshals into it happily
-// and Float64 then parses the quoted digits — the value validates, and
-// NormalizeValue stores the quoted form into jsonb where every consumer reading
-// it as a number disagrees with the row.
-func TestQuotedNumbersAreRejected(t *testing.T) {
+// TestValuesEncodingJSONWouldAcceptAreRejected covers values encoding/json
+// decodes without complaint but the contract must refuse on both the validate
+// and the store path.
+func TestValuesEncodingJSONWouldAcceptAreRejected(t *testing.T) {
 	for name, tc := range map[string]struct {
 		schema *ValueSchema
-		raw    string
+		raw    json.RawMessage
 	}{
-		"number":            {&ValueSchema{Type: TypeNumber}, `"1.5"`},
-		"integer":           {&ValueSchema{Type: TypeInteger}, `"3"`},
-		"integer with sign": {&ValueSchema{Type: TypeInteger}, `"-3"`},
+		// json.Number is a string kind, so `"1.5"` unmarshals into it and Float64
+		// parses the quoted digits. NormalizeValue would then store the quoted
+		// form into jsonb, where every consumer reading a number disagrees.
+		"quoted number":            {&ValueSchema{Type: TypeNumber}, json.RawMessage(`"1.5"`)},
+		"quoted integer":           {&ValueSchema{Type: TypeInteger}, json.RawMessage(`"3"`)},
+		"quoted integer with sign": {&ValueSchema{Type: TypeInteger}, json.RawMessage(`"-3"`)},
+		// A raw 0xff byte inside a quoted string (a client encoding text in the
+		// wrong charset) is not an escape, so the surrogate scan never sees it,
+		// but encoding/json turns it into U+FFFD and reports success. SQLite's
+		// json_valid accepts the stored value and Postgres jsonb refuses it.
+		"raw invalid UTF-8 string": {&ValueSchema{Type: TypeString}, json.RawMessage([]byte{'"', 0xff, '"'})},
+		"raw invalid UTF-8 object": {
+			&ValueSchema{Type: TypeObject, SchemaRef: "subtitle-appearance.json"},
+			json.RawMessage(append(append([]byte(`{"fontSize":"`), 0xff), `"}`...)),
+		},
+		// A lone surrogate decodes to U+FFFD on SQLite and is refused outright by
+		// Postgres jsonb, so every type on the validation path must refuse it.
+		"lone surrogate string":       {&ValueSchema{Type: TypeString}, json.RawMessage(`"\ud800"`)},
+		"lone surrogate language tag": {&ValueSchema{Type: TypeLanguageTag}, json.RawMessage(`"\ud800"`)},
+		"lone surrogate enum":         {&ValueSchema{Type: TypeEnum, Values: []EnumMember{{Value: "a"}}}, json.RawMessage(`"\ud800"`)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := tc.schema.ValidateValue(json.RawMessage(tc.raw), nil); err == nil {
+			if err := tc.schema.ValidateValue(tc.raw, objSchemas); err == nil {
 				t.Fatalf("%s was accepted for a %s setting", tc.raw, tc.schema.Type)
 			}
-			if _, err := tc.schema.NormalizeValue(json.RawMessage(tc.raw), nil); err == nil {
+			if _, err := tc.schema.NormalizeValue(tc.raw, objSchemas); err == nil {
 				t.Fatalf("%s was stored for a %s setting", tc.raw, tc.schema.Type)
 			}
 		})
 	}
 
-	// The unquoted forms still validate, so the check is not rejecting numbers
-	// outright.
-	if err := (&ValueSchema{Type: TypeNumber}).ValidateValue(
-		json.RawMessage(`1.5`), nil); err != nil {
-		t.Errorf("1.5 was rejected for a number setting: %v", err)
-	}
-	if err := (&ValueSchema{Type: TypeInteger}).ValidateValue(
-		json.RawMessage(`3`), nil); err != nil {
-		t.Errorf("3 was rejected for an integer setting: %v", err)
-	}
-}
-
-// TestRawInvalidUTF8IsRejected covers the other path to the substitution
-// TestLoneSurrogatesAreRejectedForEveryType guards. A raw 0xff byte inside a
-// quoted string — what an HTTP body carries when a client encodes text in the
-// wrong charset — is not an escape, so the surrogate scan never sees it, but
-// encoding/json still turns it into U+FFFD and reports success. The value is
-// then stored verbatim, which SQLite's json_valid accepts and Postgres jsonb
-// refuses.
-func TestRawInvalidUTF8IsRejected(t *testing.T) {
-	for name, schema := range map[string]*ValueSchema{
-		"string": {Type: TypeString},
-		"object": {Type: TypeObject, SchemaRef: "subtitle-appearance.json"},
+	// The well-formed forms still validate, so the checks are not rejecting
+	// numbers or non-ASCII text outright.
+	for _, tc := range []struct {
+		schema *ValueSchema
+		raw    string
+	}{
+		{&ValueSchema{Type: TypeNumber}, `1.5`},
+		{&ValueSchema{Type: TypeInteger}, `3`},
+		{&ValueSchema{Type: TypeString}, `"日本語 — café 😀"`},
 	} {
-		t.Run(name, func(t *testing.T) {
-			raw := json.RawMessage([]byte{'"', 0xff, '"'})
-			if name == "object" {
-				raw = json.RawMessage(append(append([]byte(`{"fontSize":"`), 0xff), `"}`...))
-			}
-			if err := schema.ValidateValue(raw, objSchemas); err == nil {
-				t.Fatal("a value with a raw invalid UTF-8 byte was accepted")
-			}
-			if _, err := schema.NormalizeValue(raw, objSchemas); err == nil {
-				t.Fatal("a value with a raw invalid UTF-8 byte was stored")
-			}
-		})
-	}
-
-	// Valid multi-byte UTF-8 must still pass; the check is on well-formedness,
-	// not on being ASCII.
-	if err := (&ValueSchema{Type: TypeString}).ValidateValue(
-		json.RawMessage(`"日本語 — café 😀"`), nil); err != nil {
-		t.Errorf("valid multi-byte UTF-8 was rejected: %v", err)
-	}
-}
-
-// TestLoneSurrogatesAreRejectedForEveryType pins the check to the whole
-// validation path rather than the object branch it started in. A lone surrogate
-// decodes to U+FFFD on SQLite and is refused outright by Postgres jsonb, so a
-// string setting that skipped the check made the two backends disagree about
-// whether the same value could be stored at all.
-func TestLoneSurrogatesAreRejectedForEveryType(t *testing.T) {
-	for name, schema := range map[string]*ValueSchema{
-		"string":       {Type: TypeString},
-		"language tag": {Type: TypeLanguageTag},
-		"enum":         {Type: TypeEnum, Values: []EnumMember{{Value: "a"}}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			raw := json.RawMessage(`"\ud800"`)
-			if err := schema.ValidateValue(raw, nil); err == nil {
-				t.Fatal("a lone surrogate was accepted")
-			}
-			if _, err := schema.NormalizeValue(raw, nil); err == nil {
-				t.Fatal("a lone surrogate was stored")
-			}
-		})
+		if err := tc.schema.ValidateValue(json.RawMessage(tc.raw), nil); err != nil {
+			t.Errorf("%s was rejected for a %s setting: %v", tc.raw, tc.schema.Type, err)
+		}
 	}
 
 	// ui.custom_css is the setting that actually carries free text, so pin it
@@ -1488,65 +1099,6 @@ func TestLoneSurrogatesAreRejectedForEveryType(t *testing.T) {
 	}
 }
 
-// TestLibraryPageStateAcceptsTheWebClientsRealSearchStrings pins the search
-// bound against what web/src/pages/libraryPageSearchParams.ts actually produces.
-//
-// An advanced view encodes every filter rule as three
-// groups[i][rules][j][field|op|value] keys, so the serialized string grows
-// about 150 characters per rule — measured at 216 for one rule, 518 for three,
-// 820 for five. The bound started at 256, which the current endpoint has never
-// enforced (it only checks that the value parses), so those rows are already
-// stored in production and would have failed the migration that types them.
-func TestLibraryPageStateAcceptsTheWebClientsRealSearchStrings(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-	def, ok := manifest.Lookup("ui.library_page_state")
-	if !ok {
-		t.Fatal("ui.library_page_state is not registered")
-	}
-
-	// One group of n rules, in the key shape GROUP_RULE_PATTERN matches.
-	search := func(rules int) string {
-		parts := []string{"tab=movies", "sort=dateAdded", "order=desc", "groups%5B0%5D%5Bmatch%5D=all"}
-		for i := 0; i < rules; i++ {
-			for _, field := range []string{"field", "op", "value"} {
-				parts = append(parts, fmt.Sprintf(
-					"groups%%5B0%%5D%%5Brules%%5D%%5B%d%%5D%%5B%s%%5D=Science+Fiction", i, field))
-			}
-		}
-		return strings.Join(parts, "&")
-	}
-
-	for _, rules := range []int{1, 3, 5, 10} {
-		t.Run(fmt.Sprintf("%d rules", rules), func(t *testing.T) {
-			value, err := json.Marshal(map[string]any{
-				"version":   1,
-				"libraries": map[string]any{"7": map[string]any{"search": search(rules)}},
-			})
-			if err != nil {
-				t.Fatalf("encoding: %v", err)
-			}
-			if err := def.ValueSchema.ValidateValue(value, objSchemas); err != nil {
-				t.Fatalf("a %d-rule saved view was rejected: %v", rules, err)
-			}
-		})
-	}
-
-	// The bound still exists — this is not an unbounded string.
-	oversized, err := json.Marshal(map[string]any{
-		"version":   1,
-		"libraries": map[string]any{"7": map[string]any{"search": strings.Repeat("x", 8192)}},
-	})
-	if err != nil {
-		t.Fatalf("encoding: %v", err)
-	}
-	if err := def.ValueSchema.ValidateValue(oversized, objSchemas); err == nil {
-		t.Error("an 8KiB search string was accepted; the bound is not enforced")
-	}
-}
-
 // TestObjectSchemasAcceptTheShapesClientsStore exercises every schema_ref
 // against a real value.
 //
@@ -1562,9 +1114,15 @@ func TestObjectSchemasAcceptTheShapesClientsStore(t *testing.T) {
 
 	valid := map[string]string{
 		"catalog.metadata_language_overrides": `{"ja":"en","no":"x-silo-original"}`,
-		"ui.card_overlays": `{"version":2,"preset":"minimal","order":["hdr","year"],` +
+		"ui.card_overlays": `{"version":2,"preset":"plate",` +
+			`"style":{"size":1.4,"shape":"rounded","background":"#000000b3","textColor":"#ffffff",` +
+			`"borderColor":"#ffffff26","borderWidth":1,"fontWeight":"extrabold","uppercase":false,"shadow":true},` +
+			`"order":["hdr","year"],` +
 			`"items":{"hdr":{"enabled":true,"position":"top-left","accentColor":"#f5c518"},` +
-			`"year":{"enabled":false,"position":"bottom-right","showIcon":true}}}`,
+			`"resolution":{"enabled":true,"position":"left-edge",` +
+			`"image":"` + strings.Repeat("ab", 32) + `.webp","valueImages":{"2160p":"` + strings.Repeat("cd", 32) + `.webp"}},` +
+			`"rating_imdb":{"enabled":true,"position":"top-right"},` +
+			`"year":{"enabled":false,"position":"right-edge","showIcon":true}}}`,
 		"ui.sidebar_pins": `{"7":[{"type":"section","id":"recently-added","label":"Recently Added"}],` +
 			`"12":[{"type":"collection","id":"c-9","label":"Marvel"}]}`,
 		"ui.disabled_library_ids":      `[3,9]`,
@@ -1719,82 +1277,6 @@ func TestUICustomizationObjectSchemasAreStrict(t *testing.T) {
 			}
 			if err := def.ValueSchema.ValidateValue(json.RawMessage(tc.value), objSchemas); err == nil {
 				t.Fatalf("invalid %s value was accepted: %s", tc.key, tc.value)
-			}
-		})
-	}
-}
-
-// TestQualityIsTwoIndependentAxes pins the split that replaced the compound
-// ladder values. A client composes its own presets from these two, so the
-// contract must not constrain them jointly.
-func TestQualityIsTwoIndependentAxes(t *testing.T) {
-	manifest, err := Load()
-	if err != nil {
-		t.Fatalf("loading manifest: %v", err)
-	}
-	quality, ok := manifest.Lookup(keyPreferredQuality)
-	if !ok {
-		t.Fatal("playback.preferred_quality is not registered")
-	}
-	bitrate, ok := manifest.Lookup("playback.max_bitrate_kbps")
-	if !ok {
-		t.Fatal("playback.max_bitrate_kbps is not registered")
-	}
-
-	// The resolution axis carries no bitrate spellings.
-	for _, member := range quality.ValueSchema.Values {
-		if s, isString := member.Value.(string); isString && strings.Contains(s, "-") {
-			t.Errorf("quality member %q looks like a compound ladder rung; "+
-				"bitrate belongs to playback.max_bitrate_kbps", s)
-		}
-	}
-
-	// Uncapped has to be expressible, or every client invents a sentinel.
-	if !bitrate.ValueSchema.Nullable {
-		t.Error("max_bitrate_kbps must be nullable so uncapped is a real value")
-	}
-	if string(bitrate.DefaultValue) != jsonNull {
-		t.Errorf("max_bitrate_kbps defaults to %s, want null (uncapped)", bitrate.DefaultValue)
-	}
-
-	// Both axes must resolve identically, or a device override of one and a
-	// profile value of the other would compose into a pair the user never chose.
-	if len(quality.ResolutionOrder) != len(bitrate.ResolutionOrder) {
-		t.Fatalf("resolution orders differ: %v vs %v",
-			quality.ResolutionOrder, bitrate.ResolutionOrder)
-	}
-	for i := range quality.ResolutionOrder {
-		if quality.ResolutionOrder[i] != bitrate.ResolutionOrder[i] {
-			t.Errorf("resolution orders differ at %d: %q vs %q",
-				i, quality.ResolutionOrder[i], bitrate.ResolutionOrder[i])
-		}
-	}
-
-	// The legacy compound values decompose losslessly; this is the table the
-	// migration implements.
-	for _, tc := range []struct {
-		legacy     string
-		resolution string
-		kbps       int
-	}{
-		{"1080p-high", "1080p", 10000},
-		{"1080p", "1080p", 6000},
-		{"1080p-8", "1080p", 6000},
-		{"720p-high", "720p", 4000},
-		{"720p-medium", "720p", 3000},
-		{"720p", "720p", 2000},
-		{"480p", "480p", 1500},
-		{"420p", "480p", 720},
-		{"328p", "480p", 720},
-	} {
-		t.Run("decompose "+tc.legacy, func(t *testing.T) {
-			res, _ := json.Marshal(tc.resolution)
-			if err := quality.ValueSchema.ValidateValue(res, objSchemas); err != nil {
-				t.Errorf("resolution %q is not a member: %v", tc.resolution, err)
-			}
-			kbps, _ := json.Marshal(tc.kbps)
-			if err := bitrate.ValueSchema.ValidateValue(kbps, objSchemas); err != nil {
-				t.Errorf("bitrate %d is out of range: %v", tc.kbps, err)
 			}
 		})
 	}

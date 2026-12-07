@@ -2,10 +2,17 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { bootSigil } from "./lib/sigil/boot";
 import { installPreloadErrorReload } from "./lib/reloadOnPreloadError";
+import { initPointerCapability } from "./lib/pointerCapability";
+import { installLinkTokenHandling } from "./lib/linkToken";
+import "./fonts.css";
 import "./app.css";
 
+// First, so nothing that reads the address sees a reset or invitation token.
+installLinkTokenHandling();
 bootSigil();
 installPreloadErrorReload();
+// Before render, so the first paint already knows whether hover reveals apply.
+initPointerCapability();
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("Root element #root not found");

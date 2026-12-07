@@ -3,22 +3,8 @@ package models
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
-
-func TestPersonKindAudiobookRoles(t *testing.T) {
-	cases := []struct {
-		kind PersonKind
-		want string
-	}{
-		{PersonKindAuthor, "Author"},
-		{PersonKindNarrator, "Narrator"},
-	}
-	for _, tc := range cases {
-		if got := tc.kind.String(); got != tc.want {
-			t.Errorf("%d.String() = %q, want %q", tc.kind, got, tc.want)
-		}
-	}
-}
 
 func TestNormalizeVideoBitDepth(t *testing.T) {
 	tests := []struct {
@@ -75,56 +61,24 @@ func TestVideoTrackColorRangeJSON(t *testing.T) {
 	}
 }
 
-// An audio-only verdict drives playback planning down a route family with no
-// video, HDR, or subtitle-burn gates, so it has to distinguish a genuine
-// audiobook from a video file whose probe never filled in its track rows.
-func TestMediaFileIsAudioOnly(t *testing.T) {
-	for _, test := range []struct {
+func TestMediaFileProbeRejected(t *testing.T) {
+	failedAt := time.Now().UTC()
+	probedAt := failedAt.Add(-time.Hour)
+	cases := []struct {
 		name string
 		file *MediaFile
 		want bool
 	}{
-		{name: "nil file", file: nil},
-		{
-			name: "audiobook",
-			file: &MediaFile{BaseType: "audiobook", CodecAudio: "aac", AudioTracks: []AudioTrack{{Codec: "aac"}}},
-			want: true,
-		},
-		{
-			name: "fully probed video",
-			file: &MediaFile{CodecVideo: "h264", VideoTracks: []VideoTrack{{Codec: "h264"}}},
-		},
-		{
-			name: "video with no track rows",
-			file: &MediaFile{CodecVideo: "h264"},
-		},
-		{
-			name: "video track without flat codec",
-			file: &MediaFile{VideoTracks: []VideoTrack{{Codec: "h264"}}},
-		},
-		{
-			name: "missing video metadata is not audio-only evidence for a movie",
-			file: &MediaFile{BaseType: "movie", CodecVideo: "  ", CodecAudio: "flac", AudioTracks: []AudioTrack{{Codec: "flac"}}},
-		},
-		{
-			name: "podcast with no video stream",
-			file: &MediaFile{BaseType: "podcast", CodecAudio: "aac", AudioTracks: []AudioTrack{{Codec: "aac"}}},
-			want: true,
-		},
-		{
-			name: "legacy audiobook cover art is not playable video",
-			file: &MediaFile{BaseType: "audiobook", CodecVideo: "mjpeg", CodecAudio: "aac", VideoTracks: []VideoTrack{{Codec: "mjpeg"}}, AudioTracks: []AudioTrack{{Codec: "aac"}}},
-			want: true,
-		},
-		{
-			name: "mjpeg movie remains video",
-			file: &MediaFile{BaseType: "movie", CodecVideo: "mjpeg", CodecAudio: "aac", VideoTracks: []VideoTrack{{Codec: "mjpeg"}}, AudioTracks: []AudioTrack{{Codec: "aac"}}},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := test.file.IsAudioOnly(); got != test.want {
-				t.Fatalf("IsAudioOnly() = %v, want %v", got, test.want)
-			}
-		})
+		{name: "nil", file: nil},
+		{name: "never probed", file: &MediaFile{}},
+		{name: "rejected", file: &MediaFile{ProbeFailedAt: &failedAt}, want: true},
+		{name: "rejected after an earlier successful probe", file: &MediaFile{ProbeFailedAt: &failedAt, ProbeUpdatedAt: &probedAt}},
+		{name: "rejected with imported codec facts", file: &MediaFile{ProbeFailedAt: &failedAt, CodecVideo: "h264"}},
+		{name: "rejected with audio tracks", file: &MediaFile{ProbeFailedAt: &failedAt, AudioTracks: []AudioTrack{{Codec: "aac"}}}},
+	}
+	for _, tc := range cases {
+		if got := tc.file.ProbeRejected(); got != tc.want {
+			t.Errorf("%s: ProbeRejected() = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

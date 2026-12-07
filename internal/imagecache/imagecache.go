@@ -7,24 +7,26 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/artworkkey"
 	"github.com/Silo-Server/silo-server/internal/imageutil"
 	"github.com/Silo-Server/silo-server/internal/metadata"
+	"github.com/Silo-Server/silo-server/internal/netguard"
 )
 
 const (
-	maxDownloadBytes = 25 * 1024 * 1024 // allow oversized provider originals; cached variants are dimension-capped
+	maxDownloadBytes = metadata.MaxArtworkSourceBytes // allow oversized provider originals; cached variants are dimension-capped
 	downloadTimeout  = 30 * time.Second
 )
 
@@ -85,15 +87,18 @@ type CacheResult struct {
 
 // Cacher downloads and stores image variants to S3.
 type Cacher struct {
-	s3                ObjectPutter
-	revisionTracker   ArtworkRevisionTracker
+	s3              ObjectPutter
+	revisionTracker ArtworkRevisionTracker
+	// httpClient's netguard transport checks every address it dials,
+	// redirect hops included: public addresses only, or the local network
+	// too when the request context carries netguard.WithPrivateAccess.
 	httpClient        *http.Client
 	enforcePublicURLs bool
 }
 
 // New creates a new Cacher backed by the given ObjectPutter.
 func New(s3 ObjectPutter) *Cacher {
-	return &Cacher{s3: s3, httpClient: newSecureHTTPClient(), enforcePublicURLs: true}
+	return &Cacher{s3: s3, httpClient: newGuardedHTTPClient(), enforcePublicURLs: true}
 }
 
 // SetArtworkRevisionTracker wires durable revision lifecycle tracking. The
@@ -102,13 +107,6 @@ func (c *Cacher) SetArtworkRevisionTracker(tracker ArtworkRevisionTracker) {
 	if c != nil {
 		c.revisionTracker = tracker
 	}
-}
-
-func newWithHTTPClient(s3 ObjectPutter, client *http.Client) *Cacher {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	return &Cacher{s3: s3, httpClient: client}
 }
 
 // CacheImage implements metadata.ImageCacher using the internal Cache method.
@@ -194,6 +192,44 @@ func (c *Cacher) CacheEbookCover(ctx context.Context, data []byte, contentID str
 	return res.OriginalPath, res.Thumbhash, nil
 }
 
+// CacheExtraStill stores a local extra's sidecar card image under
+// "local/extras/{extraID}/still/..." with the 16:9 still variants episode
+// stills use.
+func (c *Cacher) CacheExtraStill(ctx context.Context, data []byte, extraID string) (storedPath string, thumbhash string, err error) {
+	res, err := c.CacheBytes(ctx, data, CacheRequest{
+		ProviderID:  "local",
+		ContentType: "extras",
+		ContentID:   extraID,
+		ImageType:   metadata.ImageStill,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return res.OriginalPath, res.Thumbhash, nil
+}
+
+// moviesContentType is the key segment of movie artwork.
+const moviesContentType = "movies"
+
+// CacheFramePoster stores a poster taken from a movie's own video under the
+// item's local keys, "local/movies/{contentID}/{hash}/poster/...", where local
+// sidecar posters and uploads go, with the same poster variants. The hash of
+// the bytes gives each frame its own key.
+func (c *Cacher) CacheFramePoster(ctx context.Context, data []byte, contentID string) (storedPath string, thumbhash string, err error) {
+	digest := sha256.Sum256(data)
+	res, err := c.CacheBytes(ctx, data, CacheRequest{
+		ProviderID:       "local",
+		ContentType:      moviesContentType,
+		ContentID:        contentID,
+		ImageType:        metadata.ImagePoster,
+		KeyDiscriminator: hex.EncodeToString(digest[:4]),
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return res.OriginalPath, res.Thumbhash, nil
+}
+
 // validateCacheRequest checks the required identity fields and the
 // episode/season invariant shared by Cache and CacheBytes. Keeping it in one
 // place prevents the season/episode guard from drifting between the two paths:
@@ -226,6 +262,10 @@ func (c *Cacher) CacheBytes(ctx context.Context, data []byte, req CacheRequest) 
 	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("imagecache: image data is empty")
+	}
+	data, err := rasterizeOperatorSource(data)
+	if err != nil {
+		return nil, fmt.Errorf("imagecache: rasterize: %w", err)
 	}
 	thumbhash, err := imageutil.Thumbhash(data)
 	if err != nil {
@@ -263,6 +303,20 @@ func (c *Cacher) CacheBytes(ctx context.Context, data []byte, req CacheRequest) 
 	}, nil
 }
 
+// rasterizeOperatorSource renders an SVG, HEIF or AVIF source to a PNG and
+// returns any other source unchanged. Providers such as TMDB serve logos as
+// SVG, and artwork in a library folder may be an AVIF or a HEIC under a .jpg
+// name. Everything this package caches is a source the operator chose: a
+// provider download, a file in a library, or an admin's upload, which is
+// already limited to JPEG, PNG and WebP. Request paths that take a user's
+// image call imageutil directly, which refuses those formats.
+func rasterizeOperatorSource(data []byte) ([]byte, error) {
+	if !imageutil.NeedsRasterizing(data) {
+		return data, nil
+	}
+	return imageutil.Rasterize(data)
+}
+
 // Cache downloads the image at req.SourceURL and stores it through the same
 // variant, revision-tracking, and upload pipeline as CacheBytes.
 func (c *Cacher) Cache(ctx context.Context, req CacheRequest) (*CacheResult, error) {
@@ -287,7 +341,6 @@ func (c *Cacher) Cache(ctx context.Context, req CacheRequest) (*CacheResult, err
 	if err != nil {
 		return nil, fmt.Errorf("imagecache: download %s: %w", url, err)
 	}
-
 	return c.CacheBytes(ctx, data, req)
 }
 
@@ -392,7 +445,9 @@ func putObjectWithRetry(ctx context.Context, putter ObjectPutter, key string, da
 		err := putter.Put(ctx, key, data)
 		if err != nil {
 			lastErr = err
-			if attempt == maxAttempts-1 {
+			// A full disk does not clear in a second; the job queue waits
+			// for space instead.
+			if attempt == maxAttempts-1 || errors.Is(err, syscall.ENOSPC) {
 				break
 			}
 			timer := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
@@ -453,6 +508,14 @@ func imageTypeName(t metadata.ImageType) string {
 		return "still"
 	case metadata.ImageProfile:
 		return "profile"
+	case metadata.ImageBanner:
+		return "banner"
+	case metadata.ImageThumb:
+		return "thumb"
+	case metadata.ImageClearArt:
+		return "clearart"
+	case metadata.ImageDisc:
+		return "disc"
 	default:
 		return "unknown"
 	}
@@ -480,14 +543,23 @@ func normalizeImageLanguage(language string) string {
 }
 
 // downloadImage fetches the image at the given URL, enforcing size, timeout,
-// and public-network limits.
+// and network limits: public addresses only, or the local network too when
+// ctx carries netguard.WithPrivateAccess.
 func (c *Cacher) downloadImage(ctx context.Context, rawURL string) ([]byte, error) {
+	return download(ctx, c.httpClient, rawURL, c.enforcePublicURLs, maxDownloadBytes)
+}
+
+// download is the one guarded artwork download: the image-cache job and the
+// remote poster fetcher both use it, so they share the timeout and the address
+// checks. It reads at most maxBytes, so a caller with a lower cap never
+// buffers more than it keeps.
+func download(ctx context.Context, client *http.Client, rawURL string, enforcePublicURLs bool, maxBytes int64) ([]byte, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse URL: %w", err)
 	}
-	if c.enforcePublicURLs {
-		if err := validatePublicImageURL(parsed); err != nil {
+	if enforcePublicURLs {
+		if err := validateImageURLFor(ctx, parsed); err != nil {
 			return nil, err
 		}
 	}
@@ -499,9 +571,8 @@ func (c *Cacher) downloadImage(ctx context.Context, rawURL string) ([]byte, erro
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 
-	client := c.httpClient
 	if client == nil {
-		client = newSecureHTTPClient()
+		client = newGuardedHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -512,37 +583,40 @@ func (c *Cacher) downloadImage(ctx context.Context, rawURL string) ([]byte, erro
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("image exceeds %d byte limit: %w", maxBytes, ErrRemoteTooLarge)
+	}
 
-	limited := io.LimitReader(resp.Body, maxDownloadBytes+1)
+	limited := io.LimitReader(resp.Body, maxBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
-	if int64(len(data)) > maxDownloadBytes {
-		return nil, fmt.Errorf("image exceeds %d byte limit", maxDownloadBytes)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("image exceeds %d byte limit: %w", maxBytes, ErrRemoteTooLarge)
 	}
 
 	return data, nil
 }
 
-func newSecureHTTPClient() *http.Client {
-	transport := &http.Transport{
-		Proxy:               nil,
-		DialContext:         secureImageDialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+// newGuardedHTTPClient returns the image download client. Its netguard
+// transport keeps trusted and untrusted requests in separate connection pools.
+func newGuardedHTTPClient() *http.Client {
 	return &http.Client{
-		Transport: transport,
+		Transport: netguard.NewTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return http.ErrUseLastResponse
 			}
-			return validatePublicImageURL(req.URL)
+			return validateImageURLFor(req.Context(), req.URL)
 		},
 	}
 }
 
-func validatePublicImageURL(u *url.URL) error {
+// validateImageURLFor checks u before it is requested. A literal IP host
+// gets an early netguard refusal; the transport checks every address it
+// dials, including hosts that resolve through DNS.
+func validateImageURLFor(ctx context.Context, u *url.URL) error {
 	if u == nil {
 		return fmt.Errorf("empty URL")
 	}
@@ -553,54 +627,10 @@ func validatePublicImageURL(u *url.URL) error {
 	if host == "" {
 		return fmt.Errorf("URL host is required")
 	}
-	if addr, err := netip.ParseAddr(host); err == nil && !isPublicAddr(addr) {
-		return fmt.Errorf("private image host %q is not allowed", host)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if err := netguard.CheckAddr(addr, netguard.PrivateAccess(ctx)); err != nil {
+			return fmt.Errorf("image host %q is not allowed: %w", host, err)
+		}
 	}
 	return nil
-}
-
-func secureImageDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	addr, err := resolvePublicAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: downloadTimeout}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
-}
-
-func resolvePublicAddr(ctx context.Context, host string) (netip.Addr, error) {
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if isPublicAddr(addr) {
-			return addr, nil
-		}
-		return netip.Addr{}, fmt.Errorf("private image host %q is not allowed", host)
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return netip.Addr{}, fmt.Errorf("resolve image host %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		addr, ok := netip.AddrFromSlice(ip.IP)
-		if ok && isPublicAddr(addr) {
-			return addr, nil
-		}
-	}
-	return netip.Addr{}, fmt.Errorf("image host %q did not resolve to a public address", host)
-}
-
-func isPublicAddr(addr netip.Addr) bool {
-	if addr.Is4In6() {
-		addr = addr.Unmap()
-	}
-	return addr.IsGlobalUnicast() &&
-		!addr.IsPrivate() &&
-		!addr.IsLoopback() &&
-		!addr.IsLinkLocalUnicast() &&
-		!addr.IsLinkLocalMulticast() &&
-		!addr.IsMulticast() &&
-		!addr.IsUnspecified()
 }

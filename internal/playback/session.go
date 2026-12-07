@@ -5,15 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 
+	"github.com/Silo-Server/silo-server/internal/clientip"
+	"github.com/Silo-Server/silo-server/internal/clientmetadata"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
+	"github.com/Silo-Server/silo-server/internal/streamlocation"
 	"github.com/Silo-Server/silo-server/internal/tonemap"
+)
+
+// Transport output facts are independent of the whole-session play method.
+const (
+	OutputContainerFMP4   = "fmp4"
+	OutputContainerMPEGTS = "mpegts"
+	OutputProtocolHLS     = "hls"
+	OutputProtocolHTTP    = "http"
 )
 
 // Session represents an active playback session.
@@ -27,28 +36,46 @@ type Session struct {
 	BasePlayMethod       PlayMethod
 	TranscodeAudio       bool // when true, remux should transcode audio to AAC
 	RemuxDVMode          RemuxDVMode
-	ClientIP             string // resolved client IP for the playback session
-	ClientName           string // reported playback client name, when available
-	ClientVersion        string // reported playback client version, when available
-	ClientBuild          string // opaque reported client build identifier, when available
-	ClientChannel        string // opaque reported client distribution channel, when available
-	ClientUserAgent      string // trimmed request user agent for the playback session
-	IsJellyfinCompat     bool   // immutable origin identity for Jellyfin compatibility sessions
+	// RemuxResumeLeadingPictureDrop freezes the planner's best-effort request
+	// to drop open-GOP leading pictures from a seeked progressive remux.
+	RemuxResumeLeadingPictureDrop bool
+	ClientIP                      string // resolved client IP for the playback session
+	StreamLocation                string // local/remote policy classification fixed at playback negotiation
+	ClientName                    string // reported playback client name, when available
+	ClientVersion                 string // reported playback client version, when available
+	ClientBuild                   string // opaque reported client build identifier, when available
+	ClientChannel                 string // opaque reported client distribution channel, when available
+	ClientUserAgent               string // trimmed request user agent for the playback session
+	// DeviceID and DevicePlatform are the device the client declared when the
+	// session started (see ClientInfo); empty when it declared none.
+	DeviceID         string
+	DevicePlatform   string
+	IsJellyfinCompat bool // immutable origin identity for Jellyfin compatibility sessions
 	// RequireMediaAuthorization distinguishes v3 transports whose session ID is
 	// only a route identifier from legacy HLS transports where that UUID also
-	// acts as the bearer capability. It is live-session state by design: secure
-	// transports carry no reconstruction token and start a fresh attempt after
-	// an API restart.
+	// acts as the bearer capability. Secure transports carry no reconstruction
+	// token; a session rebuilt from the API's server-side recovery card gets the
+	// flag back from that card (RecipeCard.RequireMediaAuthorization).
 	RequireMediaAuthorization bool
 
 	TranscodeNodeURL     string // URL of assigned transcode node (empty = local/integrated)
 	TranscodeTransportID string // remote node process identity; empty means session ID
-	AudioTrackIndex      int
+	// TransportGeneration identifies the HLS transport the session's current
+	// plan published (see TransportQueryParam). A replan that starts a new
+	// transport replaces it; a seek restart or an executor move keeps it, since
+	// the client's playlist stays valid across both. Empty for sessions that
+	// predate it and for non-HLS deliveries.
+	TransportGeneration string
+	PlanID              string // committed v3 plan ID that produced this live route snapshot
+	AudioTrackIndex     int
 
+	// RoutingNetworkProvider is the validated access path selected when preparing
+	// playback: nil means unknown, an empty value means the default network.
 	// RoutingWorkload and the execution/egress fields describe the committed
 	// node-routing assignment independently from the transcode process route.
 	// Node URLs are internal identities used by the session sync layer to join
 	// stable stream-node IDs; they are never returned as client media origins.
+	RoutingNetworkProvider  *string
 	RoutingWorkload         string
 	RoutingExecution        string
 	RoutingExecutionNodeID  int
@@ -56,10 +83,22 @@ type Session struct {
 	RoutingEgress           string
 	RoutingEgressNodeID     int
 	RoutingEgressNodeURL    string
+	// ReportingNode is the API node identity recovered from playback_sessions_sync
+	// when another replica finalizes a session it does not hold in memory.
+	ReportingNode string
+
+	// MediaTransport and PathGeneration attribute the session's connection
+	// readings: the transport its plan's media uses (regular or direct, empty on
+	// a session that predates the field) and, for direct, the generation of the
+	// API host's path to the device when the plan was made.
+	MediaTransport string
+	PathGeneration uint64
 
 	StreamBitrateKbps      int          // currently delivered bitrate, when known
 	TargetResolution       string       // requested output resolution for transcodes
 	TargetVideoCodec       string       // requested output video codec for transcodes
+	OutputContainer        string       // selected muxer/segment container; empty when unreported
+	OutputProtocol         string       // hls or http, independent of the container
 	TargetAudioCodec       string       // requested output audio codec when audio is transcoded
 	SourceAudioChannels    int          // selected source track channels; zero means unknown/legacy
 	TargetAudioChannels    int          // requested encoded audio channel count
@@ -67,6 +106,12 @@ type Session struct {
 	TargetBitrateKbps      int          // requested output bitrate cap for transcodes
 	TranscodeHWAccel       string       // effective hardware acceleration mode for transcodes
 	ToneMapMode            tonemap.Mode // effective HDR-to-SDR executor for transcodes
+	// AdaptationReasons says why the route changes the file (see
+	// AdaptationReasons); empty for direct play or an unplanned session.
+	AdaptationReasons []string
+	// Subtitle is the subtitle the current plan delivers, for the admin
+	// views; nil when it shows none or the session has no plan.
+	Subtitle *SessionSubtitle
 
 	// Byte-affecting transcode recipe fields the offloaded restart path needs to
 	// rebuild the exact same stream after an audio switch. Local transcodes read
@@ -77,17 +122,41 @@ type Session struct {
 	SubtitleBurnIn     bool
 	SegmentDuration    int // HLS segment length in seconds (cadence)
 
-	Position                   float64
-	IsPaused                   bool
+	Position float64
+	IsPaused bool
+	// Watch measures how much of the session was actually watched; Position
+	// is only where the player is now. See WatchTime.
+	Watch WatchTime
+	// TimelineDuration is the length in seconds of the timeline Position is
+	// measured on when that is more than the session's file, such as a whole
+	// Audiobookshelf book of several files. Zero means the file's own
+	// duration.
+	TimelineDuration float64
+	// ReportedListening is the highest running listening total the client
+	// has reported for the play (see UpdateProgressReported).
+	ReportedListening float64
+	// StopReported marks a session a client reported stopped without an ID
+	// that could end it (#1454). It only hides the session from the live
+	// admin view: pause state and idle grace are untouched, so a stale stop
+	// can't shorten the lifetime of a play that is really paused. The next
+	// progress report clears it.
+	StopReported               bool
 	HasWebSocket               bool
 	HasRealtimeConnection      bool
 	DisableProgressPersistence bool
 	StartedAt                  time.Time
 	UpdatedAt                  time.Time
 	LastActivityAt             time.Time
+	PlanCommittedAt            time.Time // when the current plan reached the client; see StartupSessionGrace
 	activeTransportCount       int
 	replacementPlayMethod      PlayMethod
 	streamRevision             uint64
+	// confirmedPauseSequence fences progress already accepted when a realtime
+	// pause state was confirmed; replaying it must not undo that confirmation.
+	confirmedPauseSequence int64
+	// positionSequence is the latest accepted progress sequence the live
+	// position reflects or supersedes (a sample, or a seek planned after it).
+	positionSequence int64
 	// remoteTransport marks a session whose media bytes are served by another
 	// node, so this server never sees the transport request that would
 	// otherwise keep it alive. See SetRemoteTransport.
@@ -98,37 +167,47 @@ type Session struct {
 // change after a session is created (audio track, client IP, transcode target,
 // and reported bitrate).
 type SessionStreamState struct {
-	PlayMethod                PlayMethod
-	BasePlayMethod            PlayMethod
-	AudioTrackIndex           int
-	TranscodeAudio            bool
-	RemuxDVMode               RemuxDVMode
-	ClientIP                  string
-	ClientName                string
-	ClientVersion             string
-	ClientUserAgent           string
-	StreamBitrateKbps         int
-	TargetResolution          string
-	TargetVideoCodec          string
-	TargetAudioCodec          string
-	SourceAudioChannels       int
-	TargetAudioChannels       int
-	TargetAudioBitrateKbps    int
-	TargetBitrateKbps         int
-	TranscodeHWAccel          string
-	ToneMapMode               tonemap.Mode
-	TranscodeNodeURL          string
-	TranscodeTransportID      string
-	TranscodeRouteSet         bool
-	RoutingWorkload           string
-	RoutingExecution          string
-	RoutingExecutionNodeID    int
-	RoutingExecutionNodeURL   string
-	RoutingEgress             string
-	RoutingEgressNodeID       int
-	RoutingEgressNodeURL      string
-	RequireMediaAuthorization bool
-	MediaAuthorizationSet     bool
+	PlayMethod                    PlayMethod
+	BasePlayMethod                PlayMethod
+	AudioTrackIndex               int
+	TranscodeAudio                bool
+	RemuxDVMode                   RemuxDVMode
+	RemuxResumeLeadingPictureDrop bool
+	ClientIP                      string
+	ClientName                    string
+	ClientVersion                 string
+	ClientUserAgent               string
+	StreamBitrateKbps             int
+	TargetResolution              string
+	TargetVideoCodec              string
+	OutputContainer               string
+	OutputProtocol                string
+	TargetAudioCodec              string
+	SourceAudioChannels           int
+	TargetAudioChannels           int
+	TargetAudioBitrateKbps        int
+	TargetBitrateKbps             int
+	TranscodeHWAccel              string
+	ToneMapMode                   tonemap.Mode
+	AdaptationReasons             []string
+	Subtitle                      *SessionSubtitle
+	TranscodeNodeURL              string
+	TranscodeTransportID          string
+	PlanID                        string
+	TransportGeneration           string
+	TranscodeRouteSet             bool
+	RoutingNetworkProvider        *string
+	RoutingWorkload               string
+	RoutingExecution              string
+	RoutingExecutionNodeID        int
+	RoutingExecutionNodeURL       string
+	RoutingEgress                 string
+	RoutingEgressNodeID           int
+	RoutingEgressNodeURL          string
+	MediaTransport                string
+	PathGeneration                uint64
+	RequireMediaAuthorization     bool
+	MediaAuthorizationSet         bool
 
 	// Byte-affecting transcode recipe fields preserved so an offloaded restart
 	// (e.g. audio switch) can rebuild the exact same stream. SubtitleTrackIndex
@@ -153,6 +232,7 @@ type TranscodeRoute struct {
 // opaque session state to avoid coupling session lifetime management to route
 // selection.
 type NodeRoutingAssignment struct {
+	NetworkProvider  *string
 	Workload         string
 	Execution        string
 	ExecutionNodeID  int
@@ -170,8 +250,14 @@ type SessionReplacement struct {
 	EffectiveMediaFileID int
 	StreamState          SessionStreamState
 	PositionSeconds      *float64
-	IsPaused             bool
-	PreservePaused       bool
+	// PositionSequence is the latest accepted progress sequence when the
+	// replacement was planned; PositionSeconds supersedes samples up to it.
+	// A sample another replica accepts after that read but before the
+	// replacement applies still counts as newer, so a realtime confirmation
+	// may show its pre-seek position until the player's next report.
+	PositionSequence int64
+	IsPaused         bool
+	PreservePaused   bool
 }
 
 // SessionReplacementRollback is an opaque compare-and-swap token returned by
@@ -184,8 +270,11 @@ type SessionReplacementRollback struct {
 	previousStreamState          SessionStreamState
 	previousPosition             float64
 	previousPaused               bool
+	previousPositionSequence     int64
+	previousWatch                WatchTime
 	restoreProgress              bool
 	previousReplacementMethod    PlayMethod
+	previousPlanCommittedAt      time.Time
 }
 
 // ErrSessionReplacementSuperseded means a replacement rollback would overwrite
@@ -209,7 +298,14 @@ type ClientInfo struct {
 	// against an enum so a new channel needs no server change.
 	Channel   string
 	UserAgent string
-	IsCompat  bool
+	// DeviceID and DevicePlatform name the device: the profile device
+	// registry's identity (X-Silo-Device-Id and X-Silo-Device-Platform) on the
+	// native API, the MediaBrowser DeviceId on a Jellyfin play. The platform
+	// is only ever what the client declared; it is never derived from the
+	// user agent.
+	DeviceID       string
+	DevicePlatform string
+	IsCompat       bool
 }
 
 // Normalized returns the identity with every field trimmed and clamped to the
@@ -220,11 +316,13 @@ type ClientInfo struct {
 // identity, so clamping only at session creation would let a client's oversized
 // header through to both.
 func (c ClientInfo) Normalized() ClientInfo {
-	c.Name = normalizeClientMetadataValue(c.Name, 128)
-	c.Version = normalizeClientMetadataValue(c.Version, 64)
-	c.Build = normalizeClientMetadataValue(c.Build, 64)
-	c.Channel = normalizeClientMetadataValue(c.Channel, 32)
-	c.UserAgent = normalizeClientMetadataValue(c.UserAgent, 512)
+	c.Name = normalizeClientMetadataValue(c.Name, clientmetadata.Name)
+	c.Version = normalizeClientMetadataValue(c.Version, clientmetadata.Version)
+	c.Build = normalizeClientMetadataValue(c.Build, clientmetadata.Build)
+	c.Channel = normalizeClientMetadataValue(c.Channel, clientmetadata.Channel)
+	c.UserAgent = normalizeClientMetadataValue(c.UserAgent, clientmetadata.UserAgent)
+	c.DeviceID = normalizeClientMetadataValue(c.DeviceID, 128)
+	c.DevicePlatform = normalizeClientMetadataValue(c.DevicePlatform, 40)
 	return c
 }
 
@@ -259,12 +357,14 @@ func (s *Session) ClientInfo() ClientInfo {
 		return ClientInfo{}
 	}
 	return ClientInfo{
-		Name:      s.ClientName,
-		Version:   s.ClientVersion,
-		Build:     s.ClientBuild,
-		Channel:   s.ClientChannel,
-		UserAgent: s.ClientUserAgent,
-		IsCompat:  s.IsJellyfinCompat,
+		Name:           s.ClientName,
+		Version:        s.ClientVersion,
+		Build:          s.ClientBuild,
+		Channel:        s.ClientChannel,
+		UserAgent:      s.ClientUserAgent,
+		DeviceID:       s.DeviceID,
+		DevicePlatform: s.DevicePlatform,
+		IsCompat:       s.IsJellyfinCompat,
 	}
 }
 
@@ -287,15 +387,23 @@ func ClientInfoFromContext(ctx context.Context) ClientInfo {
 
 // SessionManager tracks active playback sessions and enforces stream limits.
 type SessionManager struct {
-	sessions         map[string]*Session
-	mu               sync.RWMutex
-	maxStreams       int
-	maxTranscodes    int
-	limitProvider    SessionLimitProvider
-	admissionDecider AdmissionDecider
-	activeGrace      time.Duration
-	pausedGrace      time.Duration
-	expireHooks      []func(*Session)
+	sessions             map[string]*Session
+	mu                   sync.RWMutex
+	maxStreams           int
+	maxTranscodes        int
+	limitProvider        SessionLimitProvider
+	admissionDecider     AdmissionDecider
+	activeGrace          time.Duration
+	pausedGrace          time.Duration
+	expireHooks          []func(*Session)
+	finishHooks          []func(context.Context, *Session)
+	lifecycleHooks       []LifecycleHooks
+	compatActivityReader SessionActivityReader
+	compatExpiryClaimer  SessionExpiryClaimer
+	compatAdminEnd       CompatAdminEnd
+	// deliveryActivityReader reports media that another node served for a
+	// remote-transport session. See SetDeliveryActivityReader.
+	deliveryActivityReader SessionActivityReader
 	// transportStops holds the stop channels of media transports this replica
 	// is currently serving, keyed by session ID. See WatchTransportStop.
 	transportStops map[string]map[chan struct{}]struct{}
@@ -352,6 +460,30 @@ const (
 	// DefaultActiveSessionGrace is how long an unpaused session may go without
 	// observed playback activity before it stops counting toward limits.
 	DefaultActiveSessionGrace = 45 * time.Second
+
+	// StartupSessionGrace is how long after a plan is committed the liveness
+	// policy keeps the session, however long it has been idle. A client that
+	// cannot start the plan sends no progress (its player has no position
+	// yet) and asks for the next fallback only when its startup timeout runs
+	// out, so this must outlast every client's startup timeout plus a replan
+	// round trip (issue #3202). docs/architecture/playback-protocol-v3.md
+	// §2.5 publishes it to clients.
+	StartupSessionGrace = 90 * time.Second
+
+	// PausedStreamSlotGrace is how long a paused session keeps holding one of
+	// its user's stream slots without activity. Clients report progress every
+	// 10 seconds while paused, but a browser throttles the timers of a hidden
+	// tab to about once a minute, so this outlasts that. A paused session quiet
+	// for longer has lost its player (a closed tab, a killed app): it frees the
+	// stream slot, while cleanup still keeps it for DefaultPausedSessionGrace so
+	// a returning client can resume (#243). Its transcode slot stays held until
+	// then, because its encoder does.
+	PausedStreamSlotGrace = 2 * time.Minute
+
+	// noPausedSlotCap keeps a paused session in a count for its whole paused
+	// grace. The transcode count uses it: a quiet paused session keeps its
+	// encoder until cleanup, so it keeps that slot too.
+	noPausedSlotCap time.Duration = 0
 
 	// remoteTransportIdleGrace is the floor on the idle windows for a session
 	// whose media is served by another node. See remoteTransportGrace: it must
@@ -433,44 +565,19 @@ func (m *SessionManager) AddExpirationHook(fn func(*Session)) {
 	m.expireHooks = append(m.expireHooks, fn)
 }
 
+// AddFinishHook registers a callback that runs after FinishSession removes a
+// session. The hook executes outside the manager lock.
+func (m *SessionManager) AddFinishHook(fn func(context.Context, *Session)) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.finishHooks = append(m.finishHooks, fn)
+}
+
 func normalizeClientMetadataValue(value string, maxLen int) string {
-	// A text column takes neither invalid UTF-8 nor a NUL, and Postgres refuses
-	// the whole statement for either. The per-node session upserts share one
-	// transaction, so a single malformed client string would stop that entire
-	// node from reconciling — not just its own row — until the session goes
-	// away. Both scrubs are needed: NUL is perfectly valid UTF-8, so
-	// ToValidUTF8 leaves it, and a v3 start body can carry one as the JSON
-	// escape (headers cannot — net/http rejects bytes below 0x20).
-	// Control characters are stripped wholesale rather than just NUL: none of
-	// them belong in an identity label rendered in the admin UI and written to
-	// structured logs.
-	if !utf8.ValidString(value) {
-		value = strings.ToValidUTF8(value, "")
-	}
-	if strings.ContainsFunc(value, unicode.IsControl) {
-		value = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, value)
-	}
-	value = strings.TrimSpace(value)
-	if maxLen <= 0 || len(value) <= maxLen {
-		return value
-	}
-	// Clamp by runes, not bytes. These bounds are published to clients as JSON
-	// Schema maxLength, which counts characters — a byte clamp would silently
-	// cut a value the contract calls valid, and cutting mid-rune would produce
-	// exactly the invalid UTF-8 scrubbed above.
-	runes := 0
-	for offset := range value {
-		if runes == maxLen {
-			return value[:offset]
-		}
-		runes++
-	}
-	return value
+	return clientmetadata.Normalize(value, maxLen)
 }
 
 // StartSession creates a new playback session using the same file as both the
@@ -608,25 +715,31 @@ func newSession(
 	// build a ClientInfo from their own header vocabularies.
 	clientInfo := ClientInfoFromContext(ctx).Normalized()
 	return &Session{
-		ID:                   uuid.New().String(),
-		UserID:               userID,
-		ProfileID:            profileID,
-		MediaFileID:          effectiveFileID,
-		RequestedMediaFileID: requestedFileID,
-		PlayMethod:           method,
-		BasePlayMethod:       method,
-		TranscodeAudio:       transcodeAudio,
-		Position:             0,
-		IsPaused:             false,
-		ClientName:           clientInfo.Name,
-		ClientVersion:        clientInfo.Version,
-		ClientBuild:          clientInfo.Build,
-		ClientChannel:        clientInfo.Channel,
-		ClientUserAgent:      clientInfo.UserAgent,
-		IsJellyfinCompat:     clientInfo.IsCompat,
-		StartedAt:            now,
-		UpdatedAt:            now,
-		LastActivityAt:       now,
+		ID:                     uuid.New().String(),
+		UserID:                 userID,
+		ProfileID:              profileID,
+		MediaFileID:            effectiveFileID,
+		RequestedMediaFileID:   requestedFileID,
+		PlayMethod:             method,
+		BasePlayMethod:         method,
+		TranscodeAudio:         transcodeAudio,
+		ClientIP:               clientip.FromContext(ctx),
+		StreamLocation:         string(streamlocation.FromContext(ctx)),
+		RoutingNetworkProvider: new(netaccess.PathFromContext(ctx).Provider),
+		Position:               0,
+		IsPaused:               false,
+		ClientName:             clientInfo.Name,
+		ClientVersion:          clientInfo.Version,
+		ClientBuild:            clientInfo.Build,
+		ClientChannel:          clientInfo.Channel,
+		ClientUserAgent:        clientInfo.UserAgent,
+		DeviceID:               clientInfo.DeviceID,
+		DevicePlatform:         clientInfo.DevicePlatform,
+		IsJellyfinCompat:       clientInfo.IsCompat,
+		StartedAt:              now,
+		UpdatedAt:              now,
+		LastActivityAt:         now,
+		PlanCommittedAt:        now,
 	}
 }
 
@@ -674,6 +787,7 @@ func (m *SessionManager) RegisterReconstructed(s *Session) *Session {
 	}
 	s.UpdatedAt = now
 	s.LastActivityAt = now
+	s.PlanCommittedAt = now
 	m.sessions[s.ID] = s
 	return s
 }
@@ -730,6 +844,7 @@ func (m *SessionManager) RegisterReconstructedWithLimits(ctx context.Context, s 
 	}
 	s.UpdatedAt = now
 	s.LastActivityAt = now
+	s.PlanCommittedAt = now
 	m.sessions[s.ID] = s
 	return s, nil
 }
@@ -751,20 +866,33 @@ func (m *SessionManager) RollbackReconstructedToneMap(expected *Session) bool {
 	return true
 }
 
-// ConfirmReconstructedToneMap publishes the executor selected by a successful
+// CaptureReconstructedExecution records the session incarnation and stream
+// revision before a runtime rebuild. The pointer is only an ownership token.
+func (m *SessionManager) CaptureReconstructedExecution(sessionID string) (*Session, uint64) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	current := m.sessions[sessionID]
+	if current == nil {
+		return nil, 0
+	}
+	return current, current.streamRevision
+}
+
+// ConfirmReconstructedExecution publishes the executors selected by a successful
 // runtime reconstruction only while expected still owns the session ID. It
 // returns the current session so callers yield to a concurrent legitimate
 // successor instead of overwriting it with stale execution facts.
-func (m *SessionManager) ConfirmReconstructedToneMap(expected *Session, mode tonemap.Mode) *Session {
+func (m *SessionManager) ConfirmReconstructedExecution(expected *Session, revision uint64, mode tonemap.Mode, encoderHWAccel string) *Session {
 	if expected == nil || expected.ID == "" {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.sessions[expected.ID]
-	if current == expected {
-		if current.ToneMapMode != mode {
+	if current == expected && current.streamRevision == revision {
+		if current.ToneMapMode != mode || current.TranscodeHWAccel != encoderHWAccel {
 			current.ToneMapMode = mode
+			current.TranscodeHWAccel = encoderHWAccel
 			current.streamRevision++
 		}
 		m.touchSessionLocked(current)
@@ -793,6 +921,12 @@ func (m *SessionManager) limitsForUser(ctx context.Context, userID int) (Session
 			userID, errors.Join(ErrLimitProviderUnavailable, err))
 	}
 	return limits, nil
+}
+
+// LimitsForUser returns the account-level playback limits admission enforces
+// for userID, so planning can avoid offering routes admission would refuse.
+func (m *SessionManager) LimitsForUser(ctx context.Context, userID int) (SessionLimits, error) {
+	return m.limitsForUser(ctx, userID)
 }
 
 // CheckTranscodingAllowed verifies account-level restrictions before an
@@ -904,6 +1038,47 @@ func transcodingDisabledError(requiresVideoTranscode, requiresAudioTranscode boo
 
 // UpdateProgress updates the playback position and pause state for a session.
 func (m *SessionManager) UpdateProgress(sessionID string, position float64, isPaused bool) error {
+	return m.updateProgress(sessionID, position, isPaused, -1)
+}
+
+// UpdateProgressReported is UpdateProgress for a playing client that reports
+// its listening as a running total for the play: the session credits how far
+// the total rose past the highest one seen (see WatchTime.Credit), so a late
+// or repeated report credits nothing. A report that does not raise the total
+// leaves the listening baseline where it was, so the next rise is still
+// capped by all the time since the last one. A client that has not reported a
+// total is measured from its position instead, as UpdateProgress does.
+func (m *SessionManager) UpdateProgressReported(sessionID string, position, total float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	s.Position = position
+	s.IsPaused = false
+	s.StopReported = false
+	s.streamRevision++
+	m.touchSessionLocked(s)
+	switch {
+	case total <= 0 && s.ReportedListening <= 0:
+		s.Watch.Observe(position, false, s.UpdatedAt)
+	case total > s.ReportedListening:
+		listened := total - s.ReportedListening
+		s.ReportedListening = total
+		s.Watch.Credit(position, listened, s.StartedAt, s.UpdatedAt)
+	}
+	return nil
+}
+
+// UpdateProgressSample keeps a confirmed pause state when an already accepted
+// sequenced sample is replayed. Position and activity still persist normally.
+func (m *SessionManager) UpdateProgressSample(sessionID string, sample ProgressSampleV3) error {
+	return m.updateProgress(sessionID, sample.Position, sample.IsPaused, sample.Sequence)
+}
+
+func (m *SessionManager) updateProgress(sessionID string, position float64, isPaused bool, sequence int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -912,10 +1087,86 @@ func (m *SessionManager) UpdateProgress(sessionID string, position float64, isPa
 		return ErrSessionNotFound
 	}
 
+	// Progress side effects re-apply the latest accepted sample on retries
+	// and on another replica's passes. Measuring a sample it has already seen
+	// would restart the watch-time interval and make the next report look
+	// like a seek, so only a sample newer than any applied is observed.
+	unseen := sequence < 0 || sequence > s.positionSequence
 	s.Position = position
-	s.IsPaused = isPaused
+	s.positionSequence = max(s.positionSequence, sequence)
+	if sequence < 0 || sequence > s.confirmedPauseSequence {
+		s.IsPaused = isPaused
+	}
+	s.StopReported = false
 	s.streamRevision++
 	m.touchSessionLocked(s)
+	if unseen {
+		s.Watch.Observe(s.Position, s.IsPaused, s.UpdatedAt)
+	}
+	return nil
+}
+
+// SetPaused records the pause state the player confirmed for a remote pause
+// or resume. A non-nil latest is the latest accepted progress, which another
+// replica may have accepted without this live session seeing it; its position
+// replaces the live one unless the live position already reflects it or a
+// later seek. It reports whether the pause state changed.
+func (m *SessionManager) SetPaused(sessionID string, paused bool, acceptedSequence int64, latest *ProgressSampleV3) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return false, ErrSessionNotFound
+	}
+	s.confirmedPauseSequence = max(s.confirmedPauseSequence, acceptedSequence)
+	now := time.Now()
+	adopted, moved := false, false
+	if latest != nil && latest.Sequence > s.positionSequence {
+		adopted = true
+		s.positionSequence = latest.Sequence
+		moved = s.Position != latest.Position
+		s.Position = latest.Position
+		// This session never measured the adopted report. Measuring it at
+		// the pause state it reported keeps a seek made while paused, then
+		// confirmed as a resume, from being credited as viewing.
+		s.Watch.Observe(latest.Position, latest.IsPaused, now)
+	}
+	changed := s.IsPaused != paused
+	if changed {
+		s.IsPaused = paused
+		m.touchSessionLocked(s)
+	}
+	if changed || moved {
+		s.streamRevision++
+	}
+	if changed || adopted {
+		// The measurement then follows the confirmed state, which the adopted
+		// report may not share. A confirmation carries no position of its
+		// own, so s.Position can predate the pause. Measuring a pause there
+		// would drop the viewing since the last report; the pause is marked
+		// and the next report measures up to it. A resume starts from where
+		// the pause held the player.
+		if paused {
+			s.Watch.Pause(now)
+		} else {
+			s.Watch.Observe(s.Position, false, now)
+		}
+	}
+	return changed, nil
+}
+
+// MarkStopReported records that a client reported this session stopped
+// without an ID that could end it. It does not count as activity and leaves
+// pause state alone; see Session.StopReported.
+func (m *SessionManager) MarkStopReported(sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	s.StopReported = true
 	return nil
 }
 
@@ -958,6 +1209,48 @@ func (m *SessionManager) UpdateStreamState(sessionID string, state SessionStream
 	return nil
 }
 
+// MarkPlanCommitted restarts the StartupSessionGrace window once a start has
+// committed the plan it is about to return. Admission sets the window too, but
+// preparing the transport can take long enough to eat into it before the
+// client has even received the plan. Ordinary stream-state updates leave it.
+// It also starts the session's watch-time measurement.
+func (m *SessionManager) MarkPlanCommitted(sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	m.touchSessionLocked(s)
+	s.PlanCommittedAt = s.LastActivityAt
+	// The start position is the play's first watch sample, taken now that
+	// its transport is ready: time spent preparing it was not viewing, and
+	// measuring from admission would let a seek in the player's first report
+	// pass as play. No report can precede this; the attempt the client
+	// reports against is saved after it.
+	s.Watch = WatchTime{}
+	s.Watch.Observe(s.Position, s.IsPaused, s.PlanCommittedAt)
+	return nil
+}
+
+// SetStreamLocation preserves the negotiated bitrate-policy classification
+// when a compatible client starts its media request on another network path.
+func (m *SessionManager) SetStreamLocation(sessionID, location string) error {
+	if location != string(streamlocation.Local) && location != string(streamlocation.Remote) {
+		return fmt.Errorf("invalid stream location %q", location)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	s.StreamLocation = location
+	m.touchSessionLocked(s)
+	return nil
+}
+
 // applySessionStreamStateLocked applies a complete stream snapshot while the manager lock is held.
 func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 	if state.PlayMethod != "" {
@@ -968,6 +1261,8 @@ func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 	}
 	s.AudioTrackIndex = state.AudioTrackIndex
 	if state.TranscodeRouteSet {
+		s.OutputContainer = state.OutputContainer
+		s.OutputProtocol = state.OutputProtocol
 		// These fields are one byte-affecting audio recipe. A full route snapshot
 		// owns the whole tuple and can deliberately clear it; legacy partial
 		// updates must not leave a frozen surround source paired with zero-value
@@ -983,6 +1278,7 @@ func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 		// later remux request fails the profile check. Legacy partial updates
 		// never carry a mode and must not clobber one.
 		s.RemuxDVMode = state.RemuxDVMode
+		s.RemuxResumeLeadingPictureDrop = state.RemuxResumeLeadingPictureDrop
 	} else if state.RemuxDVMode != "" {
 		s.RemuxDVMode = state.RemuxDVMode
 	}
@@ -1002,9 +1298,14 @@ func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 	s.TargetBitrateKbps = state.TargetBitrateKbps
 	s.TranscodeHWAccel = state.TranscodeHWAccel
 	s.ToneMapMode = state.ToneMapMode
+	s.AdaptationReasons = state.AdaptationReasons
+	s.Subtitle = state.Subtitle
 	if state.TranscodeRouteSet {
 		s.TranscodeNodeURL = state.TranscodeNodeURL
 		s.TranscodeTransportID = state.TranscodeTransportID
+		s.PlanID = state.PlanID
+		s.TransportGeneration = state.TransportGeneration
+		s.RoutingNetworkProvider = state.RoutingNetworkProvider
 		s.RoutingWorkload = state.RoutingWorkload
 		s.RoutingExecution = state.RoutingExecution
 		s.RoutingExecutionNodeID = state.RoutingExecutionNodeID
@@ -1012,6 +1313,8 @@ func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 		s.RoutingEgress = state.RoutingEgress
 		s.RoutingEgressNodeID = state.RoutingEgressNodeID
 		s.RoutingEgressNodeURL = state.RoutingEgressNodeURL
+		s.MediaTransport = state.MediaTransport
+		s.PathGeneration = state.PathGeneration
 	}
 	if state.MediaAuthorizationSet {
 		s.RequireMediaAuthorization = state.RequireMediaAuthorization
@@ -1030,40 +1333,50 @@ func applySessionStreamStateLocked(s *Session, state SessionStreamState) {
 // snapshotSessionStreamStateLocked captures replaceable stream fields while the manager lock is held.
 func snapshotSessionStreamStateLocked(s *Session) SessionStreamState {
 	return SessionStreamState{
-		PlayMethod:                s.PlayMethod,
-		BasePlayMethod:            s.BasePlayMethod,
-		AudioTrackIndex:           s.AudioTrackIndex,
-		TranscodeAudio:            s.TranscodeAudio,
-		RemuxDVMode:               s.RemuxDVMode,
-		ClientIP:                  s.ClientIP,
-		ClientName:                s.ClientName,
-		ClientVersion:             s.ClientVersion,
-		ClientUserAgent:           s.ClientUserAgent,
-		StreamBitrateKbps:         s.StreamBitrateKbps,
-		TargetResolution:          s.TargetResolution,
-		TargetVideoCodec:          s.TargetVideoCodec,
-		TargetAudioCodec:          s.TargetAudioCodec,
-		SourceAudioChannels:       s.SourceAudioChannels,
-		TargetAudioChannels:       s.TargetAudioChannels,
-		TargetAudioBitrateKbps:    s.TargetAudioBitrateKbps,
-		TargetBitrateKbps:         s.TargetBitrateKbps,
-		TranscodeHWAccel:          s.TranscodeHWAccel,
-		ToneMapMode:               s.ToneMapMode,
-		TranscodeNodeURL:          s.TranscodeNodeURL,
-		TranscodeTransportID:      s.TranscodeTransportID,
-		TranscodeRouteSet:         true,
-		RoutingWorkload:           s.RoutingWorkload,
-		RoutingExecution:          s.RoutingExecution,
-		RoutingExecutionNodeID:    s.RoutingExecutionNodeID,
-		RoutingExecutionNodeURL:   s.RoutingExecutionNodeURL,
-		RoutingEgress:             s.RoutingEgress,
-		RoutingEgressNodeID:       s.RoutingEgressNodeID,
-		RoutingEgressNodeURL:      s.RoutingEgressNodeURL,
-		RequireMediaAuthorization: s.RequireMediaAuthorization,
-		MediaAuthorizationSet:     true,
-		SubtitleTrackIndex:        s.SubtitleTrackIndex,
-		SubtitleBurnIn:            s.SubtitleBurnIn,
-		SegmentDuration:           s.SegmentDuration,
+		PlayMethod:                    s.PlayMethod,
+		BasePlayMethod:                s.BasePlayMethod,
+		AudioTrackIndex:               s.AudioTrackIndex,
+		TranscodeAudio:                s.TranscodeAudio,
+		RemuxDVMode:                   s.RemuxDVMode,
+		RemuxResumeLeadingPictureDrop: s.RemuxResumeLeadingPictureDrop,
+		ClientIP:                      s.ClientIP,
+		ClientName:                    s.ClientName,
+		ClientVersion:                 s.ClientVersion,
+		ClientUserAgent:               s.ClientUserAgent,
+		StreamBitrateKbps:             s.StreamBitrateKbps,
+		TargetResolution:              s.TargetResolution,
+		TargetVideoCodec:              s.TargetVideoCodec,
+		OutputContainer:               s.OutputContainer,
+		OutputProtocol:                s.OutputProtocol,
+		TargetAudioCodec:              s.TargetAudioCodec,
+		SourceAudioChannels:           s.SourceAudioChannels,
+		TargetAudioChannels:           s.TargetAudioChannels,
+		TargetAudioBitrateKbps:        s.TargetAudioBitrateKbps,
+		TargetBitrateKbps:             s.TargetBitrateKbps,
+		TranscodeHWAccel:              s.TranscodeHWAccel,
+		ToneMapMode:                   s.ToneMapMode,
+		AdaptationReasons:             s.AdaptationReasons,
+		Subtitle:                      s.Subtitle,
+		TranscodeNodeURL:              s.TranscodeNodeURL,
+		TranscodeTransportID:          s.TranscodeTransportID,
+		PlanID:                        s.PlanID,
+		TransportGeneration:           s.TransportGeneration,
+		TranscodeRouteSet:             true,
+		RoutingNetworkProvider:        s.RoutingNetworkProvider,
+		RoutingWorkload:               s.RoutingWorkload,
+		RoutingExecution:              s.RoutingExecution,
+		RoutingExecutionNodeID:        s.RoutingExecutionNodeID,
+		RoutingExecutionNodeURL:       s.RoutingExecutionNodeURL,
+		RoutingEgress:                 s.RoutingEgress,
+		RoutingEgressNodeID:           s.RoutingEgressNodeID,
+		RoutingEgressNodeURL:          s.RoutingEgressNodeURL,
+		MediaTransport:                s.MediaTransport,
+		PathGeneration:                s.PathGeneration,
+		RequireMediaAuthorization:     s.RequireMediaAuthorization,
+		MediaAuthorizationSet:         true,
+		SubtitleTrackIndex:            s.SubtitleTrackIndex,
+		SubtitleBurnIn:                s.SubtitleBurnIn,
+		SegmentDuration:               s.SegmentDuration,
 	}
 }
 
@@ -1074,6 +1387,7 @@ func restoreSessionStreamStateLocked(s *Session, state SessionStreamState) {
 	s.AudioTrackIndex = state.AudioTrackIndex
 	s.TranscodeAudio = state.TranscodeAudio
 	s.RemuxDVMode = state.RemuxDVMode
+	s.RemuxResumeLeadingPictureDrop = state.RemuxResumeLeadingPictureDrop
 	s.ClientIP = state.ClientIP
 	s.ClientName = state.ClientName
 	s.ClientVersion = state.ClientVersion
@@ -1082,14 +1396,21 @@ func restoreSessionStreamStateLocked(s *Session, state SessionStreamState) {
 	s.TargetResolution = state.TargetResolution
 	s.TargetVideoCodec = state.TargetVideoCodec
 	s.TargetAudioCodec = state.TargetAudioCodec
+	s.OutputContainer = state.OutputContainer
+	s.OutputProtocol = state.OutputProtocol
 	s.SourceAudioChannels = state.SourceAudioChannels
 	s.TargetAudioChannels = state.TargetAudioChannels
 	s.TargetAudioBitrateKbps = state.TargetAudioBitrateKbps
 	s.TargetBitrateKbps = state.TargetBitrateKbps
 	s.TranscodeHWAccel = state.TranscodeHWAccel
 	s.ToneMapMode = state.ToneMapMode
+	s.AdaptationReasons = state.AdaptationReasons
+	s.Subtitle = state.Subtitle
 	s.TranscodeNodeURL = state.TranscodeNodeURL
 	s.TranscodeTransportID = state.TranscodeTransportID
+	s.PlanID = state.PlanID
+	s.TransportGeneration = state.TransportGeneration
+	s.RoutingNetworkProvider = state.RoutingNetworkProvider
 	s.RoutingWorkload = state.RoutingWorkload
 	s.RoutingExecution = state.RoutingExecution
 	s.RoutingExecutionNodeID = state.RoutingExecutionNodeID
@@ -1097,6 +1418,8 @@ func restoreSessionStreamStateLocked(s *Session, state SessionStreamState) {
 	s.RoutingEgress = state.RoutingEgress
 	s.RoutingEgressNodeID = state.RoutingEgressNodeID
 	s.RoutingEgressNodeURL = state.RoutingEgressNodeURL
+	s.MediaTransport = state.MediaTransport
+	s.PathGeneration = state.PathGeneration
 	s.RequireMediaAuthorization = state.RequireMediaAuthorization
 	s.SubtitleTrackIndex = state.SubtitleTrackIndex
 	s.SubtitleBurnIn = state.SubtitleBurnIn
@@ -1153,17 +1476,24 @@ func (m *SessionManager) applyReplacementLocked(
 		previousEffectiveMediaFileID: s.MediaFileID,
 		previousStreamState:          snapshotSessionStreamStateLocked(s),
 		previousReplacementMethod:    s.replacementPlayMethod,
+		previousPlanCommittedAt:      s.PlanCommittedAt,
 	}
 	if replacement.PositionSeconds != nil {
 		rollback.previousPosition = s.Position
 		rollback.previousPaused = s.IsPaused
+		rollback.previousPositionSequence = s.positionSequence
+		rollback.previousWatch = s.Watch
 		rollback.restoreProgress = true
 	}
 
 	s.MediaFileID = replacement.EffectiveMediaFileID
+	// A replacement stream means the play is active again, so a stop mark from
+	// an ID-less stop no longer applies.
+	s.StopReported = false
 	applySessionStreamStateLocked(s, replacement.StreamState)
 	if replacement.PositionSeconds != nil {
 		s.Position = *replacement.PositionSeconds
+		s.positionSequence = max(s.positionSequence, replacement.PositionSequence)
 		if !replacement.PreservePaused {
 			s.IsPaused = replacement.IsPaused
 		}
@@ -1171,6 +1501,10 @@ func (m *SessionManager) applyReplacementLocked(
 	s.streamRevision++
 	rollback.appliedRevision = s.streamRevision
 	m.touchSessionLocked(s)
+	s.PlanCommittedAt = s.LastActivityAt
+	if replacement.PositionSeconds != nil {
+		s.Watch.Observe(s.Position, s.IsPaused, s.UpdatedAt)
+	}
 	return rollback, nil
 }
 
@@ -1188,23 +1522,29 @@ func (m *SessionManager) RollbackReplacement(sessionID string, rollback SessionR
 		return ErrSessionReplacementSuperseded
 	}
 	s.MediaFileID = rollback.previousEffectiveMediaFileID
+	// Rolling back a replacement is still an active play, not a stopped one.
+	s.StopReported = false
 	restoreSessionStreamStateLocked(s, rollback.previousStreamState)
 	if rollback.restoreProgress {
 		s.Position = rollback.previousPosition
 		s.IsPaused = rollback.previousPaused
+		s.positionSequence = rollback.previousPositionSequence
+		s.Watch = rollback.previousWatch
 	}
 	s.replacementPlayMethod = rollback.previousReplacementMethod
+	s.PlanCommittedAt = rollback.previousPlanCommittedAt
 	s.streamRevision++
 	m.touchSessionLocked(s)
 	return nil
 }
 
 // SetTranscodeStreamDetails records the actual encode decisions of a running
-// transcode on the session — video copy vs re-encode, and whether audio is
-// re-encoded — together with the confirmed hardware and tone-map executors —
-// so session sync and the admin activity views describe what ffmpeg is doing
-// rather than relying on requested transport defaults.
-func (m *SessionManager) SetTranscodeStreamDetails(sessionID, targetVideoCodec, targetAudioCodec string, transcodeAudio bool, hwAccel string, toneMapMode tonemap.Mode) error {
+// transcode on the session — video copy vs re-encode, whether audio is
+// re-encoded, and the resolution/bitrate ceiling the encode was capped to —
+// together with the confirmed hardware and tone-map executors — so session
+// sync and the admin activity views describe what ffmpeg is doing rather
+// than relying on requested transport defaults.
+func (m *SessionManager) SetTranscodeStreamDetails(sessionID, targetVideoCodec, targetAudioCodec string, transcodeAudio bool, hwAccel string, toneMapMode tonemap.Mode, targetResolution string, targetBitrateKbps int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1218,6 +1558,23 @@ func (m *SessionManager) SetTranscodeStreamDetails(sessionID, targetVideoCodec, 
 	s.TranscodeAudio = transcodeAudio
 	s.TranscodeHWAccel = hwAccel
 	s.ToneMapMode = toneMapMode
+	s.TargetResolution = targetResolution
+	s.TargetBitrateKbps = targetBitrateKbps
+	m.touchSessionLocked(s)
+	return nil
+}
+
+// SetOutputFormat records the format selected by the serving transport, not
+// a guess based on a codec or a whole-session playback classification.
+func (m *SessionManager) SetOutputFormat(sessionID, container, protocol string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+	s.OutputContainer = container
+	s.OutputProtocol = protocol
 	m.touchSessionLocked(s)
 	return nil
 }
@@ -1250,6 +1607,7 @@ func (m *SessionManager) SetNodeRoutingAssignment(sessionID string, assignment N
 		return ErrSessionNotFound
 	}
 
+	s.RoutingNetworkProvider = assignment.NetworkProvider
 	s.RoutingWorkload = assignment.Workload
 	s.RoutingExecution = assignment.Execution
 	s.RoutingExecutionNodeID = assignment.ExecutionNodeID
@@ -1280,38 +1638,55 @@ func (m *SessionManager) SetTranscodeRoute(sessionID string, route TranscodeRout
 	return nil
 }
 
-// SetEffectiveMediaFileID updates the currently delivered source file while
-// preserving the originally requested file selection.
-func (m *SessionManager) SetEffectiveMediaFileID(sessionID string, fileID int) error {
+// TranscodeExecutorMove is the new executor for a running transcode whose
+// previous executor stopped answering. The transport identity, the egress, and
+// every byte-affecting field stay as they were: only where FFmpeg runs changes.
+type TranscodeExecutorMove struct {
+	// NodeURL is the transcode node now running the transport, or empty when
+	// this API process runs it.
+	NodeURL string
+	// Execution and ExecutionNodeID are the routing vocabulary for the new
+	// executor. They are applied only to a session that already carries a
+	// committed routing assignment.
+	Execution       string
+	ExecutionNodeID int
+	// TranscodeHWAccel is the encoder backend the new executor reported. Empty
+	// keeps the previous value.
+	TranscodeHWAccel string
+}
+
+// MoveTranscodeExecutor re-points a live transcode at a new executor only while
+// the session still serves expected. It reports false, changing nothing, when a
+// replan or another move already replaced that route, so a stale move can never
+// overwrite a newer one. The check covers this process only: the moved route
+// is not shared with other API processes, and a session rebuilt from its
+// stream token still names the old node.
+func (m *SessionManager) MoveTranscodeExecutor(sessionID string, expected TranscodeRoute, move TranscodeExecutorMove) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	s, ok := m.sessions[sessionID]
 	if !ok {
-		return ErrSessionNotFound
+		return false, ErrSessionNotFound
 	}
-
-	if fileID > 0 {
-		s.MediaFileID = fileID
+	if s.TranscodeNodeURL != expected.NodeURL || s.TranscodeTransportID != expected.TransportID {
+		return false, nil
+	}
+	s.TranscodeNodeURL = move.NodeURL
+	// A session without a routing assignment predates node routing. Writing
+	// only the execution half would read as a partially committed route, which
+	// the serve paths refuse.
+	if s.RoutingWorkload != "" {
+		s.RoutingExecution = move.Execution
+		s.RoutingExecutionNodeID = move.ExecutionNodeID
+		s.RoutingExecutionNodeURL = move.NodeURL
+	}
+	if move.TranscodeHWAccel != "" {
+		s.TranscodeHWAccel = move.TranscodeHWAccel
 	}
 	s.streamRevision++
 	m.touchSessionLocked(s)
-	return nil
-}
-
-// SetWebSocket marks whether a WebSocket liveness connection is active for a session.
-func (m *SessionManager) SetWebSocket(sessionID string, connected bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	s, ok := m.sessions[sessionID]
-	if !ok {
-		return ErrSessionNotFound
-	}
-
-	s.HasWebSocket = connected
-	m.touchSessionLocked(s)
-	return nil
+	return true, nil
 }
 
 // SetRealtimeConnection marks whether a realtime control connection is active for a session.
@@ -1345,6 +1720,22 @@ func (m *SessionManager) SetProgressPersistenceDisabled(sessionID string, disabl
 
 	s.DisableProgressPersistence = disabled
 	m.touchSessionLocked(s)
+	return nil
+}
+
+// SetTimelineDuration records the length of the timeline the session's
+// Position is measured on, for a player whose position spans more than the
+// session's file. See Session.TimelineDuration.
+func (m *SessionManager) SetTimelineDuration(sessionID string, seconds float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return ErrSessionNotFound
+	}
+
+	s.TimelineDuration = seconds
 	return nil
 }
 
@@ -1431,8 +1822,7 @@ func (m *SessionManager) EndTransport(sessionID string) error {
 // A progressive remux is a single HTTP response whose ffmpeg is owned by the
 // serving handler and canceled only by that request's context, so removing the
 // session from this manager does not reach it: an unnegotiated client would go
-// on consuming a stream the server has already disowned — for a copy-unsafe
-// source, corrupt bytes its decoder cannot recover from. This is the smallest
+// on consuming a stream the server has already disowned. This is the smallest
 // handle that lets a stop interrupt one. Segmented transports (HLS, transcode)
 // do not need it: each of their requests is short, and the next one is refused
 // once the session is gone.
@@ -1519,6 +1909,140 @@ func (m *SessionManager) StopSession(sessionID string) error {
 	return nil
 }
 
+// FinishSession is StopSession for a play that has ended, as opposed to a
+// session replaced mid-play. The finish hooks run only when this call removed
+// the session, so a retried stop, or one that loses to stale cleanup, runs
+// them at most once per local copy.
+func (m *SessionManager) FinishSession(ctx context.Context, sessionID string) error {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrSessionNotFound
+	}
+	finished := *s
+	delete(m.sessions, sessionID)
+	m.stopTransportsLocked(sessionID)
+	hooks := append([]func(context.Context, *Session){}, m.finishHooks...)
+	m.mu.Unlock()
+
+	for _, hook := range hooks {
+		hook(ctx, &finished)
+	}
+	return nil
+}
+
+// LifecycleHooks hear a playback frontend announce a session's start and
+// report a pause without a progress sequence (Jellyfin, Audiobookshelf, the
+// v1 bridge), for the admin lifecycle events.
+type LifecycleHooks struct {
+	Started       func(ctx context.Context, s *Session, frontend string)
+	PauseReported func(ctx context.Context, sessionID string, paused bool)
+}
+
+// AddLifecycleHooks registers hooks for AnnounceStart and ReportPause.
+func (m *SessionManager) AddLifecycleHooks(hooks LifecycleHooks) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lifecycleHooks = append(m.lifecycleHooks, hooks)
+}
+
+// AnnounceStart tells the lifecycle hooks a frontend started this session.
+// frontend names the surface: native, bridge, jellyfin or abs.
+func (m *SessionManager) AnnounceStart(ctx context.Context, sessionID, frontend string) {
+	m.mu.RLock()
+	s, ok := m.sessions[sessionID]
+	var started Session
+	if ok {
+		started = *s
+	}
+	hooks := append([]LifecycleHooks{}, m.lifecycleHooks...)
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	for _, hook := range hooks {
+		if hook.Started != nil {
+			hook.Started(ctx, &started, frontend)
+		}
+	}
+}
+
+// AnnounceDetachedStart tells the lifecycle hooks a frontend started a play
+// that no replica holds in memory, such as an Audiobookshelf play a client
+// only reports. The caller supplies the snapshot; registered sessions are
+// left as they are.
+func (m *SessionManager) AnnounceDetachedStart(ctx context.Context, s Session, frontend string) {
+	m.mu.RLock()
+	hooks := append([]LifecycleHooks{}, m.lifecycleHooks...)
+	m.mu.RUnlock()
+	for _, hook := range hooks {
+		if hook.Started != nil {
+			hook.Started(ctx, &s, frontend)
+		}
+	}
+}
+
+// ReportPause tells the lifecycle hooks a client reported this pause state
+// without a progress sequence.
+func (m *SessionManager) ReportPause(ctx context.Context, sessionID string, paused bool) {
+	m.mu.RLock()
+	hooks := append([]LifecycleHooks{}, m.lifecycleHooks...)
+	m.mu.RUnlock()
+	for _, hook := range hooks {
+		if hook.PauseReported != nil {
+			hook.PauseReported(ctx, sessionID, paused)
+		}
+	}
+}
+
+// FinishDetached runs the finish hooks for a play this replica no longer
+// holds: one ended on another replica's copy, or a copy this replica already
+// removed. The caller supplies the snapshot; registered sessions are left as
+// they are. ctx carries the end reason (WithEndReason) and marks the snapshot
+// as detached (IsDetachedFinish), so the hooks can fill what it lacks from
+// shared state.
+func (m *SessionManager) FinishDetached(ctx context.Context, s Session) {
+	m.mu.RLock()
+	hooks := append([]func(context.Context, *Session){}, m.finishHooks...)
+	m.mu.RUnlock()
+	ctx = context.WithValue(ctx, detachedFinishKey{}, true)
+	for _, hook := range hooks {
+		hook(ctx, &s)
+	}
+}
+
+// PositionUnknown marks a FinishDetached snapshot whose position nobody
+// reported: the finish hooks take it from shared state. An explicit zero is
+// a reported position and is kept.
+const PositionUnknown = -1
+
+// EndReasonReplaced is the end reason of a session another one replaced
+// mid-play: a Jellyfin client switched play method or media source.
+const EndReasonReplaced = "replaced"
+
+type endReasonKey struct{}
+type detachedFinishKey struct{}
+
+// WithEndReason tells the finish hooks why the play ended. Without it a
+// finished play ended because its client stopped it.
+func WithEndReason(ctx context.Context, reason string) context.Context {
+	return context.WithValue(ctx, endReasonKey{}, reason)
+}
+
+// EndReasonFromContext is the reason WithEndReason recorded, or "".
+func EndReasonFromContext(ctx context.Context) string {
+	reason, _ := ctx.Value(endReasonKey{}).(string)
+	return reason
+}
+
+// IsDetachedFinish reports whether a finish hook runs for a FinishDetached
+// snapshot rather than a copy this replica held.
+func IsDetachedFinish(ctx context.Context) bool {
+	detached, _ := ctx.Value(detachedFinishKey{}).(bool)
+	return detached
+}
+
 // GetSession returns the session with the given ID, or ErrSessionNotFound.
 func (m *SessionManager) GetSession(sessionID string) (*Session, error) {
 	m.mu.RLock()
@@ -1532,6 +2056,31 @@ func (m *SessionManager) GetSession(sessionID string) (*Session, error) {
 	// Return a copy to avoid races.
 	cp := *s
 	return &cp, nil
+}
+
+// RemoteTranscode returns the node URL, media file and start time of the
+// session whose remote transcode runs as transportID (its
+// TranscodeTransportID, or its ID when that is empty), when this server holds
+// it. A transport ID begins with
+// its session's 36-character UUID (see transportGenerationV3 in
+// internal/api/handlers).
+func (m *SessionManager) RemoteTranscode(transportID string) (nodeURL string, mediaFileID int, startedAt time.Time, ok bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, id := range []string{transportID, transportID[:min(len(transportID), 36)]} {
+		s, found := m.sessions[id]
+		if !found || s.TranscodeNodeURL == "" {
+			continue
+		}
+		transport := s.TranscodeTransportID
+		if transport == "" {
+			transport = s.ID
+		}
+		if transport == transportID {
+			return s.TranscodeNodeURL, s.MediaFileID, s.StartedAt, true
+		}
+	}
+	return "", 0, time.Time{}, false
 }
 
 // GetUserSessions returns all active sessions for a user.
@@ -1600,7 +2149,7 @@ func (m *SessionManager) activeCountExcludingLocked(userID int, excludeSessionID
 		if excludeSessionID != "" && s.ID == excludeSessionID {
 			continue
 		}
-		if s.UserID == userID && m.countsTowardLimitsLocked(s, now) {
+		if s.UserID == userID && m.countsTowardLimitsLocked(s, now, PausedStreamSlotGrace) {
 			count++
 		}
 	}
@@ -1619,7 +2168,7 @@ func (m *SessionManager) transcodeCountExcludingLocked(userID int, excludeSessio
 		if excludeSessionID != "" && s.ID == excludeSessionID {
 			continue
 		}
-		if s.UserID == userID && (s.PlayMethod == PlayTranscode || s.replacementPlayMethod == PlayTranscode) && m.countsTowardLimitsLocked(s, now) {
+		if s.UserID == userID && (s.PlayMethod == PlayTranscode || s.replacementPlayMethod == PlayTranscode) && m.countsTowardLimitsLocked(s, now, noPausedSlotCap) {
 			count++
 		}
 	}
@@ -1653,23 +2202,34 @@ func (m *SessionManager) CleanStale() []*Session {
 	active := m.activeGrace
 	paused := m.pausedGrace
 	m.mu.RUnlock()
-	return m.CleanInactive(active, paused)
+	return m.cleanInactive(active, paused, StartupSessionGrace)
 }
 
 // CleanInactive removes sessions whose last playback activity exceeds the
 // provided grace period. Sessions with an active media transport request are
-// preserved even if they have not emitted a recent heartbeat yet.
+// preserved even if they have not emitted a recent heartbeat yet. Unlike
+// CleanStale it applies no startup window.
 func (m *SessionManager) CleanInactive(activeIdle, pausedIdle time.Duration) []*Session {
+	return m.cleanInactive(activeIdle, pausedIdle, 0)
+}
+
+func (m *SessionManager) cleanInactive(activeIdle, pausedIdle, startupIdle time.Duration) []*Session {
+	m.refreshDeliveryActivity(activeIdle, pausedIdle, startupIdle)
+	protected := m.refreshCompatActivity(activeIdle, pausedIdle, startupIdle)
 	m.mu.Lock()
 
 	now := time.Now()
+	claimed := m.claimCompatExpiryLocked(now, activeIdle, pausedIdle, startupIdle, protected)
 	var expired []*Session
 	for id, s := range m.sessions {
+		if protected[s] || s.IsJellyfinCompat && claimed != nil && !claimed[id] {
+			continue
+		}
 		if s.activeTransportCount > 0 {
 			continue
 		}
 		activeIdle, pausedIdle := remoteTransportGrace(s, activeIdle, pausedIdle)
-		if m.sessionIsInactiveLocked(s, now, activeIdle, pausedIdle) {
+		if m.sessionIsInactiveLocked(s, now, activeIdle, pausedIdle, startupIdle) {
 			cp := *s
 			expired = append(expired, &cp)
 			delete(m.sessions, id)
@@ -1692,24 +2252,37 @@ func (m *SessionManager) touchSessionLocked(s *Session) {
 	s.UpdatedAt = now
 }
 
-func (m *SessionManager) countsTowardLimitsLocked(s *Session, now time.Time) bool {
+// countsTowardLimitsLocked reports whether s holds one of its user's slots.
+// A positive pausedSlotGrace caps how long a paused session holds the slot
+// after its last activity, below its whole paused grace.
+func (m *SessionManager) countsTowardLimitsLocked(s *Session, now time.Time, pausedSlotGrace time.Duration) bool {
 	if s == nil {
 		return false
+	}
+	// Shared compatibility activity may be newer than this replica's snapshot.
+	// Its retained slot is released by removal; admission must not infer that
+	// release from a stale local timestamp before cleanup or an explicit stop.
+	if s.IsJellyfinCompat && m.compatExpiryClaimer != nil {
+		return true
 	}
 	if s.activeTransportCount > 0 {
 		return true
 	}
 	activeGrace, pausedGrace := remoteTransportGrace(s, m.activeGrace, m.pausedGrace)
-	return !m.sessionIsInactiveLocked(s, now, activeGrace, pausedGrace)
+	if pausedSlotGrace > 0 {
+		pausedGrace = min(pausedGrace, pausedSlotGrace)
+	}
+	return !m.sessionIsInactiveLocked(s, now, activeGrace, pausedGrace, StartupSessionGrace)
 }
 
 // remoteTransportGrace widens the idle windows for a session whose bytes are
 // served by another node.
 //
 // A locally-served stream is held open by an in-flight transport request. A
-// proxy-served one has no such request here, so it is protected only by the
-// client's progress heartbeats — and a gap longer than the active grace would
-// reap it while media is still flowing. The windows are widened rather than
+// proxy-served one has no such request here, so it is protected by the
+// client's progress heartbeats and by the serving node's delivery records (see
+// SetDeliveryActivityReader) — and a gap in both longer than the active grace
+// would reap it while media is still flowing. The windows are widened rather than
 // made infinite: there is no absolute session lifetime cap in this manager, so
 // unconditional immunity would leak a session forever whenever a client
 // disappears without stopping. A client that has gone quiet for this long has
@@ -1727,7 +2300,10 @@ func remoteTransportGrace(s *Session, activeIdle, pausedIdle time.Duration) (tim
 	return activeIdle, pausedIdle
 }
 
-func (m *SessionManager) sessionIsInactiveLocked(s *Session, now time.Time, activeIdle, pausedIdle time.Duration) bool {
+// sessionIsInactiveLocked reports whether s has been idle past its window. A
+// positive startupIdle also keeps it until that long after its plan was
+// committed (see StartupSessionGrace).
+func (m *SessionManager) sessionIsInactiveLocked(s *Session, now time.Time, activeIdle, pausedIdle, startupIdle time.Duration) bool {
 	if s == nil {
 		return true
 	}
@@ -1749,6 +2325,9 @@ func (m *SessionManager) sessionIsInactiveLocked(s *Session, now time.Time, acti
 	}
 	if grace <= 0 {
 		return !lastActivity.After(now)
+	}
+	if startupIdle > 0 && s.PlanCommittedAt.Add(startupIdle).After(now) {
+		return false
 	}
 
 	return !lastActivity.Add(grace).After(now)

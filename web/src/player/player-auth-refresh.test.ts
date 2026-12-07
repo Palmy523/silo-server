@@ -1,3 +1,7 @@
+// TODO: this file redefines window.location, which is not configurable in VM
+// contexts, so it runs on the threads pool (THREADS_TESTS in vite.config.ts).
+// Make it VM-safe and drop it from that list.
+
 import { afterEach, expect, it, vi } from "vitest";
 import {
   getAccessToken,
@@ -46,7 +50,7 @@ it("shares one refresh between concurrent player and ordinary API requests", asy
     getAuthContext: getAuthContextVersion,
     getProfileId: () => "profile-original",
     getProfileToken,
-    getDeviceId: () => "test-device",
+    getDeviceHeaders: () => ({ "X-Silo-Device-Id": "test-device" }),
     refreshToken: refreshAuthentication,
   };
   const requests = Promise.all([

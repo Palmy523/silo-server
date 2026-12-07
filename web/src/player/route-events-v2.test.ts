@@ -7,7 +7,7 @@ const config: PlayerConfig = {
   apiBaseUrl: "http://localhost:3000/api/v1",
   getAccessToken: () => "token",
   getProfileId: () => "profile",
-  getDeviceId: () => "device",
+  getDeviceHeaders: () => ({ "X-Silo-Device-Id": "device" }),
 };
 const sessionId = "11111111-1111-4111-8111-111111111111";
 const installationId = "22222222-2222-4222-8222-222222222222";
@@ -55,4 +55,15 @@ it("skips a session that was not started on v2", async () => {
   vi.stubGlobal("fetch", fetcher);
   await reportSessionRouteEventV2(config, "other", event);
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("sends a closing page's event as a keepalive request", async () => {
+  const fetcher = vi.fn().mockResolvedValue(reply({ event_id: "x", outcome: "accepted" }, 202));
+  vi.stubGlobal("fetch", fetcher);
+  await reportSessionRouteEventV2(config, sessionId, event, { keepalive: true });
+  await reportSessionRouteEventV2(config, sessionId, event);
+  const [closing, open] = fetcher.mock.calls.map(([, init]) => init as RequestInit);
+  expect(closing!.keepalive).toBe(true);
+  expect(open!.keepalive).toBeUndefined();
+  expect(open!.signal).toBeDefined();
 });

@@ -3,9 +3,6 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,42 +12,23 @@ const (
 	wsPingInterval = 20 * time.Second
 	wsPongTimeout  = 10 * time.Second
 	wsWriteTimeout = 5 * time.Second
+
+	// wsMaxClientMessageBytes bounds one inbound message on every socket that
+	// configureWebSocket sets up. Clients send only small JSON control frames
+	// (playback hello/ack/result, watch-together reports, events subscribe),
+	// each a few hundred bytes; the limit stops a client from making the
+	// server buffer an arbitrarily large message before it is parsed. Gorilla
+	// counts every fragment of a message, and an oversize message fails the
+	// read and closes the connection with 1009 (message too big).
+	wsMaxClientMessageBytes = 64 * 1024
 )
-
-var wsUpgrader = websocket.Upgrader{
-	CheckOrigin: checkWebSocketOrigin,
-}
-
-func checkWebSocketOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
-	}
-
-	originURL, err := url.Parse(origin)
-	if err != nil || originURL.Host == "" {
-		return false
-	}
-
-	if strings.EqualFold(originURL.Host, r.Host) {
-		return true
-	}
-
-	// Behind a TLS-terminating CDN/proxy, r.Host is the internal origin host
-	// while the public host the browser used arrives as X-Forwarded-Host. The
-	// browser's Origin reflects that public host, so accept it too.
-	if fwd := forwardedHost(r); fwd != "" && strings.EqualFold(originURL.Host, fwd) {
-		return true
-	}
-
-	return false
-}
 
 func configureWebSocket(conn *websocket.Conn) {
 	if conn == nil {
 		return
 	}
 
+	conn.SetReadLimit(wsMaxClientMessageBytes)
 	_ = conn.SetReadDeadline(time.Now().Add(wsPingInterval + wsPongTimeout))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(wsPingInterval + wsPongTimeout))

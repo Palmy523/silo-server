@@ -1,41 +1,24 @@
 package jellycompat
 
 import (
-	"context"
+	"fmt"
 	"testing"
 	"time"
 )
 
-type fakePlaybackSessionExpirer struct {
-	called bool
-	count  int64
-	err    error
-}
-
-func (f *fakePlaybackSessionExpirer) DeleteExpired(context.Context) (int64, error) {
-	f.called = true
-	return f.count, f.err
-}
-
-func TestCleanupExpiredCompatStateIncludesPlaybackSessions(t *testing.T) {
-	expirer := &fakePlaybackSessionExpirer{count: 3}
-
-	authDeleted, playbackDeleted, err := cleanupExpiredCompatState(
-		context.Background(),
-		nil,
-		expirer,
-		time.Unix(100, 0),
-	)
-	if err != nil {
-		t.Fatalf("cleanupExpiredCompatState returned error: %v", err)
+func TestCleanupExpiredDeviceProfilesDrainsBacklog(t *testing.T) {
+	now := time.Now()
+	store := NewDeviceProfileStore(time.Hour, func() time.Time { return now })
+	for i := range 2501 {
+		store.Put(fmt.Sprintf("expired-%d", i), DeviceProfile{})
 	}
-	if authDeleted != 0 {
-		t.Fatalf("authDeleted = %d, want 0 with nil repo", authDeleted)
+	now = now.Add(2 * time.Hour)
+	store.Put("active", DeviceProfile{Name: "active"})
+	deleted, err := cleanupExpiredDeviceProfiles(t.Context(), store)
+	if err != nil || deleted != 2501 || len(store.profiles) != 1 {
+		t.Fatalf("deleted %d remaining %d err %v", deleted, len(store.profiles), err)
 	}
-	if playbackDeleted != 3 {
-		t.Fatalf("playbackDeleted = %d, want 3", playbackDeleted)
-	}
-	if !expirer.called {
-		t.Fatal("playback session expirer was not called")
+	if _, ok := store.Get("active"); !ok {
+		t.Fatal("removed active registration")
 	}
 }

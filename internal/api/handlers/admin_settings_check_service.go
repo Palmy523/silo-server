@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+
 	"github.com/Silo-Server/silo-server/internal/config"
 )
 
@@ -12,6 +13,10 @@ var ErrAdminSettingsCheckConfig = errors.New("invalid settings check configurati
 type AdminSettingsCheckResult struct {
 	Success bool
 	Message string
+	// MessageKey names Message's translation catalog entry and MessageArgs
+	// fills its placeholders; MessageKey is empty when Message has none.
+	MessageKey  string
+	MessageArgs map[string]string
 }
 
 // CheckAdminSettingsConnection performs one synchronous check. Some providers
@@ -34,17 +39,17 @@ func (h *AdminHandler) CheckAdminSettingsConnection(ctx context.Context, kind st
 	if err != nil {
 		return AdminSettingsCheckResult{}, ErrAdminSettingsCheckConfig
 	}
-	result, err := runAdminSettingsConnectionCheck(ctx, kind, cfg, effective)
+	result, err := h.runAdminSettingsConnectionCheck(ctx, kind, cfg, effective)
 	if err != nil {
 		return AdminSettingsCheckResult{}, err
 	}
 	// Provider errors can include credentials, submitted endpoints, or response
 	// bodies. The native boundary returns a stable diagnostic without those values.
 	if !result.Success {
-		result.Message = result.safeMessage
-		if result.Message == "" {
-			result.Message = "Connection check failed. Verify the submitted settings and provider availability."
+		if result.safeMessage == "" {
+			result = checkFailed(checkMessageFailed)
 		}
+		result.Message = result.safeMessage
 	}
-	return AdminSettingsCheckResult{Success: result.Success, Message: result.Message}, nil
+	return AdminSettingsCheckResult{Success: result.Success, Message: result.Message, MessageKey: result.messageKey, MessageArgs: result.messageArgs}, nil
 }

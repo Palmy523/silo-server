@@ -2,23 +2,38 @@ package audiobooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
 
+	"github.com/Silo-Server/silo-server/internal/artworkurl"
 	"github.com/Silo-Server/silo-server/internal/audiobooks/abs"
 	"github.com/Silo-Server/silo-server/internal/audiobooks/abssocket"
+	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
+	"github.com/Silo-Server/silo-server/internal/cache"
 	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/events"
+	"github.com/Silo-Server/silo-server/internal/metadata"
+	"github.com/Silo-Server/silo-server/internal/netguard"
 	"github.com/Silo-Server/silo-server/internal/playback"
+	"github.com/Silo-Server/silo-server/internal/ratelimit"
 	"github.com/Silo-Server/silo-server/internal/recommendations"
 	"github.com/Silo-Server/silo-server/internal/scanner"
+	"github.com/Silo-Server/silo-server/internal/scanqueue"
+	"github.com/Silo-Server/silo-server/internal/serversettings"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SettingsReader is the minimal slice of the server-settings store that
 // the audiobooks service needs. The production implementation is
-// internal/catalog.ServerSettingsRepo (or whatever silo names that helper at
+// internal/serversettings.ServerSettingsRepo (or whatever silo names that helper at
 // wiring time); tests pass a fake.
 type SettingsReader interface {
 	GetString(ctx context.Context, key string) (string, error)
@@ -42,11 +57,16 @@ func New(settings SettingsReader) *Service {
 // handler dereferences MediaStore from many request paths and a nil store
 // would panic on the first request. BuildABSHandler validates this at startup.
 type ABSHandlerDeps struct {
-	Pool           *pgxpool.Pool
-	Items          *catalog.ItemRepository
-	Files          *scanner.FileRepository
-	Settings       catalog.SettingsStore // encrypting decorator in production
-	Auth           absAuthAdapter        // see BuildABSHandler below
+	Pool     *pgxpool.Pool
+	Items    *catalog.ItemRepository
+	Files    *scanner.FileRepository
+	Settings serversettings.SettingsStore // encrypting decorator in production
+	// DemoSettings reads demo.enabled for sign-out (the shared
+	// demomode.Setting in production); nil reads Settings directly.
+	DemoSettings abs.DemoSettingsReader
+	// Auth signs ABS clients in and rechecks each token's profile. Nil
+	// leaves standalone login unavailable.
+	Auth           *SiloCredValidator
 	AccessResolver abs.AccessResolver
 	// Recs is the recommendations repository used to power the
 	// /items/{id}/similar endpoint via embedding nearest-neighbor search.
@@ -58,15 +78,45 @@ type ABSHandlerDeps struct {
 	// that ABS clients can fetch. Optional; when nil, /api/items/{id}/cover
 	// 404s rather than redirecting to an unreachable storage path.
 	Detail        *catalog.DetailService
+	ArtworkStore  blobstore.Store
+	ArtworkSigner *artworkurl.Signer
 	SessionMgr    *playback.SessionManager
 	SessionSyncer abs.PlaybackSessionSyncer
+	// APIKeys lets Silo API keys sign in as ABS bearers and backs the ABS
+	// API key routes. Optional; nil refuses them.
+	APIKeys *auth.APIKeyRepository
+	// Users applies the Owner rules to the ABS API key routes. Optional.
+	Users *auth.UserRepository
+	// Stores reads per-user profiles when userdb is backed by SQLite rather
+	// than Postgres. Optional; falls back to querying Pool when nil.
+	Stores userstore.UserStoreProvider
+	// ShareAttempts and FeedAttempts limit unauthenticated public share and
+	// RSS feed slug lookups across the cluster (Redis-backed when configured).
+	ShareAttempts *ratelimit.AttemptLimiter
+	FeedAttempts  *ratelimit.AttemptLimiter
+	// LibraryWatcher reports the live server-wide realtime library
+	// monitoring setting. Optional; nil reports it off.
+	LibraryWatcher func(ctx context.Context) bool
+	// Events carries Socket.IO events between API servers and the native
+	// changes ABS sockets hear about. Optional; nil keeps socket events on
+	// this server and native changes unheard.
+	Events *events.Hub
+	// CancelLibraryScan backs the Socket.IO cancel_scan event. Optional.
+	CancelLibraryScan func(ctx context.Context, libraryID int) error
+	// Audit records the ABS admin routes' writes in the activity log.
+	// Optional; its zero value records none.
+	Audit abs.AuditLog
+	// The catalog-editing routes' dependencies, all optional: without
+	// People and Pool the edits answer 500, and each other one only turns
+	// off the edits that need it (covers and author photos need Images and
+	// Detail, matches Enricher, item scans ScanRuns).
+	People      *catalog.PersonRepository
+	Images      metadata.ImageByteCacher
+	Enricher    *Enricher
+	ScanRuns    *scanqueue.Repository
+	FFprobePath func() string
+	EventBus    cache.EventBus
 }
-
-// absAuthAdapter is the narrow slice of internal/auth that BuildABSHandler
-// needs. Defined as an interface to avoid an import cycle between the
-// audiobooks package and internal/auth. main.go satisfies it with the
-// concrete *auth.Service + *pgxpool.Pool pair via SiloCredValidator.
-type absAuthAdapter = abs.ProfileCredentialValidator
 
 // BuildABSHandler wires all production adapters and returns a ready-to-mount
 // *abs.Handler. Callers pass the handler to service.ABSHandler and to the
@@ -117,8 +167,21 @@ func (s *Service) BuildABSHandler(deps ABSHandlerDeps) *abs.Handler {
 	}
 
 	var rssFeedStore abs.RSSFeedStore
+	var shareStore abs.ShareStore
+	var ereaderDeviceStore abs.EreaderDeviceStore
 	if deps.Pool != nil {
 		rssFeedStore = &ABSRSSFeedStore{Pool: deps.Pool}
+		shareStore = &ABSShareStore{Pool: deps.Pool}
+		ereaderDeviceStore = &ABSEreaderDeviceStore{Pool: deps.Pool}
+	}
+	var metadataSearcher abs.MetadataSearcher
+	if deps.Enricher != nil {
+		metadataSearcher = ABSMetadataSearch{Enricher: deps.Enricher}
+	}
+
+	var adminStore abs.AdminStore
+	if deps.Pool != nil {
+		adminStore = &ABSAccountAdminStore{Pool: deps.Pool, Keys: deps.APIKeys, Users: deps.Users, Stores: deps.Stores}
 	}
 
 	var configProvider abs.ConfigProvider
@@ -126,43 +189,74 @@ func (s *Service) BuildABSHandler(deps ABSHandlerDeps) *abs.Handler {
 		configProvider = &ABSConfigProvider{Settings: deps.Settings}
 	}
 
-	// Socket.io server: secretFn reads the JWT secret at connection time so
-	// a secret-rotate takes effect without a restart.
-	var socketServer *abssocket.Server
-	if configProvider != nil && tokenStore != nil {
-		secretFn := func() []byte {
-			secret, _ := configProvider.JWTSecret(context.Background())
-			return secret
+	// The user object only has the token's principal; source the account
+	// from the SiloCredValidator (which holds the pgx pool). The same
+	// validator signs clients in and rechecks each token's profile PIN
+	// revision. Nil interface values, not typed nils, when it is absent.
+	var credValidator abs.ProfileCredentialValidator
+	var profileVerifier abs.ProfileVerifier
+	var accountResolver func(ctx context.Context, userID, profileID string) (abs.Account, error)
+	var accountIsAdmin func(ctx context.Context, userID string) (bool, error)
+	if deps.Auth != nil {
+		credValidator = deps.Auth
+		profileVerifier = deps.Auth
+		accountResolver = deps.Auth.ResolveAccount
+		accountIsAdmin = deps.Auth.IsAdmin
+	}
+	var apiKeys abs.APIKeyAuthenticator
+	if deps.APIKeys != nil && deps.Pool != nil {
+		apiKeys = &ABSAPIKeyAuthenticator{
+			Keys:     deps.APIKeys,
+			Pool:     deps.Pool,
+			Stores:   deps.Stores,
+			LastUsed: auth.NewAPIKeyLastUsedTracker(deps.APIKeys, nil),
 		}
-		var tokenValidator abssocket.TokenValidator
-		if ts := tokenStore; ts != nil {
-			tokenValidator = func(ctx context.Context, jti string) (bool, error) {
-				tok, err := ts.GetTokenByJTI(ctx, jti)
-				if err != nil {
-					return false, err
-				}
-				return tok.RevokedAt != nil, nil
-			}
-		}
-		socketServer = abssocket.New(secretFn, tokenValidator, nil, nil)
+	}
+	var demoSettings abs.DemoSettingsReader
+	switch {
+	case deps.DemoSettings != nil:
+		demoSettings = deps.DemoSettings
+	case deps.Settings != nil:
+		demoSettings = deps.Settings
 	}
 
-	// GET /me only has the token's userID; source a resolver from the concrete
-	// SiloCredValidator (which holds the pgx pool) so /me can show the real
-	// display username instead of the numeric id.
-	var usernameResolver func(ctx context.Context, userID, profileID string) string
-	if scv, ok := deps.Auth.(*SiloCredValidator); ok {
-		usernameResolver = scv.ResolveUsername
+	var catalogEditor abs.CatalogEditor
+	if deps.Pool != nil && deps.People != nil {
+		catalogEditor = &ABSCatalogEditor{
+			Pool:        deps.Pool,
+			Items:       deps.Items,
+			People:      deps.People,
+			Detail:      deps.Detail,
+			Images:      deps.Images,
+			Enricher:    deps.Enricher,
+			Scans:       deps.ScanRuns,
+			FFprobePath: deps.FFprobePath,
+			EventBus:    deps.EventBus,
+			Events:      deps.Events,
+		}
 	}
+
+	// Progress changes made through the ABS API reach Silo's own clients
+	// on the same hub as native ones. Nil interface, not a typed nil.
+	var userStateEvents abs.UserStateEvents
+	if deps.Events != nil {
+		userStateEvents = deps.Events
+	}
+
+	coverFetcher := buildABSCoverFetcher(deps.ArtworkStore, deps.ArtworkSigner)
 
 	h := abs.New(abs.Dependencies{
+		UserStateEvents:      userStateEvents,
+		Audit:                deps.Audit,
 		MediaStore:           mediaStore,
 		TokenStore:           tokenStore,
-		CredValidator:        deps.Auth,
+		CredValidator:        credValidator,
+		ProfileVerifier:      profileVerifier,
 		AccessResolver:       deps.AccessResolver,
-		UsernameResolver:     usernameResolver,
+		AccountResolver:      accountResolver,
+		APIKeys:              apiKeys,
+		LibraryWatcher:       deps.LibraryWatcher,
 		Config:               configProvider,
-		Publisher:            nil, // EventPublisher: no-op stub; Socket.io handles realtime
 		Recommender:          buildABSRecommender(deps),
 		ProgressStore:        progressStore,
 		PlaybackSessionStore: playbackSessionStore,
@@ -171,16 +265,34 @@ func (s *Service) BuildABSHandler(deps ABSHandlerDeps) *abs.Handler {
 		PlaylistStore:        playlistStore,
 		SmartCollectionStore: smartCollectionStore,
 		RSSFeedStore:         rssFeedStore,
-		SocketIO:             socketServer,
+		Admin:                adminStore,
+		ShareStore:           shareStore,
+		ShareAttempts:        deps.ShareAttempts,
+		FeedAttempts:         deps.FeedAttempts,
+		EreaderDeviceStore:   ereaderDeviceStore,
+		MetadataSearcher:     metadataSearcher,
 		NativeSessions:       deps.SessionMgr,
 		NativeSessionSyncer:  deps.SessionSyncer,
+		DemoSettings:         demoSettings,
+		AccountIsAdmin:       accountIsAdmin,
+		CatalogEditor:        catalogEditor,
 		CoverResolver: func(ctx context.Context, path, variant string) string {
 			if deps.Detail == nil {
 				return ""
 			}
 			return deps.Detail.PresignImageURL(ctx, path, "poster", variant)
 		},
+		CoverFetcher: coverFetcher,
 	})
+	// The Socket.IO server checks tokens as the HTTP routes do, so it needs
+	// the same token store and signing secret.
+	if configProvider != nil && tokenStore != nil {
+		opts := abssocket.Options{CancelLibraryScan: deps.CancelLibraryScan, Audit: deps.Audit}
+		if deps.Events != nil {
+			opts.Hub = deps.Events
+		}
+		h.SetSocketServer(abssocket.New(h, opts))
+	}
 	// Keep the audiobook author materialized view fresh in the background so the
 	// /authors endpoint stays a fast indexed read as scans add authors. The
 	// migration populates it initially; this refreshes it on a cadence.
@@ -188,13 +300,24 @@ func (s *Service) BuildABSHandler(deps ABSHandlerDeps) *abs.Handler {
 		go func() {
 			ctx := context.Background()
 			time.Sleep(30 * time.Second) // let startup settle before the first refresh
-			if err := mediaStore.RefreshAuthorCounts(ctx); err != nil {
+			// Each node ticks, but RefreshAuthorCounts skips when any node
+			// refreshed within the last interval (less a minute of slack for
+			// ticker drift), so the cluster refreshes about once per interval.
+			const interval = 15 * time.Minute
+			// A refresh that outlives its interval is stuck; give up so the
+			// lock and its connection return to the pool.
+			refresh := func() error {
+				refreshCtx, cancel := context.WithTimeout(ctx, interval)
+				defer cancel()
+				return mediaStore.RefreshAuthorCounts(refreshCtx, interval-time.Minute)
+			}
+			if err := refresh(); err != nil {
 				slog.Warn("abs: initial author-count refresh failed", "err", err)
 			}
-			ticker := time.NewTicker(15 * time.Minute)
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for range ticker.C {
-				if err := mediaStore.RefreshAuthorCounts(ctx); err != nil {
+				if err := refresh(); err != nil {
 					slog.Warn("abs: author-count refresh failed", "err", err)
 				}
 			}
@@ -203,6 +326,59 @@ func (s *Service) BuildABSHandler(deps ABSHandlerDeps) *abs.Handler {
 
 	s.ABSHandler = h
 	return h
+}
+
+func buildABSCoverFetcher(store blobstore.Store, signer *artworkurl.Signer) func(context.Context, string) ([]byte, error) {
+	coverClient := netguard.NewClient(15 * time.Second)
+	return func(ctx context.Context, target string) ([]byte, error) {
+		if data, handled, err := readSignedArtwork(ctx, store, signer, target); handled {
+			return data, err
+		}
+		if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+			return nil, errors.New("unsupported cover URL")
+		}
+		req, err := http.NewRequestWithContext(artworkurl.FetchContext(ctx, store, target), http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := coverClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("cover fetch status %d", resp.StatusCode)
+		}
+		return readLimitedCover(resp.Body)
+	}
+}
+
+func readSignedArtwork(ctx context.Context, store blobstore.Store, signer *artworkurl.Signer, target string) ([]byte, bool, error) {
+	if store == nil || signer == nil {
+		return nil, false, nil
+	}
+	key, ok := signer.SignedKey(target, time.Now())
+	if !ok {
+		return nil, false, nil
+	}
+	body, _, err := store.Get(ctx, key)
+	if err != nil {
+		return nil, true, err
+	}
+	defer func() { _ = body.Close() }()
+	data, err := readLimitedCover(body)
+	return data, true, err
+}
+
+func readLimitedCover(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, abs.MaxCoverBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > abs.MaxCoverBytes {
+		return nil, errors.New("cover exceeds size limit")
+	}
+	return data, nil
 }
 
 // buildABSRecommender returns the abs.Recommender adapter when at least one

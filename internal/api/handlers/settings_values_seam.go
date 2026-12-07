@@ -87,7 +87,7 @@ type SettingIdentityRequest struct {
 	LibraryID    string
 	SeriesID     string
 	// VerifyProfile confirms a PIN-locked primary profile; nil never verifies.
-	VerifyProfile func(profileID string) error
+	VerifyProfile func(profile *userstore.Profile) error
 }
 
 // EffectiveSettingsQuery is one effective resolution request. Keys empty
@@ -101,7 +101,7 @@ type EffectiveSettingsQuery struct {
 	ClientFamily    string
 	LibraryIDs      []int
 	SeriesIDs       []string
-	VerifyProfile   func(profileID string) error
+	VerifyProfile   func(profile *userstore.Profile) error
 }
 
 // settingMutationResult is a completed write: the stored row, and for an
@@ -212,7 +212,7 @@ func (h *SettingValuesHandler) sessionIdentity(
 // mayActFor authorizes acting for a profile other than the caller's own.
 //
 // Two checks, in this order and for different reasons. First the household
-// guard: only the primary profile (or a server admin) manages the household, so
+// guard: only the primary profile manages the household (see canManageHouseholdAs), so
 // an ordinary member naming a sibling is 403 — the profile plainly exists, and
 // pretending otherwise would be a lie the caller can already disprove through
 // GET /profiles. Then existence, resolved through the caller's *own* user
@@ -220,10 +220,10 @@ func (h *SettingValuesHandler) sessionIdentity(
 // account is simply absent there, so it is 404 and the caller learns nothing.
 func (h *SettingValuesHandler) mayActFor(
 	ctx context.Context, store userstore.UserStore, activeProfileID string,
-	verify func(profileID string) error, profileID string,
+	verify func(profile *userstore.Profile) error, profileID string,
 ) *APIError {
 	if verify == nil {
-		verify = func(string) error { return access.ErrProfileUnverified }
+		verify = func(*userstore.Profile) error { return access.ErrProfileUnverified }
 	}
 	allowed, err := canManageHouseholdAs(ctx, store, activeProfileID, verify)
 	if err != nil {
@@ -255,8 +255,9 @@ func (h *SettingValuesHandler) mayActFor(
 // unknown device: a 403 would confirm the id exists somewhere.
 //
 // The caller's own header device is deliberately not checked. Registration is
-// lazy — a device's first write is what registers it — so requiring a row there
-// would reject every new device's first setting.
+// lazy — a device's first effective read, playback start or write is what
+// registers it — so requiring a row there would reject a new device's first
+// request.
 func (h *SettingValuesHandler) deviceBelongs(
 	ctx context.Context, store userstore.UserStore, profileID, deviceID string,
 ) *APIError {
@@ -543,11 +544,12 @@ func (h *SettingValuesHandler) writeSettingValue(
 		// behalf — is not. Registering here would invent a device nobody holds:
 		// the parent's browser filed under the child's profile.
 		if identity.DeviceID == device.DeviceID && identity.ProfileID == acting {
-			h.registerWritingDevice(ctx, store, identity.ProfileID, device)
+			h.DeviceSightings.Record(ctx, store, identity.ProfileID, device)
 		}
 	}
 	publishUserSettingsEvent(ctx, h.EventsHub,
 		eventUserID, identity.ProfileID, identity.Key, string(identity.Scope))
+	notifyScopeSettingChanged(ctx, h.RecWorker, eventUserID, identity.ProfileID, identity.Key)
 	auditSettingsForOther(ctx, settingsAuditRecord{
 		Action:          settingsAuditActionSet,
 		ActorProfileID:  acting,
@@ -629,7 +631,7 @@ func (h *SettingValuesHandler) clearSettingValue(
 		return apiError(http.StatusNotFound, policyErrorNotFound, "No value is set at this scope")
 	}
 	auditSettingsForOther(ctx, settingsAuditRecord{
-		Action:          "clear",
+		Action:          settingsAuditActionClear,
 		ActorProfileID:  actingProfileID(ctx),
 		TargetProfileID: identity.ProfileID,
 		TargetUserID:    eventUserID,
@@ -640,6 +642,7 @@ func (h *SettingValuesHandler) clearSettingValue(
 	})
 	publishUserSettingsEvent(ctx, h.EventsHub,
 		eventUserID, identity.ProfileID, identity.Key, string(identity.Scope))
+	notifyScopeSettingChanged(ctx, h.RecWorker, eventUserID, identity.ProfileID, identity.Key)
 	return nil
 }
 
@@ -743,7 +746,7 @@ func (h *SettingValuesHandler) setNavigationShortcut(
 // once, and a season view needs several keys across many series. One store read
 // serves all of it.
 func (h *SettingValuesHandler) resolveEffective(
-	ctx context.Context, store userstore.UserStore, q EffectiveSettingsQuery,
+	ctx context.Context, store userstore.UserStore, q EffectiveSettingsQuery, viewer effectiveViewer,
 ) ([]effectiveSettingValueResponse, *APIError) {
 	keys := q.Keys
 	if len(keys) == 0 {
@@ -810,8 +813,9 @@ func (h *SettingValuesHandler) resolveEffective(
 	// A device-aware key resolved without a device identity would silently
 	// skip every stored device override and pass the profile fallback off as
 	// the effective value — a plausible wrong answer. Fail closed instead:
-	// the write path already requires the header for device overrides.
-	if rc.DeviceID == "" {
+	// the write path already requires the header for device overrides. An
+	// administrator who names no device is asking for exactly that fallback.
+	if rc.DeviceID == "" && !viewer.admin {
 		for _, key := range keys {
 			if def, ok := h.contract.Lookup(key); ok &&
 				def.AllowsScope(settingscontract.ScopeProfileDevice) {
@@ -821,18 +825,26 @@ func (h *SettingValuesHandler) resolveEffective(
 		}
 	}
 
-	resolved, err := h.resolver.Resolve(ctx, store, rc, keys, h.constraintsFor(ctx))
+	resolved, err := h.resolver.Resolve(ctx, store, rc, keys, h.constraintsFor(viewer.scope))
 	if err != nil {
 		return nil, &APIError{Status: http.StatusInternalServerError, Code: policyErrorInternal,
 			Message: "Failed to resolve settings", cause: err}
 	}
-	return h.effectiveResponses(ctx, resolved), nil
+	// A client reads its effective settings on launch and on every settings
+	// screen, so this read is what registers a device that never writes an
+	// override. Only for the caller's own device on the caller's own profile:
+	// a read that names another device or profile is a household parent
+	// inspecting it, not evidence the profile is holding the device.
+	if !viewer.admin && rc.ProfileID == strings.TrimSpace(q.ActiveProfileID) && rc.DeviceID == q.Device.DeviceID {
+		h.DeviceSightings.Record(ctx, store, rc.ProfileID, q.Device)
+	}
+	return h.effectiveResponses(ctx, viewer.scope, resolved), nil
 }
 
 // resolveEffectiveContexts resolves the same keys under several content
 // contexts at once, each answered under its caller-chosen context_id.
 func (h *SettingValuesHandler) resolveEffectiveContexts(
-	ctx context.Context, store userstore.UserStore, q EffectiveSettingsQuery, requested []effectiveContextRequest,
+	ctx context.Context, store userstore.UserStore, q EffectiveSettingsQuery, requested []effectiveContextRequest, viewer effectiveViewer,
 ) ([]effectiveContextResponse, *APIError) {
 	keys := q.Keys
 	if len(keys) == 0 {
@@ -857,7 +869,16 @@ func (h *SettingValuesHandler) resolveEffectiveContexts(
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	if deviceID == "" {
+	// Only an administrator names the device here (the session batch resolves
+	// the declared device); it must be registered to the profile, as on the
+	// single-context read.
+	if named := strings.TrimSpace(q.DeviceID); named != "" {
+		if err := h.deviceBelongs(ctx, store, profileID, named); err != nil {
+			return nil, err
+		}
+		deviceID = named
+	}
+	if deviceID == "" && !viewer.admin {
 		for _, key := range keys {
 			if def, exists := h.contract.Lookup(key); exists && def.AllowsScope(settingscontract.ScopeProfileDevice) {
 				return nil, fieldError(settingFieldDeviceHeader, "X-Silo-Device-Id header is required to resolve "+key)
@@ -904,16 +925,21 @@ func (h *SettingValuesHandler) resolveEffectiveContexts(
 		contexts = append(contexts, rc)
 	}
 
-	resolved, err := h.resolver.ResolveContexts(ctx, store, contexts, keys, h.constraintsFor(ctx))
+	resolved, err := h.resolver.ResolveContexts(ctx, store, contexts, keys, h.constraintsFor(viewer.scope))
 	if err != nil {
 		return nil, &APIError{Status: http.StatusInternalServerError, Code: policyErrorInternal,
 			Message: "Failed to resolve settings", cause: err}
+	}
+	// The batched read always resolves the caller's own profile and declared
+	// device, so it registers that device as the single-context read does.
+	if !viewer.admin {
+		h.DeviceSightings.Record(ctx, store, profileID, q.Device)
 	}
 	allResolved := make([]settingsresolve.Effective, 0)
 	for _, values := range resolved {
 		allResolved = append(allResolved, values...)
 	}
-	observed := h.observedLanguageSuggestions(ctx, allResolved)
+	observed := h.observedLanguageSuggestions(ctx, viewer.scope, allResolved)
 	out := make([]effectiveContextResponse, len(resolved))
 	for i, values := range resolved {
 		out[i].ContextID = requested[i].ContextID
@@ -998,6 +1024,14 @@ func (h *SettingValuesHandler) ListSettingValues(ctx context.Context, userID int
 	if apiErr != nil {
 		return nil, apiErr
 	}
+	// Repeats share the stored bytes here but not in the encoded response.
+	budget := maxResponseValueBytes
+	for _, view := range views {
+		if budget -= len(view.Value); budget < 0 {
+			return nil, fieldError(settingFieldKeys,
+				"The requested values are too large for one response; request fewer keys")
+		}
+	}
 	return views, nil
 }
 
@@ -1065,7 +1099,7 @@ func (h *SettingValuesHandler) ResolveEffectiveSettings(ctx context.Context, use
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	views, apiErr := h.resolveEffective(ctx, store, q)
+	views, apiErr := h.resolveEffective(ctx, store, q, sessionViewer(ctx))
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -1075,13 +1109,27 @@ func (h *SettingValuesHandler) ResolveEffectiveSettings(ctx context.Context, use
 // ResolveEffectiveSettingContexts resolves the query's keys under several
 // content contexts at once.
 func (h *SettingValuesHandler) ResolveEffectiveSettingContexts(ctx context.Context, userID int, q EffectiveSettingsQuery, contexts []EffectiveContextRequest) ([]EffectiveSettingContextView, error) {
+	return h.resolveEffectiveSettingContextsAs(ctx, userID, q, contexts, sessionViewer(ctx))
+}
+
+func (h *SettingValuesHandler) resolveEffectiveSettingContextsAs(ctx context.Context, userID int, q EffectiveSettingsQuery, contexts []EffectiveContextRequest, viewer effectiveViewer) ([]EffectiveSettingContextView, error) {
 	store, apiErr := h.storeOf(ctx, userID)
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	views, apiErr := h.resolveEffectiveContexts(ctx, store, q, contexts)
+	views, apiErr := h.resolveEffectiveContexts(ctx, store, q, contexts, viewer)
 	if apiErr != nil {
 		return nil, apiErr
+	}
+	// Repeats share the stored bytes here but not in the encoded response.
+	budget := maxResponseValueBytes
+	for _, view := range views {
+		for _, setting := range view.Settings {
+			if budget -= len(setting.Value) + len(setting.StoredValue) + len(setting.RequestedValue); budget < 0 {
+				return nil, fieldError(settingFieldKeys,
+					"The requested values are too large for one response; request fewer keys or contexts")
+			}
+		}
 	}
 	return views, nil
 }

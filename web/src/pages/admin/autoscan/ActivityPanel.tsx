@@ -1,7 +1,6 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  AlertTriangle,
-  CheckCircle2,
+  ChevronRight,
   Clock,
   History,
   ListChecks,
@@ -13,7 +12,6 @@ import {
 } from "lucide-react";
 import type {
   AutoscanEvent,
-  AutoscanEventScanRun,
   AutoscanEventStatus,
   AutoscanRunningPoll,
   AutoscanScan,
@@ -43,6 +41,7 @@ import {
 } from "@/components/ui/table";
 import { useEventChannel } from "@/components/realtimeEventsContext";
 import { useDebounce } from "@/hooks/useDebounce";
+import { useT } from "@/i18n";
 import {
   useAutoscanConnections,
   useAutoscanEvents,
@@ -53,169 +52,44 @@ import {
 } from "@/hooks/queries/useAutoscan";
 import { useActiveScans } from "@/hooks/queries/admin/scans";
 import { useAdminLibraries, useCancelLibraryScans } from "@/hooks/queries/admin/libraries";
-import {
-  buildPluginDisplayNames,
-  resolveEventSourceName,
-  type SourceLabelLookups,
-} from "@/lib/autoscanLabels";
+import { buildPluginDisplayNames, type SourceLabelLookups } from "@/lib/autoscanLabels";
 import {
   compareActiveScans,
   formatActiveScanMode,
   formatActiveScanProgress,
-  formatActiveScanTime,
+  formatActiveScanStarted,
   formatActiveScanTrigger,
 } from "@/lib/scanRuns";
 import { cn } from "@/lib/utils";
-import { formatTime as formatTimePreferred, preferredDateLocale } from "@/lib/datetime";
+
+import {
+  NO_VALUE,
+  SEPARATOR,
+  eventDetailsSummary,
+  formatDuration,
+  formatTime,
+  formatTimestamp,
+  libraryName,
+  pollEventDuration,
+  pollEventTimestamp,
+  pollSourceName,
+  rawCountValues,
+  scanSourceName,
+} from "./pollEventDisplay";
+import {
+  DeliveryBadge,
+  PollMetricStrip,
+  PollStatusBadge,
+  ScanResultText,
+  ScanStatusBadge,
+} from "./PollActivityBadges";
+import { PollEventInspectorSheet } from "./PollEventInspectorSheet";
 
 const HISTORY_PAGE_SIZE_OPTIONS = [25, 50, 100];
 const DEFAULT_HISTORY_PAGE_SIZE = 25;
 const QUEUE_PAGE_SIZE = 8;
 
 type HistoryView = "scans" | "polls";
-
-function formatTime(value: string | undefined): string {
-  if (!value) return "-";
-  return formatTimePreferred(value, { hour: "2-digit" });
-}
-
-function formatTimestamp(value: string | undefined): string {
-  if (!value) return "-";
-  const day = new Date(value).toLocaleDateString(preferredDateLocale(), {
-    month: "short",
-    day: "numeric",
-  });
-  return `${day}, ${formatTimePreferred(value, { hour: "2-digit" })}`;
-}
-
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${Math.round(ms / 100) / 10}s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes}m ${seconds}s`;
-}
-
-function pollEventDuration(event: AutoscanEvent): string {
-  if (event.status !== "running") {
-    return formatDuration(event.duration_ms);
-  }
-  const elapsed = Math.max(0, Date.now() - new Date(event.started_at).getTime());
-  return formatDuration(elapsed);
-}
-
-function pollEventTimestamp(event: AutoscanEvent): string {
-  return formatTimestamp(event.status === "running" ? event.started_at : event.completed_at);
-}
-
-function eventStatusTone(status: AutoscanEventStatus): {
-  label: string;
-  icon: typeof CheckCircle2;
-  className: string;
-} {
-  switch (status) {
-    case "success":
-      return {
-        label: "Success",
-        icon: CheckCircle2,
-        className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-500",
-      };
-    case "running":
-      return {
-        label: "Running",
-        icon: RefreshCw,
-        className: "border-primary/30 bg-primary/10 text-primary",
-      };
-    case "unresolved":
-      return {
-        label: "Unresolved",
-        icon: AlertTriangle,
-        className: "border-amber-500/30 bg-amber-500/10 text-amber-500",
-      };
-    case "error":
-      return {
-        label: "Error",
-        icon: AlertTriangle,
-        className: "border-destructive/30 bg-destructive/10 text-destructive",
-      };
-  }
-}
-
-function scanStatusClass(status: AutoscanEventScanRun["status"] | ScanRun["status"]): string {
-  switch (status) {
-    case "completed":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-500";
-    case "failed":
-      return "border-destructive/30 bg-destructive/10 text-destructive";
-    case "running":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-500";
-    case "accepted":
-      return "border-muted-foreground/25 bg-muted/60 text-muted-foreground";
-    case "cancelled":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-500";
-  }
-}
-
-function scanStatusLabel(status: AutoscanScanStatus | ScanRun["status"]) {
-  return status === "accepted" ? "queued" : status;
-}
-
-// arr-plugin sources fan out one-per-connection under a single generic
-// capability, so resolve every Activity row through the shared label chain:
-// operator label -> connection name -> manifest display_name -> capability_id.
-type PollSourceRef = {
-  source_id?: string | null;
-  plugin_id?: string | null;
-  capability_id?: string;
-};
-
-function pollSourceName(event: PollSourceRef, lookups: SourceLabelLookups): string {
-  return (
-    resolveEventSourceName(event, lookups) || event.plugin_id || event.capability_id || "Autoscan"
-  );
-}
-
-function scanSourceName(scan: AutoscanScan, lookups: SourceLabelLookups): string {
-  return resolveEventSourceName(scan, lookups) || "Autoscan";
-}
-
-function libraryName(librariesByID: Map<number, Library>, libraryID: number): string {
-  return librariesByID.get(libraryID)?.name ?? `Library #${libraryID}`;
-}
-
-function PollStatusBadge({ status }: { status: AutoscanEventStatus }) {
-  const tone = eventStatusTone(status);
-  const Icon = tone.icon;
-  return (
-    <Badge variant="outline" className={tone.className}>
-      <Icon className={cn("h-3.5 w-3.5", status === "running" && "animate-spin")} />
-      {tone.label}
-    </Badge>
-  );
-}
-
-function ScanStatusBadge({ status }: { status: AutoscanScanStatus | ScanRun["status"] }) {
-  return (
-    <Badge variant="outline" className={cn("capitalize tabular-nums", scanStatusClass(status))}>
-      {scanStatusLabel(status)}
-    </Badge>
-  );
-}
-
-/**
- * Marks webhook-delivered events (with the arr event type when known) so they
- * read distinctly from poll cycles. Poll events render nothing — poll is the
- * default and labeling every row would be noise.
- */
-function DeliveryBadge({ event }: { event: AutoscanEvent }) {
-  if (event.delivery_mode !== "webhook") return null;
-  return (
-    <Badge variant="secondary" className="text-xs">
-      Webhook
-      {event.provider_event_type ? ` · ${event.provider_event_type}` : ""}
-    </Badge>
-  );
-}
 
 // Shared desktop table chrome so the queue, scan history, and poll log read as
 // one family: clipped rounded border, muted sticky-feeling header band.
@@ -232,45 +106,6 @@ function DataTable({ head, children }: { head: ReactNode; children: ReactNode })
   );
 }
 
-function RunList({ runs }: { runs: AutoscanEventScanRun[] }) {
-  if (runs.length === 0) {
-    return <span className="text-muted-foreground text-xs">No new scan rows were created.</span>;
-  }
-  return (
-    <div className="space-y-2">
-      {runs.map((run) => (
-        <div
-          key={run.id}
-          className="border-border/70 bg-background/40 grid gap-1 rounded-md border px-3 py-2 text-xs sm:grid-cols-[auto_1fr_auto] sm:items-center"
-        >
-          <ScanStatusBadge status={run.status} />
-          <div className="min-w-0">
-            <div className="font-medium">{run.mode}</div>
-            <div className="text-muted-foreground [overflow-wrap:anywhere]">
-              {run.path || "Entire library"}
-            </div>
-          </div>
-          <div className="text-muted-foreground whitespace-nowrap tabular-nums">
-            {formatTime(run.completed_at ?? run.started_at ?? run.requested_at)}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function PollMetricStrip({ event }: { event: AutoscanEvent }) {
-  return (
-    <div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums">
-      <span>{event.changes_returned} changes</span>
-      <span>{event.targets_claimed} targets</span>
-      <span>{event.scans_created} created</span>
-      <span>{event.scans_reused} reused</span>
-      <span>{event.scans_suppressed} suppressed</span>
-    </div>
-  );
-}
-
 function QueueCard({
   scan,
   librariesByID,
@@ -282,6 +117,7 @@ function QueueCard({
   cancellingLibraryID: number | null;
   onCancel: (libraryID: number) => void;
 }) {
+  const t = useT();
   const progress = formatActiveScanProgress(scan);
   return (
     <div className="border-border rounded-lg border p-4">
@@ -289,15 +125,15 @@ function QueueCard({
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <ScanStatusBadge status={scan.status} />
-            <span className="font-medium">{libraryName(librariesByID, scan.library_id)}</span>
+            <span className="font-medium">{libraryName(t, librariesByID, scan.library_id)}</span>
           </div>
           <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs">
             <span>{formatActiveScanMode(scan)}</span>
             <span>{formatActiveScanTrigger(scan.trigger)}</span>
             <span>
               {scan.status === "running"
-                ? formatActiveScanTime(scan.started_at, "Started")
-                : "Waiting for capacity"}
+                ? formatActiveScanStarted(scan.started_at)
+                : t("web.admin.autoscan.activity.queue.waiting")}
             </span>
           </div>
         </div>
@@ -307,13 +143,13 @@ function QueueCard({
           className="text-destructive h-8 w-8"
           disabled={cancellingLibraryID === scan.library_id}
           onClick={() => onCancel(scan.library_id)}
-          aria-label="Cancel scans for this library"
+          aria-label={t("web.admin.autoscan.activity.queue.cancelLabel")}
         >
           <Square className="h-3.5 w-3.5" />
         </Button>
       </div>
       <div className="text-muted-foreground mt-3 font-mono text-xs [overflow-wrap:anywhere]">
-        {scan.path || "Entire library"}
+        {scan.path || t("web.admin.autoscan.activity.entireLibrary")}
       </div>
       {progress ? (
         <div className="text-muted-foreground mt-2 text-xs [overflow-wrap:anywhere]">
@@ -337,6 +173,7 @@ function AutoscanQueue({
   cancellingLibraryID: number | null;
   onCancel: (libraryID: number) => void;
 }) {
+  const t = useT();
   const [page, setPage] = useState(0);
   const pageCount = Math.max(1, Math.ceil(scans.length / QUEUE_PAGE_SIZE));
   // Live scans complete out from under us; the active set length is known
@@ -350,12 +187,12 @@ function AutoscanQueue({
       <div className="border-border rounded-lg border border-dashed p-6">
         <div className="flex items-center gap-2 text-sm font-medium">
           <ScanLine className="text-muted-foreground h-4 w-4" />
-          Autoscan queue
+          {t("web.admin.autoscan.activity.queue.title")}
         </div>
         <p className="text-muted-foreground mt-2 text-sm">
           {statusActiveCount > 0
-            ? "Queue counts are active, but live scan details have not arrived yet."
-            : "No autoscan scans are queued or running."}
+            ? t("web.admin.autoscan.activity.queue.pendingDetails")
+            : t("web.admin.autoscan.activity.queue.empty")}
         </p>
       </div>
     );
@@ -367,14 +204,14 @@ function AutoscanQueue({
         <div>
           <div className="flex items-center gap-2 text-sm font-semibold">
             <ScanLine className="text-primary h-4 w-4" />
-            Autoscan queue
+            {t("web.admin.autoscan.activity.queue.title")}
           </div>
           <p className="text-muted-foreground mt-1 text-xs">
-            Live scans created by autoscan sources.
+            {t("web.admin.autoscan.activity.queue.description")}
           </p>
         </div>
         <Badge variant="secondary" className="tabular-nums">
-          {scans.length} active
+          {t("web.admin.autoscan.activity.activeCount", rawCountValues(scans.length))}
         </Badge>
       </div>
 
@@ -393,11 +230,13 @@ function AutoscanQueue({
       <DataTable
         head={
           <>
-            <TableHead>Status</TableHead>
-            <TableHead>Library</TableHead>
-            <TableHead>Scope</TableHead>
-            <TableHead>Progress</TableHead>
-            <TableHead className="w-20 text-right">Action</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.status")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.library")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.scope")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.progress")}</TableHead>
+            <TableHead className="w-20 text-end">
+              {t("web.admin.autoscan.activity.column.action")}
+            </TableHead>
           </>
         }
       >
@@ -409,30 +248,30 @@ function AutoscanQueue({
                 <ScanStatusBadge status={scan.status} />
               </TableCell>
               <TableCell className="font-medium">
-                {libraryName(librariesByID, scan.library_id)}
+                {libraryName(t, librariesByID, scan.library_id)}
                 <div className="text-muted-foreground mt-1 text-xs">
                   {scan.status === "running"
-                    ? formatActiveScanTime(scan.started_at, "Started")
-                    : "Waiting for capacity"}
+                    ? formatActiveScanStarted(scan.started_at)
+                    : t("web.admin.autoscan.activity.queue.waiting")}
                 </div>
               </TableCell>
-              <TableCell className="max-w-xl">
+              <TableCell>
                 <div className="text-sm">{formatActiveScanMode(scan)}</div>
-                <div className="text-muted-foreground mt-1 font-mono text-xs [overflow-wrap:anywhere]">
-                  {scan.path || "Entire library"}
+                <div className="text-muted-foreground mt-1 max-w-xl font-mono text-xs [overflow-wrap:anywhere] whitespace-normal">
+                  {scan.path || t("web.admin.autoscan.activity.entireLibrary")}
                 </div>
               </TableCell>
               <TableCell className="text-muted-foreground text-xs [overflow-wrap:anywhere]">
                 {progress || formatActiveScanTrigger(scan.trigger)}
               </TableCell>
-              <TableCell className="text-right">
+              <TableCell className="text-end">
                 <Button
                   variant="ghost"
                   size="icon"
                   className="text-destructive h-8 w-8"
                   disabled={cancellingLibraryID === scan.library_id}
                   onClick={() => onCancel(scan.library_id)}
-                  aria-label="Cancel scans for this library"
+                  aria-label={t("web.admin.autoscan.activity.queue.cancelLabel")}
                 >
                   <Square className="h-3.5 w-3.5" />
                 </Button>
@@ -448,7 +287,7 @@ function AutoscanQueue({
           pageSize={QUEUE_PAGE_SIZE}
           total={scans.length}
           onPageChange={setPage}
-          itemNoun="scan"
+          summaryKey="web.admin.common.pagination.scans"
         />
       ) : null}
     </section>
@@ -462,6 +301,7 @@ function RunningPolls({
   polls: AutoscanRunningPoll[];
   lookups: SourceLabelLookups;
 }) {
+  const t = useT();
   if (polls.length === 0) return null;
 
   return (
@@ -470,14 +310,14 @@ function RunningPolls({
         <div>
           <div className="flex items-center gap-2 text-sm font-semibold">
             <RefreshCw className="text-primary h-4 w-4 animate-spin" />
-            Polling now
+            {t("web.admin.autoscan.activity.polls.title")}
           </div>
           <p className="text-muted-foreground mt-1 text-xs">
-            Scan-source plugin calls currently in progress.
+            {t("web.admin.autoscan.activity.polls.description")}
           </p>
         </div>
         <Badge variant="secondary" className="tabular-nums">
-          {polls.length} active
+          {t("web.admin.autoscan.activity.activeCount", rawCountValues(polls.length))}
         </Badge>
       </div>
 
@@ -486,16 +326,24 @@ function RunningPolls({
           <div key={poll.id} className="border-border rounded-lg border p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="font-medium">{pollSourceName(poll, lookups)}</div>
+                <div className="font-medium">{pollSourceName(t, poll, lookups)}</div>
                 <div className="text-muted-foreground mt-1 text-xs [overflow-wrap:anywhere]">
-                  {poll.plugin_id} · {poll.capability_id}
+                  {[poll.plugin_id, poll.capability_id].join(SEPARATOR)}
                 </div>
               </div>
               <PollStatusBadge status="running" />
             </div>
             <div className="text-muted-foreground mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums">
-              <span>Started {formatTimestamp(poll.started_at)}</span>
-              <span>{formatDuration(poll.elapsed_ms)} elapsed</span>
+              <span>
+                {t("web.admin.autoscan.activity.polls.started", {
+                  time: formatTimestamp(poll.started_at),
+                })}
+              </span>
+              <span>
+                {t("web.admin.autoscan.activity.polls.elapsed", {
+                  duration: formatDuration(t, poll.elapsed_ms),
+                })}
+              </span>
             </div>
           </div>
         ))}
@@ -513,17 +361,18 @@ function ScanHistoryCard({
   librariesByID: Map<number, Library>;
   lookups: SourceLabelLookups;
 }) {
+  const t = useT();
   return (
     <div className="border-border rounded-lg border p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <ScanStatusBadge status={scan.status} />
-            <span className="font-medium">{libraryName(librariesByID, scan.library_id)}</span>
+            <span className="font-medium">{libraryName(t, librariesByID, scan.library_id)}</span>
           </div>
           <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs">
             <span>{formatActiveScanMode(scan)}</span>
-            <span>{scanSourceName(scan, lookups)}</span>
+            <span>{scanSourceName(t, scan, lookups)}</span>
             <span>
               {formatTimestamp(scan.completed_at ?? scan.started_at ?? scan.requested_at)}
             </span>
@@ -532,21 +381,22 @@ function ScanHistoryCard({
         {scan.event_status ? <PollStatusBadge status={scan.event_status} /> : null}
       </div>
       <div className="text-muted-foreground mt-3 font-mono text-xs [overflow-wrap:anywhere]">
-        {scan.path || "Entire library"}
+        {scan.path || t("web.admin.autoscan.activity.entireLibrary")}
       </div>
+      <ScanResultText result={scan.result} className="mt-2 block" />
       {scan.error_message ? (
         <div className="text-destructive mt-2 text-xs [overflow-wrap:anywhere]">
           {scan.error_message}
         </div>
       ) : null}
-      <div className="text-muted-foreground mt-3 font-mono text-[11px] [overflow-wrap:anywhere]">
+      <div className="text-muted-foreground mt-3 font-mono text-[0.6875rem] [overflow-wrap:anywhere]">
         {scan.id}
       </div>
     </div>
   );
 }
 
-function ScanHistoryTable({
+export function ScanHistoryTable({
   scans,
   librariesByID,
   lookups,
@@ -555,6 +405,7 @@ function ScanHistoryTable({
   librariesByID: Map<number, Library>;
   lookups: SourceLabelLookups;
 }) {
+  const t = useT();
   return (
     <>
       <div className="space-y-3 lg:hidden">
@@ -570,12 +421,13 @@ function ScanHistoryTable({
       <DataTable
         head={
           <>
-            <TableHead>Status</TableHead>
-            <TableHead>Library</TableHead>
-            <TableHead>Source</TableHead>
-            <TableHead>Scope</TableHead>
-            <TableHead>Time</TableHead>
-            <TableHead>Poll</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.status")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.library")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.source")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.scope")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.result")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.time")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.poll")}</TableHead>
           </>
         }
       >
@@ -585,26 +437,36 @@ function ScanHistoryTable({
               <ScanStatusBadge status={scan.status} />
             </TableCell>
             <TableCell className="font-medium">
-              {libraryName(librariesByID, scan.library_id)}
-              <div className="text-muted-foreground mt-1 font-mono text-[11px]">{scan.id}</div>
+              {libraryName(t, librariesByID, scan.library_id)}
+              <div className="text-muted-foreground mt-1 font-mono text-[0.6875rem]">{scan.id}</div>
             </TableCell>
-            <TableCell className="whitespace-nowrap">{scanSourceName(scan, lookups)}</TableCell>
-            <TableCell className="max-w-xl">
+            <TableCell className="whitespace-nowrap">{scanSourceName(t, scan, lookups)}</TableCell>
+            {/* Table cells default to nowrap. The path and error set their own
+                width bounds so the text wraps within them, and the error keeps a
+                minimum so a failed scan's column does not collapse to a sliver. */}
+            <TableCell>
               <div className="text-sm">{formatActiveScanMode(scan)}</div>
-              <div className="text-muted-foreground mt-1 font-mono text-xs [overflow-wrap:anywhere]">
-                {scan.path || "Entire library"}
+              <div className="text-muted-foreground mt-1 max-w-xl font-mono text-xs [overflow-wrap:anywhere] whitespace-normal">
+                {scan.path || t("web.admin.autoscan.activity.entireLibrary")}
               </div>
               {scan.error_message ? (
-                <div className="text-destructive mt-1 text-xs [overflow-wrap:anywhere]">
+                <div className="text-destructive mt-1 max-w-xl min-w-[16rem] text-xs [overflow-wrap:anywhere] whitespace-normal">
                   {scan.error_message}
                 </div>
               ) : null}
+            </TableCell>
+            <TableCell className="max-w-56">
+              {scan.result ? (
+                <ScanResultText result={scan.result} />
+              ) : (
+                <span className="text-muted-foreground">{NO_VALUE}</span>
+              )}
             </TableCell>
             <TableCell className="text-muted-foreground whitespace-nowrap tabular-nums">
               {formatTimestamp(scan.completed_at ?? scan.started_at ?? scan.requested_at)}
             </TableCell>
             <TableCell>
-              {scan.event_status ? <PollStatusBadge status={scan.event_status} /> : "-"}
+              {scan.event_status ? <PollStatusBadge status={scan.event_status} /> : NO_VALUE}
             </TableCell>
           </TableRow>
         ))}
@@ -613,104 +475,198 @@ function ScanHistoryTable({
   );
 }
 
-function PollEventCard({ event, lookups }: { event: AutoscanEvent; lookups: SourceLabelLookups }) {
+function PollEventCard({
+  event,
+  lookups,
+  selected,
+  onInspect,
+}: {
+  event: AutoscanEvent;
+  lookups: SourceLabelLookups;
+  selected: boolean;
+  onInspect: (event: AutoscanEvent, trigger?: HTMLElement | null) => void;
+}) {
+  const t = useT();
+  const hasActivity = event.changes_returned > 0 || event.scan_runs.length > 0;
   return (
-    <div className="border-border rounded-lg border p-4">
+    <div
+      className={cn(
+        "border-border rounded-lg border p-4 transition-colors",
+        selected && "border-foreground/25 bg-muted/40",
+      )}
+    >
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 space-y-1">
+        <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <PollStatusBadge status={event.status} />
-            <span className="font-medium">{pollSourceName(event, lookups)}</span>
+            <span className="font-medium">{pollSourceName(t, event, lookups)}</span>
             <DeliveryBadge event={event} />
           </div>
           <PollMetricStrip event={event} />
         </div>
-        <div className="text-muted-foreground text-right text-xs tabular-nums">
+        <div className="text-muted-foreground text-end text-xs tabular-nums">
           <div>{pollEventTimestamp(event)}</div>
-          <div>{pollEventDuration(event)}</div>
+          <div>{pollEventDuration(t, event)}</div>
         </div>
       </div>
       {event.error_message ? (
-        <p className="text-destructive mt-3 text-xs [overflow-wrap:anywhere]">
+        <p className="text-destructive mt-3 line-clamp-2 text-xs [overflow-wrap:anywhere]">
           {event.error_message}
         </p>
       ) : null}
-      <details className="mt-3">
-        <summary className="text-muted-foreground cursor-pointer text-xs">
-          {event.scan_runs.length} linked scan {event.scan_runs.length === 1 ? "run" : "runs"}
-        </summary>
-        <div className="mt-2">
-          <RunList runs={event.scan_runs} />
-        </div>
-      </details>
+      <button
+        type="button"
+        onClick={(mouseEvent) => onInspect(event, mouseEvent.currentTarget)}
+        aria-haspopup="dialog"
+        className={cn(
+          "border-border/70 bg-muted/25 hover:bg-surface-hover focus-visible:ring-ring mt-3 flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs transition-colors focus-visible:ring-2 focus-visible:outline-none",
+          hasActivity ? "text-foreground font-medium" : "text-muted-foreground",
+        )}
+      >
+        <span className="truncate tabular-nums">{eventDetailsSummary(t, event)}</span>
+        <ChevronRight
+          className="text-muted-foreground h-3.5 w-3.5 shrink-0 rtl:-scale-x-100"
+          aria-hidden="true"
+        />
+      </button>
     </div>
   );
 }
 
-function PollEventTable({
+export function PollEventTable({
   events,
   lookups,
+  librariesByID,
 }: {
   events: AutoscanEvent[];
   lookups: SourceLabelLookups;
+  librariesByID: Map<number, Library>;
 }) {
+  const t = useT();
+  const [inspected, setInspected] = useState<{ id: number; snapshot: AutoscanEvent } | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+
+  // Prefer the live event from the current page and keep the fallback snapshot
+  // up to date so scan statuses and results do not revert if pagination or a
+  // later refresh moves the inspected poll off-page.
+  const liveEvent = inspected ? events.find((event) => event.id === inspected.id) : undefined;
+  if (inspected && liveEvent && liveEvent !== inspected.snapshot) {
+    setInspected({ id: inspected.id, snapshot: liveEvent });
+  }
+  const selectedEvent = inspected ? (liveEvent ?? inspected.snapshot) : null;
+
+  function openInspector(event: AutoscanEvent, trigger?: HTMLElement | null) {
+    returnFocusRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setInspected({ id: event.id, snapshot: event });
+  }
+
+  function handleRowClick(mouseEvent: MouseEvent<HTMLTableRowElement>, event: AutoscanEvent) {
+    if (window.getSelection()?.toString()) return;
+    if ((mouseEvent.target as HTMLElement).closest("button, a, input, select, textarea")) return;
+    const trigger = mouseEvent.currentTarget.querySelector<HTMLElement>(
+      "[data-poll-details-trigger]",
+    );
+    openInspector(event, trigger);
+  }
+
   return (
     <>
       <div className="space-y-3 lg:hidden">
         {events.map((event) => (
-          <PollEventCard key={event.id} event={event} lookups={lookups} />
+          <PollEventCard
+            key={event.id}
+            event={event}
+            lookups={lookups}
+            selected={selectedEvent?.id === event.id}
+            onInspect={openInspector}
+          />
         ))}
       </div>
       <DataTable
         head={
           <>
-            <TableHead>Status</TableHead>
-            <TableHead>Source</TableHead>
-            <TableHead>Counts</TableHead>
-            <TableHead>Scans</TableHead>
-            <TableHead>Duration</TableHead>
-            <TableHead>Time</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.status")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.source")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.counts")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.details")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.duration")}</TableHead>
+            <TableHead>{t("web.admin.autoscan.activity.column.time")}</TableHead>
           </>
         }
       >
-        {events.map((event) => (
-          <TableRow key={event.id}>
-            <TableCell>
-              <PollStatusBadge status={event.status} />
-            </TableCell>
-            <TableCell className="font-medium">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {pollSourceName(event, lookups)}
-                <DeliveryBadge event={event} />
-              </div>
-            </TableCell>
-            <TableCell>
-              <PollMetricStrip event={event} />
-              {event.error_message ? (
-                <div className="text-destructive mt-1 max-w-md text-xs [overflow-wrap:anywhere]">
-                  {event.error_message}
+        {events.map((event) => {
+          const isSelected = selectedEvent?.id === event.id;
+          const hasActivity = event.changes_returned > 0 || event.scan_runs.length > 0;
+          return (
+            <TableRow
+              key={event.id}
+              data-state={isSelected ? "selected" : undefined}
+              onClick={(mouseEvent) => handleRowClick(mouseEvent, event)}
+              className="group hover:bg-surface-hover cursor-pointer"
+            >
+              <TableCell>
+                <PollStatusBadge status={event.status} />
+              </TableCell>
+              <TableCell className="font-medium">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pollSourceName(t, event, lookups)}
+                  <DeliveryBadge event={event} />
                 </div>
-              ) : null}
-            </TableCell>
-            <TableCell>
-              <details>
-                <summary className="text-muted-foreground cursor-pointer text-xs">
-                  {event.scan_runs.length} linked
-                </summary>
-                <div className="mt-2 w-[min(42rem,70vw)]">
-                  <RunList runs={event.scan_runs} />
-                </div>
-              </details>
-            </TableCell>
-            <TableCell className="whitespace-nowrap tabular-nums">
-              {pollEventDuration(event)}
-            </TableCell>
-            <TableCell className="text-muted-foreground whitespace-nowrap tabular-nums">
-              {pollEventTimestamp(event)}
-            </TableCell>
-          </TableRow>
-        ))}
+              </TableCell>
+              <TableCell>
+                <PollMetricStrip event={event} />
+                {event.error_message ? (
+                  <div className="text-destructive mt-1 max-w-md truncate text-xs">
+                    {event.error_message}
+                  </div>
+                ) : null}
+              </TableCell>
+              <TableCell>
+                <button
+                  type="button"
+                  data-poll-details-trigger
+                  onClick={(mouseEvent) => openInspector(event, mouseEvent.currentTarget)}
+                  aria-haspopup="dialog"
+                  className={cn(
+                    "focus-visible:ring-ring -ms-2 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs whitespace-nowrap tabular-nums transition-colors focus-visible:ring-2 focus-visible:outline-none",
+                    hasActivity
+                      ? "text-foreground font-medium"
+                      : "text-muted-foreground group-hover:text-foreground",
+                  )}
+                >
+                  <span>{eventDetailsSummary(t, event)}</span>
+                  <ChevronRight
+                    className="text-muted-foreground/70 group-hover:text-foreground h-3.5 w-3.5 shrink-0 transition-colors rtl:-scale-x-100"
+                    aria-hidden="true"
+                  />
+                </button>
+              </TableCell>
+              <TableCell className="whitespace-nowrap tabular-nums">
+                {pollEventDuration(t, event)}
+              </TableCell>
+              <TableCell className="text-muted-foreground whitespace-nowrap tabular-nums">
+                {pollEventTimestamp(event)}
+              </TableCell>
+            </TableRow>
+          );
+        })}
       </DataTable>
+
+      <PollEventInspectorSheet
+        event={selectedEvent}
+        lookups={lookups}
+        librariesByID={librariesByID}
+        onClose={() => setInspected(null)}
+        onCloseAutoFocus={(closeEvent) => {
+          const target = returnFocusRef.current;
+          returnFocusRef.current = null;
+          if (target?.isConnected) {
+            closeEvent.preventDefault();
+            target.focus();
+          }
+        }}
+      />
     </>
   );
 }
@@ -746,6 +702,7 @@ function StatTile({
 }
 
 export default function ActivityPanel() {
+  const t = useT();
   useEventChannel("scans");
   const [historyView, setHistoryView] = useState<HistoryView>("scans");
   const [historyQuery, setHistoryQuery] = useState("");
@@ -805,7 +762,10 @@ export default function ActivityPanel() {
   const activeStatus = historyView === "scans" ? scanStatus : pollStatus;
   const hasHistoryFilters = debouncedHistoryQuery !== "" || activeStatus !== "all";
   const isRefreshing = status.isFetching || activeQuery.isFetching;
-  const itemNoun = historyView === "scans" ? "scan" : "poll";
+  const summaryKey =
+    historyView === "scans"
+      ? "web.admin.common.pagination.scans"
+      : "web.admin.common.pagination.polls";
 
   // If a background refresh shrinks the result set below the current page,
   // pull the viewer back to the last page that still has rows. Adjusting state
@@ -836,19 +796,37 @@ export default function ActivityPanel() {
   return (
     <div className="space-y-6">
       <div className="border-border grid gap-4 rounded-lg border p-4 sm:grid-cols-5">
-        <StatTile label="Active" value={queue?.active_scans ?? 0} icon={ScanLine} />
-        <StatTile label="Queued" value={queue?.accepted_scans ?? 0} />
-        <StatTile label="Running scans" value={queue?.running_scans ?? 0} />
-        <StatTile label="Polling" value={queue?.running_polls?.length ?? 0} icon={RefreshCw} />
+        <StatTile
+          label={t("web.admin.autoscan.activity.stats.active")}
+          value={queue?.active_scans ?? 0}
+          icon={ScanLine}
+        />
+        <StatTile
+          label={t("web.admin.autoscan.activity.stats.queued")}
+          value={queue?.accepted_scans ?? 0}
+        />
+        <StatTile
+          label={t("web.admin.autoscan.activity.stats.runningScans")}
+          value={queue?.running_scans ?? 0}
+        />
+        <StatTile
+          label={t("web.admin.autoscan.activity.stats.polling")}
+          value={queue?.running_polls?.length ?? 0}
+          icon={RefreshCw}
+        />
         <div className="flex items-start justify-between gap-3 sm:block">
-          <StatTile label="Latest poll" value={formatTime(queue?.latest_event_at)} icon={Clock} />
+          <StatTile
+            label={t("web.admin.autoscan.activity.stats.latestPoll")}
+            value={formatTime(queue?.latest_event_at)}
+            icon={Clock}
+          />
           <Button
             variant="outline"
             size="icon"
             className="sm:mt-2"
             onClick={refresh}
             disabled={isRefreshing}
-            aria-label="Refresh autoscan activity"
+            aria-label={t("web.admin.autoscan.activity.refreshLabel")}
           >
             <RefreshCw className={cn(isRefreshing && "animate-spin")} />
           </Button>
@@ -874,12 +852,14 @@ export default function ActivityPanel() {
               ) : (
                 <History className="text-primary h-4 w-4" />
               )}
-              {historyView === "scans" ? "Scan history" : "Poll log"}
+              {historyView === "scans"
+                ? t("web.admin.autoscan.activity.history.scansTitle")
+                : t("web.admin.autoscan.activity.history.pollsTitle")}
             </div>
             <p className="text-muted-foreground mt-1 text-xs">
               {historyView === "scans"
-                ? "Real scan rows created by autoscan, searchable by path, library, source, status, or scan id."
-                : "Diagnostic poll records from scan-source plugins."}
+                ? t("web.admin.autoscan.activity.history.scansDescription")
+                : t("web.admin.autoscan.activity.history.pollsDescription")}
             </p>
           </div>
           <div className="grid gap-2 sm:grid-cols-[auto_minmax(0,1fr)_10rem_auto] lg:w-[50rem]">
@@ -891,7 +871,7 @@ export default function ActivityPanel() {
                 className="h-7"
                 onClick={() => switchHistoryView("scans")}
               >
-                Scans
+                {t("web.admin.autoscan.activity.history.scans")}
               </Button>
               <Button
                 type="button"
@@ -900,26 +880,30 @@ export default function ActivityPanel() {
                 className="h-7"
                 onClick={() => switchHistoryView("polls")}
               >
-                Polls
+                {t("web.admin.autoscan.activity.history.polls")}
               </Button>
             </div>
             <div className="relative min-w-0">
-              <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
+              <Search className="text-muted-foreground pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2" />
               <Input
                 value={historyQuery}
                 onChange={(event) => {
                   setHistoryQuery(event.target.value);
                   setPage(0);
                 }}
-                placeholder={historyView === "scans" ? "Search scan history" : "Search poll log"}
-                className="pr-9 pl-9"
+                placeholder={
+                  historyView === "scans"
+                    ? t("web.admin.autoscan.activity.history.searchScans")
+                    : t("web.admin.autoscan.activity.history.searchPolls")
+                }
+                className="ps-9 pe-9"
               />
               {historyQuery ? (
                 <button
                   type="button"
-                  className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 rounded p-1 transition-colors"
+                  className="text-muted-foreground hover:text-foreground absolute end-2 top-1/2 rounded p-1 transition-colors"
                   onClick={() => setHistoryQuery("")}
-                  aria-label="Clear history search"
+                  aria-label={t("web.admin.autoscan.activity.history.clearSearch")}
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -937,12 +921,24 @@ export default function ActivityPanel() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All statuses</SelectItem>
-                  <SelectItem value="accepted">Queued</SelectItem>
-                  <SelectItem value="running">Running</SelectItem>
-                  <SelectItem value="completed">Completed</SelectItem>
-                  <SelectItem value="failed">Failed</SelectItem>
-                  <SelectItem value="cancelled">Cancelled</SelectItem>
+                  <SelectItem value="all">
+                    {t("web.admin.autoscan.activity.filter.allStatuses")}
+                  </SelectItem>
+                  <SelectItem value="accepted">
+                    {t("web.admin.autoscan.activity.scanFilter.queued")}
+                  </SelectItem>
+                  <SelectItem value="running">
+                    {t("web.admin.autoscan.activity.scanFilter.running")}
+                  </SelectItem>
+                  <SelectItem value="completed">
+                    {t("web.admin.autoscan.activity.scanFilter.completed")}
+                  </SelectItem>
+                  <SelectItem value="failed">
+                    {t("web.admin.autoscan.activity.scanFilter.failed")}
+                  </SelectItem>
+                  <SelectItem value="cancelled">
+                    {t("web.admin.autoscan.activity.scanFilter.cancelled")}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             ) : (
@@ -957,16 +953,26 @@ export default function ActivityPanel() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All statuses</SelectItem>
-                  <SelectItem value="running">Running</SelectItem>
-                  <SelectItem value="success">Success</SelectItem>
-                  <SelectItem value="unresolved">Unresolved</SelectItem>
-                  <SelectItem value="error">Error</SelectItem>
+                  <SelectItem value="all">
+                    {t("web.admin.autoscan.activity.filter.allStatuses")}
+                  </SelectItem>
+                  <SelectItem value="running">
+                    {t("web.admin.autoscan.activity.pollStatus.running")}
+                  </SelectItem>
+                  <SelectItem value="success">
+                    {t("web.admin.autoscan.activity.pollStatus.success")}
+                  </SelectItem>
+                  <SelectItem value="unresolved">
+                    {t("web.admin.autoscan.activity.pollStatus.unresolved")}
+                  </SelectItem>
+                  <SelectItem value="error">
+                    {t("web.admin.autoscan.activity.pollStatus.error")}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             )}
             <Button variant="outline" onClick={resetHistoryFilters} disabled={!hasHistoryFilters}>
-              Reset
+              {t("web.admin.autoscan.activity.history.reset")}
             </Button>
           </div>
         </div>
@@ -975,19 +981,21 @@ export default function ActivityPanel() {
           <HistorySkeleton />
         ) : activeQuery.isError ? (
           <div className="border-destructive/30 bg-destructive/5 rounded-lg border p-8 text-center">
-            <p className="text-destructive text-sm">Failed to load autoscan activity.</p>
+            <p className="text-destructive text-sm">
+              {t("web.admin.autoscan.activity.history.loadFailed")}
+            </p>
             <Button variant="outline" size="sm" className="mt-3" onClick={refresh}>
-              Try again
+              {t("common.tryAgain")}
             </Button>
           </div>
         ) : activeRows.length === 0 ? (
           <div className="rounded-lg border border-dashed p-8 text-center">
             <p className="text-muted-foreground text-sm">
               {hasHistoryFilters
-                ? "No autoscan activity matches those filters."
+                ? t("web.admin.autoscan.activity.history.emptyFiltered")
                 : historyView === "scans"
-                  ? "No autoscan scans have been created yet."
-                  : "No autoscan polls have been recorded yet."}
+                  ? t("web.admin.autoscan.activity.history.emptyScans")
+                  : t("web.admin.autoscan.activity.history.emptyPolls")}
             </p>
           </div>
         ) : (
@@ -999,7 +1007,11 @@ export default function ActivityPanel() {
                 lookups={labelLookups}
               />
             ) : (
-              <PollEventTable events={activeRows as AutoscanEvent[]} lookups={labelLookups} />
+              <PollEventTable
+                events={activeRows as AutoscanEvent[]}
+                lookups={labelLookups}
+                librariesByID={librariesByID}
+              />
             )}
 
             <TablePagination
@@ -1012,7 +1024,7 @@ export default function ActivityPanel() {
                 setPage(0);
               }}
               pageSizeOptions={HISTORY_PAGE_SIZE_OPTIONS}
-              itemNoun={itemNoun}
+              summaryKey={summaryKey}
               isFetching={activeQuery.isFetching}
             />
           </div>

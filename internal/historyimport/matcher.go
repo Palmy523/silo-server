@@ -7,14 +7,25 @@ import (
 	"time"
 )
 
-const missingProviderIDsReason = "missing tmdb_id, imdb_id, or tvdb_id"
+// Matcher reasons are diagnostics; PublicUnmatchedReason keys its summaries
+// on these constants and prefixes.
+const (
+	missingProviderIDsReason   = "missing tmdb_id, imdb_id, or tvdb_id"
+	missingEpisodeNumberReason = "missing season or episode number"
+	unsupportedKindReason      = "unsupported item kind"
+	seriesMatchFailedPrefix    = "series match failed: "
+	missingEpisodeReasonPrefix = "no matching episode for "
+	ambiguousReasonPrefix      = "ambiguous "
+	noMatchReasonPrefix        = "no "
+	noMatchReasonMarker        = " match for "
+)
 
 type matcherRepository interface {
 	MatchMediaByExternalID(ctx context.Context, kind, column, value string) ([]mediaLookupRow, error)
 	MatchEpisodeByExternalID(ctx context.Context, column, value string) ([]mediaLookupRow, error)
 	MatchEpisodeBySeriesExternalID(ctx context.Context, column, value string, seasonNumber, episodeNumber int) ([]mediaLookupRow, error)
 	MatchEpisodeBySeries(ctx context.Context, seriesID string, seasonNumber, episodeNumber int) (*Match, error)
-	MatchEpisodesBySeries(ctx context.Context, seriesID string, seasonNumber *int, watchedAt *time.Time) ([]Match, error)
+	MatchEpisodesBySeries(ctx context.Context, seriesID string, seasonNumber *int, watchedAt *time.Time, allowedLibraryIDs []int) ([]Match, error)
 }
 
 type Matcher struct {
@@ -34,7 +45,7 @@ func (m *Matcher) Match(ctx context.Context, record Record) (*Match, string, err
 	case KindSeries:
 		return m.matchSeries(ctx, record)
 	default:
-		return nil, "unsupported item kind", nil
+		return nil, unsupportedKindReason, nil
 	}
 }
 
@@ -70,7 +81,7 @@ func (m *Matcher) MatchLeaves(ctx context.Context, record Record) ([]Match, stri
 		if err != nil || series == nil {
 			return nil, reason, err
 		}
-		matches, err := m.repo.MatchEpisodesBySeries(ctx, series.MediaItemID, seasonNumber, record.LastPlayedAt)
+		matches, err := m.repo.MatchEpisodesBySeries(ctx, series.MediaItemID, seasonNumber, record.LastPlayedAt, record.AllowedLibraryIDs)
 		if err != nil {
 			return nil, "", err
 		}
@@ -82,7 +93,7 @@ func (m *Matcher) MatchLeaves(ctx context.Context, record Record) ([]Match, stri
 		}
 		return matches, "", nil
 	default:
-		return nil, "unsupported item kind", nil
+		return nil, unsupportedKindReason, nil
 	}
 }
 
@@ -135,7 +146,7 @@ func (m *Matcher) matchEpisode(ctx context.Context, record Record) (*Match, stri
 	}
 
 	if record.EpisodeNumber <= 0 {
-		attempts = append(attempts, "missing season or episode number")
+		attempts = append(attempts, missingEpisodeNumberReason)
 		return nil, strings.Join(attempts, "; "), nil
 	}
 
@@ -190,7 +201,7 @@ func (m *Matcher) matchEpisode(ctx context.Context, record Record) (*Match, stri
 		return nil, "", err
 	}
 	if seriesMatch == nil {
-		attempts = append(attempts, "series match failed: "+reason)
+		attempts = append(attempts, seriesMatchFailedPrefix+reason)
 		return nil, strings.Join(attempts, "; "), nil
 	}
 
@@ -199,7 +210,7 @@ func (m *Matcher) matchEpisode(ctx context.Context, record Record) (*Match, stri
 		return nil, "", err
 	}
 	if match == nil {
-		attempts = append(attempts, fmt.Sprintf("no matching episode for S%02dE%02d", record.SeasonNumber, record.EpisodeNumber))
+		attempts = append(attempts, fmt.Sprintf(missingEpisodeReasonPrefix+"S%02dE%02d", record.SeasonNumber, record.EpisodeNumber))
 		return nil, strings.Join(attempts, "; "), nil
 	}
 	return match, "", nil

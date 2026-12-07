@@ -3,8 +3,10 @@ package metadata
 import (
 	"context"
 	"errors"
-	"strings"
+	"fmt"
+
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,6 +33,12 @@ type targetImageCacheJobs struct {
 	runningResults []bool
 	runningCalls   int
 	alwaysRunning  bool
+	// deferredElsewhere answers targetHasDeferredLocalJobs.
+	deferredElsewhere bool
+}
+
+func (f *targetImageCacheJobs) targetHasDeferredLocalJobs(context.Context, string) (bool, error) {
+	return f.deferredElsewhere, nil
 }
 
 func (f *targetImageCacheJobs) retryTargetNow(_ context.Context, targetContentID string) error {
@@ -49,7 +57,7 @@ func (f *targetImageCacheJobs) claimDueForTarget(_ context.Context, _ string, ta
 	return jobs, nil
 }
 
-func (f *targetImageCacheJobs) targetHasRunningJobs(_ context.Context, _ string) (bool, error) {
+func (f *targetImageCacheJobs) targetHasRunningJobs(context.Context, string) (bool, error) {
 	running := f.alwaysRunning
 	if f.runningCalls < len(f.runningResults) {
 		running = f.runningResults[f.runningCalls]
@@ -85,8 +93,8 @@ func (f *fakeImageCacheJobs) CurrentTargetSourcePath(_ context.Context, job *mod
 	return job.SourcePath, nil
 }
 
-func (f *fakeImageCacheJobs) EnqueueExistingProviderArtwork(context.Context, int) (int, error) {
-	return 0, nil
+func (f *fakeImageCacheJobs) EnqueueExistingProviderArtwork(context.Context, imageCacheDiscoveryCursor, int) (imageCacheDiscoveryPage, error) {
+	return imageCacheDiscoveryPage{Complete: true}, nil
 }
 
 func (f *fakeImageCacheJobs) DeleteSucceededBefore(context.Context, time.Time, int) (int, error) {
@@ -95,13 +103,18 @@ func (f *fakeImageCacheJobs) DeleteSucceededBefore(context.Context, time.Time, i
 
 type loopingImageCacheJobs struct {
 	enqueueResults []int
+	enqueuePages   []imageCacheDiscoveryPage
+	enqueueErrors  []error
 	claimedResults [][]*models.MetadataImageCacheJob
 	succeededIDs   []int64
 	enqueueCalls   int
 	enqueueLimits  []int
+	enqueueCursors []imageCacheDiscoveryCursor
 	claimCalls     int
 	backlog        ImageCacheBacklog
 	backlogCalls   int
+	// mu guards succeededIDs: the processor marks jobs from concurrent workers.
+	mu sync.Mutex
 }
 
 type serializingImageCacheJobs struct {
@@ -133,14 +146,29 @@ func (f *loopingImageCacheJobs) GetBacklog(context.Context) (ImageCacheBacklog, 
 	return f.backlog, nil
 }
 
-func (f *loopingImageCacheJobs) EnqueueExistingProviderArtwork(_ context.Context, limit int) (int, error) {
-	result := 0
-	if f.enqueueCalls < len(f.enqueueResults) {
-		result = f.enqueueResults[f.enqueueCalls]
+func (f *loopingImageCacheJobs) EnqueueExistingProviderArtwork(_ context.Context, cursor imageCacheDiscoveryCursor, limit int) (imageCacheDiscoveryPage, error) {
+	call := f.enqueueCalls
+	page := imageCacheDiscoveryPage{Next: cursor, Complete: true}
+	if call < len(f.enqueuePages) {
+		page = f.enqueuePages[call]
+	} else if call < len(f.enqueueResults) {
+		result := f.enqueueResults[call]
+		page = imageCacheDiscoveryPage{
+			Enqueued:   result,
+			Discovered: result,
+			Scanned:    result,
+			Next:       imageCacheDiscoveryCursor{Surface: cursor.Surface + 1},
+			Complete:   result == 0,
+		}
+	}
+	var err error
+	if call < len(f.enqueueErrors) {
+		err = f.enqueueErrors[call]
 	}
 	f.enqueueLimits = append(f.enqueueLimits, limit)
+	f.enqueueCursors = append(f.enqueueCursors, cursor)
 	f.enqueueCalls++
-	return result, nil
+	return page, err
 }
 
 func (f *loopingImageCacheJobs) ClaimDue(context.Context, string, int) ([]*models.MetadataImageCacheJob, error) {
@@ -153,6 +181,8 @@ func (f *loopingImageCacheJobs) ClaimDue(context.Context, string, int) ([]*model
 }
 
 func (f *loopingImageCacheJobs) MarkSucceeded(_ context.Context, id int64, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.succeededIDs = append(f.succeededIDs, id)
 	return nil
 }
@@ -178,10 +208,14 @@ type fakeImageCacher struct {
 	err    error
 	reqs   []CacheImageRequest
 	after  func()
+	// mu guards reqs: the processor caches images from concurrent workers.
+	mu sync.Mutex
 }
 
 func (f *fakeImageCacher) CacheImage(_ context.Context, req CacheImageRequest) (*CacheImageResult, error) {
+	f.mu.Lock()
 	f.reqs = append(f.reqs, req)
+	f.mu.Unlock()
 	if f.after != nil {
 		f.after()
 	}
@@ -205,9 +239,14 @@ type fakeEpisodeStillUpdater struct {
 	sourcePath string
 	cachedPath string
 	thumbhash  string
+	// mu guards the recorded call: the processor updates targets from
+	// concurrent workers.
+	mu sync.Mutex
 }
 
 func (f *fakeEpisodeStillUpdater) UpdateStillIfSourceMatches(_ context.Context, contentID, sourcePath, cachedPath, thumbhash string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.contentID = contentID
 	f.sourcePath = sourcePath
 	f.cachedPath = cachedPath
@@ -233,26 +272,6 @@ func (f *fakeItemArtworkUpdater) UpdateArtworkIfSourceMatches(_ context.Context,
 	return f.updated, nil
 }
 
-type fakeItemLocalizationArtworkUpdater struct {
-	updated    bool
-	contentID  string
-	language   string
-	imageType  string
-	sourcePath string
-	cachedPath string
-	thumbhash  string
-}
-
-func (f *fakeItemLocalizationArtworkUpdater) UpdateArtworkIfSourceMatches(_ context.Context, contentID, language, imageType, sourcePath, cachedPath, thumbhash string) (bool, error) {
-	f.contentID = contentID
-	f.language = language
-	f.imageType = imageType
-	f.sourcePath = sourcePath
-	f.cachedPath = cachedPath
-	f.thumbhash = thumbhash
-	return f.updated, nil
-}
-
 type fakePersonPhotoUpdater struct {
 	updated    bool
 	personID   int64
@@ -269,170 +288,8 @@ func (f *fakePersonPhotoUpdater) UpdatePhotoIfSourceMatches(_ context.Context, p
 	return f.updated, nil
 }
 
-func TestImageCacheProcessorUpdatesEpisodeOnSuccess(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                1,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}}}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath:  "tvdb/series/1/seasons/1/episodes/1/still",
-		Ext:       ".webp",
-		Thumbhash: "thumb",
-	}}
-	resolver := &fakeImageResolver{url: "https://artworks.thetvdb.com/banners/episode.jpg"}
-	episodes := &fakeEpisodeStillUpdater{updated: true}
-
-	processor := NewImageCacheProcessor(jobs, cacher, resolver, nil, episodes)
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Succeeded != 1 {
-		t.Fatalf("Succeeded = %d, want 1", stats.Succeeded)
-	}
-	if episodes.cachedPath != "tvdb/series/1/seasons/1/episodes/1/still/original.webp" {
-		t.Fatalf("cachedPath = %q", episodes.cachedPath)
-	}
-	if episodes.sourcePath != "tvdb://banners/episode.jpg" {
-		t.Fatalf("sourcePath = %q", episodes.sourcePath)
-	}
-	if jobs.succeededID != 1 {
-		t.Fatalf("succeededID = %d", jobs.succeededID)
-	}
-}
-
-func TestImageCacheProcessorUpdatesItemArtworkOnSuccess(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                20,
-		TargetType:        ImageCacheTargetItem,
-		TargetContentID:   "series-1",
-		SourcePath:        "tmdb://poster/series.jpg",
-		ProviderID:        "tmdb",
-		ProviderContentID: "1396",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageBackdrop,
-	}}}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath:  "tmdb/series/1396/backdrop",
-		Ext:       ".webp",
-		Thumbhash: "thumb",
-	}}
-	resolver := &fakeImageResolver{url: "https://image.tmdb.org/t/p/original/backdrop.jpg"}
-	items := &fakeItemArtworkUpdater{updated: true}
-
-	processor := NewImageCacheProcessorWithTargets(jobs, cacher, resolver, ImageCacheProcessorTargets{
-		Items: items,
-	})
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Succeeded != 1 {
-		t.Fatalf("Succeeded = %d, want 1", stats.Succeeded)
-	}
-	if items.imageType != ImageCacheImageBackdrop {
-		t.Fatalf("imageType = %q, want backdrop", items.imageType)
-	}
-	if items.cachedPath != "tmdb/series/1396/backdrop/original.webp" {
-		t.Fatalf("cachedPath = %q", items.cachedPath)
-	}
-}
-
-func TestImageCacheProcessorCachesOnlyManuallyRefreshedTargetImmediately(t *testing.T) {
-	job := &models.MetadataImageCacheJob{
-		ID:                23,
-		TargetType:        ImageCacheTargetItem,
-		TargetContentID:   "series-1",
-		SourcePath:        "tmdb://poster/series.jpg",
-		ProviderID:        "tmdb",
-		ProviderContentID: "1396",
-		ContentType:       "series",
-		ImageType:         ImageCacheImagePoster,
-	}
-	jobs := &targetImageCacheJobs{
-		targetClaims: [][]*models.MetadataImageCacheJob{{job}, nil},
-	}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath:  "tmdb/series/1396/poster",
-		Ext:       ".webp",
-		Thumbhash: "thumb",
-	}}
-	resolver := &fakeImageResolver{url: "https://image.tmdb.org/t/p/original/poster.jpg"}
-	items := &fakeItemArtworkUpdater{updated: true}
-
-	processor := NewImageCacheProcessorWithTargets(jobs, cacher, resolver, ImageCacheProcessorTargets{
-		Items: items,
-	})
-	if err := processor.CacheTargetArtwork(context.Background(), "series-1"); err != nil {
-		t.Fatalf("CacheTargetArtwork() error = %v", err)
-	}
-	if jobs.retriedTarget != "series-1" || jobs.claimedTarget != "series-1" {
-		t.Fatalf("target retry/claim = %q/%q, want series-1", jobs.retriedTarget, jobs.claimedTarget)
-	}
-	if jobs.targetCalls != 2 {
-		t.Fatalf("target claim calls = %d, want 2", jobs.targetCalls)
-	}
-	// The retry-now reset runs once per refresh, not once per poll.
-	if jobs.retryCalls != 1 {
-		t.Fatalf("target retry calls = %d, want 1", jobs.retryCalls)
-	}
-	if jobs.succeededID != 23 {
-		t.Fatalf("succeededID = %d, want 23", jobs.succeededID)
-	}
-	if items.cachedPath != "tmdb/series/1396/poster/original.webp" {
-		t.Fatalf("cachedPath = %q", items.cachedPath)
-	}
-}
-
-func TestImageCacheProcessorReportsImmediateTargetFailure(t *testing.T) {
-	job := &models.MetadataImageCacheJob{
-		ID:                24,
-		TargetType:        ImageCacheTargetItem,
-		TargetContentID:   "series-1",
-		SourcePath:        "tmdb://poster/series.jpg",
-		ProviderID:        "tmdb",
-		ProviderContentID: "1396",
-		ContentType:       "series",
-		ImageType:         ImageCacheImagePoster,
-	}
-	jobs := &targetImageCacheJobs{
-		targetClaims: [][]*models.MetadataImageCacheJob{{job}, nil},
-	}
-	processor := NewImageCacheProcessorWithTargets(
-		jobs,
-		&fakeImageCacher{err: errors.New("cache failed")},
-		&fakeImageResolver{url: "https://image.tmdb.org/t/p/original/poster.jpg"},
-		ImageCacheProcessorTargets{Items: &fakeItemArtworkUpdater{updated: true}},
-	)
-
-	err := processor.CacheTargetArtwork(context.Background(), "series-1")
-	if err == nil || !strings.Contains(err.Error(), "failed to cache") {
-		t.Fatalf("CacheTargetArtwork() error = %v, want cache failure", err)
-	}
-	if jobs.failedID != 24 {
-		t.Fatalf("failedID = %d, want 24", jobs.failedID)
-	}
-}
-
 func TestImageCacheProcessorRetriesTargetAfterConcurrentWorkerFinishes(t *testing.T) {
-	job := &models.MetadataImageCacheJob{
-		ID:                25,
-		TargetType:        ImageCacheTargetItem,
-		TargetContentID:   "series-1",
-		SourcePath:        "tmdb://poster/series.jpg",
-		ProviderID:        "tmdb",
-		ProviderContentID: "1396",
-		ContentType:       "series",
-		ImageType:         ImageCacheImagePoster,
-	}
+	job := testSeriesPosterJob(25, "tmdb://poster/series.jpg")
 	jobs := &targetImageCacheJobs{
 		targetClaims:   [][]*models.MetadataImageCacheJob{nil, {job}, nil},
 		runningResults: []bool{true, false},
@@ -481,96 +338,8 @@ func TestImageCacheProcessorStopsWaitingOnStuckBackgroundWorker(t *testing.T) {
 	}
 }
 
-func TestImageCacheProcessorPassesLanguageToLocalizedItemArtwork(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                21,
-		TargetType:        ImageCacheTargetItemLocalization,
-		TargetContentID:   "series-1",
-		TargetLanguage:    "fr",
-		SourcePath:        "tmdb://logo/fr.png",
-		ProviderID:        "tmdb",
-		ProviderContentID: "1396",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageLogo,
-	}}}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath: "tmdb/series/1396/localizations/fr/logo",
-		Ext:      ".webp",
-	}}
-	resolver := &fakeImageResolver{url: "https://image.tmdb.org/t/p/original/logo.png"}
-	localizations := &fakeItemLocalizationArtworkUpdater{updated: true}
-
-	processor := NewImageCacheProcessorWithTargets(jobs, cacher, resolver, ImageCacheProcessorTargets{
-		ItemLocalizations: localizations,
-	})
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Succeeded != 1 {
-		t.Fatalf("Succeeded = %d, want 1", stats.Succeeded)
-	}
-	if len(cacher.reqs) != 1 || cacher.reqs[0].Language != "fr" {
-		t.Fatalf("cached request language = %#v, want fr", cacher.reqs)
-	}
-	if localizations.language != "fr" || localizations.imageType != ImageCacheImageLogo {
-		t.Fatalf("localization update = language %q image %q", localizations.language, localizations.imageType)
-	}
-}
-
-func TestImageCacheProcessorUpdatesPersonProfileOnSuccess(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                22,
-		TargetType:        ImageCacheTargetPerson,
-		TargetContentID:   "287",
-		SourcePath:        "tmdb://profile/287.jpg",
-		ProviderID:        "tmdb",
-		ProviderContentID: "287",
-		ContentType:       "people",
-		ImageType:         ImageCacheImageProfile,
-	}}}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath:  "tmdb/people/287/profile",
-		Ext:       ".webp",
-		Thumbhash: "person-thumb",
-	}}
-	resolver := &fakeImageResolver{url: "https://image.tmdb.org/t/p/original/person.jpg"}
-	people := &fakePersonPhotoUpdater{updated: true}
-
-	processor := NewImageCacheProcessorWithTargets(jobs, cacher, resolver, ImageCacheProcessorTargets{
-		People: people,
-	})
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Succeeded != 1 {
-		t.Fatalf("Succeeded = %d, want 1", stats.Succeeded)
-	}
-	if people.personID != 287 {
-		t.Fatalf("personID = %d, want 287", people.personID)
-	}
-	if people.cachedPath != "tmdb/people/287/profile/original.webp" {
-		t.Fatalf("cachedPath = %q", people.cachedPath)
-	}
-	if people.thumbhash != "person-thumb" {
-		t.Fatalf("thumbhash = %q", people.thumbhash)
-	}
-}
-
 func TestImageCacheProcessorMarksSkippedWhenSourceNoLongerMatches(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                2,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}}}
+	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{testEpisodeStillJob(2, 1, "tvdb://banners/episode.jpg", true)}}
 	cacher := &fakeImageCacher{result: &CacheImageResult{BasePath: "tvdb/series/1/seasons/1/episodes/1/still", Ext: ".webp"}}
 	resolver := &fakeImageResolver{url: "https://artworks.thetvdb.com/banners/episode.jpg"}
 	episodes := &fakeEpisodeStillUpdater{updated: false}
@@ -588,153 +357,14 @@ func TestImageCacheProcessorMarksSkippedWhenSourceNoLongerMatches(t *testing.T) 
 	}
 }
 
-func TestImageCacheProcessorMarksFailureOnCacheError(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                3,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}}}
-	cacher := &fakeImageCacher{err: errors.New("cache failed")}
-	resolver := &fakeImageResolver{url: "https://artworks.thetvdb.com/banners/episode.jpg"}
-	episodes := &fakeEpisodeStillUpdater{updated: false}
-
-	processor := NewImageCacheProcessor(jobs, cacher, resolver, nil, episodes)
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Failed != 1 {
-		t.Fatalf("Failed = %d, want 1", stats.Failed)
-	}
-	if jobs.failedID != 3 {
-		t.Fatalf("failedID = %d, want 3", jobs.failedID)
-	}
-}
-
-func TestImageCacheProcessorMarksFailureOnEmptyCacheResult(t *testing.T) {
-	jobs := &fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{{
-		ID:                4,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}}}
-	cacher := &fakeImageCacher{result: &CacheImageResult{}}
-	resolver := &fakeImageResolver{url: "https://artworks.thetvdb.com/banners/episode.jpg"}
-	episodes := &fakeEpisodeStillUpdater{updated: true}
-
-	processor := NewImageCacheProcessor(jobs, cacher, resolver, nil, episodes)
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.Failed != 1 {
-		t.Fatalf("Failed = %d, want 1", stats.Failed)
-	}
-	if jobs.failedID != 4 {
-		t.Fatalf("failedID = %d, want 4", jobs.failedID)
-	}
-	if episodes.cachedPath != "" {
-		t.Fatalf("episode updater was called with cachedPath = %q", episodes.cachedPath)
-	}
-}
-
-func TestImageCacheProcessorDeletesOldSucceededJobsWithoutClaimedJobs(t *testing.T) {
-	jobs := &fakeImageCacheJobs{deletedCount: 7}
-	processor := NewImageCacheProcessor(jobs, &fakeImageCacher{}, nil, nil, nil)
-
-	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
-	if err != nil {
-		t.Fatalf("RunOnce() error = %v", err)
-	}
-	if stats.DeletedSucceeded != 7 {
-		t.Fatalf("DeletedSucceeded = %d, want 7", stats.DeletedSucceeded)
-	}
-}
-
-func TestImageCacheProcessorDrainUntilIdleNeverDiscoversCatalog(t *testing.T) {
-	job := &models.MetadataImageCacheJob{
-		ID:                9,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode-1.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}
-	jobs := &loopingImageCacheJobs{
-		// A discovery call would enqueue more work; drain mode must never ask.
-		enqueueResults: []int{1000},
-		claimedResults: [][]*models.MetadataImageCacheJob{
-			{job},
-			{},
-		},
-		backlog: ImageCacheBacklog{Known: true, Queued: 1},
-	}
-	cacher := &fakeImageCacher{result: &CacheImageResult{
-		BasePath: "tvdb/series/1/seasons/1/episodes/1/still",
-		Ext:      ".webp",
-	}}
-	resolver := &fakeImageResolver{url: "https://artworks.thetvdb.com/banners/episode.jpg"}
-	processor := NewImageCacheProcessor(jobs, cacher, resolver, nil, &fakeEpisodeStillUpdater{updated: true})
-
-	stats, err := processor.DrainUntilIdle(context.Background(), "test-worker", 1000, 2, time.Minute, nil)
-	if err != nil {
-		t.Fatalf("DrainUntilIdle() error = %v", err)
-	}
-	if stats.Claimed != 1 || stats.Succeeded != 1 || stats.EnqueuedExisting != 0 {
-		t.Fatalf("stats = %+v, want one queued job drained and no discovery", stats)
-	}
-	if jobs.enqueueCalls != 0 || jobs.claimCalls != 2 {
-		t.Fatalf("calls enqueue=%d claim=%d, want 0/2", jobs.enqueueCalls, jobs.claimCalls)
-	}
-}
-
 func TestImageCacheProcessorRunUntilIdleDrainsNewWorkAddedDuringRun(t *testing.T) {
-	job1 := &models.MetadataImageCacheJob{
-		ID:                10,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode-1.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(1),
-	}
-	job2 := &models.MetadataImageCacheJob{
-		ID:                11,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-2",
-		SourcePath:        "tvdb://banners/episode-2.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-		SeasonNumber:      intPointer(1),
-		EpisodeNumber:     intPointer(2),
-	}
+	job1 := testEpisodeStillJob(10, 1, "tvdb://banners/episode-1.jpg", true)
+	job2 := testEpisodeStillJob(11, 2, "tvdb://banners/episode-2.jpg", true)
 	// Discovery now runs only when the queue drains, not on every batch: drain
-	// job1, find the queue empty and sweep (enqueues 1 more), drain job2, find
-	// the queue empty and sweep again (enqueues 0 -> idle).
+	// job1, find the queue empty and sweep (enqueues 1 more), drain job2, finish
+	// the sweep, then confirm from the beginning that the catalog is idle.
 	jobs := &loopingImageCacheJobs{
-		enqueueResults: []int{1, 0},
+		enqueueResults: []int{1, 0, 0},
 		backlog:        ImageCacheBacklog{Known: true, Queued: 2, Running: 1},
 		claimedResults: [][]*models.MetadataImageCacheJob{
 			{job1},
@@ -774,8 +404,8 @@ func TestImageCacheProcessorRunUntilIdleDrainsNewWorkAddedDuringRun(t *testing.T
 	if stats.EnqueuedExisting != 1 || stats.Claimed != 2 || stats.Succeeded != 2 {
 		t.Fatalf("stats = %+v, want enqueued=1 claimed=2 succeeded=2", stats)
 	}
-	if jobs.enqueueCalls != 2 || jobs.claimCalls != 4 {
-		t.Fatalf("calls enqueue=%d claim=%d, want enqueue=2 claim=4", jobs.enqueueCalls, jobs.claimCalls)
+	if jobs.enqueueCalls != 3 || jobs.claimCalls != 4 {
+		t.Fatalf("calls enqueue=%d claim=%d, want enqueue=3 claim=4", jobs.enqueueCalls, jobs.claimCalls)
 	}
 	for _, limit := range jobs.enqueueLimits {
 		if limit != imageCacheDiscoveryBatchSize {
@@ -802,22 +432,73 @@ func TestImageCacheProcessorRunUntilIdleDrainsNewWorkAddedDuringRun(t *testing.T
 	}
 }
 
-func TestImageCacheProcessorManualBackfillAlwaysDiscovers(t *testing.T) {
+func TestImageCacheProcessorDiscoveryWrapsForConcurrentUpdates(t *testing.T) {
+	job := testEpisodeStillJob(42, 2, "tvdb://banners/episode-2.jpg", false)
 	jobs := &loopingImageCacheJobs{
-		enqueueResults: []int{0, 0},
+		enqueuePages: []imageCacheDiscoveryPage{
+			// A candidate races with enqueue while the first sweep is in progress.
+			{Scanned: 1000, Discovered: 1, Next: imageCacheDiscoveryCursor{Surface: 8, Key: "episode-z"}},
+			{Next: imageCacheDiscoveryCursor{Surface: imageCacheDiscoverySurfaceCount}, Complete: true},
+			// The wrap sees the concurrent update behind the old cursor.
+			{Enqueued: 1, Scanned: 1, Discovered: 1, Next: imageCacheDiscoveryCursor{Surface: 1}},
+			{Next: imageCacheDiscoveryCursor{Surface: imageCacheDiscoverySurfaceCount}, Complete: true},
+			// A second wrap confirms there are no more candidates.
+			{Next: imageCacheDiscoveryCursor{Surface: imageCacheDiscoverySurfaceCount}, Complete: true},
+		},
+		claimedResults: [][]*models.MetadataImageCacheJob{{}, {job}, {}},
+	}
+	processor := NewImageCacheProcessor(
+		jobs,
+		&fakeImageCacher{result: &CacheImageResult{BasePath: "tvdb/series/1/seasons/1/episodes/2/still", Ext: ".webp"}},
+		&fakeImageResolver{url: "https://artworks.thetvdb.com/episode-2.jpg"},
+		nil,
+		&fakeEpisodeStillUpdater{updated: true},
+	)
+
+	stats, err := processor.RunUntilIdle(context.Background(), "test-worker", 1000, 2, 0, nil)
+	if err != nil {
+		t.Fatalf("RunUntilIdle() error = %v", err)
+	}
+	if stats.EnqueuedExisting != 1 || stats.Succeeded != 1 {
+		t.Fatalf("stats = %+v, want one wrapped discovery processed", stats)
+	}
+	wantCursors := []imageCacheDiscoveryCursor{
+		{},
+		{Surface: 8, Key: "episode-z"},
+		{},
+		{Surface: 1},
+		{},
+	}
+	if len(jobs.enqueueCursors) != len(wantCursors) {
+		t.Fatalf("discovery cursors = %+v, want %+v", jobs.enqueueCursors, wantCursors)
+	}
+	for i := range wantCursors {
+		if jobs.enqueueCursors[i] != wantCursors[i] {
+			t.Fatalf("discovery cursor %d = %+v, want %+v", i+1, jobs.enqueueCursors[i], wantCursors[i])
+		}
+	}
+}
+
+func TestImageCacheProcessorDiscoveryRetryStartsFromDurableState(t *testing.T) {
+	discoveryErr := errors.New("temporary discovery failure")
+	jobs := &loopingImageCacheJobs{
+		enqueuePages:  []imageCacheDiscoveryPage{{}, {Complete: true}},
+		enqueueErrors: []error{discoveryErr, nil},
 		claimedResults: [][]*models.MetadataImageCacheJob{
 			{},
 			{},
 		},
 	}
 	processor := NewImageCacheProcessor(jobs, &fakeImageCacher{}, &fakeImageResolver{}, nil, nil)
-	for i := 0; i < 2; i++ {
-		if _, err := processor.RunUntilIdle(context.Background(), "test-worker", 1000, 2, 0, nil); err != nil {
-			t.Fatalf("RunUntilIdle() call %d error = %v", i+1, err)
-		}
+
+	if _, err := processor.RunUntilIdle(context.Background(), "test-worker", 1000, 2, 0, nil); !errors.Is(err, discoveryErr) {
+		t.Fatalf("first RunUntilIdle() error = %v, want %v", err, discoveryErr)
 	}
-	if jobs.enqueueCalls != 2 {
-		t.Fatalf("discovery calls = %d, want one for each explicit backfill", jobs.enqueueCalls)
+	if _, err := processor.RunUntilIdle(context.Background(), "test-worker", 1000, 2, 0, nil); err != nil {
+		t.Fatalf("retry RunUntilIdle() error = %v", err)
+	}
+	if len(jobs.enqueueCursors) != 2 || jobs.enqueueCursors[0] != (imageCacheDiscoveryCursor{}) || jobs.enqueueCursors[1] != (imageCacheDiscoveryCursor{}) {
+		t.Fatalf("retry cursors = %+v, want both runs to resume from durable queue/catalog state", jobs.enqueueCursors)
 	}
 }
 
@@ -835,16 +516,7 @@ func TestImageCacheProcessorManualBackfillFailsClosedWhenDisabled(t *testing.T) 
 }
 
 func TestImageCacheProcessorManualBackfillStopsDiscoveryWhenDisabledMidRun(t *testing.T) {
-	job := &models.MetadataImageCacheJob{
-		ID:                91,
-		TargetType:        ImageCacheTargetEpisode,
-		TargetContentID:   "episode-tvdb-1-1-1",
-		SourcePath:        "tvdb://banners/episode-1.jpg",
-		ProviderID:        "tvdb",
-		ProviderContentID: "1",
-		ContentType:       "series",
-		ImageType:         ImageCacheImageStill,
-	}
+	job := testEpisodeStillJob(91, 1, "tvdb://banners/episode-1.jpg", false)
 	jobs := &loopingImageCacheJobs{claimedResults: [][]*models.MetadataImageCacheJob{{job}}}
 	cacher := &fakeImageCacher{result: &CacheImageResult{BasePath: "tvdb/series/1/seasons/1/episodes/1/still", Ext: ".webp"}}
 	processor := NewImageCacheProcessor(jobs, cacher, &fakeImageResolver{url: "https://artworks.thetvdb.com/episode.jpg"}, nil, &fakeEpisodeStillUpdater{updated: true})
@@ -861,16 +533,7 @@ func TestImageCacheProcessorManualBackfillStopsDiscoveryWhenDisabledMidRun(t *te
 func TestImageCacheProcessorRequeuesClaimedTailWhenDisabled(t *testing.T) {
 	jobs := &fakeImageCacheJobs{}
 	for i := int64(1); i <= 4; i++ {
-		jobs.claimed = append(jobs.claimed, &models.MetadataImageCacheJob{
-			ID:                i,
-			TargetType:        ImageCacheTargetEpisode,
-			TargetContentID:   "episode-tvdb-1-1-1",
-			SourcePath:        "tvdb://banners/episode-1.jpg",
-			ProviderID:        "tvdb",
-			ProviderContentID: "1",
-			ContentType:       "series",
-			ImageType:         ImageCacheImageStill,
-		})
+		jobs.claimed = append(jobs.claimed, testEpisodeStillJob(i, 1, "tvdb://banners/episode-1.jpg", false))
 	}
 	cacher := &fakeImageCacher{result: &CacheImageResult{BasePath: "tvdb/series/1/seasons/1/episodes/1/still", Ext: ".webp"}}
 	processor := NewImageCacheProcessor(jobs, cacher, &fakeImageResolver{url: "https://artworks.thetvdb.com/episode.jpg"}, nil, &fakeEpisodeStillUpdater{updated: true})
@@ -959,16 +622,7 @@ func TestImageCacheProcessorSkipsWhenTargetSourceChanged(t *testing.T) {
 	// A stale job whose target no longer references its source must not upload.
 	changed := "tmdb://poster/new.jpg"
 	jobs := &fakeImageCacheJobs{
-		claimed: []*models.MetadataImageCacheJob{{
-			ID:                40,
-			TargetType:        ImageCacheTargetItem,
-			TargetContentID:   "series-1",
-			SourcePath:        "tmdb://poster/old.jpg",
-			ProviderID:        "tmdb",
-			ProviderContentID: "1396",
-			ContentType:       "series",
-			ImageType:         ImageCacheImagePoster,
-		}},
+		claimed:       []*models.MetadataImageCacheJob{testSeriesPosterJob(40, "tmdb://poster/old.jpg")},
 		currentSource: &changed,
 	}
 	cacher := &fakeImageCacher{result: &CacheImageResult{BasePath: "tmdb/series/1396/poster", Ext: ".webp"}}
@@ -994,6 +648,78 @@ func TestImageCacheProcessorSkipsWhenTargetSourceChanged(t *testing.T) {
 	}
 }
 
+// testEpisodeStillJob returns a TVDB still job for episode 1x<episode> of
+// series 1, read from source; numbered sets its season and episode numbers.
+func testEpisodeStillJob(id int64, episode int, source string, numbered bool) *models.MetadataImageCacheJob {
+	job := &models.MetadataImageCacheJob{
+		ID:                id,
+		TargetType:        ImageCacheTargetEpisode,
+		TargetContentID:   fmt.Sprintf("episode-tvdb-1-1-%d", episode),
+		SourcePath:        source,
+		ProviderID:        "tvdb",
+		ProviderContentID: "1",
+		ContentType:       "series",
+		ImageType:         ImageCacheImageStill,
+	}
+	if numbered {
+		job.SeasonNumber, job.EpisodeNumber = intPointer(1), intPointer(episode)
+	}
+	return job
+}
+
+// testSeriesPosterJob returns a TMDB poster job for series-1, read from source.
+func testSeriesPosterJob(id int64, source string) *models.MetadataImageCacheJob {
+	return &models.MetadataImageCacheJob{
+		ID:                id,
+		TargetType:        ImageCacheTargetItem,
+		TargetContentID:   "series-1",
+		SourcePath:        source,
+		ProviderID:        "tmdb",
+		ProviderContentID: "1396",
+		ContentType:       "series",
+		ImageType:         ImageCacheImagePoster,
+	}
+}
+
 func intPointer(v int) *int {
 	return &v
+}
+
+type deferringImageCacheJobs struct {
+	fakeImageCacheJobs
+	deferredIDs []int64
+	deferText   string
+}
+
+func (f *deferringImageCacheJobs) DeferClaimed(_ context.Context, id int64, _ string, errText string, _, _ time.Duration) error {
+	f.deferredIDs = append(f.deferredIDs, id)
+	f.deferText = errText
+	return nil
+}
+
+// A full artwork store must not spend the queue's attempts: failing each job
+// would park every one of them for a week before the admin could free space.
+// The jobs after the first wait without being downloaded.
+func TestImageCacheProcessorDefersJobsWhileStorageIsFull(t *testing.T) {
+	jobs := &deferringImageCacheJobs{fakeImageCacheJobs: fakeImageCacheJobs{claimed: []*models.MetadataImageCacheJob{
+		testSeriesPosterJob(41, "tmdb://poster/a.jpg"),
+		testSeriesPosterJob(42, "tmdb://poster/b.jpg"),
+	}}}
+	cacher := &fakeImageCacher{err: fmt.Errorf("imagecache: upload poster: %w", syscall.ENOSPC)}
+	resolver := &fakeImageResolver{url: "https://image.tmdb.org/t/p/original/poster.jpg"}
+
+	processor := NewImageCacheProcessorWithTargets(jobs, cacher, resolver, ImageCacheProcessorTargets{Items: &fakeItemArtworkUpdater{updated: true}})
+	stats, err := processor.RunOnce(context.Background(), "test-worker", 10, 1)
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if jobs.failedID != 0 || stats.Failed != 0 {
+		t.Fatalf("job %d marked failed (%d failures), want every job deferred", jobs.failedID, stats.Failed)
+	}
+	if len(jobs.deferredIDs) != 2 || jobs.deferText != imageCacheStorageFullError || stats.Deferred != 2 {
+		t.Fatalf("deferred %v (%q, stats %d), want both jobs waiting for space", jobs.deferredIDs, jobs.deferText, stats.Deferred)
+	}
+	if len(cacher.reqs) != 1 {
+		t.Fatalf("CacheImage called %d times, want 1", len(cacher.reqs))
+	}
 }

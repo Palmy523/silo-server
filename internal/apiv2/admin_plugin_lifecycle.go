@@ -7,17 +7,19 @@ import (
 	"strings"
 
 	"github.com/Silo-Server/silo-server/internal/api/handlers"
+	"github.com/Silo-Server/silo-server/internal/plugins"
 )
 
 // AdminPluginLifecycleService is the slice of *handlers.PluginHandler the
 // installation lifecycle uses: install from catalog or archive URL, partial
-// assignment, apply the recorded update, and uninstall. Every method refuses
-// the reserved builtin row and reports an unknown installation as
-// plugins.ErrInstallationNotFound.
+// assignment, apply the recorded update, restart the process, and uninstall.
+// Every method refuses the reserved builtin row and reports an unknown
+// installation as plugins.ErrInstallationNotFound.
 type AdminPluginLifecycleService interface {
 	CreateAdminPluginInstallation(context.Context, handlers.PluginInstallationCreateInput) (handlers.PluginInstallationView, error)
 	UpdateAdminPluginInstallation(context.Context, int, handlers.PluginInstallationUpdateInput) (handlers.PluginInstallationView, error)
 	ApplyAdminPluginUpdate(context.Context, int) (handlers.PluginInstallationView, error)
+	RestartAdminPluginInstallation(context.Context, int) (handlers.PluginInstallationView, error)
 	DeleteAdminPluginInstallation(context.Context, int) error
 }
 
@@ -54,17 +56,19 @@ func adminPluginLifecycleProblem(err error) error {
 	switch {
 	case errors.Is(err, handlers.ErrPluginUpdateUnavailable):
 		return NewProblem(TypeConflict, "This installation has no applicable update.")
+	case errors.Is(err, plugins.ErrInstallationDisabled):
+		return NewProblem(TypeConflict, "This installation is disabled; enable it before restarting.")
 	case errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest && apiErr.Field != "":
 		return validationProblem(locationBody+"."+apiErr.Field, codeInvalid, apiErr.Message)
 	}
 	return adminPluginMutationProblem(err)
 }
 
-func adminPluginInstallationOutput(view handlers.PluginInstallationView, err error) (*AdminPluginInstallationOutput, error) {
+func (reg *Registry) adminPluginInstallationOutput(view handlers.PluginInstallationView, err error) (*AdminPluginInstallationOutput, error) {
 	if err != nil {
 		return nil, adminPluginLifecycleProblem(err)
 	}
-	out, err := adminPluginInstallationOf(view)
+	out, err := reg.adminPluginInstallationOf(view)
 	if err != nil {
 		return nil, serviceProblem(err)
 	}
@@ -77,8 +81,9 @@ func registerAdminPluginLifecycle(reg *Registry) {
 		o.MaxBodyBytes = 64 << 10
 		return o
 	}
-	create := op(http.MethodPost, "", "createAdminPluginInstallation", "Install a plugin from a catalog repository (repository_id, plugin_id, version) or a direct archive URL, fetching over the network. An installation with the same plugin_id is stopped and replaced rather than duplicated. There is no replay identity: a lost response may follow a committed install; reconcile from the installation list and never automatically retry.", RetrySafetyNonRetryable)
+	create := op(http.MethodPost, "", "createAdminPluginInstallation", "Install a plugin from a catalog repository (repository_id, plugin_id, version) or a direct archive URL, fetching over the network. An installation with the same plugin_id is stopped and replaced rather than duplicated; an install that finds none but loses the race to create it is 409. There is no replay identity: a lost response may follow a committed install; reconcile from the installation list and never automatically retry.", RetrySafetyNonRetryable)
 	create.DefaultStatus = http.StatusCreated
+	create.Errors = append(create.Errors, http.StatusConflict)
 	Register(reg, create, func(ctx context.Context, in *AdminPluginInstallCreateInput) (*AdminPluginInstallationOutput, error) {
 		if reg.deps.AdminPluginLifecycle == nil {
 			return nil, unavailable("plugin lifecycle")
@@ -98,9 +103,9 @@ func registerAdminPluginLifecycle(reg *Registry) {
 		if !hasCatalog && strings.TrimSpace(input.ArchiveURL) == "" {
 			return nil, validationProblem(locationBody+".archive_url", codeRequired, "Supply archive_url or repository_id, plugin_id and version.")
 		}
-		return adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.CreateAdminPluginInstallation(ctx, input))
+		return reg.adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.CreateAdminPluginInstallation(ctx, input))
 	})
-	update := op(http.MethodPut, "/{id}", "updateAdminPluginInstallation", "Assign enabled and/or update_policy on one installation. Disabling stops the running plugin first. Repeating the same assignment converges on one stored row.", RetrySafetyNaturalIdempotent)
+	update := op(http.MethodPut, "/{id}", "updateAdminPluginInstallation", "Assign enabled and/or update_policy on one installation. Disabling stops the running plugin once the change is saved. Disabling the installation of the last OIDC or LDAP provider people can sign in with while auth.local_password_login is off is 409 sign_in_provider_required, and the plugin keeps running. Repeating the same assignment converges on one stored row.", RetrySafetyNaturalIdempotent)
 	update.Errors = append(update.Errors, http.StatusNotFound, http.StatusConflict)
 	Register(reg, update, func(ctx context.Context, in *AdminPluginInstallationUpdateInput) (*AdminPluginInstallationOutput, error) {
 		if reg.deps.AdminPluginLifecycle == nil {
@@ -116,9 +121,9 @@ func registerAdminPluginLifecycle(reg *Registry) {
 		if in.Body.Enabled == nil && in.Body.UpdatePolicy == nil {
 			return nil, validationProblem(locationBody, codeRequired, "Supply enabled or update_policy.")
 		}
-		return adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.UpdateAdminPluginInstallation(ctx, id, handlers.PluginInstallationUpdateInput{Enabled: in.Body.Enabled, UpdatePolicy: in.Body.UpdatePolicy}))
+		return reg.adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.UpdateAdminPluginInstallation(ctx, id, handlers.PluginInstallationUpdateInput{Enabled: in.Body.Enabled, UpdatePolicy: in.Body.UpdatePolicy}))
 	})
-	apply := op(http.MethodPost, "/{id}/update", "applyAdminPluginUpdate", "Install the recorded available version from the installation's repository, fetching over the network, and clear the marker. No applicable update is 409. There is no replay identity: a lost response may follow a committed update; reconcile from the installation and never automatically retry.", RetrySafetyNonRetryable)
+	apply := op(http.MethodPost, "/{id}/update", "applyAdminPluginUpdate", "Install the recorded available version from the installation's repository, fetching over the network, and clear the marker. No applicable update is 409, as is an update that another install of the plugin replaced while its package downloaded. There is no replay identity: a lost response may follow a committed update; reconcile from the installation and never automatically retry.", RetrySafetyNonRetryable)
 	apply.Errors = append(apply.Errors, http.StatusNotFound, http.StatusConflict)
 	Register(reg, apply, func(ctx context.Context, in *AdminPluginInstallationIDInput) (*AdminPluginInstallationOutput, error) {
 		if reg.deps.AdminPluginLifecycle == nil {
@@ -128,11 +133,23 @@ func registerAdminPluginLifecycle(reg *Registry) {
 		if p != nil {
 			return nil, p
 		}
-		return adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.ApplyAdminPluginUpdate(ctx, id))
+		return reg.adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.ApplyAdminPluginUpdate(ctx, id))
 	})
-	remove := op(http.MethodDelete, "/{id}", "deleteAdminPluginInstallation", "Stop the plugin, delete the installation row (configuration, bindings and archives cascade) and remove its files. Row delete and file removal are not one transaction and a repeat finds no row: a later 404 is not this caller's receipt; never automatically retry.", RetrySafetyNonRetryable)
+	restart := op(http.MethodPost, "/{id}/restart", "restartAdminPluginInstallation", "Stop the installation's process and, for a resident plugin (one the server supervises, such as a network access provider), start it again with a fresh failure budget; the response's runtime reports the outcome, including a launch that failed. A non-resident plugin is only stopped and launches on its next use. A disabled installation is 409. Repeating the request converges on one running process.", RetrySafetyNaturalIdempotent)
+	restart.Errors = append(restart.Errors, http.StatusNotFound, http.StatusConflict)
+	Register(reg, restart, func(ctx context.Context, in *AdminPluginInstallationIDInput) (*AdminPluginInstallationOutput, error) {
+		if reg.deps.AdminPluginLifecycle == nil {
+			return nil, unavailable("plugin lifecycle")
+		}
+		id, p := adminPluginInstallationID(in.ID)
+		if p != nil {
+			return nil, p
+		}
+		return reg.adminPluginInstallationOutput(reg.deps.AdminPluginLifecycle.RestartAdminPluginInstallation(ctx, id))
+	})
+	remove := op(http.MethodDelete, "/{id}", "deleteAdminPluginInstallation", "Delete the installation row (configuration, bindings and archives cascade), then stop the plugin and remove its files. Row delete and file removal are not one transaction and a repeat finds no row: a later 404 is not this caller's receipt; never automatically retry. Uninstalling the last OIDC or LDAP provider people can sign in with while auth.local_password_login is off is 409 sign_in_provider_required, and the plugin keeps running. While another request is changing the sign-in accounts of this plugin, the uninstall changes nothing and answers 503 dependency_unavailable with Retry-After; repeat it then.", RetrySafetyNonRetryable)
 	remove.DefaultStatus = http.StatusNoContent
-	remove.Errors = append(remove.Errors, http.StatusNotFound, http.StatusConflict)
+	remove.Errors = append(remove.Errors, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable)
 	Register(reg, remove, func(ctx context.Context, in *AdminPluginInstallationIDInput) (*struct{}, error) {
 		if reg.deps.AdminPluginLifecycle == nil {
 			return nil, unavailable("plugin lifecycle")

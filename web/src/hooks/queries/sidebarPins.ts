@@ -77,7 +77,7 @@ function useSidebarPinsOverlay() {
  * Accepts the canonical object value, the legacy JSON-string encoding, or
  * null/undefined (the contract default), and always lands on a usable map.
  */
-export function parseSidebarPins(value: unknown): SidebarPins {
+function parseSidebarPins(value: unknown): SidebarPins {
   if (value == null) return {};
   let parsed: unknown = value;
   if (typeof value === "string") {
@@ -110,7 +110,7 @@ export function parseSidebarPins(value: unknown): SidebarPins {
   return parsed as SidebarPins;
 }
 
-export function sidebarPinsToShortcuts(pins: SidebarPins): ShortcutDocument {
+function sidebarPinsToShortcuts(pins: SidebarPins): ShortcutDocument {
   return {
     items: Object.entries(pins).flatMap(([libraryId, entries]) => {
       const id = Number(libraryId);
@@ -160,23 +160,7 @@ function shortcutDocumentFromSidebarValue(value: unknown): ShortcutDocument {
   return sidebarPinsToShortcuts(parseSidebarPins(parsed));
 }
 
-export function toggleNavigationShortcut(
-  value: unknown,
-  libraryId: number,
-  pin: SidebarPin,
-): ShortcutDocument {
-  const document = shortcutDocumentFromSidebarValue(value);
-  const target = shortcutFromSidebarPin(libraryId, pin);
-  const targetKey = menuItemKey(target);
-  const exists = document.items.some((item) => menuItemKey(item) === targetKey);
-  return {
-    items: exists
-      ? document.items.filter((item) => menuItemKey(item) !== targetKey)
-      : [...document.items, target],
-  };
-}
-
-export function setNavigationShortcutPresence(
+function setNavigationShortcutPresence(
   value: unknown,
   target: ShortcutTarget,
   present: boolean,
@@ -195,41 +179,16 @@ export function setNavigationShortcutPresence(
   return { items };
 }
 
-export function toggleSidebarPins(
-  pins: SidebarPins,
-  libraryId: number,
-  pin: SidebarPin,
-): SidebarPins {
-  const key = String(libraryId);
-  const existing = pins[key] ?? [];
-  const idx = existing.findIndex((p) => p.type === pin.type && p.id === pin.id);
-
-  const nextPins = { ...pins };
-  if (idx >= 0) {
-    const next = existing.filter((_, i) => i !== idx);
-    if (next.length === 0) {
-      delete nextPins[key];
-    } else {
-      nextPins[key] = next;
-    }
-    return nextPins;
-  }
-
-  nextPins[key] = [...existing, pin];
-  return nextPins;
-}
-
 interface SidebarPinsOptimisticMutation {
   previousValue: unknown;
   previousRevision: number | null;
-  optimisticValue: SidebarPins;
   optimisticDocument: ShortcutDocument;
   item: ShortcutTarget;
   present: boolean;
   revision: number;
 }
 
-export function createSidebarPinsOptimisticMutation({
+function createSidebarPinsOptimisticMutation({
   currentValue,
   currentRevision,
   libraryId,
@@ -251,7 +210,6 @@ export function createSidebarPinsOptimisticMutation({
   return {
     previousValue: currentValue ?? null,
     previousRevision: currentRevision ?? null,
-    optimisticValue: parseSidebarPins(optimisticDocument),
     optimisticDocument,
     item,
     present,
@@ -259,7 +217,7 @@ export function createSidebarPinsOptimisticMutation({
   };
 }
 
-export function rollbackSidebarPinsOptimisticMutation({
+function rollbackSidebarPinsOptimisticMutation({
   currentRevision,
   mutation,
 }: {

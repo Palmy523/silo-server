@@ -3,6 +3,8 @@
  * Uses PlayerConfig for API base URL and auth — never imports app-specific code.
  */
 
+import { V2_CLIENT_HEADERS } from "@/api/v2/request";
+import { t } from "@/i18n";
 import type { PlayerConfig } from "./context/PlayerConfigContext";
 
 interface PlayerErrorEnvelope {
@@ -22,10 +24,44 @@ export class PlayerFetchError extends Error {
   }
 }
 
+/** Why the server ended a playback session for good. */
+export type PlaybackSessionEndReason = "ended" | "paused_timeout";
+
+function hasProblemType(error: PlayerFetchError, type: string): boolean {
+  return error.code === type || error.rawBody?.includes(`/problems/${type}"`) === true;
+}
+
 /**
- * The auth, profile and device headers every player request carries, built
- * from PlayerConfig so a host that embeds the player elsewhere keeps control
- * of them. `hasJsonBody` adds the JSON content type for a non-FormData body.
+ * Why the server answered that this playback session was ended for good, or
+ * null when it did not: 410 `playback_session_paused_timeout` when the server
+ * ended it after it stayed paused too long (the video player advertises
+ * `paused_timeout_v1`), and 410 `playback_session_ended` otherwise, as after
+ * an administrator stops a player that did not confirm the command. The
+ * player exits instead of starting a fresh session.
+ */
+export function playbackSessionEndReason(error: unknown): PlaybackSessionEndReason | null {
+  if (!(error instanceof PlayerFetchError) || error.status !== 410) return null;
+  if (hasProblemType(error, "playback_session_paused_timeout")) return "paused_timeout";
+  if (hasProblemType(error, "playback_session_ended")) return "ended";
+  return null;
+}
+
+/**
+ * Whether a failed player request may succeed if it is sent again later: the
+ * server answered 5xx, or never answered at all (network failure, timeout,
+ * abort). A 4xx is the server's considered answer and is final.
+ */
+export function isTransientPlayerRequestError(error: unknown): boolean {
+  if (error instanceof PlayerFetchError) return error.status >= 500;
+  return error instanceof TypeError || error instanceof DOMException;
+}
+
+/**
+ * The client, auth, profile and device headers every player request carries.
+ * Credentials come from PlayerConfig so a host that embeds the player
+ * elsewhere keeps control of them. The client identity is the one every web
+ * v2 request sends; the server labels playback metrics with it.
+ * `hasJsonBody` adds the JSON content type for a non-FormData body.
  */
 export function playerRequestHeaders(
   config: PlayerConfig,
@@ -33,6 +69,7 @@ export function playerRequestHeaders(
   hasJsonBody: boolean,
 ): Record<string, string> {
   const headers: Record<string, string> = {
+    ...V2_CLIENT_HEADERS,
     ...(base as Record<string, string>),
   };
   if (hasJsonBody) {
@@ -54,7 +91,7 @@ export function playerRequestHeaders(
     headers["X-Profile-Token"] = profileToken;
   }
 
-  headers["X-Silo-Device-Id"] = config.getDeviceId();
+  Object.assign(headers, config.getDeviceHeaders());
   return headers;
 }
 
@@ -126,7 +163,7 @@ export async function playerFetch<T>(
 
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
-    let message = res.statusText || "Request failed";
+    let message = res.statusText || t("web.player.error.requestFailed");
     let code: string | undefined;
 
     if (text) {

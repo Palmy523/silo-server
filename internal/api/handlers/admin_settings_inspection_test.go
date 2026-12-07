@@ -12,7 +12,7 @@ func (s *sharedAdminInspectionStore) GetAll(context.Context) (map[string]string,
 	return s.values, nil
 }
 func TestAdminSettingsInspectionRedactionDoesNotMutateStore(t *testing.T) {
-	s := &sharedAdminInspectionStore{fakeServerSettingsStore{values: map[string]string{"tmdb.api_key": "synthetic-secret", "server.log_level": "debug"}}}
+	s := &sharedAdminInspectionStore{fakeServerSettingsStore{values: map[string]string{"tmdb.api_key": "synthetic-secret", "ai.chatgpt.credentials": `{"refresh_token":"synthetic"}`, "server.log_level": "debug"}}}
 	h := &AdminHandler{SettingsRepo: s}
 	for _, effective := range []bool{false, true} {
 		values, err := h.InspectAdminSettings(t.Context(), effective)
@@ -21,6 +21,9 @@ func TestAdminSettingsInspectionRedactionDoesNotMutateStore(t *testing.T) {
 		}
 		if _, ok := values["tmdb.api_key"]; ok {
 			t.Fatal("secret returned")
+		}
+		if _, ok := values["ai.chatgpt.credentials"]; ok {
+			t.Fatal("ChatGPT credentials returned")
 		}
 		if s.values["tmdb.api_key"] != "synthetic-secret" {
 			t.Fatal("shared store mutated")

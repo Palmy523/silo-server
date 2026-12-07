@@ -1,6 +1,6 @@
 # Deterministic, Cross-Server `content_id`
 
-**Status:** Implemented (branch `feat/deterministic-content-id`)
+**Status:** Implemented
 **Scope:** catalog / scanner / metadata
 **Key code:** `internal/contentid`, `internal/metadata/service.go`,
 `internal/catalog/history_source.go`,
@@ -9,7 +9,7 @@
 
 This is the dev-facing reference for *why* `content_id` is what it is and *how*
 it works. It merges the original design spec, the implementation notes, and the
-PR write-up into one place.
+write-up into one place.
 
 ---
 
@@ -45,7 +45,7 @@ stored as **`text COLLATE "C"`**:
 | Series | `series-tvdb-296762` |
 | Season | `season-tvdb-296762-1` |
 | Episode | `episode-tvdb-296762-1-5` |
-| Unmatched / local | `local-<128-bit path hash, hex>` |
+| Unmatched / local | `local-<112-bit path hash, hex>` |
 
 Why this shape:
 
@@ -133,6 +133,16 @@ movie-tmdb-228064         →   movie-tmdb-228064   (movies/series: unchanged)
 This is relied on by the hot watch-history query (§5). The format must never
 break it. (`contentid.SeriesIDFromContentID` is the canonical transform.)
 
+The numbers are the ones the episode had when its row was created. When an
+admin changes the series' episode order, episode rows take new numbers but
+keep their content IDs, so user state, Jellyfin item IDs and offline clients
+keep addressing the same episode; an ID's numbers can then differ from the
+episode's current ones, so never parse them for the episode's place. A new
+episode whose composed ID another row holds takes a generated ID, which names
+no series: readers fall back to `episodes.series_id`, as for any unanchored
+episode. Re-anchoring a series (`ReanchorEpisodeID`) keeps each episode ID's
+own numbers ([episode-ordering.md](episode-ordering.md)).
+
 ### Where the anchor comes from
 
 For tagged libraries the IDs are in the folder/file name
@@ -150,10 +160,11 @@ replacement — keep the full provider-ID set indexed.
 | ---- | ------- | ------- |
 | Derivation core | `internal/contentid/contentid.go` | `ForMovie`/`ForSeries`/`ForSeason`/`ForEpisode`/`ForLocal`, `SeriesIDFromContentID`, `IsProviderAnchored`/`IsLocal`, `SchemeVersion`, frozen precedence, normalization. |
 | Generation wiring | `internal/metadata/service.go` | `deriveLogicalContentID`/`deriveSeasonContentID`/`deriveEpisodeContentID` replace `idgen.NextID()` at every mint site (skeleton, provider-match, explicit/implicit seasons, episodes, scanner fallback). |
-| Re-ID on match | `internal/metadata/canonicalize.go` | Promotes a `local-` placeholder to its deterministic id at first confirmed match. |
+| Re-ID on match | `internal/metadata/canonicalize.go` | Promotes a `local-` placeholder to its deterministic id at first confirmed match, and moves a corrected match to the id its new identity derives. |
 | Hot query | `internal/catalog/history_source.go` | Watch-history `display_id` resolves the show via the string transform for anchored episodes; skips the `episodes_pkey` probe. |
 | Value-remap migration | `migrations/sql/20260612130000_deterministic_content_id.sql` | Collision-safe Sonyflake → structured remap across the whole reference graph + `COLLATE "C"`, with rollback. |
 | Online re-ID migration | `migrations/sql/20260614120000_content_id_online_reid.sql` | Adds `silo_rename_content_id` + `ON UPDATE CASCADE` to the content-id FK family. |
+| Bulk re-ID function | `migrations/sql/20261004211822_add_bulk_content_id_rename.sql` | Adds `silo_rename_content_ids(from[], to[])`, which moves a series and its children in one pass, and makes `silo_rename_content_id` a wrapper around it. |
 
 ### Generation: determinism at scan time
 
@@ -163,6 +174,10 @@ tags mint the same id with no provider API call. This is the primary target
 (Radarr/Sonarr/Plex-tagged libraries). Untagged new items get a path-derived
 `local-` id keyed on the **file path** (not the folder), so distinct pre-merge
 skeletons in a shared folder stay separate while being stable across rescans.
+A flat series (episode files directly in a series library root, in one resolved
+scanner group) instead hashes `group:<folder id>:<group key version>:<group key>`
+into its `local-` id, so episodes matched on different nodes converge on one
+series item.
 
 Same-server convergence is preserved by the existing dedup
 (`findExistingByProviderIDs`) plus `UpsertTx`'s
@@ -196,10 +211,69 @@ rest of mergeAndPersist runs with the corrected id
 
 The guard is a single `IsLocal` prefix check, so tagged content and all refreshes
 pay nothing; the promotion is self-healing (a partial run re-runs on the next
-match). The rename primitive `silo_rename_content_id` reuses the migration's
-catalog-driven column enumeration so the two stay in lockstep.
-`ON UPDATE CASCADE` only fires when a `content_id` actually changes (essentially
-never outside this promotion), so there is no steady-state cost.
+match). The rename primitive `silo_rename_content_ids` reuses the migration's
+catalog-driven column enumeration so the two stay in lockstep;
+`silo_rename_content_id` is a single-pair wrapper around it.
+`ON UPDATE CASCADE` only fires when a `content_id` actually changes (at this
+promotion and at a corrected-match re-anchor), so there is no steady-state cost.
+
+### Merging onto the owner of a provider ID
+
+A match can merge an item into another item that already holds one of its
+provider IDs (`findExistingByProviderIDs`): a provisional item at its match, a
+new item's dedup, and a provider-ID unique conflict at persist all do, and a
+scanned file links to the matched item that holds one of its folder's tagged
+IDs. Sharing an ID is not enough. The two items must also agree on the first ID
+both carry, in the order the item type's content ID anchors
+(`identityProviderIDsContradict`, `contentid.AnchorPrecedence`): TMDB, IMDb,
+then TVDB for a movie; TVDB, TMDB, then IMDb for a series. Provider cross-ID
+mappings are community-edited and sometimes list one TVDB or IMDb ID on two
+neighboring titles, and merging on such an ID folded a folder tagged
+`[tmdb-125249]` into `movie-tmdb-43506` (issue #2263).
+
+When the items disagree and the item that already holds the shared ID is
+matched, it keeps the ID, and the other item is persisted without it
+(`recoverProviderIDConflict` logs `left a provider ID with the other title that
+holds it`). A holder that is not yet matched gives up its provider IDs instead,
+as for any provisional owner. When the tag lookup refuses an item, the file
+links to the matched item at the tags' own content ID if there is one, and
+gets a new provisional item otherwise. The anchoring ID decides first, so a movie whose TVDB mapping
+changed since it first matched still merges on its TMDB ID, and a series whose
+TMDB mapping changed still merges on its TVDB ID.
+
+### Re-anchor on a corrected match
+
+An item matched to the wrong title sits on that title's id, for example
+`series-tvdb-73244` for a show that is really `series-tvdb-78107`. Left there,
+the real `73244` show would merge into it when it is scanned in. So the same
+gate re-anchors a provider-anchored item when its identity is corrected: an
+Identify whose choice rejects the provider ID the item is anchored on
+(`identityChoiceCorrects`), a manual refresh after an NFO `<uniqueid>` fix, or
+an initial match whose NFO IDs replaced the folder-tag IDs the scanner
+anchored the skeleton on (the NFO's IDs must resolve first; see
+[local NFO metadata](local-nfo-metadata.md#identity-hint-first-never-candidate-first)).
+An Identify that confirms or extends the match, or only replaces an anchor
+already recorded as stale (no other title can claim a dead ID), keeps the id,
+as does every scheduled refresh.
+
+A re-anchored series takes along the season and episode ids composed from its
+old anchor (`episode-tvdb-73244-1-2` becomes `episode-tvdb-78107-1-2`) in the
+same transaction, so the old anchor's show can mint them again. Children on
+Sonyflake ids keep them. A child whose new id is already taken by another
+series moves to a fresh Sonyflake id, and the move is logged; it never stays in
+the old anchor's namespace.
+
+Per-user rows outlive a deleted item, so a profile can already hold a row on a
+new id. `silo_rename_content_ids` merges such a row instead of failing the move:
+watch progress keeps the newer row, and every other unique-keyed table keeps
+the row already on the new id, the same policies `internal/catalog/reattribute`
+applies to a merge.
+
+When the corrected id already belongs to an item, the series merges into it
+instead (`rebindItemToExistingItem`). Episode state moves to the target episode
+with the same season and episode number. A wrong-anchor episode the target
+lacks moves its state to the id the target composes for it, which the target's
+episode takes when a scan creates it.
 
 ### The migration
 
@@ -232,11 +306,20 @@ Provider-derived IDs are pure ASCII, but `content_id` inherits the DB default
 - For **equality / hash joins** (the watch-history join), `en_US.utf8` is
   deterministic so PostgreSQL already compares raw bytes — collation is
   irrelevant.
+- **Mixed collations are not.** A join between a `C` column and a column in the
+  default collation compares under one of the two, and a B-tree index in the
+  other cannot answer it, even for equality: the join falls back to filtering a
+  scan of the other table for each row. So every column with a foreign key to
+  `media_items`, `seasons` or `episodes` is `C` too, and a new table must declare
+  it. `TestContentIDFamilyReferencesUseCCollationPostgres` checks those foreign
+  keys, and migration `20261104070617_content_id_references_c_collation` moved
+  the ten tables created without it. Soft references without a foreign key are
+  neither moved nor checked; give one `COLLATE "C"` before joining on it.
 - For **ordering** comparisons (B-tree descent on PK probes, `ORDER BY`, range
   scans), `en_US.utf8` invokes libc `strcoll` while `C` is a plain `memcmp`.
 - Structured keys share long prefixes (`episode-tvdb-296762-…`), which makes
   `strcoll` *worse* than on 18-digit Sonyflake strings — so a structured key
-  under `en_US.utf8` is *slower* than the status quo. Under `C` it's ~3–5×
+  under `en_US.utf8` is *slower* than Sonyflake. Under `C` it's ~3–5×
   faster.
 
 So `COLLATE "C"` is load-bearing, not a free upgrade.
@@ -257,31 +340,29 @@ profile's *entire* history. Two facts:
 
 The remaining `JOIN media_items` stays — it's for access/library filtering, not
 the show id. Reducing full-history scans to O(page) for the heaviest profiles is
-follow-up work (a per-`(profile, display_id)` summary table), not part of this
-change.
+follow-up work (a per-`(profile, display_id)` summary table).
 
 ---
 
-## 6. Performance — measured at production scale
+## 6. Performance
 
-Measured on an isolated, prod-tuned PostgreSQL 18 instance (`shared_buffers=4GB`)
-loaded with an **exact-cardinality copy of production**: 184k items, 1.93M
-episodes, 775k watch-history rows / 1,622 profiles. "Before" reproduces
-production today (Sonyflake, `en_US.utf8`); "after" applies the structured-key
-remap + `COLLATE "C"`. **Every metric improves.**
+Measured on an isolated PostgreSQL 18 instance (`shared_buffers=4GB`) loaded with
+a production-sized catalog and watch history. "Before" is the Sonyflake scheme
+under `en_US.utf8`; "after" applies the structured-key remap + `COLLATE "C"`.
+**Every metric improves.**
 
-**`content_id` index-probe cost** — 300k forced point lookups over 1.9M keys:
+**`content_id` index-probe cost** — forced point lookups over the episode keys:
 
 The last three columns are *why* the faster schemes were rejected: speed alone
 isn't the goal — the scheme has to carry the properties the whole feature exists
 for. ✓ = has the property, ✗ = lacks it.
 
-| Key scheme | Index size | µs / probe | vs today | Cross-server deterministic | Zero-join show transform | Human-readable |
-| ---------- | ---------- | ---------- | -------- | :------------------------: | :----------------------: | :------------: |
-| Sonyflake text, `en_US.utf8` *(today)* | 74 MB | 5.05 | 1.00× | ✗ | ✗ | ✗ |
-| 128-bit hash `bytea(16)` | 74 MB | 1.80 | 2.81× | ✓ | ✗ | ✗ |
-| `bigint` surrogate | 41 MB | 1.23 | 4.11× | ✗ | ✗ | ✗ |
-| **Structured + `COLLATE "C"` (this PR)** | 84 MB | **1.86** | **2.71×** | ✓ | ✓ | ✓ |
+| Key scheme | Index size vs Sonyflake | µs / probe | vs Sonyflake | Cross-server deterministic | Zero-join show transform | Human-readable |
+| ---------- | ----------------------- | ---------- | ------------ | :------------------------: | :----------------------: | :------------: |
+| Sonyflake text, `en_US.utf8` | 1.00× | 5.05 | 1.00× | ✗ | ✗ | ✗ |
+| 128-bit hash `bytea(16)` | 1.00× | 1.80 | 2.81× | ✓ | ✗ | ✗ |
+| `bigint` surrogate | 0.55× | 1.23 | 4.11× | ✗ | ✗ | ✗ |
+| **Structured + `COLLATE "C"`** | 1.14× | **1.86** | **2.71×** | ✓ | ✓ | ✓ |
 
 The structured key lands within 3% of a 128-bit hash and is the **only all-✓
 row**. The two faster schemes each give up something load-bearing:
@@ -290,20 +371,20 @@ row**. The two faster schemes each give up something load-bearing:
   key), but an opaque digest can't be string-transformed, so episode→series
   needs a catalog join (no zero-join hot path), and it isn't legible in logs,
   URLs, or `psql`.
-- **`bigint` surrogate** is just the status quo's narrow integer: fast because
-  it's 8 bytes, but per-server (not reproducible elsewhere), no embedded anchor
-  to transform, and not meaningful to a human.
+- **`bigint` surrogate** is just the Sonyflake scheme's narrow integer: fast
+  because it's 8 bytes, but per-server (not reproducible elsewhere), no embedded
+  anchor to transform, and not meaningful to a human.
 
-Index grows ~14% (84 vs 74 MB), immaterial.
+The index grows ~14% over Sonyflake, immaterial.
 
-**Real history-page query** — heaviest profile (25,384 rows):
+**Real history-page query** — the profile with the largest watch history:
 
 | State | Latency | `episodes_pkey` probes | Speedup |
 | ----- | ------- | ---------------------- | ------- |
-| Before | 385 ms | 25,348 | 1.00× |
-| **This PR** | **150 ms** | **2,775** | **2.57×** |
+| Before | 385 ms | baseline | 1.00× |
+| **Structured + `COLLATE "C"`** | **150 ms** | **~9× fewer** | **2.57×** |
 
-**Concurrency** (`pgbench`, 150 real profiles): at 100 concurrent users,
+**Concurrency** (`pgbench` across a sample of profiles): at 100 concurrent users,
 **311 ms / 321 tps → 181 ms / 551 tps** — 1.7× throughput, 42% lower tail
 latency. Comparison cost is pure CPU, so cheaper `COLLATE "C"` comparisons raise
 the throughput ceiling under load.
@@ -334,9 +415,9 @@ are the robust result, not absolute tps.*
   (`sha256(path)[:14]`) so a `local-` id packs losslessly into a compat UUID
   (see below).
 - **Client-visible id churn.** `jellycompat` encodes `content_id` into the
-  client-facing UUID, so item ids seen by Android/Apple/Jellyfin clients change at
-  migration (caches/resume keyed on item id reset once). **silo-android** and
-  **silo-apple** should be made aware; server-side state is fully remapped. The
+  client-facing UUID, so the item ids Android, Apple, and Jellyfin clients saw
+  changed once, at the migration: client caches and resume state keyed on item
+  id reset that one time, while server-side state was fully remapped. The
   encoding is *reversible* — a structured or local `content_id` is bit-packed
   into the UUID (`contentid.Pack`/`Unpack`), not hashed into a lookup table — so
   a compat item id decodes by pure computation and is stable across server

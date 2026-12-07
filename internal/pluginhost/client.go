@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	sdkmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 )
 
@@ -21,6 +22,8 @@ var (
 
 type Client struct {
 	installationID int
+	startSeq       uint64
+	ingressToken   string
 	manifest       *pluginv1.PluginManifest
 	rpc            *sdkruntime.Client
 	capabilities   map[string]*pluginv1.CapabilityDescriptor
@@ -29,8 +32,13 @@ type Client struct {
 	unhealthy bool
 }
 
+func (c *Client) StartSeq() uint64 { return c.startSeq }
+
 type MetadataProviderClient struct {
-	client  pluginv1.MetadataProviderClient
+	client pluginv1.MetadataProviderClient
+	// orders serves ListEpisodeOrders; nil when the capability does not
+	// declare the episode_orders metadata key.
+	orders  pluginv1.EpisodeOrdersClient
 	timeout time.Duration
 }
 
@@ -69,8 +77,28 @@ type EventConsumerClient struct {
 	timeout time.Duration
 }
 
+// NotificationChannelClient drives one plugin's notification_channel.v1
+// capabilities. The caller bounds each call; the notification system sets
+// the timeouts the SDK documents.
+type NotificationChannelClient struct {
+	client       pluginv1.NotificationChannelClient
+	capabilityID string
+}
+
+// IssueTrackerClient drives one plugin's issue_tracker.v1 capability. Each
+// call carries the capability id and is bounded by DefaultIssueTrackerTimeout
+// unless the caller set a shorter deadline.
+type IssueTrackerClient struct {
+	client       pluginv1.IssueTrackerClient
+	messages     pluginv1.IssueTrackerMessagesClient
+	capabilityID string
+	timeout      time.Duration
+}
+
 type AuthProviderClient struct {
 	client  pluginv1.AuthProviderClient
+	checks  pluginv1.AuthProviderChecksClient
+	network pluginv1.NetworkIdentityAuthClient
 	timeout time.Duration
 }
 
@@ -82,10 +110,33 @@ type HTTPRoutesClient struct {
 type WatchSyncProviderClient struct {
 	client              pluginv1.WatchSyncProviderClient
 	deviceAuthorization pluginv1.WatchSyncDeviceAuthorizationServiceClient
+	customLists         pluginv1.WatchSyncCustomListServiceClient
 	timeout             time.Duration
 }
 
-func newClient(installationID int, rpc *sdkruntime.Client, manifest *pluginv1.PluginManifest) *Client {
+// NetworkAccessProviderClient drives one network_access_provider.v1 instance.
+type NetworkAccessProviderClient struct {
+	ingressToken string
+	client       pluginv1.NetworkAccessProviderClient
+	timeout      time.Duration
+}
+
+// ConfigurationChecksClient drives a plugin's ConfigurationChecks service.
+type ConfigurationChecksClient struct {
+	client  pluginv1.ConfigurationChecksClient
+	timeout time.Duration
+}
+
+// NewConfigurationChecksClient wraps a configuration checks connection with
+// the default timeout for tests outside pluginhost.
+func NewConfigurationChecksClient(client pluginv1.ConfigurationChecksClient) *ConfigurationChecksClient {
+	return &ConfigurationChecksClient{client: client, timeout: DefaultConfigurationCheckTimeout}
+}
+
+// IngressToken identifies the process that answers these provider RPCs.
+func (c *NetworkAccessProviderClient) IngressToken() string { return c.ingressToken }
+
+func newClient(installationID int, rpc *sdkruntime.Client, manifest *pluginv1.PluginManifest, startSeq uint64) *Client {
 	capabilities := make(map[string]*pluginv1.CapabilityDescriptor, len(manifest.GetCapabilities()))
 	for _, capability := range manifest.GetCapabilities() {
 		capabilities[capabilityKey(capability.GetType(), capability.GetId())] = capability
@@ -93,14 +144,15 @@ func newClient(installationID int, rpc *sdkruntime.Client, manifest *pluginv1.Pl
 
 	return &Client{
 		installationID: installationID,
-		manifest:       proto.Clone(manifest).(*pluginv1.PluginManifest),
+		startSeq:       startSeq,
+		manifest:       proto.CloneOf(manifest),
 		rpc:            rpc,
 		capabilities:   capabilities,
 	}
 }
 
 func (c *Client) Manifest() *pluginv1.PluginManifest {
-	return proto.Clone(c.manifest).(*pluginv1.PluginManifest)
+	return proto.CloneOf(c.manifest)
 }
 
 func (c *Client) Capabilities() []*pluginv1.CapabilityDescriptor {
@@ -109,7 +161,7 @@ func (c *Client) Capabilities() []*pluginv1.CapabilityDescriptor {
 
 	result := make([]*pluginv1.CapabilityDescriptor, 0, len(c.capabilities))
 	for _, capability := range c.capabilities {
-		result = append(result, proto.Clone(capability).(*pluginv1.CapabilityDescriptor))
+		result = append(result, proto.CloneOf(capability))
 	}
 	return result
 }
@@ -118,10 +170,17 @@ func (c *Client) MetadataProvider(capabilityID string) (*MetadataProviderClient,
 	if err := c.requireCapability("metadata_provider.v1", capabilityID); err != nil {
 		return nil, err
 	}
-	return &MetadataProviderClient{
+	client := &MetadataProviderClient{
 		client:  c.rpc.MetadataProvider(),
 		timeout: DefaultMetadataTimeout,
-	}, nil
+	}
+	c.mu.RLock()
+	descriptor := c.capabilities[capabilityKey("metadata_provider.v1", capabilityID)]
+	c.mu.RUnlock()
+	if sdkmanifest.MetadataProviderSupportsEpisodeOrders(descriptor) {
+		client.orders = c.rpc.EpisodeOrders()
+	}
+	return client, nil
 }
 
 func (c *Client) ImageResolver(capabilityID string) (*ImageResolverClient, error) {
@@ -132,6 +191,12 @@ func (c *Client) ImageResolver(capabilityID string) (*ImageResolverClient, error
 		client:  c.rpc.ImageResolver(),
 		timeout: DefaultMetadataTimeout,
 	}, nil
+}
+
+// NewMarkerProviderClient wraps a marker provider connection with the default
+// call timeout, for callers that hold the gRPC client directly.
+func NewMarkerProviderClient(client pluginv1.MarkerProviderClient) *MarkerProviderClient {
+	return &MarkerProviderClient{client: client, timeout: DefaultMarkerProviderTimeout}
 }
 
 func (c *Client) MarkerProvider(capabilityID string) (*MarkerProviderClient, error) {
@@ -194,12 +259,29 @@ func (c *Client) EventConsumer(capabilityID string) (*EventConsumerClient, error
 	}, nil
 }
 
+func (c *Client) NotificationChannel(capabilityID string) (*NotificationChannelClient, error) {
+	if err := c.requireCapability("notification_channel.v1", capabilityID); err != nil {
+		return nil, err
+	}
+	return &NotificationChannelClient{client: c.rpc.NotificationChannel(), capabilityID: capabilityID}, nil
+}
+
+func (c *Client) IssueTracker(capabilityID string) (*IssueTrackerClient, error) {
+	if err := c.requireCapability("issue_tracker.v1", capabilityID); err != nil {
+		return nil, err
+	}
+	return &IssueTrackerClient{client: c.rpc.IssueTracker(), messages: c.rpc.IssueTrackerMessages(), capabilityID: capabilityID,
+		timeout: DefaultIssueTrackerTimeout}, nil
+}
+
 func (c *Client) AuthProvider(capabilityID string) (*AuthProviderClient, error) {
 	if err := c.requireCapability("auth_provider.v1", capabilityID); err != nil {
 		return nil, err
 	}
 	return &AuthProviderClient{
 		client:  c.rpc.AuthProvider(),
+		checks:  c.rpc.AuthProviderChecks(),
+		network: c.rpc.NetworkIdentityAuth(),
 		timeout: DefaultAuthTimeout,
 	}, nil
 }
@@ -221,8 +303,47 @@ func (c *Client) WatchSyncProvider(capabilityID string) (*WatchSyncProviderClien
 	return &WatchSyncProviderClient{
 		client:              c.rpc.WatchSyncProvider(),
 		deviceAuthorization: c.rpc.WatchSyncDeviceAuthorization(),
+		customLists:         c.rpc.WatchSyncCustomLists(),
 		timeout:             DefaultWatchSyncTimeout,
 	}, nil
+}
+
+// NetworkAccessProvider returns the typed client for the plugin's
+// network_access_provider.v1 capability.
+func (c *Client) NetworkAccessProvider(capabilityID string) (*NetworkAccessProviderClient, error) {
+	if err := c.requireCapability("network_access_provider.v1", capabilityID); err != nil {
+		return nil, err
+	}
+	return &NetworkAccessProviderClient{
+		client:       c.rpc.NetworkAccessProvider(),
+		ingressToken: c.ingressToken,
+		timeout:      DefaultNetworkAccessTimeout,
+	}, nil
+}
+
+// ConfigurationChecks returns the typed client for the plugin's
+// ConfigurationChecks service when its manifest declares support.
+func (c *Client) ConfigurationChecks() (*ConfigurationChecksClient, error) {
+	c.mu.RLock()
+	unhealthy := c.unhealthy
+	c.mu.RUnlock()
+	if unhealthy {
+		return nil, ErrPluginUnhealthy
+	}
+	if !sdkmanifest.SupportsConfigurationCheck(c.manifest) {
+		return nil, fmt.Errorf("%w: %s", ErrCapabilityNotFound, sdkmanifest.ConfigurationCheckKey)
+	}
+	return &ConfigurationChecksClient{
+		client:  c.rpc.ConfigurationChecks(),
+		timeout: DefaultConfigurationCheckTimeout,
+	}, nil
+}
+
+// TestConfiguration asks the plugin to validate staged global configuration.
+func (c *ConfigurationChecksClient) TestConfiguration(ctx context.Context, req *pluginv1.TestConfigurationRequest) (*pluginv1.TestConfigurationResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.TestConfiguration(callCtx, req)
 }
 
 func (c *Client) markUnhealthy() {
@@ -268,6 +389,21 @@ func (c *MetadataProviderClient) GetSeasons(ctx context.Context, req *pluginv1.G
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
 	return c.client.GetSeasons(callCtx, req)
+}
+
+// SupportsEpisodeOrders reports whether the provider lists episode orders
+// and serves the ordering field of GetSeasons and GetEpisodes.
+func (c *MetadataProviderClient) SupportsEpisodeOrders() bool { return c.orders != nil }
+
+// ListEpisodeOrders lists the series' episode orders. A provider without
+// the capability answers ErrCapabilityNotFound.
+func (c *MetadataProviderClient) ListEpisodeOrders(ctx context.Context, req *pluginv1.ListEpisodeOrdersRequest) (*pluginv1.ListEpisodeOrdersResponse, error) {
+	if c.orders == nil {
+		return nil, fmt.Errorf("%w: %s", ErrCapabilityNotFound, sdkmanifest.EpisodeOrdersKey)
+	}
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.orders.ListEpisodeOrders(callCtx, req)
 }
 
 func (c *MetadataProviderClient) GetEpisodes(ctx context.Context, req *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
@@ -336,10 +472,20 @@ func (c *ScheduledTaskClient) Run(ctx context.Context, req *pluginv1.RunSchedule
 	return c.client.Run(callCtx, req)
 }
 
+// PollChanges calls the plugin with the host's per-call deadline. When the
+// call fails because that deadline passed or the caller canceled, the returned
+// error also wraps the context error, so callers can tell a host-side timeout
+// or cancellation (errors.Is) from a status code the plugin chose itself.
 func (c *ScanSourceClient) PollChanges(ctx context.Context, req *pluginv1.PollChangesRequest) (*pluginv1.PollChangesResponse, error) {
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
-	return c.client.PollChanges(callCtx, req)
+	resp, err := c.client.PollChanges(callCtx, req)
+	if err != nil {
+		if ctxErr := callCtx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return resp, err
 }
 
 func (c *RequestRouterClient) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
@@ -372,6 +518,88 @@ func (c *RequestRouterClient) Validate(ctx context.Context, req *pluginv1.Valida
 	return c.client.Validate(callCtx, req)
 }
 
+// CreateIssue files an issue, or finds the one filed for the same Silo issue.
+func (c *IssueTrackerClient) CreateIssue(ctx context.Context, req *pluginv1.CreateTrackerIssueRequest) (*pluginv1.CreateTrackerIssueResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.CreateIssue(callCtx, req)
+}
+
+// FindIssue looks up the issue filed for a Silo issue, filing nothing.
+func (c *IssueTrackerClient) FindIssue(ctx context.Context, req *pluginv1.FindTrackerIssueRequest) (*pluginv1.FindTrackerIssueResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.FindIssue(callCtx, req)
+}
+
+// GetIssues reads the status of issues filed earlier.
+func (c *IssueTrackerClient) GetIssues(ctx context.Context, req *pluginv1.GetTrackerIssuesRequest) (*pluginv1.GetTrackerIssuesResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.GetIssues(callCtx, req)
+}
+
+// SetIssueStatus opens or resolves an issue filed earlier.
+func (c *IssueTrackerClient) SetIssueStatus(ctx context.Context, req *pluginv1.SetTrackerIssueStatusRequest) (*pluginv1.SetTrackerIssueStatusResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.SetIssueStatus(callCtx, req)
+}
+
+// PostMessage relays a Silo comment to an issue filed earlier, on the
+// separate IssueTrackerMessages service. Call it only for a capability that
+// declares relays_messages.
+func (c *IssueTrackerClient) PostMessage(ctx context.Context, req *pluginv1.PostTrackerMessageRequest) (*pluginv1.PostTrackerMessageResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.messages.PostMessage(callCtx, req)
+}
+
+// GetMessages reads the tracker's messages on an issue after a cursor, on
+// IssueTrackerMessages. Call it only for a capability that declares
+// relays_messages.
+func (c *IssueTrackerClient) GetMessages(ctx context.Context, req *pluginv1.GetTrackerMessagesRequest) (*pluginv1.GetTrackerMessagesResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.messages.GetMessages(callCtx, req)
+}
+
+// TestConnection checks that the tracker answers with a connection.
+func (c *IssueTrackerClient) TestConnection(ctx context.Context, req *pluginv1.TestTrackerConnectionRequest) (*pluginv1.TestTrackerConnectionResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.TestConnection(callCtx, req)
+}
+
+// Validate checks a connection's settings without contacting the tracker.
+func (c *IssueTrackerClient) Validate(ctx context.Context, req *pluginv1.ValidateTrackerConnectionRequest) (*pluginv1.ValidateTrackerConnectionResponse, error) {
+	req.CapabilityId = c.capabilityID
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.Validate(callCtx, req)
+}
+
+// ValidateDestination asks the plugin whether a destination's settings
+// work. The request names this client's capability.
+func (c *NotificationChannelClient) ValidateDestination(ctx context.Context, req *pluginv1.ValidateNotificationDestinationRequest) (*pluginv1.ValidateNotificationDestinationResponse, error) {
+	req.CapabilityId = c.capabilityID
+	return c.client.ValidateDestination(ctx, req)
+}
+
+// SendNotification asks the plugin to deliver one message. The request
+// names this client's capability.
+func (c *NotificationChannelClient) SendNotification(ctx context.Context, req *pluginv1.SendNotificationRequest) (*pluginv1.SendNotificationResponse, error) {
+	req.CapabilityId = c.capabilityID
+	return c.client.SendNotification(ctx, req)
+}
+
 func (c *EventConsumerClient) HandleEvent(ctx context.Context, req *pluginv1.HandleEventRequest) (*pluginv1.HandleEventResponse, error) {
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
@@ -394,6 +622,39 @@ func (c *AuthProviderClient) ExchangeCode(ctx context.Context, req *pluginv1.Exc
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
 	return c.client.ExchangeCode(callCtx, req)
+}
+
+// TestConnection asks the plugin to test staged settings. Plugins built
+// before SDK v0.22.0 answer codes.Unimplemented.
+func (c *AuthProviderClient) TestConnection(ctx context.Context, req *pluginv1.AuthTestConnectionRequest) (*pluginv1.AuthTestConnectionResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.checks.TestConnection(callCtx, req)
+}
+
+// CheckAccount re-checks one account with the provider. Plugins built
+// before SDK v0.22.0 answer codes.Unimplemented.
+func (c *AuthProviderClient) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountRequest) (*pluginv1.CheckAccountResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.checks.CheckAccount(callCtx, req)
+}
+
+// AuthenticatePeer asks a network provider who the overlay peer of a request
+// it proxied is. Plugins without the "network" auth mode answer
+// codes.Unimplemented.
+func (c *AuthProviderClient) AuthenticatePeer(ctx context.Context, req *pluginv1.AuthenticatePeerRequest) (*pluginv1.AuthenticateResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.network.AuthenticatePeer(callCtx, req)
+}
+
+// EndSessionUrl asks the plugin for the provider logout URL. Plugins built
+// before SDK v0.22.0 answer codes.Unimplemented.
+func (c *AuthProviderClient) EndSessionUrl(ctx context.Context, req *pluginv1.AuthEndSessionUrlRequest) (*pluginv1.AuthEndSessionUrlResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.checks.EndSessionUrl(callCtx, req)
 }
 
 func (c *HTTPRoutesClient) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*pluginv1.HandleHTTPResponse, error) {
@@ -420,6 +681,22 @@ func (c *WatchSyncProviderClient) PollDeviceAuthorization(ctx context.Context, r
 	return c.deviceAuthorization.Poll(callCtx, req)
 }
 
+// ListCustomLists asks for the lists of the connected account. Plugins that
+// don't set provides_custom_lists answer codes.Unimplemented.
+func (c *WatchSyncProviderClient) ListCustomLists(ctx context.Context, req *pluginv1.WatchSyncCustomListServiceListCustomListsRequest) (*pluginv1.WatchSyncCustomListServiceListCustomListsResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.customLists.ListCustomLists(callCtx, req)
+}
+
+// ListCustomListItems asks for one page of a list's items. Plugins that
+// don't set provides_custom_lists answer codes.Unimplemented.
+func (c *WatchSyncProviderClient) ListCustomListItems(ctx context.Context, req *pluginv1.WatchSyncCustomListServiceListCustomListItemsRequest) (*pluginv1.WatchSyncCustomListServiceListCustomListItemsResponse, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.customLists.ListCustomListItems(callCtx, req)
+}
+
 func (c *WatchSyncProviderClient) RefreshCredentials(ctx context.Context, req *pluginv1.WatchSyncRefreshCredentialsRequest) (*pluginv1.WatchSyncCredentialResponse, error) {
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
@@ -442,6 +719,24 @@ func (c *WatchSyncProviderClient) ListRemoteState(ctx context.Context, req *plug
 	callCtx, cancel := ensureDeadline(ctx, c.timeout)
 	defer cancel()
 	return c.client.ListRemoteState(callCtx, req)
+}
+
+func (c *NetworkAccessProviderClient) Connect(ctx context.Context, req *pluginv1.NetworkAccessConnectRequest) (*pluginv1.NetworkAccessStatus, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.Connect(callCtx, req)
+}
+
+func (c *NetworkAccessProviderClient) Disconnect(ctx context.Context, req *pluginv1.NetworkAccessDisconnectRequest) (*pluginv1.NetworkAccessStatus, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.Disconnect(callCtx, req)
+}
+
+func (c *NetworkAccessProviderClient) GetStatus(ctx context.Context, req *pluginv1.NetworkAccessGetStatusRequest) (*pluginv1.NetworkAccessStatus, error) {
+	callCtx, cancel := ensureDeadline(ctx, c.timeout)
+	defer cancel()
+	return c.client.GetStatus(callCtx, req)
 }
 
 func ensureDeadline(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

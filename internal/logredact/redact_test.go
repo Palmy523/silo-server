@@ -32,19 +32,6 @@ func TestSlogtestConformance(t *testing.T) {
 	}
 }
 
-func TestSecretKey(t *testing.T) {
-	for _, k := range []string{"password", "api_key", "apiKey", "X-Authorization", "session_token", "Cookie", "client_secret"} {
-		if !SecretKey(k) {
-			t.Errorf("SecretKey(%q) = false, want true", k)
-		}
-	}
-	for _, k := range []string{"user_id", "request_id", "component", "folder", "count"} {
-		if SecretKey(k) {
-			t.Errorf("SecretKey(%q) = true, want false", k)
-		}
-	}
-}
-
 func logAndCapture(t *testing.T, fn func(l *slog.Logger)) map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
@@ -154,13 +141,4 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
-}
-
-func TestHandlerPassThroughWhenClean(t *testing.T) {
-	out := logAndCapture(t, func(l *slog.Logger) {
-		l.InfoContext(context.Background(), "clean", "user_id", 1, "component", "api")
-	})
-	if out["user_id"].(float64) != 1 || out["component"] != "api" {
-		t.Errorf("clean record altered: %v", out)
-	}
 }

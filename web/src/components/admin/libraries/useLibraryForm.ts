@@ -8,15 +8,18 @@ import {
   useSetLibraryProviders,
   useUpdateLibrary,
 } from "@/hooks/queries/admin/libraries";
+import { t as translate, useT, type MessageKey } from "@/i18n";
 import { PROVIDER_TRAILER_KINDS } from "@/lib/extraKinds";
 
-import { librarySettingSupport } from "./libraryTypes";
+import { DEFAULT_BOX_SET_MIN_MOVIES, librarySettingSupport } from "./libraryTypes";
 
 export type LevelChainItem = {
   plugin_installation_id: number;
   capability_id: string;
   provider_slug: string;
   enabled: boolean;
+  /** The built-in local metadata provider: pinned first, switched on or off for every level at once. */
+  local?: boolean;
 };
 
 // hasChainProviders reports whether the server's resolved provider chains (a
@@ -25,7 +28,7 @@ export type LevelChainItem = {
 // plugin" empty state. Built-in host providers (NFO) appear in the server
 // response without any plugin installation, so this gate must not depend on
 // installed plugins.
-export function hasChainProviders(chains: Record<string, LevelChainItem[]>): boolean {
+function hasChainProviders(chains: Record<string, LevelChainItem[]>): boolean {
   return Object.values(chains).some((items) => items.length > 0);
 }
 
@@ -41,7 +44,7 @@ export interface UseLibraryFormOptions {
   resetAfterCreate?: boolean;
 }
 
-export function contentLevelsForType(libraryType: string): string[] {
+function contentLevelsForType(libraryType: string): string[] {
   switch (libraryType) {
     case "series":
       return ["series", "season", "episode"];
@@ -63,7 +66,22 @@ export function contentLevelsForType(libraryType: string): string[] {
   }
 }
 
+const CONTENT_LEVEL_LABELS: Readonly<Record<string, MessageKey>> = {
+  movie: "web.admin.common.libraryEditor.contentLevel.movie",
+  series: "web.admin.common.libraryEditor.contentLevel.series",
+  season: "web.admin.common.libraryEditor.contentLevel.season",
+  episode: "web.admin.common.libraryEditor.contentLevel.episode",
+  audiobook: "web.admin.common.libraryEditor.contentLevel.audiobook",
+  ebook: "web.admin.common.libraryEditor.contentLevel.ebook",
+  manga: "web.admin.common.libraryEditor.contentLevel.manga",
+  podcast: "web.admin.common.libraryEditor.contentLevel.podcast",
+  podcast_episode: "web.admin.common.libraryEditor.contentLevel.podcastEpisode",
+};
+
+/** A content level's name; a level this build does not know is spelled from its id. */
 export function contentLevelLabel(level: string): string {
+  const key = CONTENT_LEVEL_LABELS[level];
+  if (key) return translate(key);
   return level
     .split("_")
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
@@ -72,28 +90,63 @@ export function contentLevelLabel(level: string): string {
 
 // levelChainsFromResponse converts a provider-chain API response (a library's
 // saved chain, or the server-computed defaults for a library type) into the
-// editor's per-level item lists, preserving server priority order.
-export function levelChainsFromResponse(
+// editor's per-level item lists, preserving server priority order with the
+// local metadata entry first, where the server always runs it.
+function levelChainsFromResponse(
   response: LibraryProviderChainResponse | null | undefined,
 ): Record<string, LevelChainItem[]> {
   const mapped: Record<string, LevelChainItem[]> = {};
   for (const [level, entries] of Object.entries(response?.levels ?? {})) {
     mapped[level] = [...entries]
-      .sort((a, b) => a.priority - b.priority)
+      .sort((a, b) => {
+        if (Boolean(a.local) !== Boolean(b.local)) return a.local ? -1 : 1;
+        return a.priority - b.priority;
+      })
       .map((entry) => ({
         plugin_installation_id: entry.plugin_installation_id,
         capability_id: entry.capability_id,
         provider_slug: entry.provider_slug,
         enabled: entry.enabled,
+        local: Boolean(entry.local),
       }));
   }
   return mapped;
 }
 
+// remoteLevelChains drops the local metadata entries, which the editor shows
+// as one pinned switch instead of a row per level.
+export function remoteLevelChains(
+  chains: Record<string, LevelChainItem[]>,
+): Record<string, LevelChainItem[]> {
+  return Object.fromEntries(
+    Object.entries(chains).map(([level, items]) => [level, items.filter((item) => !item.local)]),
+  );
+}
+
+// setLocalMetadataEnabled turns the local metadata entry on or off at every
+// level that has one.
+export function setLocalMetadataEnabled(
+  chains: Record<string, LevelChainItem[]>,
+  enabled: boolean,
+): Record<string, LevelChainItem[]> {
+  return Object.fromEntries(
+    Object.entries(chains).map(([level, items]) => [
+      level,
+      items.map((item) => (item.local ? { ...item, enabled } : item)),
+    ]),
+  );
+}
+
+// withLocalFirst rebuilds one level from its local entries and the given
+// remote ones, so edits to the remote order can never move local metadata.
+function withLocalFirst(items: LevelChainItem[], remote: LevelChainItem[]): LevelChainItem[] {
+  return [...items.filter((item) => item.local), ...remote];
+}
+
 // mergeChainWithDefaults fills content levels the saved chain doesn't cover
 // (e.g. a library created before a level existed) with the server-computed
 // defaults, without touching levels the chain already defines.
-export function mergeChainWithDefaults(
+function mergeChainWithDefaults(
   chain: Record<string, LevelChainItem[]>,
   defaults: Record<string, LevelChainItem[]>,
   libraryType: string,
@@ -129,6 +182,7 @@ export function useLibraryForm({
   onSaved,
   resetAfterCreate = false,
 }: UseLibraryFormOptions) {
+  const t = useT();
   const [name, setName] = useState(library?.name ?? "");
   const [paths, setPaths] = useState<string[]>(library?.paths?.length ? library.paths : [""]);
   const [type, setType] = useState(library?.type ?? "movies");
@@ -141,12 +195,28 @@ export function useLibraryForm({
   const [chapterThumbnailsEnabled, setChapterThumbnailsEnabled] = useState(
     library?.chapter_thumbnails_enabled ?? false,
   );
-  const [introDetectionEnabled, setIntroDetectionEnabled] = useState(
-    library?.intro_detection_enabled ?? false,
+  const savedTrickplay = library?.trickplay_enabled ?? false;
+  const [trickplayEnabled, setTrickplayEnabled] = useState(savedTrickplay);
+  const savedBoxSets = library?.box_sets_enabled ?? false;
+  const savedBoxSetMinMovies = library?.box_set_min_movies ?? DEFAULT_BOX_SET_MIN_MOVIES;
+  const savedBoxSetsInSearch = library?.box_sets_in_search ?? true;
+  const [boxSetsEnabled, setBoxSetsEnabled] = useState(savedBoxSets);
+  const [boxSetMinMovies, setBoxSetMinMovies] = useState(savedBoxSetMinMovies);
+  const [boxSetsInSearch, setBoxSetsInSearch] = useState(savedBoxSetsInSearch);
+  // A new library follows its type's default until the switch is set:
+  // detection is on for series and mixed libraries and off for movies.
+  const [introDetectionChoice, setIntroDetectionEnabled] = useState<boolean | null>(
+    library ? (library.intro_detection_enabled ?? true) : null,
   );
+  const introDetectionEnabled = introDetectionChoice ?? !settingSupport.creditsOnlyDetection;
   const [trailerKinds, setTrailerKinds] = useState<string[]>(
     library?.trailer_kinds ?? [...PROVIDER_TRAILER_KINDS],
   );
+  const [realtimeMonitoring, setRealtimeMonitoring] = useState(
+    library?.realtime_monitoring ?? true,
+  );
+  const savedEpisodeOrderProvider = library?.episode_order_provider ?? "";
+  const [episodeOrderChoice, setEpisodeOrderProvider] = useState(savedEpisodeOrderProvider);
   const [levelChains, setLevelChains] = useState<Record<string, LevelChainItem[]>>({});
   const [chainDirty, setChainDirty] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -184,10 +254,11 @@ export function useLibraryForm({
 
   const allErrors = useMemo<LibraryFormErrors>(() => {
     const next: LibraryFormErrors = {};
-    if (!name.trim()) next.name = "Give this library a name.";
-    if (!paths.some((p) => p.trim())) next.paths = "Add at least one folder to scan.";
+    if (!name.trim()) next.name = t("web.admin.common.libraryEditor.errors.nameRequired");
+    if (!paths.some((p) => p.trim()))
+      next.paths = t("web.admin.common.libraryEditor.errors.pathsRequired");
     return next;
-  }, [name, paths]);
+  }, [name, paths, t]);
   const errors: LibraryFormErrors = submitAttempted ? allErrors : {};
 
   function updatePath(index: number, value: string) {
@@ -231,16 +302,29 @@ export function useLibraryForm({
     );
   }
 
-  function reorderLevel(level: string, items: LevelChainItem[]) {
-    setLevelChains({ ...activeLevelChains, [level]: items });
+  // reorderLevel and toggleLevelProvider act on a level's remote providers;
+  // the local metadata entry stays first and follows its own switch.
+  function reorderLevel(level: string, remote: LevelChainItem[]) {
+    const items = activeLevelChains[level] ?? [];
+    setLevelChains({ ...activeLevelChains, [level]: withLocalFirst(items, remote) });
     setChainDirty(true);
   }
 
-  function toggleLevelProvider(level: string, index: number) {
-    const source = activeLevelChains[level] ?? [];
-    const updated = [...source];
-    updated[index] = { ...updated[index]!, enabled: !updated[index]!.enabled };
-    setLevelChains({ ...activeLevelChains, [level]: updated });
+  function toggleLevelProvider(level: string, remoteIndex: number) {
+    const items = activeLevelChains[level] ?? [];
+    const remote = items.filter((item) => !item.local);
+    remote[remoteIndex] = { ...remote[remoteIndex]!, enabled: !remote[remoteIndex]!.enabled };
+    setLevelChains({ ...activeLevelChains, [level]: withLocalFirst(items, remote) });
+    setChainDirty(true);
+  }
+
+  const remoteChains = remoteLevelChains(activeLevelChains);
+  const localMetadataEntries = Object.values(activeLevelChains)
+    .flat()
+    .filter((item) => item.local);
+
+  function toggleLocalMetadata(enabled: boolean) {
+    setLevelChains(setLocalMetadataEnabled(activeLevelChains, enabled));
     setChainDirty(true);
   }
 
@@ -271,7 +355,34 @@ export function useLibraryForm({
       chapter_thumbnails_enabled: settingSupport.chapterThumbnails && chapterThumbnailsEnabled,
       intro_detection_enabled: settingSupport.introDetection && introDetectionEnabled,
       trailer_kinds: settingSupport.trailers ? trailerKinds : [],
+      realtime_monitoring: realtimeMonitoring,
     };
+    // Sent only when it changes: servers without seek previews reject the
+    // member, and a web build can reach one during a rolling upgrade.
+    const trickplay = settingSupport.trickplay && trickplayEnabled;
+    if (trickplay !== savedTrickplay) {
+      body.trickplay_enabled = trickplay;
+    }
+    // Sent only when they change, for the same reason.
+    const boxSets = settingSupport.boxSets && boxSetsEnabled;
+    if (boxSets !== savedBoxSets) {
+      body.box_sets_enabled = boxSets;
+    }
+    if (boxSets && boxSetMinMovies !== savedBoxSetMinMovies) {
+      body.box_set_min_movies = boxSetMinMovies;
+    }
+    if (boxSets && boxSetsInSearch !== savedBoxSetsInSearch) {
+      body.box_sets_in_search = boxSetsInSearch;
+    }
+
+    // Update only, and only when it changes: a change renumbers the library.
+    if (
+      library &&
+      settingSupport.episodeOrder &&
+      episodeOrderChoice !== savedEpisodeOrderProvider
+    ) {
+      body.episode_order_provider = episodeOrderChoice;
+    }
 
     if (library) {
       updateMutation.mutate(
@@ -333,16 +444,38 @@ export function useLibraryForm({
     setAutoTranslateMetadata,
     chapterThumbnailsEnabled,
     setChapterThumbnailsEnabled,
+    trickplayEnabled,
+    setTrickplayEnabled,
+    boxSetsEnabled,
+    setBoxSetsEnabled,
+    boxSetMinMovies,
+    setBoxSetMinMovies,
+    boxSetsInSearch,
+    setBoxSetsInSearch,
     introDetectionEnabled,
     setIntroDetectionEnabled,
     trailerKinds,
     toggleTrailerKind,
+    realtimeMonitoring,
+    setRealtimeMonitoring,
+    // The order shows follow: the saved choice, else the first remote
+    // provider the episode chain runs (what the server falls back to).
+    episodeOrderProvider:
+      episodeOrderChoice || episodeChainProvider(remoteChains["episode"] ?? []) || "tvdb",
+    episodeOrderChanged: !!library && episodeOrderChoice !== savedEpisodeOrderProvider,
+    setEpisodeOrderProvider,
     contentLevels: contentLevelsForType(type),
     activeLevelChains,
+    remoteLevelChains: remoteChains,
     chainLoading,
     reorderLevel,
     toggleLevelProvider,
+    hasLocalMetadata: localMetadataEntries.length > 0,
+    // On when any level reads local files; the switch sets every level.
+    localMetadataEnabled: localMetadataEntries.some((item) => item.enabled),
+    toggleLocalMetadata,
     hasMetadataProviders: hasChainProviders(activeLevelChains),
+    hasRemoteProviders: hasChainProviders(remoteChains),
     errors,
     isPending,
     submit,
@@ -350,3 +483,16 @@ export function useLibraryForm({
 }
 
 export type LibraryFormController = ReturnType<typeof useLibraryForm>;
+
+/**
+ * The episode order provider a chain follows when the library sets none: its
+ * first enabled TVDB or TMDB entry, as the server resolves it.
+ */
+function episodeChainProvider(chain: LevelChainItem[]): "tvdb" | "tmdb" | "" {
+  for (const item of chain) {
+    if (!item.enabled) continue;
+    const slug = item.provider_slug.toLowerCase();
+    if (slug === "tvdb" || slug === "tmdb") return slug;
+  }
+  return "";
+}

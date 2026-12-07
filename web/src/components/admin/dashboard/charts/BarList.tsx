@@ -1,7 +1,9 @@
 import { Link } from "react-router";
 
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { chartSeriesColor } from "./chartMath";
+import { formatLocale } from "@/lib/appLocale";
 
 export interface BarListItem {
   id: string;
@@ -20,10 +22,15 @@ export interface BarListProps {
   formatValue?: (value: number) => string;
   emptyLabel?: string;
   className?: string;
+  /**
+   * Value of a full-width bar, for a fixed scale such as 100 for
+   * percentages. Without it the largest value in the list fills the track.
+   */
+  max?: number;
 }
 
 function defaultFormatValue(value: number): string {
-  return value.toLocaleString();
+  return value.toLocaleString(formatLocale());
 }
 
 /**
@@ -37,24 +44,32 @@ export function BarList({
   items,
   seriesIndex = 0,
   formatValue = defaultFormatValue,
-  emptyLabel = "No activity yet",
+  emptyLabel,
   className,
+  max: fixedMax,
 }: BarListProps) {
+  const t = useT();
   if (items.length === 0) {
-    return <div className="text-muted-foreground py-4 text-center text-sm">{emptyLabel}</div>;
+    return (
+      <div className="text-muted-foreground py-4 text-center text-sm">
+        {emptyLabel ?? t("web.admin.dashboard.chart.noActivityYet")}
+      </div>
+    );
   }
 
   const color = chartSeriesColor(seriesIndex);
-  const max = items.reduce(
-    (peak, item) => (Number.isFinite(item.value) ? Math.max(peak, item.value) : peak),
-    0,
-  );
+  const max =
+    fixedMax ??
+    items.reduce(
+      (peak, item) => (Number.isFinite(item.value) ? Math.max(peak, item.value) : peak),
+      0,
+    );
 
   return (
     <ol className={cn("space-y-1", className)}>
       {items.map((item, index) => {
         const value = Number.isFinite(item.value) ? Math.max(item.value, 0) : 0;
-        const ratio = max > 0 ? value / max : 0;
+        const ratio = max > 0 ? Math.min(value / max, 1) : 0;
         return (
           <li
             key={item.id}
@@ -62,7 +77,7 @@ export function BarList({
           >
             <span
               aria-hidden="true"
-              className="absolute inset-y-0 left-0 rounded-r-[4px]"
+              className="absolute inset-y-0 start-0 rounded-e-[4px]"
               style={{
                 width: `${ratio * 100}%`,
                 minWidth: value > 0 ? 6 : 0,
@@ -70,23 +85,23 @@ export function BarList({
                 opacity: 0.18,
               }}
             />
-            <span className="text-muted-foreground relative w-4 shrink-0 text-[11px] tabular-nums">
+            <span className="text-muted-foreground relative w-4 shrink-0 text-[0.6875rem] tabular-nums">
               {index + 1}
             </span>
             <span className="relative min-w-0 flex-1 truncate" title={item.label}>
               {item.to ? (
-                <Link to={item.to} className="hover:text-primary transition-colors">
+                <Link to={item.to} className="hover:text-primary transition-colors hover:underline">
                   {item.label}
                 </Link>
               ) : (
                 item.label
               )}
             </span>
-            <span className="relative shrink-0 text-[13px] font-semibold tabular-nums">
+            <span className="relative shrink-0 text-[0.8125rem] font-semibold tabular-nums">
               {formatValue(value)}
             </span>
             {item.secondary ? (
-              <span className="text-muted-foreground relative shrink-0 text-[11px] tabular-nums">
+              <span className="text-muted-foreground relative shrink-0 text-[0.6875rem] tabular-nums">
                 {item.secondary}
               </span>
             ) : null}

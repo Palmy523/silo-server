@@ -1,5 +1,11 @@
 import type { ProfileRequestContextSnapshot } from "@/api/client";
-import type { AdminUser, CreateUserRequest, UpdateUserRequest } from "@/api/types";
+import type {
+  AdminPolicyDefaultLayer,
+  AdminPolicyDefaults,
+  AdminUser,
+  CreateUserRequest,
+  UpdateUserRequest,
+} from "@/api/types";
 import { v2, type V2Body, type V2Result } from "./request";
 import { sessionFromTokenPair } from "./account";
 import {
@@ -7,6 +13,7 @@ import {
   adminAuthorityScope,
   requireAdminAuthority,
 } from "./adminAuthority";
+import { t } from "@/i18n";
 export type AdminUserEditor = {
   user: AdminUser;
   etag: string;
@@ -20,9 +27,12 @@ function numericID(value: string) {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Unsupported user ID.");
   return id;
 }
+/** Whether a response validator can guard an If-Match write. */
+export function isStrongTag(value: string | null): value is string {
+  return Boolean(value && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value));
+}
 function strongTag(value: string | null) {
-  if (!value || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value))
-    throw new Error("Reload this user before saving: a strong ETag is required.");
+  if (!isStrongTag(value)) throw new Error(t("web.admin.errors.userReloadBeforeSaving"));
   return value;
 }
 type AdminUserV2 = V2Result<"GET /api/v2/admin/users">["items"][number];
@@ -43,12 +53,18 @@ export function adminUserFromV2(user: AdminUserV2): AdminUser {
     max_playback_quality: user.max_playback_quality,
     max_streams: user.max_streams,
     max_transcodes: user.max_transcodes,
+    max_remote_stream_bitrate_kbps: user.max_remote_stream_bitrate_kbps,
+    max_local_stream_bitrate_kbps: user.max_local_stream_bitrate_kbps,
     transcode_allowed: user.transcode_allowed,
     audio_transcode_allowed: user.audio_transcode_allowed,
     max_profiles: user.max_profiles,
     download_allowed: user.download_allowed,
     download_transcode_allowed: user.download_transcode_allowed,
     requests_allowed: user.requests_allowed,
+    password_login: user.password_login,
+    password_change_required: user.password_change_required,
+    is_owner: user.is_owner,
+    break_glass: user.break_glass,
     effective_policy: {
       library_ids:
         user.effective_policy.library_ids === null
@@ -57,6 +73,9 @@ export function adminUserFromV2(user: AdminUserV2): AdminUser {
       max_playback_quality: user.effective_policy.max_playback_quality,
       max_streams: user.effective_policy.max_streams,
       max_transcodes: user.effective_policy.max_transcodes,
+      max_remote_stream_bitrate_kbps: user.effective_policy.max_remote_stream_bitrate_kbps,
+      max_local_stream_bitrate_kbps: user.effective_policy.max_local_stream_bitrate_kbps,
+      max_profiles: user.effective_policy.max_profiles,
       transcode_allowed: user.effective_policy.transcode_allowed,
       audio_transcode_allowed: user.effective_policy.audio_transcode_allowed,
       download_allowed: user.effective_policy.download_allowed,
@@ -88,21 +107,31 @@ export async function listAdminUsers(
     });
     requireAdminUserAuthority(profileContext);
     if (!Array.isArray(body.items) || !body.page || typeof body.page.has_more !== "boolean")
-      throw new Error("Invalid user pagination. Reload the list.");
+      throw new Error(t("web.admin.errors.userPaginationInvalid"));
     users.push(...body.items.map(adminUserFromV2));
     if (!body.page.has_more) {
-      if (body.page.next_cursor) throw new Error("Invalid user pagination. Reload the list.");
+      if (body.page.next_cursor) throw new Error(t("web.admin.errors.userPaginationInvalid"));
       return users;
     }
     const next = body.page.next_cursor;
     if (typeof next !== "string" || !next || seen.has(next))
-      throw new Error("Invalid user pagination. Reload the list.");
+      throw new Error(t("web.admin.errors.userPaginationInvalid"));
     seen.add(next);
     cursor = next;
   } while (cursor !== undefined);
   return users;
 }
 export async function getAdminUser(
+  id: number,
+  profileContext = captureAdminUserAuthority(),
+): Promise<AdminUserEditor> {
+  const snapshot = await getAdminUserSnapshot(id, profileContext);
+  return { ...snapshot, etag: strongTag(snapshot.etag) };
+}
+
+/** Reading an account remains possible when a proxy omits its validator.
+ * Guarded edits still require the server's strong ETag. */
+export async function getAdminUserSnapshot(
   id: number,
   profileContext = captureAdminUserAuthority(),
 ): Promise<AdminUserEditor> {
@@ -116,7 +145,7 @@ export async function getAdminUser(
     },
   });
   requireAdminUserAuthority(profileContext);
-  return { user: adminUserFromV2(user), etag: strongTag(etag), profileContext };
+  return { user: adminUserFromV2(user), etag: etag ?? "", profileContext };
 }
 function policyWire(body: UpdateUserRequest) {
   return {
@@ -185,9 +214,61 @@ export async function impersonateAdminUser(
   requireAdminUserAuthority(profileContext);
   return { session: sessionFromTokenPair(pair), profileContext };
 }
+/** Makes another enabled admin the server Owner; the caller stays an admin. */
+export async function transferAdminUserOwnership(
+  id: number,
+  profileContext = captureAdminUserAuthority(),
+) {
+  requireAdminUserAuthority(profileContext);
+  await v2("POST /api/v2/admin/users/{id}/transfer-ownership", {
+    path: { id: String(id) },
+    profileContext,
+    retryAuthentication: false,
+  });
+  requireAdminUserAuthority(profileContext);
+}
+export type AdminPasswordReset = V2Result<"POST /api/v2/admin/users/{id}/password-reset">;
+
+/** Issues a password reset link for an account, replacing any earlier link.
+ * `email` sends it to the account's address; `link` returns it to share. */
+export async function issueAdminPasswordReset(
+  id: number,
+  delivery: "email" | "link",
+  profileContext = captureAdminUserAuthority(),
+): Promise<AdminPasswordReset> {
+  requireAdminUserAuthority(profileContext);
+  const result = await v2("POST /api/v2/admin/users/{id}/password-reset", {
+    path: { id: String(id) },
+    body: { delivery },
+    profileContext,
+    retryAuthentication: false,
+  });
+  requireAdminUserAuthority(profileContext);
+  return result;
+}
 export async function getAdminUserCapabilities(profileContext = captureAdminUserAuthority()) {
   requireAdminUserAuthority(profileContext);
   const result = await v2("GET /api/v2/admin/users/capabilities", { profileContext });
   requireAdminUserAuthority(profileContext);
   return result;
+}
+
+type PolicyDefaultLayerV2 = V2Result<"GET /api/v2/admin/users/policy-defaults">["admin"];
+function policyDefaultLayer(layer: PolicyDefaultLayerV2): AdminPolicyDefaultLayer {
+  return {
+    ...layer,
+    library_ids: layer.library_ids === null ? null : layer.library_ids.map(numericID),
+  };
+}
+/** The server's built-in policy for admins and for regular accounts with no group. */
+export async function getAdminUserPolicyDefaults(
+  profileContext = captureAdminUserAuthority(),
+): Promise<AdminPolicyDefaults> {
+  requireAdminUserAuthority(profileContext);
+  const result = await v2("GET /api/v2/admin/users/policy-defaults", { profileContext });
+  requireAdminUserAuthority(profileContext);
+  return {
+    admin: policyDefaultLayer(result.admin),
+    ungrouped: policyDefaultLayer(result.ungrouped),
+  };
 }

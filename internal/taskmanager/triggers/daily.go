@@ -14,6 +14,7 @@ type DailyTrigger struct {
 	hour    int
 	minute  int
 	ch      chan struct{}
+	spread  time.Duration
 	nextRun time.Time
 	timer   *time.Timer
 	stopCh  chan struct{}
@@ -31,12 +32,22 @@ func NewDailyTrigger(cfg taskmanager.TriggerConfig) *DailyTrigger {
 	}
 }
 
+// SetStartSpread implements taskmanager.SpreadableTrigger.
+func (d *DailyTrigger) SetStartSpread(spread time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.spread = spread
+}
+
+// calcNextRun returns the first slot after now. Slots come from calendar
+// dates rather than from adding 24 hours, so a day that a daylight-saving
+// change makes 23 or 25 hours long keeps the configured wall-clock time.
 func (d *DailyTrigger) calcNextRun(now time.Time) time.Time {
-	today := time.Date(now.Year(), now.Month(), now.Day(), d.hour, d.minute, 0, 0, now.Location())
-	if today.After(now) {
-		return today
+	for days := 0; ; days++ {
+		if slot := wallClock(now, days, d.hour, d.minute); slot.After(now) {
+			return spreadStart(slot, d.spread)
+		}
 	}
-	return today.Add(24 * time.Hour)
 }
 
 func (d *DailyTrigger) Start(_ *taskmanager.ExecutionResult) {

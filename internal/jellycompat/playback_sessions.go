@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -27,8 +28,26 @@ type PlaybackSession struct {
 	// request for the same play before it starts either response; the newer
 	// negotiation replaces an older, still-unstarted one from the same device.
 	ClientDeviceID string
-	ItemID         string
-	RouteItemID    string
+	// ClientName and ClientVersion come from the MediaBrowser header of the
+	// PlaybackInfo request. Players that open the stream URL directly (a
+	// <video> element authenticated by api_key, or a client that sends no
+	// credentials) don't send that header, so the native session falls back
+	// to these; see withNegotiatedClientInfo.
+	ClientName    string
+	ClientVersion string
+	// ClientIP is the resolved address that negotiated this play. Static
+	// streams from clients that send no credentials (Jellyfin for Android TV,
+	// Findroid) are granted only to the same address; see FindStreamGrants.
+	ClientIP string
+	// ClientPeer is the transport peer host of that request, before forwarding
+	// headers were applied.
+	ClientPeer  string
+	ItemID      string
+	RouteItemID string
+	// StaticSourceID is the single media source selected when an on-the-fly
+	// Static=true play skipped PlaybackInfo. Unselected versions retained in
+	// MediaSources must not act as route aliases for that static session.
+	StaticSourceID string
 	// NegotiationVariant identifies the playback-affecting source and track
 	// selections. Duplicate PlaybackInfo calls replace only an equivalent
 	// unstarted variant, so a subtitle switch cannot invalidate the URL the
@@ -38,15 +57,30 @@ type PlaybackSession struct {
 	// when it differs from ours (Static=true direct play skips PlaybackInfo,
 	// so the client never learns the server id). Playback reports carrying
 	// that id resolve to this session directly instead of by ambiguous route.
-	ClientPlaySessionID        string
-	UserID                     string
-	InitialSeekSeconds         float64
-	MediaSources               []PlaybackMediaSource
+	ClientPlaySessionID string
+	// PreferenceKey is the series (or movie) id the play's remembered audio
+	// and subtitle tracks are saved under; empty saves none. Only PlaybackInfo
+	// sets it: a static play never offered the client its defaults, so its
+	// reports cannot tell a pick from the client's own choice.
+	PreferenceKey      string
+	UserID             string
+	InitialSeekSeconds float64
+	MediaSources       []PlaybackMediaSource
+	// UpstreamMediaFileID survives API restarts so previews can follow the
+	// selected source without consulting a process-local native session.
+	UpstreamMediaFileID        int
 	UpstreamSessionID          string
 	UpstreamPlayMethod         string
 	TranscodeStarted           bool
 	ProgressPersistenceKnown   bool
 	DisableProgressPersistence bool
+	// ResumeScrobble* record the start scrobble sent when UpstreamSessionID
+	// began, while a client report may still correct its position (#1712):
+	// the upstream session it was sent for, the position it carried, and when.
+	// Queueing a correction, pause, or resume clears ResumeScrobbleUpstreamID.
+	ResumeScrobbleUpstreamID string
+	ResumeScrobblePosition   float64
+	ResumeScrobbleSentAt     time.Time
 	// Terminal hides a play session from stream and progress routing after
 	// ActiveEncodings cleanup while retaining the authenticated mapping long
 	// enough for a later Stopped report to publish its authoritative position.
@@ -80,9 +114,31 @@ type PlaybackSession struct {
 
 // PlaybackMediaSource stores one negotiated stream source within a compat play session.
 type PlaybackMediaSource struct {
-	ID                   string
-	FileID               int
-	Version              catalog.FileVersion
+	ServerBitrateCapKbps int
+	StreamLocation       string // bitrate-policy classification fixed by PlaybackInfo
+	// SiloSeekReanchor opts into source-time copy-HLS startup for clients that
+	// renegotiate seeks outside the produced playlist window.
+	SiloSeekReanchor         bool
+	SubtitleBurnIn           bool
+	SubtitleExternalDelivery bool
+	SubtitleDeliveryFormat   string
+	SubtitleTrackIndex       int
+	SubtitleCodec            string
+	CanBurnSubtitle          bool
+	TargetBitrateKbps        int
+	TargetResolution         string
+	TargetAudioChannels      int
+	// TargetVideoCodec fixes encoded HLS codec during PlaybackInfo negotiation.
+	// Empty values are legacy H.264 sessions.
+	TargetVideoCodec string
+	ID               string
+	FileID           int
+	Version          catalog.FileVersion
+	// EndCreditsStart is where Version's end credits start, or 0 without any:
+	// reaching it finishes the item (markers.CreditsLimits.EndCreditsStart). PlaybackInfo
+	// resolves it with the item's kind and every marker occurrence, which a
+	// session reloaded from the durable store no longer has.
+	EndCreditsStart      float64
 	SupportsDirectPlay   bool
 	SupportsDirectStream bool
 	SupportsTranscoding  bool
@@ -90,19 +146,75 @@ type PlaybackMediaSource struct {
 	// independent audio-encode decision, so a compatible audio codec can stay
 	// bit-for-bit copied. HLSRemuxMPEGTS overrides the normal fMP4 packaging for
 	// clients whose Dolby Vision decoder requires MPEG-TS.
-	HLSRemux                    bool
-	HLSRemuxMPEGTS              bool
+	HLSRemux       bool
+	HLSRemuxMPEGTS bool
+	// KeyframePlaylist records, for the life of the play session, that an
+	// HLS copy stream is served from a keyframe-planned playlist
+	// (playback.copy_keyframe_playlist when the session started).
+	KeyframePlaylist bool
+	// DOVIVariant marks a copy remux of Dolby Vision HEVC profile 5 or AV1
+	// profile 10.0, 10.1 or 10.4 (compatDOVIVariantEligible) for a client
+	// whose device profile explicitly lists DOVI. As in Jellyfin 12, the fMP4
+	// master playlist then offers a dvh1/dav1 variant ahead of the hvc1
+	// fallback.
+	DOVIVariant bool
+	// DVStripToHDR10 marks an HLS remux that strips Dolby Vision RPUs so the
+	// client receives the HDR10 base layer it accepts in place of the Dolby
+	// Vision range type its device profile rejects.
+	DVStripToHDR10              bool
 	HLSRemuxAudioStreamIndexes  []int
 	TranscodeAudio              bool
 	DefaultAudioStreamIndex     *int
 	SelectedAudioStreamIndex    *int
 	DefaultSubtitleStreamIndex  *int
 	SelectedSubtitleStreamIndex *int
-	ETag                        string
+	// RememberedAudioStreamIndex and RememberedSubtitleStreamIndex are the
+	// last tracks a playback report settled as the series' remembered tracks
+	// (-1 is subtitles off). Nil until then: the Default*StreamIndex, which
+	// already comes from the remembered tracks, stands in.
+	RememberedAudioStreamIndex    *int
+	RememberedSubtitleStreamIndex *int
+	// DownloadedSubtitleIDs are the stored subtitles PlaybackInfo offered, in
+	// stream index order from nextDownloadedSubtitleIndex. Deleting an earlier
+	// one moves the later ones' indexes, so a report's index is resolved through
+	// these IDs. Nil when the play was negotiated without them.
+	DownloadedSubtitleIDs []int
+	ETag                  string
+	// SubtitleDeliveries preserves client delivery capabilities for tracks that
+	// may be enabled later. The scalar fields above retain the selected track's
+	// delivery for sessions read by older binaries during a rolling update.
+	SubtitleDeliveries map[int]PlaybackSubtitleDelivery
+
+	// h264TargetBitrateKbps and h264TargetResolution are the H.264 encode
+	// target, which PlaybackInfo restores when it falls back from an HEVC
+	// encode no executor can run. They are only read while PlaybackInfo
+	// builds the source, so they are not stored.
+	h264TargetBitrateKbps int
+	h264TargetResolution  string
+	// encodeCeilingKbps and h264EncodeCeilingKbps are the limits those targets
+	// were fit to, which the targets themselves fall below for a low-bitrate
+	// source. They are not stored either.
+	encodeCeilingKbps     int
+	h264EncodeCeilingKbps int
+
+	// hlsRemuxInTS marks a copy the client accepts only as MPEG-TS. PlaybackInfo
+	// reads it once the route is final, so it is not stored.
+	hlsRemuxInTS bool
+	// progressiveRemuxFallback marks a progressive remux the client could
+	// direct stream, offered only if PlaybackInfo leaves no TranscodingUrl.
+	// It is read once the route is final, so it is not stored.
+	progressiveRemuxFallback bool
 
 	// preservedJSON carries fields written by a newer binary through this
 	// binary's durable read-modify-write cycle. See playback_sessions_json.go.
 	preservedJSON map[string]json.RawMessage
+}
+
+// PlaybackSubtitleDelivery stores a text track's negotiated external format and
+// whether delivery must be external even when playing the original media file.
+type PlaybackSubtitleDelivery struct {
+	Format   string
+	External bool
 }
 
 // CompatPlaybackStore persists compat playback negotiation sessions (the
@@ -116,14 +228,29 @@ type CompatPlaybackStore interface {
 	Put(session PlaybackSession)
 	// PutNegotiated stores a PlaybackInfo negotiation and atomically replaces
 	// older, still-unstarted negotiations for the same client device and item.
-	PutNegotiated(session PlaybackSession)
-	// Get returns a session when it exists and is not expired.
+	// An error means the negotiation was not stored, so its PlaySessionId
+	// must not be handed to the client.
+	PutNegotiated(session PlaybackSession) error
+	// Get returns a session when it exists and is not expired. A failed
+	// durable read with no cached copy reads as not found; code that grants
+	// access uses Lookup instead.
 	Get(id string) (*PlaybackSession, bool)
+	// Lookup is Get for callers that grant access by PlaySessionId: it
+	// returns an error, instead of not-found, when the store could not be
+	// read and holds no usable copy of the session.
+	Lookup(id string) (*PlaybackSession, bool, error)
 	// Delete removes a session.
 	Delete(id string)
 	// HideFromRouting immediately makes a caller-owned session unavailable to
 	// stream/progress routing before slower durable terminal staging begins.
 	HideFromRouting(id, compatToken string) error
+	// RetireUpstreamSession hides the play attached to an upstream session
+	// from routing, as HideFromRouting does, for every server process that
+	// shares the store. It retires only a play whose stream the server
+	// produces (adminEndRetiresPlay) and reports whether it retired one. An
+	// error means the retirement may not have reached the other processes,
+	// so the caller retries it.
+	RetireUpstreamSession(upstreamSessionID string) (bool, error)
 	// StageTerminal hides a session from playback routing and durably records
 	// the provider event. An authoritative Stopped event replaces a fallback;
 	// a later fallback can never replace an authoritative event.
@@ -146,6 +273,13 @@ type CompatPlaybackStore interface {
 	Update(id string, fn func(*PlaybackSession) error) error
 	// FindByRoute resolves a route item / media-source id to a session.
 	FindByRoute(compatToken, routeID string) (*PlaybackSession, *PlaybackMediaSource, bool)
+	// LookupByRoute is FindByRoute for callers that grant access by route: it
+	// returns an error, instead of not-found, when the store could not be
+	// read and holds no cached session for the route.
+	LookupByRoute(compatToken, routeID string) (*PlaybackSession, *PlaybackMediaSource, bool, error)
+	// FindUnidentifiedPlayback resolves an item/source pair to exactly one started,
+	// active session owned by the caller. Pending negotiations are not playback.
+	FindUnidentifiedPlayback(compatToken, routeItemID, mediaSourceID string) (*PlaybackSession, error)
 	// FindByClientPlaySessionID resolves the client-generated PlaySessionId
 	// alias recorded for plays that skipped PlaybackInfo. The alias must
 	// identify exactly one live session; ambiguity returns not-found.
@@ -162,6 +296,12 @@ type CompatPlaybackStore interface {
 	// FindByUpstreamSessionID resolves the local upstream session that owns a
 	// compat play. It is used for process-local failure lifecycle handling.
 	FindByUpstreamSessionID(upstreamSessionID string) (*PlaybackSession, bool)
+	// FindStreamGrants returns the live negotiations, from any caller, for the
+	// route item and media source that clientIP negotiated through the
+	// transport peer clientPeer, and that were active within maxIdle, most
+	// recently active first. They authorize credential-less static streams;
+	// see PlaybackSessionAuth.
+	FindStreamGrants(routeItemID, mediaSourceID, clientIP, clientPeer string, maxIdle time.Duration) []*PlaybackSession
 }
 
 // PlaybackSessionStore keeps compat playback sessions in memory. It is the
@@ -206,8 +346,9 @@ func (s *PlaybackSessionStore) Put(session PlaybackSession) {
 // and Stopped reports. Replacing only unstarted sessions keeps real concurrent
 // playback intact while preventing the abandoned negotiation from later
 // publishing a stale pause.
-func (s *PlaybackSessionStore) PutNegotiated(session PlaybackSession) {
+func (s *PlaybackSessionStore) PutNegotiated(session PlaybackSession) error {
 	s.putNegotiatedNormalized(session)
+	return nil
 }
 
 // putNormalized stores or replaces a compat playback session and returns the
@@ -224,12 +365,12 @@ func (s *PlaybackSessionStore) putNormalized(session PlaybackSession) PlaybackSe
 	return session
 }
 
-func (s *PlaybackSessionStore) putNegotiatedNormalized(session PlaybackSession) (PlaybackSession, []string) {
+func (s *PlaybackSessionStore) putNegotiatedNormalized(session PlaybackSession) (PlaybackSession, []PlaybackSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	session = s.normalizeSession(session)
-	removed := make([]string, 0, 1)
+	removed := make([]PlaybackSession, 0, 1)
 	if session.CompatToken != "" && session.ClientDeviceID != "" && session.RouteItemID != "" {
 		for id, existing := range s.sessions {
 			if id == session.ID || existing.Terminal || existing.UpstreamSessionID != "" {
@@ -240,12 +381,26 @@ func (s *PlaybackSessionStore) putNegotiatedNormalized(session PlaybackSession) 
 				mediaSourceIDsEqual(existing.RouteItemID, session.RouteItemID) &&
 				existing.NegotiationVariant == session.NegotiationVariant {
 				delete(s.sessions, id)
-				removed = append(removed, id)
+				removed = append(removed, existing)
 			}
 		}
 	}
 	s.sessions[session.ID] = session
 	return session, removed
+}
+
+// undoNegotiated reverses putNegotiatedNormalized: it drops the negotiation id
+// and restores the sessions it displaced, unless one was stored again since.
+func (s *PlaybackSessionStore) undoNegotiated(id string, displaced []PlaybackSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.sessions, id)
+	for _, session := range displaced {
+		if _, ok := s.sessions[session.ID]; !ok {
+			s.sessions[session.ID] = session
+		}
+	}
 }
 
 func (s *PlaybackSessionStore) normalizeSession(session PlaybackSession) PlaybackSession {
@@ -279,6 +434,12 @@ func (s *PlaybackSessionStore) Get(id string) (*PlaybackSession, bool) {
 	return &cp, true
 }
 
+// Lookup implements CompatPlaybackStore. The in-memory store cannot fail.
+func (s *PlaybackSessionStore) Lookup(id string) (*PlaybackSession, bool, error) {
+	session, ok := s.Get(id)
+	return session, ok, nil
+}
+
 // Delete removes a playback session.
 func (s *PlaybackSessionStore) Delete(id string) {
 	s.mu.Lock()
@@ -305,6 +466,45 @@ func (s *PlaybackSessionStore) HideFromRouting(id, compatToken string) error {
 	session.UpdatedAt = s.now()
 	s.sessions[id] = session
 	return nil
+}
+
+// adminEndRetiredMethods are the upstream play methods whose play an
+// administrator's end retires: the streams the server produces. A direct play
+// stays routable. Its next request rebuilds the session under the same id,
+// which a proxy's deny marker refuses; with its row retired, a Static=true
+// client would start a new play under an id no marker covers. The method is
+// the row's current one, so a play that switched method is judged by the
+// stream it serves now.
+var adminEndRetiredMethods = []string{string(playback.PlayTranscode), string(playback.PlayRemux)}
+
+func adminEndRetiresPlay(upstreamPlayMethod string) bool {
+	return slices.Contains(adminEndRetiredMethods, upstreamPlayMethod)
+}
+
+// RetireUpstreamSession implements CompatPlaybackStore.
+func (s *PlaybackSessionStore) RetireUpstreamSession(upstreamSessionID string) (bool, error) {
+	play, ok := s.FindByUpstreamSessionID(upstreamSessionID)
+	return ok && s.retireIfOnUpstream(play.ID, upstreamSessionID), nil
+}
+
+// retireIfOnUpstream hides a play from routing only while it still names
+// upstreamSessionID with a play method an administrator's end retires. The
+// check and the mark share one lock, so a method or upstream switch that
+// lands after the caller looked the play up leaves the play it attached
+// alone.
+func (s *PlaybackSessionStore) retireIfOnUpstream(id, upstreamSessionID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[id]
+	now := s.now()
+	if !ok || session.Terminal || !session.ExpiresAt.After(now) ||
+		session.UpstreamSessionID != upstreamSessionID || !adminEndRetiresPlay(session.UpstreamPlayMethod) {
+		return false
+	}
+	session.Terminal = true
+	session.UpdatedAt = now
+	s.sessions[id] = session
+	return true
 }
 
 func (s *PlaybackSessionStore) terminalIDsByCompatToken(compatToken string) map[string]struct{} {
@@ -590,10 +790,10 @@ func (s *PlaybackSessionStore) findByClientPlaySessionID(
 		if session.CompatToken != compatToken {
 			continue
 		}
-		if routeItemID != "" && !mediaSourceIDsEqual(session.RouteItemID, routeItemID) {
+		if routeItemID != "" && !playbackRouteMatches(&session, routeItemID, mediaSourceID) {
 			continue
 		}
-		if mediaSourceID != "" && findMediaSource(&session, mediaSourceID) == nil {
+		if mediaSourceID != "" && !playbackSessionAcceptsSource(&session, mediaSourceID) {
 			continue
 		}
 		if session.ClientPlaySessionID == clientPlaySessionID {
@@ -610,6 +810,12 @@ func (s *PlaybackSessionStore) findByClientPlaySessionID(
 // FindByUpstreamSessionID resolves the unique compat play attached to a local
 // upstream session.
 func (s *PlaybackSessionStore) FindByUpstreamSessionID(upstreamSessionID string) (*PlaybackSession, bool) {
+	return s.findOnUpstream(upstreamSessionID, false)
+}
+
+// findOnUpstream resolves the play attached to an upstream session: the
+// routable one, or with hidden the one already hidden from routing.
+func (s *PlaybackSessionStore) findOnUpstream(upstreamSessionID string, hidden bool) (*PlaybackSession, bool) {
 	if upstreamSessionID == "" {
 		return nil, false
 	}
@@ -618,7 +824,7 @@ func (s *PlaybackSessionStore) FindByUpstreamSessionID(upstreamSessionID string)
 
 	now := s.now()
 	for _, session := range s.sessions {
-		if session.ExpiresAt.After(now) && !session.Terminal && session.UpstreamSessionID == upstreamSessionID {
+		if session.ExpiresAt.After(now) && session.Terminal == hidden && session.UpstreamSessionID == upstreamSessionID {
 			copy := session
 			return &copy, true
 		}
@@ -626,7 +832,70 @@ func (s *PlaybackSessionStore) FindByUpstreamSessionID(upstreamSessionID string)
 	return nil, false
 }
 
+// FindStreamGrants implements CompatPlaybackStore.
+func (s *PlaybackSessionStore) FindStreamGrants(routeItemID, mediaSourceID, clientIP, clientPeer string, maxIdle time.Duration) []*PlaybackSession {
+	if routeItemID == "" || mediaSourceID == "" || clientIP == "" || clientPeer == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := s.now()
+	activeSince := now.Add(-maxIdle)
+	var matches []*PlaybackSession
+	for _, session := range s.sessions {
+		if streamGrantMatches(&session, routeItemID, mediaSourceID, clientIP, clientPeer, activeSince, now) {
+			copy := session
+			matches = append(matches, &copy)
+		}
+	}
+	return newestStreamGrantsFirst(matches)
+}
+
+// newestStreamGrantsFirst orders stream grants by their last activity, most
+// recent first.
+func newestStreamGrantsFirst(grants []*PlaybackSession) []*PlaybackSession {
+	sort.SliceStable(grants, func(i, j int) bool { return grants[i].UpdatedAt.After(grants[j].UpdatedAt) })
+	return grants
+}
+
+// sameStreamPath reports whether a stream reached the server the way its
+// negotiation did: from the same transport peer, or through a forwarding proxy
+// both times. Load-balanced deployments spread one client's requests across
+// several proxies, so the proxy itself cannot be pinned; a client that
+// connected directly must stream from that same address. Operators who trust
+// all private ranges (the default) let a LAN host forward a spoofed address,
+// so narrowing trusted proxies to the real proxy hosts is what binds a grant.
+func sameStreamPath(session *PlaybackSession, clientIP, clientPeer string) bool {
+	if session.ClientPeer == clientPeer {
+		return true
+	}
+	negotiatedViaProxy := session.ClientPeer != "" && session.ClientPeer != session.ClientIP
+	return negotiatedViaProxy && clientPeer != "" && clientPeer != clientIP
+}
+
+// streamGrantMatches reports whether a session grants a credential-less static
+// stream: live, owned by a caller, negotiated from clientIP through clientPeer
+// for this exact route item and source, and active recently. Unlike
+// PlaySessionId and per-play tag grants, the address-only fallback requires
+// session.RouteItemID so a caller sharing an address cannot scan sequential
+// media-source file IDs alone.
+func streamGrantMatches(session *PlaybackSession, routeItemID, mediaSourceID, clientIP, clientPeer string, activeSince, now time.Time) bool {
+	if session == nil || session.Terminal || session.CompatToken == "" || session.ClientIP != clientIP || !sameStreamPath(session, clientIP, clientPeer) ||
+		!session.ExpiresAt.After(now) || session.UpdatedAt.Before(activeSince) ||
+		mediaSourceID == "" || !mediaSourceIDsEqual(session.RouteItemID, routeItemID) {
+		return false
+	}
+	return playbackSessionAcceptsSource(session, mediaSourceID)
+}
+
 // FindByRoute resolves a route item/media-source identifier to a compat playback session.
+// LookupByRoute is FindByRoute; the in-memory store is always readable.
+func (s *PlaybackSessionStore) LookupByRoute(compatToken, routeID string) (*PlaybackSession, *PlaybackMediaSource, bool, error) {
+	session, source, ok := s.FindByRoute(compatToken, routeID)
+	return session, source, ok, nil
+}
+
 func (s *PlaybackSessionStore) FindByRoute(compatToken, routeID string) (*PlaybackSession, *PlaybackMediaSource, bool) {
 	return s.findByRoute(compatToken, routeID, false, false)
 }
@@ -671,22 +940,51 @@ func (s *PlaybackSessionStore) findByRoute(
 			}
 			continue
 		}
-		for _, source := range session.MediaSources {
-			if mediaSourceIDsEqual(source.ID, routeID) {
-				if requireUnique && matchedSession != nil {
-					return nil, nil, false
-				}
-				cp := session
-				sourceCopy := source
-				matchedSession = &cp
-				matchedSource = &sourceCopy
-				if !requireUnique {
-					return matchedSession, matchedSource, true
-				}
-				break
-			}
+		if !playbackSessionAcceptsSource(&session, routeID) {
+			continue
+		}
+		source := findMediaSource(&session, routeID)
+		if source == nil {
+			continue
+		}
+		if requireUnique && matchedSession != nil {
+			return nil, nil, false
+		}
+		cp := session
+		matchedSession = &cp
+		matchedSource = source
+		if !requireUnique {
+			return matchedSession, matchedSource, true
 		}
 	}
 
 	return matchedSession, matchedSource, matchedSession != nil
+}
+
+var errUnidentifiedPlaybackAmbiguous = errors.New("ambiguous unidentified playback")
+
+// FindUnidentifiedPlayback supports direct players that omit PlaySessionId.
+// Require a unique started session and validate both identifiers before binding
+// a report; map iteration must never select another simultaneous play.
+// A nil session with no error means no started match; ambiguity is an error.
+func (s *PlaybackSessionStore) FindUnidentifiedPlayback(compatToken, routeItemID, mediaSourceID string) (*PlaybackSession, error) {
+	if compatToken == "" || (routeItemID == "" && mediaSourceID == "") {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var match *PlaybackSession
+	report := sessionReportRequest{ItemID: routeItemID, MediaSourceID: mediaSourceID}
+	now := s.now()
+	for _, candidate := range s.sessions {
+		if candidate.CompatToken != compatToken || candidate.Terminal || candidate.UpstreamSessionID == "" || !candidate.ExpiresAt.After(now) || !reportMatchesPlaySession(&candidate, report) {
+			continue
+		}
+		if match != nil {
+			return nil, errUnidentifiedPlaybackAmbiguous
+		}
+		copy := candidate
+		match = &copy
+	}
+	return match, nil
 }

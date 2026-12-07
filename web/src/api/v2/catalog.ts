@@ -17,6 +17,7 @@ import type {
   Person,
   PlaybackVariant,
   ResolvedSection,
+  SectionCollectionCard,
   Season,
   SeasonUserData,
   SectionItem,
@@ -25,6 +26,7 @@ import type {
   SubtitleInfo,
 } from "@/api/types";
 import type { components } from "@/api/v2/schema";
+import { sectionTitleKey } from "@/lib/sectionTitle";
 
 /**
  * Catalog item cards as the app still models them. v2 emits one shared
@@ -61,8 +63,12 @@ export function catalogItemFromV2(item: CatalogItemV2): CatalogCardItem {
     studios: item.studios,
     networks: item.networks,
     content_rating: item.content_rating ?? "",
+    advisory_age: item.advisory_age ?? null,
+    advisory_source: item.advisory_source ?? "",
     status: item.status as CatalogCardItem["status"],
     show_status: item.show_status,
+    episode_labels: item.episode_labels,
+    air_date: item.air_date,
     rating_imdb: item.rating_imdb ?? null,
     rating_tmdb: item.rating_tmdb,
     rating_rt_critic: item.rating_rt_critic,
@@ -73,6 +79,8 @@ export function catalogItemFromV2(item: CatalogItemV2): CatalogCardItem {
     position_seconds: item.position_seconds,
     duration_seconds: item.duration_seconds,
     progress_updated_at: item.progress_updated_at,
+    poster_is_episode_still: item.poster_is_episode_still,
+    backdrop_is_episode_still: item.backdrop_is_episode_still,
     poster_url: item.poster_url ?? "",
     poster_thumbhash: item.poster_thumbhash ?? "",
     backdrop_url: item.backdrop_url ?? "",
@@ -82,9 +90,11 @@ export function catalogItemFromV2(item: CatalogItemV2): CatalogCardItem {
     release_date: item.release_date,
     last_air_date: item.last_air_date,
     overlay_summary: item.overlay_summary,
+    availability: item.availability,
     sort_metrics: item.sort_metrics,
     badges: item.badges,
     user_state: item.user_state,
+    authors: item.authors,
     upcoming_event: item.upcoming_event
       ? {
           ...item.upcoming_event,
@@ -93,6 +103,25 @@ export function catalogItemFromV2(item: CatalogItemV2): CatalogCardItem {
       : undefined,
     manga_chapter_count: item.manga_chapter_count,
     manga_volume_count: item.manga_volume_count,
+    pending_translation_language: item.pending_translation_language,
+    machine_translated_fields: item.machine_translated_fields,
+  };
+}
+
+/** A v2 collection card, as rows of collections and a title's "Also in" row carry it. */
+export function sectionCollectionCardFromV2(
+  card: components["schemas"]["SectionCollectionCard"],
+): SectionCollectionCard {
+  return {
+    id: card.id,
+    source: card.source,
+    title: card.title,
+    poster_url: card.poster_url,
+    poster_thumbhash: card.poster_thumbhash,
+    poster_is_collage: card.poster_is_collage,
+    item_count: card.item_count,
+    ...(card.library_id !== undefined && { library_id: Number(card.library_id) }),
+    ...(card.creator_profile_id && { creator_profile_id: card.creator_profile_id }),
   };
 }
 
@@ -107,6 +136,12 @@ export function sectionFromV2(section: SectionV2): ResolvedSection {
     is_custom: section.is_custom,
     customized: section.customized,
     items: section.items.map(catalogItemFromV2),
+    ...(section.collections?.length && {
+      collections: section.collections.map(sectionCollectionCardFromV2),
+    }),
+    ...(section.has_more && { has_more: true }),
+    ...(section.library_id !== undefined && { library_id: Number(section.library_id) }),
+    ...sectionTitleKey(section),
   };
 }
 
@@ -256,8 +291,10 @@ function crewMemberFromV2(credit: CrewCreditV2): CrewMember {
 
 export function catalogItemDetailFromV2(item: CatalogItemDetailV2): ItemDetail {
   return {
+    themes: item.themes,
     content_id: item.content_id,
     play_content_id: item.play_content_id,
+    play_season_number: item.play_season_number,
     type: item.type as ItemDetail["type"],
     status: item.status ? (item.status as ItemDetail["status"]) : undefined,
     title: item.title,
@@ -267,13 +304,17 @@ export function catalogItemDetailFromV2(item: CatalogItemDetailV2): ItemDetail {
     overview: item.overview ?? "",
     tagline: item.tagline,
     pending_translation_language: item.pending_translation_language,
+    machine_translated_fields: item.machine_translated_fields,
     runtime: item.runtime ?? 0,
     content_rating: item.content_rating ?? "",
+    advisory_age: item.advisory_age ?? null,
+    advisory_source: item.advisory_source ?? "",
     genres: item.genres,
     rating_imdb: item.rating_imdb ?? null,
     rating_tmdb: item.rating_tmdb ?? null,
     rating_rt_critic: item.rating_rt_critic ?? null,
     rating_rt_audience: item.rating_rt_audience ?? null,
+    ratings: item.ratings,
     imdb_id: item.imdb_id ?? "",
     tmdb_id: item.tmdb_id ?? "",
     tvdb_id: item.tvdb_id ?? "",
@@ -286,9 +327,12 @@ export function catalogItemDetailFromV2(item: CatalogItemDetailV2): ItemDetail {
     release_date: item.release_date ?? null,
     first_air_date: item.first_air_date ?? null,
     show_status: item.show_status,
+    episode_labels: item.episode_labels,
     last_air_date: item.last_air_date ?? null,
     air_time: item.air_time ?? null,
     air_timezone: item.air_timezone ?? null,
+    poster_is_episode_still: item.poster_is_episode_still,
+    backdrop_is_episode_still: item.backdrop_is_episode_still,
     poster_url: item.poster_url ?? "",
     poster_thumbhash: item.poster_thumbhash ?? "",
     backdrop_url: item.backdrop_url ?? "",
@@ -338,6 +382,7 @@ function episodeFileFromV2(file: EpisodeFileV2): EpisodeFile {
     audio_channels: file.audio_channels ?? 0,
     container: file.container ?? "",
     file_size: file.file_size,
+    ...(file.unreadable ? { unreadable: true } : {}),
   };
 }
 
@@ -353,11 +398,16 @@ export function episodeFromV2(episode: EpisodeV2): EpisodeListItem {
     imdb_id: episode.imdb_id,
     tmdb_id: episode.tmdb_id,
     tvdb_id: episode.tvdb_id,
+    still_is_episode_still: episode.still_is_episode_still,
     still_url: episode.still_url ?? "",
     still_thumbhash: episode.still_thumbhash ?? "",
     user_data: episode.user_data ? watchRollupFromV2(episode.user_data) : undefined,
     files: (episode.files ?? []).map(episodeFileFromV2),
     overlay_summary: episode.overlay_summary,
+    machine_translated_fields: episode.machine_translated_fields,
+    pending_translation_language: episode.pending_translation_language,
+    episode_number_end: episode.episode_number_end,
+    spanned_episodes: episode.spanned_episodes,
   };
 }
 
@@ -374,6 +424,8 @@ export function seasonFromV2(season: SeasonV2): Season {
     poster_url: season.poster_url ?? "",
     poster_thumbhash: season.poster_thumbhash ?? "",
     user_data: season.user_data ? watchRollupFromV2(season.user_data) : undefined,
+    availability: season.availability,
+    machine_translated_fields: season.machine_translated_fields,
   };
 }
 
@@ -382,7 +434,7 @@ export function mangaFilesFromV2(files: MangaFilesV2): MangaSeriesFiles {
 }
 
 export function personFromV2(person: PersonV2): Person {
-  return { ...person, id: Number(person.id) };
+  return { ...person };
 }
 
 export function catalogFiltersFromV2(filters: CatalogFiltersV2): CatalogFiltersResponse {

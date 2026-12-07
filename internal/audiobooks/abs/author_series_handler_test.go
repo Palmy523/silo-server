@@ -1,228 +1,108 @@
 package abs
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
 
-	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
-type authorSeriesStubMediaStore struct {
-	noopMediaStore
-	author Author
-	series Series
-}
+// The author page AudioBooth opens asks for include=items,series and cannot
+// decode an author without series; a plain request carries neither books
+// nor a count, as in Audiobookshelf.
+func TestAuthorDetailIncludes(t *testing.T) {
+	media := newCatalogStub("Second", "First", "Standalone")
+	one, two := 1.0, 2.0
+	media.books["b1"].AudiobookSeries = []models.AudiobookSeriesMembership{{Key: "saga", Name: "Saga", Index: &two}}
+	media.books["b2"].AudiobookSeries = []models.AudiobookSeriesMembership{{Key: "saga", Name: "Saga", Index: &one}}
+	media.author = Author{ID: "7", Name: "Ada Lab", Books: []*models.MediaItem{media.books["b1"], media.books["b2"], media.books["b3"]}}
+	hb := newLibraryContentHarness(t, media)
 
-func (s *authorSeriesStubMediaStore) GetAuthorByID(_ context.Context, id string, _ catalog.AccessFilter) (Author, error) {
-	if id != s.author.ID {
-		return Author{}, ErrNotFound
+	code, plain := hb.doJSON("2", http.MethodGet, "/api/authors/7", "")
+	if code != http.StatusOK || plain["name"] != "Ada Lab" || plain["libraryId"] != "1" {
+		t.Fatalf("author = %d %v", code, plain)
 	}
-	return s.author, nil
-}
-
-func (s *authorSeriesStubMediaStore) GetSeriesByName(_ context.Context, name string, _ catalog.AccessFilter) (Series, error) {
-	if name != s.series.ID && name != s.series.Name {
-		return Series{}, ErrNotFound
-	}
-	return s.series, nil
-}
-
-func TestAuthor_Detail_ReturnsBooks(t *testing.T) {
-	media := &authorSeriesStubMediaStore{
-		author: Author{ID: "42", Name: "Brandon Sanderson", PosterPath: "tmdb/people/42/profile", Books: []*models.MediaItem{
-			{ContentID: "book-1", Title: "Mistborn"},
-			{ContentID: "book-2", Title: "Stormlight"},
-		}},
-	}
-	h := New(Dependencies{MediaStore: media})
-
-	rec := dispatchABSWithParams(http.MethodGet, "/api/authors/42", map[string]string{"id": "42"}, nil, "1", "", h.handleAuthorDetail)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d", rec.Code)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode: %v; body=%s", err, rec.Body.String())
-	}
-	if got["name"] != "Brandon Sanderson" {
-		t.Errorf("name = %v", got["name"])
-	}
-	// Real ABS Author.toOldJSON key set (+ numBooks).
-	for _, k := range []string{"id", "asin", "name", "description", "imagePath", "libraryId", "addedAt", "updatedAt", "numBooks"} {
-		if _, ok := got[k]; !ok {
-			t.Errorf("author object missing key %q", k)
+	for _, key := range []string{"libraryItems", "series", "numBooks"} {
+		if _, ok := plain[key]; ok {
+			t.Errorf("plain author carries %q", key)
 		}
 	}
-	// A photo-bearing author must emit a non-null imagePath — it is the
-	// client's cue to fetch /api/authors/{id}/image.
-	if got["imagePath"] == nil {
-		t.Errorf("imagePath = nil for author with a photo")
+	if _, withItems := hb.doJSON("2", http.MethodGet, "/api/authors/7?include=items", ""); len(ids(withItems["libraryItems"], "")) != 3 || withItems["series"] != nil {
+		t.Errorf("include=items = %v, want three books and no series", withItems)
 	}
-	// Author items are real-ABS minified library items under libraryItems.
-	items, _ := got["libraryItems"].([]any)
-	if len(items) != 2 {
-		t.Errorf("libraryItems len = %d, want 2", len(items))
+
+	_, full := hb.doJSON("2", http.MethodGet, "/api/authors/7?include=items,series", "")
+	series, _ := full["series"].([]any)
+	if len(series) != 1 {
+		t.Fatalf("series = %v, want Saga", full["series"])
 	}
-	if len(items) > 0 {
-		b0, _ := items[0].(map[string]any)
-		if _, ok := b0["ino"]; !ok {
-			t.Errorf("author libraryItem missing minified key 'ino' (thin stub regression)")
+	saga := series[0].(map[string]any)
+	if saga["id"] != "saga" || saga["name"] != "Saga" || !slices.Equal(ids(saga["items"], ""), []string{"b2", "b1"}) {
+		t.Errorf("series = %v, want Saga with b2 then b1 in sequence order", saga)
+	}
+	first := saga["items"].([]any)[0].(map[string]any)
+	meta := first["media"].(map[string]any)["metadata"].(map[string]any)
+	if s, _ := meta["series"].(map[string]any); s["sequence"] != "1" || s["id"] != "saga" {
+		t.Errorf("series item metadata.series = %v, want saga #1", meta["series"])
+	}
+	if code, _ := hb.do("2", http.MethodGet, "/api/authors/8", ""); code != http.StatusNotFound {
+		t.Errorf("unknown author = %d, want 404", code)
+	}
+}
+
+// Library search answers in Audiobookshelf's shape: book hits and series
+// books are full library items (AudioBooth fails to decode a series hit whose
+// books lack addedAt), the client's limit reaches the store, and a search
+// without q is refused.
+func TestLibrarySearchShape(t *testing.T) {
+	media := newCatalogStub("Saga One", "Saga Two")
+	media.series = []SeriesSummary{{ID: "saga", Name: "Saga", NumBooks: 2, BookIDs: []string{"b1", "b2"}}}
+	hb := newLibraryContentHarness(t, media)
+
+	code, got := hb.doJSON("2", http.MethodGet, "/api/libraries/1/search?q=saga&limit=100", "")
+	if code != http.StatusOK || media.searchLimit != 100 {
+		t.Fatalf("search = %d (store limit %d), want 200 with limit 100", code, media.searchLimit)
+	}
+	for _, key := range []string{"book", "narrators", "tags", "genres", "series", "authors"} {
+		if _, ok := got[key].([]any); !ok {
+			t.Errorf("search lacks %q list: %v", key, got)
 		}
 	}
-}
-
-type libAuthorsStub struct {
-	noopMediaStore
-	authors []AuthorSummary
-}
-
-func (s *libAuthorsStub) ListLibraryAuthors(_ context.Context, _ int64, _, _ int, _ string, _ bool, _ catalog.AccessFilter) ([]AuthorSummary, int, error) {
-	return s.authors, len(s.authors), nil
-}
-
-// TestLibraryAuthors_EnvelopeBranchesOnPagination guards the real ABS
-// LibraryController.getAuthors shape: bare { authors: [...] } when NOT
-// paginated, paged { results, total, ... } when limit+page are present.
-func TestLibraryAuthors_EnvelopeBranchesOnPagination(t *testing.T) {
-	media := &libAuthorsStub{authors: []AuthorSummary{
-		{ID: "1", Name: "Alpha", NumBooks: 2, HasPhoto: true},
-		{ID: "2", Name: "Beta", NumBooks: 1},
-	}}
-	h := New(Dependencies{MediaStore: media})
-	params := map[string]string{"libraryId": VirtualLibraryID}
-
-	// Non-paginated → { authors: [...] }
-	rec := dispatchABSWithParams(http.MethodGet, "/api/libraries/"+VirtualLibraryID+"/authors", params, nil, "1", "", h.handleLibraryAuthors)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d; body=%s", rec.Code, rec.Body.String())
+	if _, ok := got["podcast"]; ok {
+		t.Errorf("book-library search carries a podcast list")
 	}
-	var got map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	authors, ok := got["authors"].([]any)
-	if !ok {
-		t.Fatalf("non-paginated response missing 'authors' key; got keys %v", keysOf(got))
-	}
-	if _, isPaged := got["results"]; isPaged {
-		t.Errorf("non-paginated response must NOT carry paged 'results'")
-	}
-	if len(authors) != 2 {
-		t.Errorf("authors len = %d, want 2", len(authors))
-	}
-	if len(authors) == 2 {
-		a0, _ := authors[0].(map[string]any)
-		a1, _ := authors[1].(map[string]any)
-		if a0["imagePath"] == nil {
-			t.Errorf("imagePath = nil for list author with a photo")
-		}
-		if a1["imagePath"] != nil {
-			t.Errorf("imagePath = %v for list author without a photo, want null", a1["imagePath"])
-		}
-	}
-	if a0, _ := authors[0].(map[string]any); a0 != nil {
-		if _, ok := a0["asin"]; !ok {
-			t.Errorf("author object missing 'asin' (thin shape regression)")
-		}
-	}
-
-	// limit present but NO page → still bare { authors: [...] }. Both limit and
-	// page are required to trigger the paged envelope; a limit-only request
-	// (e.g. Prologue's ?limit=100) must decode via `authors`, not `results`.
-	recLimitOnly := dispatchABSWithParams(http.MethodGet, "/api/libraries/"+VirtualLibraryID+"/authors?limit=100", params, nil, "1", "", h.handleLibraryAuthors)
-	if recLimitOnly.Code != http.StatusOK {
-		t.Fatalf("limit-only status = %d; body=%s", recLimitOnly.Code, recLimitOnly.Body.String())
-	}
-	var gotLimitOnly map[string]any
-	if err := json.Unmarshal(recLimitOnly.Body.Bytes(), &gotLimitOnly); err != nil {
-		t.Fatalf("decode limit-only: %v", err)
-	}
-	if _, ok := gotLimitOnly["authors"].([]any); !ok {
-		t.Errorf("limit-only (no page) response missing bare 'authors' key; got keys %v", keysOf(gotLimitOnly))
-	}
-	if _, isPaged := gotLimitOnly["results"]; isPaged {
-		t.Errorf("limit-only (no page) response must NOT carry paged 'results'")
-	}
-
-	// Paginated → paged envelope
-	rec2 := dispatchABSWithParams(http.MethodGet, "/api/libraries/"+VirtualLibraryID+"/authors?limit=10&page=0", params, nil, "1", "", h.handleLibraryAuthors)
-	var got2 map[string]any
-	if err := json.Unmarshal(rec2.Body.Bytes(), &got2); err != nil {
-		t.Fatalf("decode paged: %v", err)
-	}
-	if _, ok := got2["results"]; !ok {
-		t.Errorf("paginated response missing 'results'; got keys %v", keysOf(got2))
-	}
-	if _, ok := got2["total"]; !ok {
-		t.Errorf("paginated response missing 'total'")
-	}
-}
-
-func keysOf(m map[string]any) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	return ks
-}
-
-func TestAuthor_Detail_Unknown_404(t *testing.T) {
-	media := &authorSeriesStubMediaStore{author: Author{ID: "42"}}
-	h := New(Dependencies{MediaStore: media})
-
-	rec := dispatchABSWithParams(http.MethodGet, "/api/authors/99", map[string]string{"id": "99"}, nil, "1", "", h.handleAuthorDetail)
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", rec.Code)
-	}
-}
-
-func TestSeries_Detail_ReturnsBooks(t *testing.T) {
-	media := &authorSeriesStubMediaStore{
-		series: Series{ID: "mistborn", Name: "Mistborn", Books: []*models.MediaItem{
-			{ContentID: "b1", Title: "Final Empire"},
-			{ContentID: "b2", Title: "Well of Ascension"},
-		}},
-	}
-	h := New(Dependencies{MediaStore: media})
-
-	rec := dispatchABSWithParams(http.MethodGet, "/api/series/mistborn", map[string]string{"id": "mistborn"}, nil, "1", "", h.handleSeriesDetail)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d; body=%s", rec.Code, rec.Body.String())
-	}
-	var got map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode: %v; body=%s", err, rec.Body.String())
-	}
-	if got["name"] != "Mistborn" {
-		t.Errorf("name = %v", got["name"])
-	}
-	// Real ABS Series.toOldJSON key set (+ numBooks/books).
-	for _, k := range []string{"id", "name", "nameIgnorePrefix", "description", "addedAt", "updatedAt", "libraryId", "numBooks"} {
-		if _, ok := got[k]; !ok {
-			t.Errorf("series object missing key %q", k)
-		}
-	}
-	books, _ := got["books"].([]any)
+	books, _ := got["book"].([]any)
 	if len(books) != 2 {
-		t.Errorf("books len = %d, want 2", len(books))
+		t.Fatalf("book hits = %v, want two", got["book"])
 	}
-	if len(books) > 0 {
-		b0, _ := books[0].(map[string]any)
-		if _, ok := b0["ino"]; !ok {
-			t.Errorf("series book missing minified key 'ino' (thin stub regression)")
-		}
+	item := books[0].(map[string]any)["libraryItem"].(map[string]any)
+	if item["addedAt"] == nil || item["media"].(map[string]any)["metadata"].(map[string]any)["authorName"] == nil {
+		t.Errorf("book hit = %v, want an expanded library item", item)
 	}
-}
+	hits, _ := got["series"].([]any)
+	if len(hits) != 1 {
+		t.Fatalf("series hits = %v, want Saga", got["series"])
+	}
+	hit := hits[0].(map[string]any)
+	if s := hit["series"].(map[string]any); s["id"] != "saga" || s["nameIgnorePrefix"] != "Saga" || s["numBooks"] != nil {
+		t.Errorf("series = %v, want Series.toOldJSON", s)
+	}
+	seriesBooks, _ := hit["books"].([]any)
+	if len(seriesBooks) != 2 {
+		t.Fatalf("series books = %v, want two", hit["books"])
+	}
+	book := seriesBooks[0].(map[string]any)
+	meta := book["media"].(map[string]any)["metadata"].(map[string]any)
+	if book["addedAt"] == nil || book["mediaType"] != "book" || book["media"].(map[string]any)["audioFiles"] == nil ||
+		meta["authorName"] != nil || len(meta["authors"].([]any)) != 0 {
+		t.Errorf("series book = %v, want LibraryItem.toOldJSON with empty authors", book)
+	}
 
-func TestSeries_Detail_Unknown_404(t *testing.T) {
-	media := &authorSeriesStubMediaStore{series: Series{ID: "mistborn", Name: "Mistborn"}}
-	h := New(Dependencies{MediaStore: media})
-
-	rec := dispatchABSWithParams(http.MethodGet, "/api/series/unknown", map[string]string{"id": "unknown"}, nil, "1", "", h.handleSeriesDetail)
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", rec.Code)
+	if code, body := hb.do("2", http.MethodGet, "/api/libraries/1/search", ""); code != http.StatusBadRequest || body != `Invalid request. Query param "q" must be a string` {
+		t.Errorf("search without q = %d %q, want 400", code, body)
+	}
+	if code, _ := hb.do("2", http.MethodGet, "/api/libraries/1/search?q=saga&limit=-1", ""); code != http.StatusBadRequest {
+		t.Errorf("negative limit = %d, want 400", code)
 	}
 }

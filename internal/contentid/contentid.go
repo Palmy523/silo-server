@@ -38,6 +38,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -167,6 +168,16 @@ func ForMovie(ids ProviderIDs) (string, bool) {
 	return kindMovie + sep + provider + sep + id, true
 }
 
+// AnchorPrecedence returns the providers whose IDs anchor an item of itemType,
+// in the order ForMovie and ForSeries try them: TVDB first for a series,
+// TMDB first for anything else.
+func AnchorPrecedence(itemType string) []string {
+	if strings.EqualFold(strings.TrimSpace(itemType), kindSeries) {
+		return slices.Clone(seriesProviderPrecedence)
+	}
+	return slices.Clone(movieProviderPrecedence)
+}
+
 // ForSeries returns the deterministic content_id for a series, or ("", false)
 // if no provider anchor is present.
 func ForSeries(ids ProviderIDs) (string, bool) {
@@ -223,6 +234,34 @@ func ForEpisode(seriesContentID string, seasonNumber, episodeNumber int) (string
 	}
 	return kindEpisode + sep + body + sep +
 		strconv.Itoa(seasonNumber) + sep + strconv.Itoa(episodeNumber), true
+}
+
+// ReanchorEpisodeID moves an episode content ID composed under series
+// fromSeries to series toSeries, keeping the ID's own season and episode
+// numbers: an episode keeps the ID composed from the numbers it was created
+// at when an order change renumbers it, so those can differ from the numbers
+// it has now. Returns ("", false) when episodeID is not composed under
+// fromSeries or toSeries is not provider-anchored.
+//
+//	episode-tmdb-1399-1-5, series-tmdb-1399, series-tvdb-121361 -> episode-tvdb-121361-1-5
+func ReanchorEpisodeID(episodeID, fromSeries, toSeries string) (string, bool) {
+	fromBody, ok := seriesBody(fromSeries)
+	if !ok {
+		return "", false
+	}
+	toBody, ok := seriesBody(toSeries)
+	if !ok {
+		return "", false
+	}
+	numbers, ok := strings.CutPrefix(strings.TrimSpace(episodeID), kindEpisode+sep+fromBody+sep)
+	if !ok {
+		return "", false
+	}
+	season, episode, ok := strings.Cut(numbers, sep)
+	if !ok || !numericIDPattern.MatchString(season) || !numericIDPattern.MatchString(episode) {
+		return "", false
+	}
+	return kindEpisode + sep + toBody + sep + numbers, true
 }
 
 // ForLocal returns a content_id in the disjoint "local-" namespace for an item

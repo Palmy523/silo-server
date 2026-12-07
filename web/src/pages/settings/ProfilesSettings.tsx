@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
+import { useNavigate } from "react-router";
 import { Pencil, Plus, Trash2, UserCheck } from "lucide-react";
 import { toast } from "sonner";
 
 import type { Profile } from "@/api/types";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { PageHeader } from "@/components/page/PageHeader";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,35 +15,55 @@ import { useAvailableUserLibraries } from "@/hooks/queries/libraries";
 import { useDeleteProfile, useProfiles } from "@/hooks/queries/profiles";
 import { ProfileEditorDialog } from "@/components/profiles/ProfileEditorDialog";
 import { ProfilePinDialog } from "@/components/profiles/ProfilePinDialog";
+import { pinLockoutMessage } from "@/components/profiles/pinLockout";
 import { getProfileToken } from "@/api/client";
-import { buildProfileAccessSummary } from "@/lib/profile-management";
+import {
+  buildProfileAccessSummary,
+  canAddProfile,
+  profileLimitMessage,
+} from "@/lib/profile-management";
 import { HouseholdStreamsPanel } from "@/components/profiles/HouseholdStreamsPanel";
+import { useT, type Translate } from "@/i18n";
+import { getInitial } from "@/lib/text";
 
 function getDeleteGuardReason(
+  t: Translate,
   selectedProfile: Profile,
   profiles: Profile[],
   activeProfileID: string | null,
 ): string | null {
   if (profiles.length <= 1) {
-    return "At least one profile is required.";
+    return t("web.settings.profiles.deleteGuard.lastProfile");
   }
 
   if (selectedProfile.is_primary) {
-    return "The primary profile can only be removed by deleting the account.";
+    return t("web.settings.profiles.deleteGuard.primary");
   }
 
   if (selectedProfile.id === activeProfileID) {
-    return "Switch to another profile before deleting this one.";
+    return t("web.settings.profiles.deleteGuard.active");
   }
 
   return null;
 }
 
 export default function ProfilesSettings() {
-  const { data: profiles = [], isLoading: profilesLoading, avatarUploadEnabled } = useProfiles();
-  const { data: libraries = [], isLoading: librariesLoading } = useAvailableUserLibraries();
-  const { profile: activeProfile, selectProfile, verifyProfilePin } = useAuth();
+  const t = useT();
+  const {
+    data: profiles = [],
+    isLoading: profilesLoading,
+    avatarUploadEnabled,
+    maxAdvisoryAgeSupported,
+    requireAdvisoryAgeSupported,
+    requestsAllowedSupported,
+    maxProfiles,
+  } = useProfiles();
+  const { data: libraries = [], isLoading: librariesLoading } = useAvailableUserLibraries({
+    includeHidden: true,
+  });
+  const { profile: activeProfile, selectProfile, verifyProfilePin, isImpersonating } = useAuth();
   const deleteMutation = useDeleteProfile();
+  const navigate = useNavigate();
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
@@ -50,6 +72,7 @@ export default function ProfilesSettings() {
 
   const activeProfileID = activeProfile?.id ?? null;
   const isLoading = profilesLoading || librariesLoading;
+  const householdFull = !canAddProfile(profiles.length, maxProfiles);
 
   const profilesByID = useMemo(
     () => new Map(profiles.map((profile) => [profile.id, profile])),
@@ -67,7 +90,8 @@ export default function ProfilesSettings() {
   }
 
   function handleUseProfile(profile: Profile) {
-    if (profile.has_pin) {
+    // View-as opens a locked profile without its PIN; the server allows it too.
+    if (profile.has_pin && !isImpersonating) {
       setPinProfile(profile);
       return;
     }
@@ -75,21 +99,46 @@ export default function ProfilesSettings() {
     selectProfile(profile);
   }
 
+  // View-as opens a locked profile without its PIN, but managing the
+  // household still needs the primary profile's. Ask for it before loading
+  // anything that needs it: the server refuses those reads, and that refusal
+  // would send the browser back to the profile picker.
+  if (isImpersonating && activeProfile?.has_pin && !getProfileToken()) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          title={t("web.settings.profiles.title")}
+          subtitle={t("web.settings.profiles.subtitle")}
+        />
+        <ProfilePinDialog
+          profile={profiles.find((profile) => profile.is_primary) ?? null}
+          description={t("web.profiles.picker.manageNeedsPin")}
+          onClose={() => navigate("/settings")}
+          onVerified={(profile, token) => selectProfile(profile, token)}
+          verifyPin={verifyProfilePin}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-2">
-          <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Profiles</h2>
-          <p className="text-muted-foreground max-w-2xl text-sm leading-relaxed">
-            Manage profile names, PINs, and access rules.
-          </p>
-        </div>
+      <PageHeader
+        title={t("web.settings.profiles.title")}
+        subtitle={t("web.settings.profiles.subtitle")}
+        actions={
+          householdFull ? undefined : (
+            <Button onClick={openCreateDialog} disabled={profilesLoading}>
+              <Plus className="h-4 w-4" />
+              {t("web.settings.profiles.newProfile")}
+            </Button>
+          )
+        }
+      />
 
-        <Button onClick={openCreateDialog}>
-          <Plus className="h-4 w-4" />
-          New profile
-        </Button>
-      </div>
+      {householdFull && maxProfiles !== null ? (
+        <p className="text-muted-foreground text-sm">{profileLimitMessage(maxProfiles)}</p>
+      ) : null}
 
       <HouseholdStreamsPanel />
 
@@ -114,15 +163,15 @@ export default function ProfilesSettings() {
           </div>
         ) : profiles.length === 0 ? (
           <div className="border-border rounded-md border px-4 py-6">
-            <p className="text-sm font-medium">No profiles yet</p>
+            <p className="text-sm font-medium">{t("web.settings.profiles.empty.title")}</p>
             <p className="text-muted-foreground mt-1 text-sm">
-              Create a profile to manage access and playback identity.
+              {t("web.settings.profiles.empty.body")}
             </p>
           </div>
         ) : (
           profiles.map((profile) => {
             const accessSummary = buildProfileAccessSummary(profile);
-            const deleteGuardReason = getDeleteGuardReason(profile, profiles, activeProfileID);
+            const deleteGuardReason = getDeleteGuardReason(t, profile, profiles, activeProfileID);
 
             return (
               <div
@@ -136,19 +185,31 @@ export default function ProfilesSettings() {
                         <AvatarImage src={profile.avatar_url} alt={profile.name} />
                       ) : null}
                       <AvatarFallback className="text-sm font-semibold">
-                        {profile.name.charAt(0).toUpperCase()}
+                        {getInitial(profile.name)}
                       </AvatarFallback>
                     </Avatar>
 
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-semibold">{profile.name}</span>
+                        <span dir="auto" className="truncate text-sm font-semibold">
+                          {profile.name}
+                        </span>
                         {profile.id === activeProfileID ? (
-                          <Badge variant="outline">Current</Badge>
+                          <Badge variant="outline">
+                            {t("web.settings.profiles.badge.current")}
+                          </Badge>
                         ) : null}
-                        {profile.is_primary ? <Badge variant="outline">Primary</Badge> : null}
-                        {profile.is_child ? <Badge variant="outline">Kids</Badge> : null}
-                        {profile.has_pin ? <Badge variant="outline">PIN</Badge> : null}
+                        {profile.is_primary ? (
+                          <Badge variant="outline">
+                            {t("web.settings.profiles.badge.primary")}
+                          </Badge>
+                        ) : null}
+                        {profile.is_child ? (
+                          <Badge variant="outline">{t("web.settings.profiles.badge.kids")}</Badge>
+                        ) : null}
+                        {profile.has_pin ? (
+                          <Badge variant="outline">{t("web.settings.profiles.badge.pin")}</Badge>
+                        ) : null}
                       </div>
 
                       <p className="text-muted-foreground text-sm">{accessSummary.text}</p>
@@ -161,13 +222,13 @@ export default function ProfilesSettings() {
                     {profile.id !== activeProfileID ? (
                       <Button size="sm" variant="outline" onClick={() => handleUseProfile(profile)}>
                         <UserCheck className="h-4 w-4" />
-                        Use
+                        {t("web.settings.profiles.use")}
                       </Button>
                     ) : null}
 
                     <Button size="sm" variant="outline" onClick={() => openEditDialog(profile)}>
                       <Pencil className="h-4 w-4" />
-                      Edit
+                      {t("web.settings.profiles.edit")}
                     </Button>
 
                     <Button
@@ -177,7 +238,7 @@ export default function ProfilesSettings() {
                       onClick={() => setConfirmDeleteProfile(profile)}
                     >
                       <Trash2 className="h-4 w-4" />
-                      Delete
+                      {t("web.settings.profiles.delete")}
                     </Button>
                   </div>
 
@@ -194,8 +255,12 @@ export default function ProfilesSettings() {
       <ProfileEditorDialog
         open={editorOpen}
         profile={editingProfile}
+        createsPrimary={!profilesLoading && profiles.length === 0}
         libraries={libraries}
         avatarUploadEnabled={avatarUploadEnabled}
+        advisoryAgeSupported={maxAdvisoryAgeSupported}
+        requireAdvisoryAgeSupported={requireAdvisoryAgeSupported}
+        requestsAllowedSupported={requestsAllowedSupported}
         onOpenChange={(open) => {
           setEditorOpen(open);
           if (!open) {
@@ -215,8 +280,13 @@ export default function ProfilesSettings() {
                 selectProfile(savedProfile, response.profile_token);
                 return;
               }
-            } catch {
-              toast.error("Profile saved, but PIN verification failed");
+            } catch (err) {
+              const lockout = pinLockoutMessage(err);
+              toast.error(
+                lockout
+                  ? t("web.settings.profiles.savedWithLockout", { lockout })
+                  : t("web.settings.profiles.savedPinFailed"),
+              );
               return;
             }
           }
@@ -242,13 +312,15 @@ export default function ProfilesSettings() {
             setConfirmDeleteProfile(null);
           }
         }}
-        title="Delete profile"
+        title={t("web.settings.profiles.deleteTitle")}
         description={
           confirmDeleteProfile
-            ? `Delete profile "${profilesByID.get(confirmDeleteProfile.id)?.name ?? confirmDeleteProfile.name}"? This action cannot be undone.`
+            ? t("web.settings.profiles.deleteDescription", {
+                name: profilesByID.get(confirmDeleteProfile.id)?.name ?? confirmDeleteProfile.name,
+              })
             : ""
         }
-        confirmLabel="Delete"
+        confirmLabel={t("web.settings.profiles.delete")}
         variant="destructive"
         isPending={deleteMutation.isPending}
         onConfirm={() => {

@@ -9,8 +9,21 @@ import (
 	"unicode"
 
 	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/mediaprobe"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/playback"
+)
+
+const codecProfileTargetVideo = "video"
+
+// conditionPropertyVideoRangeType is the normalized VideoRangeType profile
+// condition property and its key in conditionValues.
+const conditionPropertyVideoRangeType = "videorangetype"
+
+// Dolby Vision 7 range types; the others are with the stream constants.
+const (
+	compatRangeDOVIWithEL        = "DOVIWithEL"
+	compatRangeDOVIWithELHDRPlus = "DOVIWithELHDR10Plus"
 )
 
 type codecProfileCompatibility struct {
@@ -87,16 +100,122 @@ func (p DeviceProfile) codecProfileCompatibility(version catalog.FileVersion, au
 	)
 }
 
-func (p DeviceProfile) hlsRemuxCodecProfileCompatibility(version catalog.FileVersion, audioStreamIndex *int) codecProfileCompatibility {
+// hlsRemuxCodecProfileCompatibilityIn evaluates codec profiles for a video
+// copy into container. Only fMP4 writes a sample entry Silo chooses, so the
+// promised VideoCodecTag is set for mp4 alone.
+func (p DeviceProfile) hlsRemuxCodecProfileCompatibilityIn(version catalog.FileVersion, audioStreamIndex *int, container string) codecProfileCompatibility {
 	values := buildConditionValues(version, audioStreamIndex)
 	// Derive the promised sample entry from the same value the serve paths use
 	// (PrimaryDVProfile, the probed integer field) — not from
 	// compatDolbyVisionProfile's descriptive-string fallback — so negotiation
 	// can never promise a dvh1 tag the muxer will not write.
-	if tag := playback.VideoSampleEntryForDVCopy(compatPrimaryVideoTrack(version).DVProfile); tag != "" {
+	tag := p.hlsRemuxSampleEntry
+	if tag == "" {
+		tag = playback.VideoSampleEntryForDVCopy(compatPrimaryVideoTrack(version).DVProfile)
+	}
+	if tag != "" && container == compatContainerMP4 {
 		values["videocodectag"] = conditionValue{text: tag}
 	}
-	return p.codecProfileCompatibilityWithValues(version, audioStreamIndex, values, "mp4", true)
+	return p.codecProfileCompatibilityWithMatcher(version, audioStreamIndex, values, container, true,
+		func(conditions []ProfileCondition, values conditionValues) bool {
+			return hlsRemuxConditionsMatch(conditions, values, version)
+		})
+}
+
+func hlsRemuxConditionsMatch(conditions []ProfileCondition, values conditionValues, version catalog.FileVersion) bool {
+	for _, condition := range conditions {
+		if conditionMatches(condition, values) ||
+			hlsRemuxDV8HDR10BaseLayerConditionMatches(condition, version) ||
+			hlsRemuxHDR10PlusConditionMatches(condition, values) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// hdr10PlusFallbackRangeType returns the range type an HDR10+ video reports
+// without its dynamic metadata: HDR10Plus is HDR10, DOVIWithHDR10Plus is
+// DOVIWithHDR10 and DOVIWithELHDR10Plus is DOVIWithEL. Before the scanner
+// detected HDR10+ these files reported that range type, so a condition it
+// satisfies keeps the routes such clients already had.
+func hdr10PlusFallbackRangeType(rangeType string) (string, bool) {
+	switch {
+	case strings.EqualFold(rangeType, compatRangeHDR10Plus):
+		return compatRangeHDR10, true
+	case strings.EqualFold(rangeType, compatRangeDOVIWithHDRPlus):
+		return compatRangeDOVIWithHDR, true
+	case strings.EqualFold(rangeType, compatRangeDOVIWithELHDRPlus):
+		return compatRangeDOVIWithEL, true
+	default:
+		return "", false
+	}
+}
+
+// hlsRemuxHDR10PlusConditionMatches mirrors Jellyfin's CanStreamCopyVideo,
+// which copies an HDR10+ stream, dynamic metadata included, whenever the
+// request accepts HDR10. Jellyfin derives the accepted range types from
+// NotEquals exclusion lists as well, so unlike direct play this rule also
+// widens negative conditions: a client that excludes HDR10Plus but not HDR10
+// (Jellyfin Android TV on an HDR10-only display) gets a copy rather than a
+// full encode or no route at all. The Dolby Vision variants keep the copy
+// they had before HDR10+ was detected.
+func hlsRemuxHDR10PlusConditionMatches(condition ProfileCondition, values conditionValues) bool {
+	if normalizeConditionToken(condition.Property) != conditionPropertyVideoRangeType {
+		return false
+	}
+	fallback, ok := hdr10PlusFallbackRangeType(values[conditionPropertyVideoRangeType].text)
+	if !ok {
+		return false
+	}
+	return conditionMatches(condition, conditionValues{conditionPropertyVideoRangeType: {text: fallback}})
+}
+
+// hlsRemuxDV8HDR10BaseLayerConditionMatches recognizes the precise device
+// declaration used by Jellyfin clients that can decode a DV8.1 HDR10-base
+// stream in an HLS fMP4 remux. It deliberately never treats the source as
+// HDR10: the client must name both DOVI and HDR10 in one positive range
+// condition, and every negative or unrelated condition remains exact.
+func hlsRemuxDV8HDR10BaseLayerConditionMatches(condition ProfileCondition, version catalog.FileVersion) bool {
+	if !isPositiveVideoRangeCondition(condition) || !hlsRemuxDV8HDR10BaseLayerEligible(version) {
+		return false
+	}
+	return stringInConditionSet("DOVI", condition.Value) && stringInConditionSet("HDR10", condition.Value)
+}
+
+func isPositiveVideoRangeCondition(condition ProfileCondition) bool {
+	if normalizeConditionToken(condition.Property) != conditionPropertyVideoRangeType {
+		return false
+	}
+	switch normalizeConditionToken(condition.Condition) {
+	case "equals", "equalsany", "incollection":
+		return true
+	default:
+		return false
+	}
+}
+
+func hlsRemuxDV8HDR10BaseLayerEligible(version catalog.FileVersion) bool {
+	video := compatPrimaryVideoTrack(version)
+	codec := strings.ToLower(strings.TrimSpace(video.Codec))
+	if codec == "" {
+		codec = strings.ToLower(strings.TrimSpace(version.CodecVideo))
+	}
+	if codec != compatVideoCodecHEVC && codec != compatVideoCodecH265 ||
+		video.DVProfile != 8 || video.DVBLCompatID != 1 ||
+		!video.DVConfigPresent || !video.DVBLCompatIDPresent || !video.DVBLPresent ||
+		video.DVELPresent || !dv8HDR10BaseRangeType(compatVideoRangeType(video, version.HDR)) {
+		return false
+	}
+
+	// Match native planning: legacy tracks with no EL field are single-layer
+	// only when no EL is present; an explicit unknown, MEL, or FEL fails closed.
+	switch strings.ToLower(strings.TrimSpace(video.DVEnhancementLayer)) {
+	case "", compatClientNone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p DeviceProfile) codecProfileCompatibilityWithValues(
@@ -106,7 +225,24 @@ func (p DeviceProfile) codecProfileCompatibilityWithValues(
 	container string,
 	useSubContainer bool,
 ) codecProfileCompatibility {
+	return p.codecProfileCompatibilityWithMatcher(version, audioStreamIndex, values, container, useSubContainer, conditionsMatch)
+}
+
+func (p DeviceProfile) codecProfileCompatibilityWithMatcher(
+	version catalog.FileVersion,
+	audioStreamIndex *int,
+	values conditionValues,
+	container string,
+	useSubContainer bool,
+	matchConditions func([]ProfileCondition, conditionValues) bool,
+) codecProfileCompatibility {
 	compat := codecProfileCompatibility{VideoSupported: true, AudioSupported: true}
+	for _, profile := range p.ContainerProfiles {
+		if matchesVideoType(profile.Type) && matchesCSV(profile.Container, container) && !matchConditions(profile.Conditions, values) {
+			compat.VideoSupported = false
+			compat.AudioSupported = false
+		}
+	}
 	if len(p.CodecProfiles) == 0 {
 		return compat
 	}
@@ -119,7 +255,11 @@ func (p DeviceProfile) codecProfileCompatibilityWithValues(
 		if !conditionsMatch(profile.ApplyConditions, values) {
 			continue
 		}
-		if conditionsMatch(profile.Conditions, values) {
+		conditionsMatchProfile := conditionsMatch
+		if target == codecProfileTargetVideo {
+			conditionsMatchProfile = matchConditions
+		}
+		if conditionsMatchProfile(profile.Conditions, values) {
 			continue
 		}
 
@@ -159,6 +299,10 @@ func codecProfileApplies(
 		profileContainers = profile.SubContainer
 	}
 	if !matchesCodecProfileContainer(profileContainers, container) {
+		return false
+	}
+	// Jellyfin evaluates audio codec profiles only against an audio stream.
+	if codecProfileTarget(profile) == "audio" && compatHasNoAudio(version) {
 		return false
 	}
 	if strings.TrimSpace(profile.Codec) == "" {
@@ -219,6 +363,50 @@ func conditionsOnlyTargetAudio(conditions []ProfileCondition) bool {
 	return true
 }
 
+// encodeOutputConditionValues are the condition values of a planned encode.
+// Unlike a scanned file's, an encode's unknown reference-frame count gets no
+// FFmpeg 7 stand-in (see buildConditionValues): the encoder chooses it.
+func encodeOutputConditionValues(output catalog.FileVersion, audioStreamIndex *int) conditionValues {
+	values := buildConditionValues(output, audioStreamIndex)
+	if compatPrimaryVideoTrack(output).ReferenceFrames <= 0 {
+		delete(values, conditionPropertyRefFrames)
+	}
+	return values
+}
+
+// Normalized condition properties of the facts an encoder chooses.
+const (
+	conditionPropertyRefFrames    = "refframes"
+	conditionPropertyVideoProfile = "videoprofile"
+	conditionPropertyVideoLevel   = "videolevel"
+)
+
+// encodeOutputConditionsMatch matches conditions against a planned H.264
+// encode. Its reference frames are the encoder's choice and Silo does not yet
+// pass a client's limit to the encoder, so, as Jellyfin's StreamBuilder treats
+// a RefFrames rule (ApplyTranscodingConditions), the rule is an encode target
+// rather than a refusal. The streaming libx264 presets use one reference
+// frame. An optional rule on the stated profile or level is an encode target
+// too: Jellyfin applies it the same way, and before the encode stated them it
+// passed as unknown, so a client that sends one with a high bitrate limit
+// keeps its transcode. Every other rule, and a required profile or level
+// rule, is checked as usual.
+func encodeOutputConditionsMatch(conditions []ProfileCondition, values conditionValues) bool {
+	for _, condition := range conditions {
+		property := normalizeConditionToken(condition.Property)
+		if _, known := values[property]; !known && property == conditionPropertyRefFrames {
+			continue
+		}
+		if !condition.IsRequired && (property == conditionPropertyVideoProfile || property == conditionPropertyVideoLevel) {
+			continue
+		}
+		if !conditionMatches(condition, values) {
+			return false
+		}
+	}
+	return true
+}
+
 func conditionsMatch(conditions []ProfileCondition, values conditionValues) bool {
 	for _, condition := range conditions {
 		if !conditionMatches(condition, values) {
@@ -232,6 +420,12 @@ func conditionMatches(condition ProfileCondition, values conditionValues) bool {
 	actual, ok := values[normalizeConditionToken(condition.Property)]
 	if !ok {
 		return !condition.IsRequired
+	}
+	if hdr10PlusMatchesPositiveHDR10Condition(condition, actual) {
+		return true
+	}
+	if hdr10PlusExcludedWithHDR10(condition, actual) {
+		return false
 	}
 
 	switch normalizeConditionToken(condition.Condition) {
@@ -260,18 +454,59 @@ func conditionMatches(condition ProfileCondition, values conditionValues) bool {
 	}
 }
 
+// dv8HDR10BaseRangeType reports a Dolby Vision 8.1 range type: an HDR10
+// base layer, with or without HDR10+ metadata in it.
+func dv8HDR10BaseRangeType(rangeType string) bool {
+	return strings.EqualFold(rangeType, compatRangeDOVIWithHDR) || strings.EqualFold(rangeType, compatRangeDOVIWithHDRPlus)
+}
+
+// hdr10PlusMatchesPositiveHDR10Condition mirrors Jellyfin 10.11's
+// ConditionProcessor, where HDR10 also satisfies a range condition for an
+// HDR10+ video: HDR10+ only adds dynamic metadata to an HDR10 stream, and a
+// display without HDR10+ support ignores it. The Dolby Vision variants fall
+// back the same way so they keep the direct play they had before HDR10+ was
+// detected. Silo widens only positive conditions (Equals, EqualsAny), so a
+// client that excludes an HDR10+ range type with NotEquals keeps it excluded
+// for direct play. Jellyfin reaches the same result for the pipe-separated
+// exclusion lists clients send, which it cannot parse as a single range type.
+func hdr10PlusMatchesPositiveHDR10Condition(condition ProfileCondition, actual conditionValue) bool {
+	if !isPositiveVideoRangeCondition(condition) {
+		return false
+	}
+	fallback, ok := hdr10PlusFallbackRangeType(actual.text)
+	return ok && stringInConditionSet(fallback, condition.Value)
+}
+
+// hdr10PlusExcludedWithHDR10 reports a negative range condition that excludes
+// an HDR10+ video's HDR10 form. A client that excludes HDR10 (an SDR display)
+// but predates the HDR10+ range types excluded these files when they reported
+// HDR10, and still does.
+func hdr10PlusExcludedWithHDR10(condition ProfileCondition, actual conditionValue) bool {
+	if normalizeConditionToken(condition.Property) != conditionPropertyVideoRangeType {
+		return false
+	}
+	switch normalizeConditionToken(condition.Condition) {
+	case "notequals", "notequalsany", "notincollection":
+	default:
+		return false
+	}
+	fallback, ok := hdr10PlusFallbackRangeType(actual.text)
+	return ok && stringInConditionSet(fallback, condition.Value)
+}
+
 func buildConditionValues(version catalog.FileVersion, audioStreamIndex *int) conditionValues {
 	video := compatPrimaryVideoTrack(version)
 	audio := compatAudioTrack(version, audioStreamIndex)
 
 	values := conditionValues{
-		"videorangetype": {text: compatVideoRangeType(video, version.HDR)},
-		"isinterlaced":   {text: strconv.FormatBool(video.Interlaced)},
+		conditionPropertyVideoRangeType: {text: compatVideoRangeType(video, version.HDR)},
+		"isinterlaced":                  {text: strconv.FormatBool(video.Interlaced)},
 	}
 
-	// Everything below is only inserted when Silo actually knows the value.
-	// An absent key falls through to conditionMatches' IsRequired handling,
-	// mirroring how Jellyfin's ConditionProcessor treats a null value.
+	// Everything below is only inserted when Silo actually knows the value,
+	// except a scanned file's reference frames (see below). An absent key
+	// falls through to conditionMatches' IsRequired handling, mirroring how
+	// Jellyfin's ConditionProcessor treats a null value.
 	if strings.TrimSpace(video.Profile) != "" {
 		values["videoprofile"] = conditionValue{text: video.Profile}
 	}
@@ -280,6 +515,18 @@ func buildConditionValues(version catalog.FileVersion, audioStreamIndex *int) co
 	}
 	if refFrames := intConditionValue(video.ReferenceFrames); refFrames.hasNum {
 		values["refframes"] = refFrames
+	} else {
+		// FFmpeg 8.1 reports a stream's reference frames only while reading
+		// frames, so no scanned file carries a count (see mediaprobe.Stream).
+		// Under FFmpeg 7, ffprobe reported the decoder default of 1 for every
+		// file, Jellyfin recorded that 1, and clients tuned their rules to it:
+		// Moonfin requires RefFrames <= 4 from 1900 pixels wide. A planned
+		// encode does not get this stand-in (see encodeOutputConditionValues).
+		// Failing such a rule here would force an encode of every HD H.264
+		// file those clients direct play on Jellyfin, so evaluate it against
+		// the same 1. Reading max_num_ref_frames from the SPS at scan time
+		// would replace this with the real count.
+		values["refframes"] = intConditionValue(1)
 	}
 	if width := intConditionValue(video.Width); width.hasNum {
 		values["width"] = width
@@ -303,7 +550,8 @@ func buildConditionValues(version catalog.FileVersion, audioStreamIndex *int) co
 		rounded := int(math.Round(frameRate))
 		values["videoframerate"] = conditionValue{text: strconv.Itoa(rounded), number: rounded, hasNum: true}
 	}
-	videoBitrate := video.Bitrate
+	// Track and file bitrates are kbps; profile conditions are bits per second.
+	videoBitrate := video.Bitrate * 1000
 	if videoBitrate == 0 && version.Bitrate > 0 {
 		videoBitrate = version.Bitrate * 1000
 	}
@@ -311,7 +559,7 @@ func buildConditionValues(version catalog.FileVersion, audioStreamIndex *int) co
 		values["videobitrate"] = intConditionValue(videoBitrate)
 	}
 	if audio.Bitrate > 0 {
-		values["audiobitrate"] = intConditionValue(audio.Bitrate)
+		values["audiobitrate"] = intConditionValue(audio.Bitrate * 1000)
 	}
 	if audio.SampleRate > 0 {
 		values["audiosamplerate"] = intConditionValue(audio.SampleRate)
@@ -378,15 +626,29 @@ func compatAudioTrack(version catalog.FileVersion, streamIndex *int) models.Audi
 			return version.AudioTracks[audioIndex]
 		}
 	}
-	for _, track := range version.AudioTracks {
-		if track.Default {
-			return track
-		}
-	}
 	if len(version.AudioTracks) > 0 {
-		return version.AudioTracks[0]
+		return version.AudioTracks[playback.SelectAudioTrack(version.AudioTracks, "", nil)]
 	}
 	return models.AudioTrack{Codec: version.CodecAudio}
+}
+
+// compatHasNoAudio reports a video-only source, using the same test as the
+// native planner. A track the probe could not name is still audio and keeps
+// the strict checks.
+func compatHasNoAudio(version catalog.FileVersion) bool {
+	return len(version.AudioTracks) == 0 && strings.TrimSpace(version.CodecAudio) == ""
+}
+
+// compatAudioExceedsChannels reports whether a channel ceiling rejects the
+// selected audio track: it has more channels than maxChannels, or an unknown
+// count. A ceiling of zero or less is no ceiling, and a video-only source has
+// no channels to exceed.
+func compatAudioExceedsChannels(version catalog.FileVersion, streamIndex *int, maxChannels int) bool {
+	if maxChannels <= 0 || compatHasNoAudio(version) {
+		return false
+	}
+	channels := compatAudioTrack(version, streamIndex).Channels
+	return channels <= 0 || channels > maxChannels
 }
 
 func compatAudioCodec(version catalog.FileVersion, streamIndex *int) string {
@@ -399,10 +661,12 @@ func compatAudioCodec(version catalog.FileVersion, streamIndex *int) string {
 func compatVideoRange(track models.VideoTrack, versionHDR bool) string {
 	rangeType := compatVideoRangeType(track, versionHDR)
 	switch rangeType {
-	case "SDR":
-		return "SDR"
-	case "Unknown":
-		return "Unknown"
+	case compatRangeSDR, compatRangeDOVIWithSDR:
+		// Jellyfin reports a Dolby Vision stream with an SDR base layer as
+		// SDR: a client without Dolby Vision shows that base layer.
+		return compatRangeSDR
+	case compatRangeUnknown:
+		return compatRangeUnknown
 	default:
 		return "HDR"
 	}
@@ -410,6 +674,12 @@ func compatVideoRange(track models.VideoTrack, versionHDR bool) string {
 
 func compatVideoRangeType(track models.VideoTrack, versionHDR bool) string {
 	if value := strings.TrimSpace(track.VideoRangeType); value != "" {
+		// Scans before profile 10 was mapped stored every profile 10 stream as
+		// DOVI. The stored compatibility id still names its base layer, so a
+		// 10.1, 10.2 or 10.4 file gets its real range type without a rescan.
+		if strings.EqualFold(value, compatRangeDOVI) && compatDolbyVisionProfile(track) == 10 {
+			return mediaprobe.Profile10RangeType(track.DVBLCompatID, track.HDR10Plus)
+		}
 		return value
 	}
 	if profile := compatDolbyVisionProfile(track); profile > 0 {
@@ -441,6 +711,8 @@ func compatVideoRangeType(track models.VideoTrack, versionHDR bool) string {
 				}
 				return "DOVIWithSDR"
 			}
+		case 10:
+			return mediaprobe.Profile10RangeType(track.DVBLCompatID, track.HDR10Plus)
 		default:
 			return "DOVI"
 		}
@@ -515,4 +787,57 @@ func normalizeConditionToken(raw string) string {
 		}
 	}
 	return b.String()
+}
+
+// declaresVideoRangeType reports whether a video codec profile for codec
+// explicitly lists rangeType in a VideoRangeType Equals/EqualsAny condition.
+// Jellyfin 12 gates its Dolby Vision HLS variant on this declaration rather
+// than on permissive profiles that merely omit range conditions.
+func (p DeviceProfile) declaresVideoRangeType(codec, rangeType string) bool {
+	for _, codecProfile := range p.CodecProfiles {
+		if codecProfile.Type != "" && !strings.EqualFold(codecProfile.Type, "Video") {
+			continue
+		}
+		if !matchesCSV(codecProfile.Codec, codec) {
+			continue
+		}
+		for _, condition := range codecProfile.Conditions {
+			if !strings.EqualFold(condition.Property, "VideoRangeType") {
+				continue
+			}
+			if !strings.EqualFold(condition.Condition, "Equals") && !strings.EqualFold(condition.Condition, "EqualsAny") {
+				continue
+			}
+			for value := range strings.FieldsFuncSeq(condition.Value, func(r rune) bool { return r == '|' || r == ',' }) {
+				if strings.EqualFold(strings.TrimSpace(value), rangeType) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// compatDOVIVariantEligible reports whether a version's primary video gets the
+// dvh1/dav1 HLS variant Jellyfin 12 advertises for Dolby Vision with no
+// compatible base layer and a known level: HEVC profile 5 or AV1 profile 10.
+// Other codecs have no dvh1/dav1 sample entry to advertise. AV1 10.1 and
+// 10.4 keep the variant: Jellyfin signals them with SUPPLEMENTAL-CODECS on
+// the av01 variant, which Silo cannot write because HDR AV1 gets no CODECS
+// entry, and the variant is only offered to clients that list DOVI. 10.2,
+// with an SDR base layer, gets no Dolby Vision signaling, as in Jellyfin.
+func compatDOVIVariantEligible(version catalog.FileVersion) bool {
+	video := compatPrimaryVideoTrack(version)
+	if video.DVLevel <= 0 {
+		return false
+	}
+	rangeType := compatVideoRangeType(video, version.HDR)
+	switch strings.ToLower(strings.TrimSpace(video.Codec)) {
+	case compatVideoCodecHEVC, compatVideoCodecH265:
+		return video.DVProfile == 5 && rangeType == compatRangeDOVI
+	case compatVideoCodecAV1:
+		return video.DVProfile == 10 && rangeType != compatRangeDOVIWithSDR
+	default:
+		return false
+	}
 }

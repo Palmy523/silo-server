@@ -24,17 +24,17 @@ func (r *collectionGuardReader) GetByIDsWithAccess(_ context.Context, _ []string
 }
 
 func TestPersonalCollectionManualMutationGuards(t *testing.T) {
-	for _, kind := range []string{"manual", "smart", "mdblist", "trakt", ""} {
+	for _, kind := range []string{"manual", "smart", "mdblist", "tmdb", ""} {
 		for _, visible := range []bool{true, false} {
 			t.Run(kind+"/"+map[bool]string{true: "visible", false: "missing-or-hidden"}[visible], func(t *testing.T) {
-				store := &lifecycleStore{collection: userstore.Collection{ID: "c", CreatorProfileID: "owner", AllowedProfileIDs: []string{"owner"}, CollectionType: kind}}
+				store := &lifecycleStore{collection: userstore.Collection{ID: "c", CreatorProfileID: "owner", CollectionType: kind}}
 				reader := &collectionGuardReader{}
 				if visible {
 					reader.items = []*models.MediaItem{{ContentID: "item"}}
 				}
 				h := NewCollectionHandler(lifecycleProvider{store: store})
 				h.ItemReader = reader
-				scope := access.Scope{AllowedLibraryIDs: []int{7}, DisabledLibraryIDs: []int{9}, MaxContentRating: "PG"}
+				scope := access.Scope{AllowedLibraryIDs: []int{7}, DisabledLibraryIDs: []int{9}, MaturityLimits: access.MaturityLimits{MaxContentRating: "PG"}}
 				ctx := access.SetScope(t.Context(), scope)
 				err := h.AddPersonalCollectionItem(ctx, 1, "owner", "c", "item", 0)
 				allowed := kind == "manual" && visible

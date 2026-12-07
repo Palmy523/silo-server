@@ -19,16 +19,16 @@ const (
 type NotificationDestinationService interface {
 	UpdateNotificationServerChannel(context.Context, string, notifications.ServerChannelInput) (*notifications.ServerChannel, error)
 	RotateNotificationServerChannelSecret(context.Context, string) (string, error)
-	UpdateNotificationWebhook(context.Context, string, string, notifications.WebhookInput, func(int64) error) (*notifications.Webhook, error)
-	RotateNotificationWebhookSecret(context.Context, string, string) (string, error)
+	UpdateNotificationWebhook(context.Context, int, string, string, notifications.WebhookInput, func(int64) error) (*notifications.Webhook, error)
+	RotateNotificationWebhookSecret(context.Context, int, string, string) (string, error)
 	DeleteNotificationServerChannel(context.Context, string) error
-	DeleteNotificationWebhook(context.Context, string, string, func(int64) error) error
-	SubscribeNotificationWebPush(context.Context, int, string, string, string, string, string) (*notifications.WebPushSubscription, error)
+	DeleteNotificationWebhook(context.Context, int, string, string, func(int64) error) error
+	SubscribeNotificationWebPush(context.Context, int, string, string, string, string, string, string) (*notifications.WebPushSubscription, error)
 	UnsubscribeNotificationWebPush(context.Context, int, string, string) error
 	DeleteNotificationWebPushSubscription(context.Context, int, string, string) error
 
-	ListNotificationWebPushPage(context.Context, string, int, *notifications.Cursor) ([]notifications.WebPushSubscription, error)
-	ListNotificationWebhookPage(context.Context, string, int, *notifications.Cursor) ([]notifications.Webhook, error)
+	ListNotificationWebPushPage(context.Context, int, string, int, *notifications.Cursor) ([]notifications.WebPushSubscription, error)
+	ListNotificationWebhookPage(context.Context, int, string, int, *notifications.Cursor) ([]notifications.Webhook, error)
 	ListNotificationServerChannelPage(context.Context, int, *notifications.Cursor) ([]notifications.ServerChannel, error)
 }
 
@@ -46,7 +46,7 @@ func destinationInstant(t *time.Time) NullableInstant {
 
 type NotificationWebPushSubscription struct {
 	ID            ID              `json:"id"`
-	Endpoint      string          `json:"endpoint"`
+	Endpoint      string          `json:"endpoint" format:"uri-reference"`
 	DeviceName    string          `json:"device_name,omitempty"`
 	Enabled       bool            `json:"enabled"`
 	CreatedAt     Instant         `json:"created_at"`
@@ -71,44 +71,38 @@ type NotificationWebPushSubscriptionListOutput struct {
 }
 
 type NotificationWebhookDestination struct {
-	ETag                   string          `json:"etag" doc:"Original validator for conditional deletion; preserve unchanged with the observed row."`
-	ID                     ID              `json:"id"`
-	Name                   string          `json:"name"`
-	Type                   string          `json:"type" enum:"discord,generic"`
-	URLHost                string          `json:"url_host"`
-	Enabled                bool            `json:"enabled"`
-	NotifyFavorites        bool            `json:"notify_favorites"`
-	NotifyWatchlist        bool            `json:"notify_watchlist"`
-	NotifyContinueWatching bool            `json:"notify_continue_watching"`
-	NotifyNextUp           bool            `json:"notify_next_up"`
-	NotifyRequests         bool            `json:"notify_requests"`
-	ConsecutiveFailures    int             `json:"consecutive_failures"`
-	DisabledReason         *string         `json:"disabled_reason"`
-	LastSuccessAt          NullableInstant `json:"last_success_at"`
-	LastFailureAt          NullableInstant `json:"last_failure_at"`
-	LastFailureStatus      *int            `json:"last_failure_status"`
-	LastFailureMessage     *string         `json:"last_failure_message"`
+	ETag                string          `json:"etag" doc:"Original validator for conditional deletion; preserve unchanged with the observed row."`
+	ID                  ID              `json:"id"`
+	Name                string          `json:"name"`
+	Type                string          `json:"type" enum:"discord,generic"`
+	URLHost             string          `json:"url_host"`
+	Enabled             bool            `json:"enabled"`
+	NotifyNextUp        bool            `json:"notify_next_up"`
+	NotifyRequests      bool            `json:"notify_requests"`
+	ConsecutiveFailures int             `json:"consecutive_failures"`
+	DisabledReason      *string         `json:"disabled_reason"`
+	LastSuccessAt       NullableInstant `json:"last_success_at"`
+	LastFailureAt       NullableInstant `json:"last_failure_at"`
+	LastFailureStatus   *int            `json:"last_failure_status"`
+	LastFailureMessage  *string         `json:"last_failure_message"`
 }
 
 func notificationWebhookDestinationOf(row notifications.Webhook) NotificationWebhookDestination {
 	return NotificationWebhookDestination{
-		ETag:                   notificationWebhookTag(row.ProfileID, row.ID, row.Revision).String(),
-		ID:                     ID(row.ID),
-		Name:                   row.Name,
-		Type:                   row.Type,
-		URLHost:                row.URLHost,
-		Enabled:                row.Enabled,
-		NotifyFavorites:        row.NotifyFavorites,
-		NotifyWatchlist:        row.NotifyWatchlist,
-		NotifyContinueWatching: row.NotifyContinueWatching,
-		NotifyNextUp:           row.NotifyNextUp,
-		NotifyRequests:         row.NotifyRequests,
-		ConsecutiveFailures:    row.ConsecutiveFailures,
-		DisabledReason:         row.DisabledReason,
-		LastSuccessAt:          destinationInstant(row.LastSuccessAt),
-		LastFailureAt:          destinationInstant(row.LastFailureAt),
-		LastFailureStatus:      row.LastFailureStatus,
-		LastFailureMessage:     row.LastFailureMessage,
+		ETag:                notificationWebhookTag(row.ProfileID, row.ID, row.Revision).String(),
+		ID:                  ID(row.ID),
+		Name:                row.Name,
+		Type:                row.Type,
+		URLHost:             row.URLHost,
+		Enabled:             row.Enabled,
+		NotifyNextUp:        row.NotifyNextUp,
+		NotifyRequests:      row.NotifyRequests,
+		ConsecutiveFailures: row.ConsecutiveFailures,
+		DisabledReason:      row.DisabledReason,
+		LastSuccessAt:       destinationInstant(row.LastSuccessAt),
+		LastFailureAt:       destinationInstant(row.LastFailureAt),
+		LastFailureStatus:   row.LastFailureStatus,
+		LastFailureMessage:  row.LastFailureMessage,
 	}
 }
 
@@ -174,13 +168,13 @@ type NotificationWebPushDeleteInput struct {
 
 type NotificationWebPushUnsubscribeInput struct {
 	Body struct {
-		Endpoint string `json:"endpoint" minLength:"1" maxLength:"2048" writeOnly:"true"`
+		Endpoint string `json:"endpoint" format:"uri" minLength:"1" maxLength:"2048" writeOnly:"true"`
 	}
 }
 
 type NotificationWebPushSubscribeInput struct {
 	Body struct {
-		Endpoint string `json:"endpoint" minLength:"1" maxLength:"2048" writeOnly:"true"`
+		Endpoint string `json:"endpoint" format:"uri" minLength:"1" maxLength:"2048" writeOnly:"true"`
 		Keys     struct {
 			P256dh string `json:"p256dh" minLength:"1" writeOnly:"true"`
 			Auth   string `json:"auth" minLength:"1" writeOnly:"true"`
@@ -230,7 +224,11 @@ func registerNotificationDestinations(reg *Registry) {
 		if reg.deps.NotificationDestinations == nil {
 			return nil, unavailable("notification destinations")
 		}
-		value, err := reg.deps.NotificationDestinations.RotateNotificationWebhookSecret(ctx, profileFrom(ctx), in.ID)
+		user, profile, p := viewerIdentity(ctx)
+		if p != nil {
+			return nil, p
+		}
+		value, err := reg.deps.NotificationDestinations.RotateNotificationWebhookSecret(ctx, user, profile, in.ID)
 		if errors.Is(err, notifications.ErrWebhookNotFound) {
 			return nil, NewProblem(TypeNotFound, "Webhook not found.")
 		}
@@ -287,8 +285,12 @@ func registerNotificationDestinations(reg *Registry) {
 		if reg.deps.NotificationDestinations == nil {
 			return nil, unavailable("notification destinations")
 		}
-		err := reg.deps.NotificationDestinations.DeleteNotificationWebhook(ctx, profileFrom(ctx), in.ID, func(revision int64) error {
-			if p := EvaluateGuardedPreconditions(in.IfMatch, in.IfNoneMatch, notificationWebhookTag(profileFrom(ctx), in.ID, revision)); p != nil {
+		user, profile, p := viewerIdentity(ctx)
+		if p != nil {
+			return nil, p
+		}
+		err := reg.deps.NotificationDestinations.DeleteNotificationWebhook(ctx, user, profile, in.ID, func(revision int64) error {
+			if p := EvaluateGuardedPreconditions(in.IfMatch, in.IfNoneMatch, notificationWebhookTag(profile, in.ID, revision)); p != nil {
 				return p
 			}
 			return nil
@@ -318,7 +320,7 @@ func registerNotificationDestinations(reg *Registry) {
 		if p != nil {
 			return nil, p
 		}
-		row, err := reg.deps.NotificationDestinations.SubscribeNotificationWebPush(ctx, user, profile, in.Body.Endpoint, in.Body.Keys.P256dh, in.Body.Keys.Auth, in.Body.DeviceName)
+		row, err := reg.deps.NotificationDestinations.SubscribeNotificationWebPush(ctx, user, profile, in.Body.Endpoint, in.Body.Keys.P256dh, in.Body.Keys.Auth, in.Body.DeviceName, claimsFrom(ctx).SessionID)
 		if errors.Is(err, notifications.ErrWebPushInvalid) {
 			return nil, NewProblem(TypeValidationFailed, "Invalid browser push subscription.")
 		}
@@ -380,7 +382,11 @@ func registerNotificationDestinations(reg *Registry) {
 				return nil, p
 			}
 		}
-		rows, err := svc.ListNotificationWebPushPage(ctx, profileFrom(ctx), in.Limit+1, after)
+		user, profile, p := viewerIdentity(ctx)
+		if p != nil {
+			return nil, p
+		}
+		rows, err := svc.ListNotificationWebPushPage(ctx, user, profile, in.Limit+1, after)
 		if err != nil {
 			return nil, serviceProblem(err)
 		}
@@ -416,7 +422,11 @@ func registerNotificationDestinations(reg *Registry) {
 				return nil, p
 			}
 		}
-		rows, err := svc.ListNotificationWebhookPage(ctx, profileFrom(ctx), in.Limit+1, after)
+		user, profile, p := viewerIdentity(ctx)
+		if p != nil {
+			return nil, p
+		}
+		rows, err := svc.ListNotificationWebhookPage(ctx, user, profile, in.Limit+1, after)
 		if err != nil {
 			return nil, serviceProblem(err)
 		}

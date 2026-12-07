@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/contentid"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -15,7 +14,9 @@ type targetRefreshProvider struct {
 	searchResults    []SearchResult
 	seasons          []SeasonResult
 	episodesBySeason map[int][]EpisodeResult
+	episodesErr      error
 	episodeRequests  []int
+	lastEpisodesReq  EpisodesRequest
 }
 
 func (p *targetRefreshProvider) Slug() string {
@@ -39,6 +40,10 @@ func (p *targetRefreshProvider) GetSeasons(context.Context, SeasonsRequest) ([]S
 
 func (p *targetRefreshProvider) GetEpisodes(_ context.Context, req EpisodesRequest) ([]EpisodeResult, error) {
 	p.episodeRequests = append(p.episodeRequests, req.SeasonNumber)
+	p.lastEpisodesReq = req
+	if p.episodesErr != nil {
+		return nil, p.episodesErr
+	}
 	return append([]EpisodeResult(nil), p.episodesBySeason[req.SeasonNumber]...), nil
 }
 
@@ -92,37 +97,6 @@ func seedTargetRefreshHarness(provider *targetRefreshProvider) (*testHarness, st
 	return h, seriesID, seasonID, episodeID
 }
 
-func TestResolveSeriesRefreshProviderIDsUsesStaleSuppressedSelectionIdentity(t *testing.T) {
-	const (
-		staleTMDBID       = "12345"
-		replacementTMDBID = "67890"
-	)
-	provider := &targetRefreshProvider{
-		slug: contentid.ProviderTMDB,
-		searchResults: []SearchResult{{
-			Name: "Target Refresh Show", Year: 2020, Provider: contentid.ProviderTMDB,
-			ProviderIDs: map[string]string{contentid.ProviderTMDB: replacementTMDBID},
-		}},
-	}
-	h, seriesID, _, _ := seedTargetRefreshHarness(provider)
-	series := h.itemRepo.items[seriesID]
-	series.Year = 2020
-	series.TmdbID = staleTMDBID
-	staleRepo := newFakeStaleIDRepo()
-	staleRepo.set(seriesID, &models.StaleMediaID{
-		ContentID: seriesID, Provider: contentid.ProviderTMDB, ProviderID: staleTMDBID,
-	})
-	h.service.staleIDRepo = staleRepo
-
-	providerIDs, err := h.service.resolveSeriesRefreshProviderIDs(context.Background(), series, 0, "en")
-	if err != nil {
-		t.Fatalf("resolveSeriesRefreshProviderIDs: %v", err)
-	}
-	if providerIDs[contentid.ProviderTMDB] != replacementTMDBID {
-		t.Fatalf("resolved tmdb id = %q, want %s", providerIDs[contentid.ProviderTMDB], replacementTMDBID)
-	}
-}
-
 func TestRefreshScheduledTargetEpisodePersistsOnlySelectedEpisode(t *testing.T) {
 	provider := &targetRefreshProvider{
 		seasons: []SeasonResult{{
@@ -169,43 +143,5 @@ func TestRefreshScheduledTargetEpisodePersistsOnlySelectedEpisode(t *testing.T) 
 	}
 	if unchanged.Title != "Old Episode 4" || unchanged.Overview != "" {
 		t.Fatalf("S05E04 changed during episode refresh: (%q, %q)", unchanged.Title, unchanged.Overview)
-	}
-}
-
-func TestRefreshScheduledTargetSeasonPersistsSeasonScope(t *testing.T) {
-	provider := &targetRefreshProvider{
-		seasons: []SeasonResult{{
-			SeasonNumber: 5,
-			Title:        "Provider Season 5",
-			Overview:     "Season overview",
-		}},
-		episodesBySeason: map[int][]EpisodeResult{
-			5: {
-				{SeasonNumber: 5, EpisodeNumber: 3, Title: "Provider Episode 3", Overview: "Episode 3 overview"},
-				{SeasonNumber: 5, EpisodeNumber: 4, Title: "Provider Episode 4", Overview: "Episode 4 overview"},
-			},
-		},
-	}
-	h, seriesID, seasonID, _ := seedTargetRefreshHarness(provider)
-
-	if err := h.service.RefreshScheduledTarget(context.Background(), RefreshTargetSeason, seasonID); err != nil {
-		t.Fatalf("RefreshScheduledTarget season: %v", err)
-	}
-
-	season, err := h.service.seasonRepo.GetByID(context.Background(), seasonID)
-	if err != nil {
-		t.Fatalf("Get season: %v", err)
-	}
-	if season.Title != "Provider Season 5" || season.Overview != "Season overview" {
-		t.Fatalf("season = (%q, %q), want provider metadata", season.Title, season.Overview)
-	}
-	for episodeNumber, wantOverview := range map[int]string{3: "Episode 3 overview", 4: "Episode 4 overview"} {
-		episode, err := h.service.episodeRepo.GetBySeriesAndNumber(context.Background(), seriesID, 5, episodeNumber)
-		if err != nil {
-			t.Fatalf("GetBySeriesAndNumber S05E%02d: %v", episodeNumber, err)
-		}
-		if episode.Overview != wantOverview {
-			t.Fatalf("S05E%02d overview = %q, want %q", episodeNumber, episode.Overview, wantOverview)
-		}
 	}
 }

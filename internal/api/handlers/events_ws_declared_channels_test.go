@@ -1,66 +1,48 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
-	"github.com/Silo-Server/silo-server/internal/auth"
-	"github.com/Silo-Server/silo-server/internal/cache"
 	evt "github.com/Silo-Server/silo-server/internal/events"
 	"github.com/Silo-Server/silo-server/internal/taskmanager"
 )
 
-// eventsWSTestConn dials the events websocket against a handler authenticated
-// as the given claims, and returns a frame reader. These tests go through the
-// real socket rather than calling the handler directly because the behavior
-// under test — what a connection is subscribed to before it has said anything,
-// and whether it survives the grace period — only exists in the connection
-// loop.
-func eventsWSTestConn(t *testing.T, hub *evt.Hub, claims *auth.Claims, query string) (
-	*websocket.Conn,
-	func(wantType string) map[string]json.RawMessage,
-) {
+// dialEventsSocketV2 opens the v2 events socket for account 7 with role and
+// query, and returns the connection and a reader that fails the test unless
+// the next frame has the wanted type.
+func dialEventsSocketV2(t *testing.T, h *EventsSocketV2, role, query string) (*websocket.Conn, func(wantType string) map[string]json.RawMessage) {
 	t.Helper()
-	return eventsWSTestConnWithHandler(t, &EventsHandler{hub: hub}, claims, query)
-}
-
-func eventsWSTestConnWithHandler(
-	t *testing.T,
-	handler *EventsHandler,
-	claims *auth.Claims,
-	query string,
-) (*websocket.Conn, func(wantType string) map[string]json.RawMessage) {
-	t.Helper()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := apimw.SetClaims(r.Context(), claims)
-		handler.HandleWebSocket(w, r.WithContext(ctx))
-	}))
+	server := httptest.NewServer(h)
 	t.Cleanup(server.Close)
-
-	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+query, nil)
+	ticket, err := h.Tickets.Mint(t.Context(), evt.SocketIdentity{
+		UserID: 7, Role: role, SessionID: "synthetic-session", ProfileID: "a",
+		AccessExpiresAt: time.Now().Add(time.Minute), AccessFingerprint: "synthetic-scope",
+	})
 	if err != nil {
-		t.Fatalf("dialing events websocket: %v", err)
+		t.Fatal(err)
 	}
-	if resp != nil && resp.Body != nil {
+	dialer := websocket.Dialer{Subprotocols: []string{EventsSocketProtocol, eventsTicketProtocolPrefix + ticket}}
+	conn, resp, err := dialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http")+query, nil)
+	if resp != nil {
 		t.Cleanup(func() { _ = resp.Body.Close() })
 	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = conn.Close() })
-
-	readFrame := func(wantType string) map[string]json.RawMessage {
+	return conn, func(wantType string) map[string]json.RawMessage {
 		t.Helper()
 		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("setting read deadline: %v", err)
+			t.Fatal(err)
 		}
 		_, data, err := conn.ReadMessage()
 		if err != nil {
@@ -75,259 +57,13 @@ func eventsWSTestConnWithHandler(
 		}
 		return frame
 	}
-
-	return conn, readFrame
 }
 
-// TestEventsWebSocketDeclaredChannelsSkipHandshake is the point of the feature:
-// a connection that named its channels on the URL receives events without ever
-// writing to the socket.
-func TestEventsWebSocketDeclaredChannelsSkipHandshake(t *testing.T) {
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	_, readFrame := eventsWSTestConn(t, hub,
-		&auth.Claims{UserID: 1, Role: "user"}, "?channels=user_settings")
-
-	hello := readFrame("hello")
-	if string(hello["required_action"]) != `"none"` {
-		t.Errorf("required_action = %s, want \"none\"", hello["required_action"])
-	}
-
-	subscribed := readFrame("subscribed")
-	if !strings.Contains(string(subscribed["channels"]), `"user_settings"`) {
-		t.Fatalf("declared channel was not accepted: %s", subscribed["channels"])
-	}
-
-	// Accepted channels hydrate with a snapshot, exactly as the handshake does.
-	if snapshot := readFrame("snapshot"); string(snapshot["channel"]) != `"user_settings"` {
-		t.Fatalf("snapshot channel = %s, want user_settings", snapshot["channel"])
-	}
-
-	publishUserSettingsEvent(context.Background(), hub, 1, "profile-1",
-		"playback.subtitle_language", "profile")
-
-	if event := readFrame("event"); string(event["channel"]) != `"user_settings"` {
-		t.Errorf("event channel = %s, want user_settings", event["channel"])
-	}
-}
-
-// TestEventsWebSocketDeclaredChannelsSurviveGracePeriod guards the core promise
-// of the change: an observer that connects and never speaks stays connected.
-// Before this, it was closed with a policy violation after five seconds.
-func TestEventsWebSocketDeclaredChannelsSurviveGracePeriod(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out the subscribe grace period in real time")
-	}
-
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	conn, readFrame := eventsWSTestConn(t, hub,
-		&auth.Claims{UserID: 1, Role: "user"}, "?channels=user_settings")
-
-	readFrame("hello")
-	readFrame("subscribed")
-	readFrame("snapshot")
-
-	// Stay silent well past the deadline that would have closed a
-	// handshake-style connection, then confirm the socket still delivers.
-	time.Sleep(subscribeGracePeriod + time.Second)
-
-	publishUserSettingsEvent(context.Background(), hub, 1, "profile-1",
-		"playback.subtitle_language", "profile")
-
-	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("setting read deadline: %v", err)
-	}
-	_, data, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("connection did not survive the grace period: %v", err)
-	}
-	var frame map[string]json.RawMessage
-	if err := json.Unmarshal(data, &frame); err != nil {
-		t.Fatalf("frame is not JSON: %v (%s)", err, data)
-	}
-	if string(frame["type"]) != `"event"` {
-		t.Fatalf("frame type = %s, want \"event\" (frame: %s)", frame["type"], data)
-	}
-}
-
-// TestEventsWebSocketEmptyDeclarationStillClosed pins what disarms the grace
-// period: holding a subscription, not having spelled ?channels=. A declaration
-// that resolved to nothing leaves the connection in the exact state the clock
-// exists to reap — no subscriptions, no reason to expect a frame, but still a
-// hub subscriber, two goroutines, and an envelope channel every published
-// event fans into.
-func TestEventsWebSocketEmptyDeclarationStillClosed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out the subscribe grace period in real time")
-	}
-
-	tests := []struct {
-		name  string
-		query string
-	}{
-		{name: "declares no channels", query: "?channels="},
-		// Every name refused: a non-admin naming only an admin channel is
-		// subscribed to nothing, exactly as if it had named nothing.
-		{name: "every declared channel refused", query: "?channels=sessions"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hub := evt.NewHub("test", &cache.NoopEventBus{})
-			conn, readFrame := eventsWSTestConn(t, hub,
-				&auth.Claims{UserID: 1, Role: "user"}, tt.query)
-
-			hello := readFrame("hello")
-			// The obligation is real, so the hello frame has to say so rather
-			// than sending the client off to wait silently on a doomed socket.
-			if string(hello["required_action"]) != `"subscribe"` {
-				t.Errorf("required_action = %s, want \"subscribe\"", hello["required_action"])
-			}
-			readFrame("subscribed")
-
-			if err := conn.SetReadDeadline(time.Now().Add(subscribeGracePeriod + 5*time.Second)); err != nil {
-				t.Fatalf("setting read deadline: %v", err)
-			}
-			// The error frame, then the close.
-			if _, _, err := conn.ReadMessage(); err != nil {
-				t.Fatalf("reading error frame: %v", err)
-			}
-			if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
-				t.Fatalf("close error = %v, want policy violation", err)
-			}
-		})
-	}
-}
-
-// TestEventsWebSocketPartialDeclarationSurvives is the boundary case on the
-// other side: one accepted channel among refusals is a live subscription, so
-// the connection is not on the clock.
-func TestEventsWebSocketPartialDeclarationSurvives(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out the subscribe grace period in real time")
-	}
-
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	conn, readFrame := eventsWSTestConn(t, hub,
-		&auth.Claims{UserID: 1, Role: "user"}, "?channels=sessions,user_settings")
-
-	hello := readFrame("hello")
-	if string(hello["required_action"]) != `"none"` {
-		t.Errorf("required_action = %s, want \"none\"", hello["required_action"])
-	}
-	readFrame("subscribed")
-	readFrame("snapshot")
-
-	time.Sleep(subscribeGracePeriod + time.Second)
-
-	publishUserSettingsEvent(context.Background(), hub, 1, "profile-1",
-		"playback.subtitle_language", "profile")
-
-	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("setting read deadline: %v", err)
-	}
-	if _, _, err := conn.ReadMessage(); err != nil {
-		t.Fatalf("a partially accepted declaration did not survive the grace period: %v", err)
-	}
-}
-
-// TestEventsWebSocketRepeatedChannelsParameter covers the other natural
-// spelling of a selection. Honoring only the first occurrence dropped the rest
-// with an empty rejected array — the connection came up subscribed to less than
-// it asked for and reported nothing wrong.
-func TestEventsWebSocketRepeatedChannelsParameter(t *testing.T) {
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	_, readFrame := eventsWSTestConn(t, hub, &auth.Claims{UserID: 1, Role: "user"},
-		"?channels=catalog&channels=user_settings")
-
-	readFrame("hello")
-	subscribed := readFrame("subscribed")
-
-	for _, want := range []string{`"catalog"`, `"user_settings"`} {
-		if !strings.Contains(string(subscribed["channels"]), want) {
-			t.Errorf("channel %s was dropped: %s", want, subscribed["channels"])
-		}
-	}
-}
-
-// TestEventsWebSocketSilentConnectionStillClosed pins the other half: the grace
-// period still applies to a connection that declared nothing, so the URL path
-// relaxes the rule rather than removing it.
-func TestEventsWebSocketSilentConnectionStillClosed(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out the subscribe grace period in real time")
-	}
-
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	conn, readFrame := eventsWSTestConn(t, hub, &auth.Claims{UserID: 1, Role: "user"}, "")
-
-	hello := readFrame("hello")
-	if string(hello["required_action"]) != `"subscribe"` {
-		t.Errorf("required_action = %s, want \"subscribe\"", hello["required_action"])
-	}
-
-	if err := conn.SetReadDeadline(time.Now().Add(subscribeGracePeriod + 5*time.Second)); err != nil {
-		t.Fatalf("setting read deadline: %v", err)
-	}
-	// The error frame, then the close.
-	if _, _, err := conn.ReadMessage(); err != nil {
-		t.Fatalf("reading error frame: %v", err)
-	}
-	_, _, err := conn.ReadMessage()
-	if err == nil {
-		t.Fatal("silent connection was not closed after the grace period")
-	}
-	if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
-		t.Fatalf("close error = %v, want policy violation", err)
-	}
-}
-
-// TestEventsWebSocketDeclaredChannelsCannotEscalate is the authorization
-// guarantee: naming an admin-only channel on the URL must not grant it, and
-// must not grant the events published to it either.
-func TestEventsWebSocketDeclaredChannelsCannotEscalate(t *testing.T) {
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	_, readFrame := eventsWSTestConn(t, hub,
-		&auth.Claims{UserID: 1, Role: "user"}, "?channels=sessions,user_settings")
-
-	readFrame("hello")
-	subscribed := readFrame("subscribed")
-
-	if strings.Contains(string(subscribed["channels"]), `"sessions"`) {
-		t.Fatalf("non-admin was granted the sessions channel: %s", subscribed["channels"])
-	}
-	if !strings.Contains(string(subscribed["rejected"]), `"forbidden"`) {
-		t.Errorf("sessions was not reported as forbidden: %s", subscribed["rejected"])
-	}
-	// The permitted channel in the same request still landed.
-	if !strings.Contains(string(subscribed["channels"]), `"user_settings"`) {
-		t.Errorf("a forbidden channel denied the rest of the request: %s", subscribed["channels"])
-	}
-
-	readFrame("snapshot") // user_settings
-
-	// An admin-only event on the refused channel must not be delivered. Publish
-	// it first, then a permitted event; receiving the second without the first
-	// proves the first was filtered rather than merely slow.
-	if err := hub.PublishJSON(context.Background(), evt.ChannelSessions, "sessions.replaced", nil,
-		evt.PublishOptions{AdminOnly: true}); err != nil {
-		t.Fatalf("publishing admin-only event: %v", err)
-	}
-	publishUserSettingsEvent(context.Background(), hub, 1, "profile-1",
-		"playback.subtitle_language", "profile")
-
-	event := readFrame("event")
-	if string(event["channel"]) != `"user_settings"` {
-		t.Fatalf("received an event on a channel this connection was refused: %s", event["channel"])
-	}
-}
-
-// TestEventsWebSocketUnknownChannelDoesNotCloseConnection covers the third
-// change: an unrecognized channel name used to close the socket outright,
-// taking down every other channel the client held over one bad name.
-func TestEventsWebSocketUnknownChannelDoesNotCloseConnection(t *testing.T) {
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	conn, readFrame := eventsWSTestConn(t, hub, &auth.Claims{UserID: 1, Role: "user"}, "")
-
+// An unrecognized channel in a subscribe frame is rejected by name and leaves
+// the connection and the valid channels in the same frame working.
+func TestEventsSocketV2UnknownChannelKeepsConnection(t *testing.T) {
+	h, _ := socketTestHandler()
+	conn, readFrame := dialEventsSocketV2(t, h, "user", "")
 	readFrame("hello")
 
 	if err := conn.WriteJSON(evt.EventsSubscribeMessage{
@@ -337,7 +73,6 @@ func TestEventsWebSocketUnknownChannelDoesNotCloseConnection(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("sending subscribe: %v", err)
 	}
-
 	subscribed := readFrame("subscribed")
 	if !strings.Contains(string(subscribed["rejected"]), `"unknown_channel"`) {
 		t.Errorf("unknown channel was not reported as such: %s", subscribed["rejected"])
@@ -345,99 +80,113 @@ func TestEventsWebSocketUnknownChannelDoesNotCloseConnection(t *testing.T) {
 	if !strings.Contains(string(subscribed["channels"]), `"user_settings"`) {
 		t.Fatalf("an unknown channel denied the valid one alongside it: %s", subscribed["channels"])
 	}
-
-	// The connection is still usable.
 	readFrame("snapshot")
-	publishUserSettingsEvent(context.Background(), hub, 1, "profile-1",
-		"playback.subtitle_language", "profile")
+	publishUserSettingsEvent(t.Context(), h.Events.hub, 7, "", "playback.subtitle_language", "account")
 	if event := readFrame("event"); string(event["channel"]) != `"user_settings"` {
 		t.Errorf("event channel = %s, want user_settings", event["channel"])
 	}
 }
 
-// TestEventsWebSocketRejectsOversizeFrame covers the one case that is still
-// fatal, and has to be: a frame is buffered whole before its type can be read,
-// so an oversize frame cannot be answered with a rejection the way a bad
-// channel name can — refusing it politely would mean first doing the thing the
-// limit exists to prevent.
-func TestEventsWebSocketRejectsOversizeFrame(t *testing.T) {
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	conn, readFrame := eventsWSTestConn(t, hub, &auth.Claims{UserID: 1, Role: "user"}, "")
+// A frame past the read limit ends the connection: it is buffered whole
+// before its type is known, so it cannot be answered with a rejection.
+func TestEventsSocketV2RejectsOversizeFrame(t *testing.T) {
+	h, _ := socketTestHandler()
+	conn, readFrame := dialEventsSocketV2(t, h, "user", "")
 	readFrame("hello")
 
-	oversize := `{"type":"subscribe","channels":["` +
-		strings.Repeat("x", maxEventsFrameBytes*2) + `"]}`
-	// The write itself may fail once the server has already torn the connection
-	// down, which is the same outcome; only accepting the frame is a failure.
+	oversize := `{"type":"subscribe","channels":["` + strings.Repeat("x", maxEventsFrameBytes*2) + `"]}`
+	// The write may fail once the server has torn the connection down, which
+	// is the same outcome; only accepting the frame is a failure.
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(oversize)); err != nil {
 		return
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("setting read deadline: %v", err)
+		t.Fatal(err)
 	}
 	if _, _, err := conn.ReadMessage(); err == nil {
 		t.Fatal("a frame past the read limit was accepted")
 	}
 }
 
-// slowTaskLister stalls the tasks snapshot long enough to outlast the read
-// deadline configureWebSocket installs at connect.
-type slowTaskLister struct{ delay time.Duration }
+// The socket must answer control frames while a declared channel's snapshot
+// query is blocked, then deliver the snapshot and later events in order.
+func TestEventsSocketV2DeclaredChannelsSurviveSlowSnapshot(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseSnapshot := sync.OnceFunc(func() { close(release) })
+	defer releaseSnapshot()
 
-func (s slowTaskLister) ListTasks(bool) []taskmanager.TaskInfo {
-	time.Sleep(s.delay)
-	return []taskmanager.TaskInfo{}
-}
-
-// TestEventsWebSocketDeclaredChannelsSurviveSlowSnapshot pins the ordering the
-// declared path depends on. configureWebSocket sets an absolute read deadline
-// that only pongs extend, and gorilla processes pongs solely inside
-// ReadMessage — so if snapshot queries ran before the reader goroutine started,
-// a snapshot slower than the deadline would kill a healthy connection the
-// instant reading began. The handshake path gets this for free by building
-// snapshots downstream of an active reader; the declared path arranges it
-// deliberately.
-func TestEventsWebSocketDeclaredChannelsSurviveSlowSnapshot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("stalls a snapshot past the websocket read deadline in real time")
-	}
-
-	hub := evt.NewHub("test", &cache.NoopEventBus{})
-	handler := &EventsHandler{
-		hub:   hub,
-		tasks: slowTaskLister{delay: wsPingInterval + wsPongTimeout + 2*time.Second},
-	}
-
-	conn, readFrame := eventsWSTestConnWithHandler(t, handler,
-		&auth.Claims{UserID: 1, Role: "admin"}, "?channels=tasks")
-
+	h, _ := socketTestHandler()
+	hub := h.Events.hub
+	h.Events = NewEventsHandler(hub, nil, blockedTaskLister{entered: entered, release: release}, nil, nil, nil)
+	conn, readFrame := dialEventsSocketV2(t, h, "admin", "?channels=tasks")
 	readFrame("hello")
 	readFrame("subscribed")
-
-	// The snapshot arrives late by design; allow for the stall plus slack.
-	if err := conn.SetReadDeadline(time.Now().Add(wsPingInterval + wsPongTimeout + 15*time.Second)); err != nil {
-		t.Fatalf("setting read deadline: %v", err)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot query did not start")
 	}
-	_, data, err := conn.ReadMessage()
-	if err != nil {
-		t.Fatalf("connection died during a slow snapshot: %v", err)
+
+	pong := make(chan struct{}, 1)
+	conn.SetPongHandler(func(payload string) error {
+		if payload == "snapshot-probe" {
+			pong <- struct{}{}
+		}
+		return nil
+	})
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	type snapshotResult struct {
+		data []byte
+		err  error
+	}
+	snapshot := make(chan snapshotResult, 1)
+	go func() {
+		_, data, err := conn.ReadMessage()
+		snapshot <- snapshotResult{data: data, err: err}
+	}()
+	if err := conn.WriteControl(websocket.PingMessage, []byte("snapshot-probe"), time.Now().Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pong:
+	case result := <-snapshot:
+		t.Fatalf("socket ended before answering ping while snapshot was blocked: %v", result.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("socket reader did not answer ping while snapshot was blocked")
+	}
+	releaseSnapshot()
+	result := <-snapshot
+	if result.err != nil {
+		t.Fatalf("reading released snapshot: %v", result.err)
 	}
 	var frame map[string]json.RawMessage
-	if err := json.Unmarshal(data, &frame); err != nil {
-		t.Fatalf("frame is not JSON: %v (%s)", err, data)
+	if err := json.Unmarshal(result.data, &frame); err != nil {
+		t.Fatal(err)
 	}
-	if string(frame["type"]) != `"snapshot"` {
-		t.Fatalf("frame type = %s, want \"snapshot\" (frame: %s)", frame["type"], data)
+	if string(frame["type"]) != `"snapshot"` || string(frame["channel"]) != `"tasks"` {
+		t.Fatalf("snapshot frame = %s", result.data)
 	}
-
-	// And the connection is still live afterwards.
-	if err := hub.PublishJSON(context.Background(), evt.ChannelTasks, "tasks.changed",
-		map[string]string{"id": "t1"}, evt.PublishOptions{}); err != nil {
+	if err := hub.PublishJSON(t.Context(), evt.ChannelTasks, "tasks.changed", map[string]string{"id": "t1"}, evt.PublishOptions{}); err != nil {
 		t.Fatalf("publishing: %v", err)
 	}
 	if event := readFrame("event"); string(event["channel"]) != `"tasks"` {
 		t.Errorf("event channel = %s, want tasks", event["channel"])
 	}
+}
+
+// blockedTaskLister keeps snapshot work pending until the test observes the
+// socket reader answering a ping.
+type blockedTaskLister struct {
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (s blockedTaskLister) ListTasks(bool) []taskmanager.TaskInfo {
+	close(s.entered)
+	<-s.release
+	return []taskmanager.TaskInfo{}
 }
 
 func TestParseDeclaredChannels(t *testing.T) {
@@ -542,24 +291,6 @@ func TestResolveChannelSelectionDeduplicates(t *testing.T) {
 	}
 	if len(rejected) != 0 {
 		t.Fatalf("unexpected rejections: %v", rejected)
-	}
-}
-
-// TestResolveChannelSelectionDeduplicatesRejections covers the other half of
-// dedup: a channel asked for twice is answered once whether it was accepted or
-// refused. Only the accepted side deduplicated before.
-func TestResolveChannelSelectionDeduplicatesRejections(t *testing.T) {
-	_, _, rejected := resolveChannelSelection(
-		[]evt.EventChannel{
-			evt.ChannelSessions, evt.ChannelSessions, // forbidden for a user
-			"bogus", "bogus", // unknown
-		},
-		allowedChannelsForRole("user"),
-		"",
-	)
-
-	if len(rejected) != 2 {
-		t.Fatalf("rejected = %v, want one entry per distinct channel", rejected)
 	}
 }
 

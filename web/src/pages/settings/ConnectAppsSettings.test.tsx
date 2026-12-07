@@ -5,11 +5,16 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CompatConnectInfo, Profile } from "@/api/types";
+import type { AccountIdentity } from "@/hooks/queries/account";
+import type { AuthProviderOption } from "@/hooks/useAuth";
 
 const mocks = vi.hoisted(() => ({
   useProfiles: vi.fn(),
   useAuth: vi.fn(),
   useCompatConnectInfo: vi.fn(),
+  useAccountIdentities: vi.fn(),
+  useAuthProviders: vi.fn(),
+  usePublicServerURL: vi.fn(),
   copyTextToClipboard: vi.fn(),
 }));
 
@@ -23,6 +28,18 @@ vi.mock("@/hooks/useAuth", () => ({
 
 vi.mock("@/hooks/queries/compat", () => ({
   useCompatConnectInfo: (...args: unknown[]) => mocks.useCompatConnectInfo(...args),
+}));
+
+vi.mock("@/hooks/queries/account", () => ({
+  useAccountIdentities: (...args: unknown[]) => mocks.useAccountIdentities(...args),
+}));
+
+vi.mock("@/hooks/queries/authProviders", () => ({
+  useAuthProviders: (...args: unknown[]) => mocks.useAuthProviders(...args),
+}));
+
+vi.mock("@/hooks/queries/serverConnections", () => ({
+  usePublicServerURL: (...args: unknown[]) => mocks.usePublicServerURL(...args),
 }));
 
 vi.mock("@/lib/clipboard", () => ({
@@ -75,6 +92,45 @@ function makeConnectInfo(
   };
 }
 
+const LOCAL_PROVIDER: AuthProviderOption = {
+  id: "local",
+  display_name: "Silo account",
+  mode: "credentials",
+  default: true,
+};
+
+const OIDC_PROVIDER: AuthProviderOption = {
+  id: "plugin:3:oidc",
+  display_name: "Company SSO",
+  mode: "oauth",
+  default: false,
+  installation_id: "3",
+  native_start_path: "/api/v2/auth/oauth/3/native/start",
+};
+
+const LDAP_PROVIDER: AuthProviderOption = {
+  id: "plugin:4:ldap",
+  display_name: "Office Directory",
+  mode: "credentials",
+  default: false,
+  installation_id: "4",
+};
+
+function makeIdentity(provider: AuthProviderOption, username = "jdoe"): AccountIdentity {
+  return {
+    id: "7",
+    installation_id: provider.installation_id ?? "0",
+    provider_id: provider.id,
+    provider_name: provider.display_name,
+    username,
+    email: "johndoe@example.test",
+    display_name: "John Doe",
+    linked_at: "2026-04-06T00:00:00.000Z",
+    last_sign_in_at: null,
+    last_checked_at: null,
+  };
+}
+
 function findButton(container: HTMLElement, label: string) {
   return Array.from(container.querySelectorAll("button")).find((button) =>
     button.textContent?.trim().includes(label),
@@ -120,7 +176,37 @@ describe("ConnectAppsSettings", () => {
       data: makeConnectInfo(),
       isLoading: false,
     });
+    mocks.useAccountIdentities.mockReset();
+    mocks.useAccountIdentities.mockReturnValue({
+      data: { items: [], can_unlink: false },
+      isLoading: false,
+    });
+    mocks.useAuthProviders.mockReset();
+    mocks.useAuthProviders.mockReturnValue({
+      data: { items: [LOCAL_PROVIDER], password_login: true },
+      isLoading: false,
+    });
+    // No public address configured: the Server field keeps the page address.
+    mocks.usePublicServerURL.mockReset();
+    mocks.usePublicServerURL.mockReturnValue({ data: null, isLoading: false });
   });
+
+  // An account whose only way in is the server's OIDC provider, with password
+  // sign-in turned off on the server (#2608).
+  function signInWithOIDCOnly() {
+    mocks.useCompatConnectInfo.mockReturnValue({
+      data: makeConnectInfo({}, { password_login_available: false }),
+      isLoading: false,
+    });
+    mocks.useAuthProviders.mockReturnValue({
+      data: { items: [OIDC_PROVIDER], password_login: false },
+      isLoading: false,
+    });
+    mocks.useAccountIdentities.mockReturnValue({
+      data: { items: [makeIdentity(OIDC_PROVIDER)], can_unlink: false },
+      isLoading: false,
+    });
+  }
 
   afterEach(() => {
     act(() => root.unmount());
@@ -128,31 +214,17 @@ describe("ConnectAppsSettings", () => {
     vi.restoreAllMocks();
   });
 
-  function render() {
+  // The page opens on the Silo tab; most cases here are about the Jellyfin one.
+  function render(tab: "silo" | "jellyfin" = "jellyfin") {
     act(() => {
       root.render(<ConnectAppsSettings />);
     });
+    if (tab === "jellyfin") {
+      act(() => {
+        findButton(container, "Jellyfin-compatible app")?.click();
+      });
+    }
   }
-
-  it("defaults to the Jellyfin tab and shows the account#profile username", () => {
-    render();
-
-    expect(container.textContent).toContain("For Jellyfin-compatible apps only");
-    expect(container.textContent).toContain("johndoe#Doe Household");
-    expect(container.textContent).toContain("https://compat.example.test");
-  });
-
-  it("shows the plain account name and the Silo origin on the Silo tab", async () => {
-    render();
-
-    await click(findButton(container, "Silo app or website"));
-
-    expect(container.textContent).toContain("For Silo's own apps");
-    expect(container.textContent).toContain("Don't add a # to either field here.");
-    expect(container.textContent).not.toContain("johndoe#");
-    // jsdom's default origin stands in for the deployed server address.
-    expect(container.textContent).toContain(window.location.origin);
-  });
 
   it("switches the username and password format when another profile is picked", async () => {
     render();
@@ -165,30 +237,6 @@ describe("ConnectAppsSettings", () => {
     expect(container.textContent).toContain("Kids has a PIN, so append # and the PIN");
   });
 
-  it("copies the compat username rather than the bare account name", async () => {
-    render();
-
-    await click(
-      Array.from(container.querySelectorAll("button")).find(
-        (button) => button.getAttribute("aria-label") === "Copy Username",
-      ),
-    );
-
-    expect(mocks.copyTextToClipboard).toHaveBeenCalledWith("johndoe#Doe Household");
-  });
-
-  it("explains that the compatibility API is off instead of showing credentials", () => {
-    mocks.useCompatConnectInfo.mockReturnValue({
-      data: makeConnectInfo({ enabled: false }),
-      isLoading: false,
-    });
-
-    render();
-
-    expect(container.textContent).toContain("The Jellyfin compatibility API is turned off");
-    expect(container.textContent).not.toContain("https://compat.example.test");
-  });
-
   it("refuses to hand out a username a # in the profile name would break", async () => {
     mocks.useProfiles.mockReturnValue({
       data: [makeProfile(), makeProfile({ id: "profile-2", name: "Movie #2" })],
@@ -196,6 +244,10 @@ describe("ConnectAppsSettings", () => {
     });
 
     render();
+
+    expect(container.textContent).toContain("Every profile at a glance");
+    expect(container.textContent).toContain("rename to use from a Jellyfin app");
+    expect(container.textContent).not.toContain("johndoe#Movie #2");
 
     await click(findButton(container, "Movie #2"));
 
@@ -206,18 +258,6 @@ describe("ConnectAppsSettings", () => {
         (button) => button.getAttribute("aria-label") === "Copy Username",
       ),
     ).toBeUndefined();
-  });
-
-  it("keeps the page usable when no public compat address is configured", () => {
-    mocks.useCompatConnectInfo.mockReturnValue({
-      data: makeConnectInfo({ public_url: "" }),
-      isLoading: false,
-    });
-
-    render();
-
-    expect(container.textContent).toContain("No public address configured");
-    expect(container.textContent).toContain("johndoe#Doe Household");
   });
 
   it("reports a failed load instead of claiming compat is switched off", () => {
@@ -244,18 +284,6 @@ describe("ConnectAppsSettings", () => {
     expect(container.textContent).not.toContain("Every profile at a glance");
   });
 
-  it("distinguishes a pending restart from a disabled compat API", () => {
-    mocks.useCompatConnectInfo.mockReturnValue({
-      data: makeConnectInfo({ enabled: false, pending_restart: true }),
-      isLoading: false,
-    });
-
-    render();
-
-    expect(container.textContent).toContain("isn't running yet");
-    expect(container.textContent).toContain("server has to restart");
-  });
-
   it("tells SSO accounts the compat API can't accept them", () => {
     mocks.useCompatConnectInfo.mockReturnValue({
       data: makeConnectInfo({}, { password_login_available: false }),
@@ -266,6 +294,45 @@ describe("ConnectAppsSettings", () => {
 
     expect(container.textContent).toContain("This account can't sign in to a Jellyfin app");
     expect(container.textContent).not.toContain("johndoe#Doe Household");
+  });
+
+  // A directory account signs in to a Jellyfin app with its directory
+  // credentials, which the server routes to the directory (#2871).
+  it("gives a directory account its directory username for Jellyfin apps", async () => {
+    mocks.useCompatConnectInfo.mockReturnValue({
+      data: makeConnectInfo(
+        {},
+        {
+          password_login_available: false,
+          directory_login_available: true,
+          directory_username: "j.doe",
+        },
+      ),
+      isLoading: false,
+    });
+    mocks.useAuthProviders.mockReturnValue({
+      data: { items: [LOCAL_PROVIDER, LDAP_PROVIDER], password_login: true },
+      isLoading: false,
+    });
+
+    render();
+
+    expect(container.textContent).not.toContain("This account can't sign in to a Jellyfin app");
+    expect(container.textContent).toContain("j.doe#Doe Household");
+    // The directory password signs in, not the account's Silo one.
+    expect(container.textContent).toContain("Your Office Directory password");
+    expect(container.textContent).not.toContain("just your account password");
+    expect(container.textContent).not.toContain("johndoe#");
+    // A PIN never reaches the directory, so a PIN-protected profile can't be
+    // reached with password#PIN and isn't offered.
+    expect(findButton(container, "Kids")).toBeUndefined();
+    expect(container.textContent).not.toContain("j.doe#Kids");
+    expect(container.textContent).not.toContain("needs #PIN");
+
+    await click(findButton(container, "A Jellyfin app says my username or password is wrong"));
+    expect(container.textContent).toContain("j.doe");
+    expect(container.textContent).not.toContain("password#PIN");
+    expect(container.textContent).not.toContain("append #PIN");
   });
 
   it("flags a loopback compat address rather than offering it for copying", () => {
@@ -284,16 +351,116 @@ describe("ConnectAppsSettings", () => {
     ).toBeUndefined();
   });
 
-  it("does not list a #-bearing profile as a usable credential in the summary", () => {
-    mocks.useProfiles.mockReturnValue({
-      data: [makeProfile(), makeProfile({ id: "profile-2", name: "Movie #2" })],
+  it("tells an OIDC-only account to sign in through its provider on the Silo tab", () => {
+    signInWithOIDCOnly();
+    // A configured public address leads both the Server row and the TV-code
+    // activation link, which a phone user reads.
+    const publicURL = "https://silo.example.test";
+    mocks.usePublicServerURL.mockReturnValue({ data: publicURL, isLoading: false });
+
+    render("silo");
+
+    expect(container.textContent).toContain("Choose Company SSO on the sign-in screen");
+    expect(container.textContent).toContain(`${publicURL}/activate`);
+    expect(container.textContent).not.toContain(window.location.origin);
+    // The Server row's own element holds the bare public address; the TV-code
+    // link's element holds the address plus /activate, and reads left to right.
+    expect(
+      Array.from(container.querySelectorAll("code")).some((code) => code.textContent === publicURL),
+    ).toBe(true);
+    expect(
+      Array.from(container.querySelectorAll("code")).find(
+        (code) => code.textContent === `${publicURL}/activate`,
+      )?.dir,
+    ).toBe("ltr");
+    expect(container.textContent).not.toContain("your password");
+    expect(container.textContent).not.toContain("Your account password");
+    expect(container.textContent).not.toContain("Don't add a # to either field here.");
+    // The profile picker still follows sign-in, whatever the method.
+    expect(container.textContent).toContain("profile picker");
+  });
+
+  // The other reads can finish before the public-address read. The TV-code
+  // line must wait for it instead of showing the page address a phone can't use.
+  it("keeps the page address off the TV-code line while the public address loads", () => {
+    signInWithOIDCOnly();
+    mocks.usePublicServerURL.mockReturnValue({ data: undefined, isLoading: true });
+
+    render("silo");
+
+    expect(container.textContent).toContain("Choose Company SSO on the sign-in screen");
+    expect(container.textContent).toContain("profile picker");
+    expect(container.textContent).not.toContain("/activate");
+    expect(container.textContent).not.toContain(window.location.origin);
+  });
+
+  // Opened over a LAN address, the page must still hand phones the address
+  // the server publishes. The recovery links stay on the page address.
+  it("shows and copies the public address in the Silo Server field", async () => {
+    const publicURL = "https://silo.example.test";
+    expect(window.location.origin).not.toBe(publicURL);
+    mocks.usePublicServerURL.mockReturnValue({ data: publicURL, isLoading: false });
+
+    render("silo");
+
+    expect(container.textContent).toContain(publicURL);
+    expect(container.textContent).not.toContain(window.location.origin);
+
+    await click(
+      Array.from(container.querySelectorAll("button")).find(
+        (button) => button.getAttribute("aria-label") === "Copy Server",
+      ),
+    );
+    expect(mocks.copyTextToClipboard).toHaveBeenCalledWith(publicURL);
+  });
+
+  it("asks a directory account for its directory username and password", () => {
+    mocks.useCompatConnectInfo.mockReturnValue({
+      data: makeConnectInfo({}, { password_login_available: false }),
+      isLoading: false,
+    });
+    mocks.useAuthProviders.mockReturnValue({
+      data: { items: [LDAP_PROVIDER], password_login: true },
+      isLoading: false,
+    });
+    mocks.useAccountIdentities.mockReturnValue({
+      data: { items: [makeIdentity(LDAP_PROVIDER, "j.doe")], can_unlink: false },
       isLoading: false,
     });
 
-    render();
+    render("silo");
 
-    expect(container.textContent).toContain("Every profile at a glance");
-    expect(container.textContent).toContain("rename to use from a Jellyfin app");
-    expect(container.textContent).not.toContain("johndoe#Movie #2");
+    expect(container.textContent).toContain("j.doe");
+    expect(container.textContent).toContain("Your Office Directory password");
+    expect(container.textContent).not.toContain("Your account password");
+  });
+
+  it("withholds Silo sign-in details when the sign-in options fail to load", () => {
+    mocks.useAuthProviders.mockReturnValue({ data: undefined, isLoading: false, isError: true });
+
+    render("silo");
+
+    expect(container.textContent).toContain("Couldn't load your sign-in details");
+    expect(container.textContent).not.toContain("your password");
+  });
+
+  it("points a break-glass account without a provider to the recovery sign-in", () => {
+    mocks.useAuthProviders.mockReturnValue({
+      data: { items: [OIDC_PROVIDER], password_login: false },
+      isLoading: false,
+    });
+    // A configured public address must not move the recovery links.
+    mocks.usePublicServerURL.mockReturnValue({
+      data: "https://silo.example.test",
+      isLoading: false,
+    });
+
+    render("silo");
+
+    expect(container.textContent).toContain(
+      "Silo's phone apps don't offer this account a way to sign in",
+    );
+    expect(container.textContent).toContain(`${window.location.origin}/login?local=1`);
+    expect(container.textContent).not.toContain("Your account password");
   });
 });

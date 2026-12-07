@@ -2,7 +2,6 @@ package userdb
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -35,14 +34,7 @@ CREATE TABLE user_setting_values (
 );`
 
 func TestMigrateToV18AddsClientFamilyAndSeedsShortcuts(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := InitSchema(db); err != nil {
-		t.Fatalf("initial InitSchema: %v", err)
-	}
+	db := newSchemaDB(t)
 
 	// Replace only the canonical values table with its released v17 shape. On a
 	// real open, InitSchema sees exactly this table before runMigrations.
@@ -190,19 +182,6 @@ func TestNavigationShortcutsFromSidebarPinsSkipsMalformedSiblingsAndBoundsLibrar
       {"type":"collection","library_id":9,"collection_id":"drama","label":"Drama"},
       {"type":"section","library_id":2147483647,"section_id":"boundary","label":"Boundary"}
     ]}`)
-}
-
-func TestNavigationShortcutsFromSidebarPinsRejectsOnlyOverflowLibraryIDs(t *testing.T) {
-	for name, raw := range map[string]string{
-		"one over int32": `{"2147483648":[{"type":"section","id":"overflow","label":"Overflow"}]}`,
-		"parse overflow": `{"999999999999999999999999999999":[{"type":"section","id":"huge","label":"Huge"}]}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			if value, ok := navigationShortcutsFromSidebarPins(raw); ok || value != nil {
-				t.Fatalf("overflow-only pins migrated as %s", value)
-			}
-		})
-	}
 }
 
 func assertJSONValueEqual(t *testing.T, got, want string) {

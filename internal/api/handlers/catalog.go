@@ -2,26 +2,20 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"log/slog"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/models"
-	"github.com/Silo-Server/silo-server/internal/sections"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 type CatalogHandler struct {
 	resolver    *catalog.CatalogResolver
 	itemsH      *ItemsHandler
 	workSummary catalog.WorkSummaryProvider
+	boxSets     *catalog.BoxSetRepository
 }
 
 func NewCatalogHandler(resolver *catalog.CatalogResolver, itemsH *ItemsHandler) *CatalogHandler {
@@ -87,43 +81,6 @@ type catalogFiltersResponse struct {
 	SubtitleLanguages *[]string `json:"subtitle_languages,omitempty"`
 }
 
-func (h *CatalogHandler) HandleGetCatalog(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.resolver == nil || h.itemsH == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Catalog is not configured")
-		return
-	}
-
-	req, err := catalog.ParseCatalogRequest(r.URL.Query())
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	accessFilter, ok := h.itemsH.accessFilterOrError(w, r)
-	if !ok {
-		return
-	}
-	groupedByWork := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("group")), "work")
-	view, err := h.Browse(r.Context(), viewerFromRequest(r, accessFilter), req, groupedByWork)
-	if err != nil {
-		writeCatalogError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-// writeCatalogError writes a seam failure; a canceled request has no client
-// left, so nothing is written.
-func writeCatalogError(w http.ResponseWriter, err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	writeAPIError(w, err)
-}
-
-func handleCatalogResolveError(w http.ResponseWriter, r *http.Request, err error, groupedByWork bool) {
-	writeCatalogError(w, catalogResolveError(r.Context(), err, groupedByWork))
-}
-
 // catalogSortMetricField is the field the returned items are actually ordered
 // by. When the request carries no sort, the resolver may still apply a saved or
 // default sort and report it as EffectiveSort; sort_metrics has to explain the
@@ -149,8 +106,12 @@ func (h *CatalogHandler) catalogItemResponses(ctx context.Context, v ItemViewer,
 		userStates       map[string]*itemUserStateResponse
 		episodeMetadata  map[string]episodeBrowseMetadata
 		playTargets      map[string]string
+		authors          map[string][]string
+		positions        map[string]userstore.WatchProgress
 	)
 	var enrichWG sync.WaitGroup
+	enrichWG.Go(func() { authors = h.itemsH.listBookAuthors(ctx, resultItems) })
+	enrichWG.Go(func() { positions = h.itemsH.listInProgressPositions(ctx, v, resultItems) })
 	enrichWG.Add(5)
 	go func() {
 		defer enrichWG.Done()
@@ -172,18 +133,28 @@ func (h *CatalogHandler) catalogItemResponses(ctx context.Context, v ItemViewer,
 		defer enrichWG.Done()
 		playTargets = h.itemsH.listPlayableTargets(ctx, v, resultItems, libraryIDs, accessFilter)
 	}()
+	// Series cards are known here, so their seasons are counted alongside the
+	// other lookups rather than after the cards are assembled.
+	var countedSeries []string
+	var seriesCounts *seriesAvailability
+	if h.itemsH != nil && v.IncludeCardAvailability {
+		countedSeries = seriesItemIDs(resultItems)
+		enrichWG.Go(func() {
+			seriesCounts = loadSeriesAvailability(ctx, h.itemsH.itemRepo, accessFilter, countedSeries)
+		})
+	}
 	enrichWG.Wait()
 
 	var (
 		imageURLs   map[string]itemListImageURLs
 		sortMetrics map[string]*sortMetricsResponse
 	)
-	store, profileID, _ := h.itemsH.viewerUserStore(ctx, v.ProfileID)
+	store, profileID, _ := h.itemsH.viewerUserStore(ctx, v)
 	var responseWG sync.WaitGroup
 	responseWG.Add(2)
 	go func() {
 		defer responseWG.Done()
-		imageURLs = h.itemsH.itemListCardImageURLs(ctx, localizedItems, accessFilter.ImageSize)
+		imageURLs = h.itemsH.itemListCardImageURLs(ctx, localizedItems, episodeMetadata, accessFilter.Artwork())
 	}()
 	go func() {
 		defer responseWG.Done()
@@ -194,7 +165,7 @@ func (h *CatalogHandler) catalogItemResponses(ctx context.Context, v ItemViewer,
 			accessFilter,
 			overlaySummaries,
 			store,
-			apimw.GetUserID(ctx),
+			v.accountID(ctx),
 			profileID,
 		)
 	}()
@@ -211,11 +182,24 @@ func (h *CatalogHandler) catalogItemResponses(ctx context.Context, v ItemViewer,
 		resp.PlayContentID = playTargets[playableTargetKeyForItem(item)]
 		if meta, ok := episodeMetadata[item.ContentID]; ok {
 			applyEpisodeBrowseMetadata(&resp, meta)
+			if item.Type == itemTypeEpisode {
+				resp.ParentArtwork = episodeParentArtworkView(meta.ParentArtwork, imageURLs[item.ContentID].parents)
+			}
 		}
 		resp.PosterURL = imageURLs[item.ContentID].posterURL
 		resp.BackdropURL = imageURLs[item.ContentID].backdropURL
+		resp.LogoURL = imageURLs[item.ContentID].logoURL
 		resp.SortMetrics = sortMetrics[item.ContentID]
+		resp.Authors = authors[item.ContentID]
+		// A card is finished or partway, never both: played wins, as on a
+		// book page's related rows.
+		if p, ok := positions[item.ContentID]; ok && (resp.UserState == nil || !resp.UserState.Played) {
+			resp.PositionSeconds, resp.DurationSeconds = new(p.PositionSeconds), new(p.DurationSeconds)
+		}
 		items = append(items, resp)
+	}
+	if h.itemsH != nil && v.IncludeCardAvailability {
+		h.itemsH.attachItemListAvailability(ctx, accessFilter, items, countedSeries, seriesCounts)
 	}
 	return items
 }
@@ -224,14 +208,21 @@ func applyEpisodeBrowseMetadata(resp *itemListResponse, meta episodeBrowseMetada
 	if resp == nil {
 		return
 	}
+	resp.PosterIsEpisodeStill = new(meta.StillPath != "" && resp.posterPath == meta.StillPath)
+	resp.BackdropIsEpisodeStill = new(meta.StillPath != "" && resp.backdropPath == meta.StillPath)
+	setEpisodeCardIdentity(resp, meta)
+	resp.EpisodeLabels = meta.EpisodeLabels
+	if meta.EpisodeLabels != "" {
+		resp.AirDate = meta.AirDate
+	}
+}
+
+// setEpisodeCardIdentity names an episode card's series and its numbers.
+func setEpisodeCardIdentity(resp *itemListResponse, meta episodeBrowseMetadata) {
 	resp.SeriesID = meta.SeriesID
 	resp.SeriesTitle = meta.SeriesTitle
 	resp.SeasonNumber = meta.SeasonNumber
 	resp.EpisodeNumber = meta.EpisodeNumber
-}
-
-func (h *CatalogHandler) writeCatalogResponse(w http.ResponseWriter, result *catalog.CatalogResult, items []itemListResponse, groupedByWork bool) {
-	writeJSON(w, http.StatusOK, catalogBrowseView(result, items))
 }
 
 type groupedCatalogEntry struct {
@@ -449,238 +440,4 @@ func applyWorkSummaryToCatalogItem(item *itemListResponse, summary *catalog.Work
 	if summary.Title != "" {
 		item.Title = summary.Title
 	}
-}
-
-func (h *CatalogHandler) HandleGetCatalogFilters(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.resolver == nil || h.itemsH == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Catalog is not configured")
-		return
-	}
-
-	req, err := catalog.ParseCatalogRequest(r.URL.Query())
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	accessFilter, ok := h.itemsH.accessFilterOrError(w, r)
-	if !ok {
-		return
-	}
-
-	view, err := h.Filters(r.Context(), viewerFromRequest(r, accessFilter), req, parseIncludeTechnical(r.URL.Query().Get("include_technical")))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-// catalogFacetSearchResponse mirrors catalog.CatalogFacetSearchResult on
-// the wire. matches[] is always present (empty when no hits); has_more
-// is true when the underlying result set held more entries than the
-// requested limit.
-type catalogFacetSearchResponse struct {
-	Matches []string `json:"matches"`
-	HasMore bool     `json:"has_more"`
-}
-
-// HandleGetCatalogFacetSearch — GET /api/v1/catalog/filters/search
-//
-// Prefix-typeahead for the high-cardinality filter facets (authors /
-// narrators / series, plus genre / studio / network / country /
-// original_language / content_rating for consistency). Query
-// parameters: same as /api/v1/catalog/filters for scope (source,
-// library_id, etc.), plus facet=<name>, q=<prefix>, limit=<N>.
-func (h *CatalogHandler) HandleGetCatalogFacetSearch(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.resolver == nil || h.itemsH == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Catalog is not configured")
-		return
-	}
-
-	req, err := catalog.ParseCatalogRequest(r.URL.Query())
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	facet := strings.TrimSpace(r.URL.Query().Get("facet"))
-	if facet == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "facet parameter is required")
-		return
-	}
-	prefix := r.URL.Query().Get("q")
-
-	limit := 20
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		n, parseErr := strconv.Atoi(raw)
-		if parseErr != nil || n <= 0 {
-			writeError(w, http.StatusBadRequest, "bad_request", "limit must be a positive integer")
-			return
-		}
-		if n > 100 {
-			n = 100
-		}
-		limit = n
-	}
-
-	accessFilter, ok := h.itemsH.accessFilterOrError(w, r)
-	if !ok {
-		return
-	}
-
-	view, err := h.SearchFacet(r.Context(), viewerFromRequest(r, accessFilter), req, facet, prefix, limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-func parseIncludeTechnical(raw string) bool {
-	if strings.TrimSpace(raw) == "" {
-		return true
-	}
-	includeTechnical, err := strconv.ParseBool(raw)
-	if err != nil {
-		return true
-	}
-	return includeTechnical
-}
-
-func (h *CatalogHandler) HandlePostCatalogQuery(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.itemsH == nil || h.itemsH.browseRepo == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Catalog is not configured")
-		return
-	}
-
-	var req filterItemsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
-		return
-	}
-
-	if req.Limit <= 0 {
-		req.Limit = 20
-	}
-	if req.Limit > 100 {
-		req.Limit = 100
-	}
-
-	// The filter body is validated before the access filter so an invalid
-	// filter and an unresolvable policy answer in the v1 order.
-	if _, _, err := sections.NewFilterBuilder("mi").Build(req.FilterConfig); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "Invalid filter: "+err.Error())
-		return
-	}
-
-	accessFilter, ok := h.itemsH.accessFilterOrError(w, r)
-	if !ok {
-		return
-	}
-	view, err := h.QueryItems(r.Context(), viewerFromRequest(r, accessFilter), req)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-func buildPostCatalogLibraryScope(
-	libraryID int,
-	allowedLibraryIDs []int,
-	disabledLibraryIDs []int,
-	argIdx int,
-) (conditions []string, args []any, nextArgIdx int, earlyEmpty bool) {
-	nextArgIdx = argIdx
-	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
-		return nil, nil, nextArgIdx, true
-	}
-
-	positiveConditions := []string{"mil_scope_in.content_id = mi.content_id"}
-	hasPositiveScope := false
-	if libraryID > 0 {
-		positiveConditions = append(positiveConditions, fmt.Sprintf("mil_scope_in.media_folder_id = $%d", nextArgIdx))
-		args = append(args, libraryID)
-		nextArgIdx++
-		hasPositiveScope = true
-	}
-	if allowedLibraryIDs != nil {
-		positiveConditions = append(positiveConditions, fmt.Sprintf("mil_scope_in.media_folder_id = ANY($%d)", nextArgIdx))
-		args = append(args, allowedLibraryIDs)
-		nextArgIdx++
-		hasPositiveScope = true
-	}
-	if hasPositiveScope {
-		conditions = append(conditions, fmt.Sprintf(
-			"EXISTS (SELECT 1 FROM media_item_libraries mil_scope_in WHERE %s)",
-			strings.Join(positiveConditions, " AND "),
-		))
-	} else if len(disabledLibraryIDs) > 0 {
-		conditions = append(conditions,
-			"EXISTS (SELECT 1 FROM media_item_libraries mil_scope_any WHERE mil_scope_any.content_id = mi.content_id)",
-		)
-	}
-
-	if len(disabledLibraryIDs) > 0 {
-		conditions = append(conditions, fmt.Sprintf(
-			"NOT EXISTS (SELECT 1 FROM media_item_libraries mil_scope_out WHERE mil_scope_out.content_id = mi.content_id AND mil_scope_out.media_folder_id = ANY($%d))",
-			nextArgIdx,
-		))
-		args = append(args, disabledLibraryIDs)
-		nextArgIdx++
-	}
-
-	return conditions, args, nextArgIdx, false
-}
-
-func (h *CatalogHandler) HandleLegacySearch(w http.ResponseWriter, r *http.Request) {
-	if h == nil || h.itemsH == nil || h.itemsH.itemRepo == nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Catalog is not configured")
-		return
-	}
-
-	if values, ok := buildLegacySearchCatalogValues(r.URL.Query()); ok && h.resolver != nil {
-		h.itemsH.writeCatalogBrowseResponse(w, r, values)
-		return
-	}
-
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	if query == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Search query 'q' is required")
-		return
-	}
-
-	limit := catalog.ParseIntParam(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	offset := max(catalog.ParseIntParam(r.URL.Query().Get("offset")), 0)
-
-	accessFilter, ok := h.itemsH.accessFilterOrError(w, r)
-	if !ok {
-		return
-	}
-
-	items, total, err := h.itemsH.itemRepo.Search(r.Context(), query, parseSearchTypes(r.URL.Query()["type"]), limit, offset, accessFilter)
-	if err != nil {
-		slog.ErrorContext(r.Context(), "search failed", "component", "api", "query", query, "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Search failed")
-		return
-	}
-
-	userStates := h.itemsH.listItemUserStates(r.Context(), viewerFromRequest(r, accessFilter), items)
-	resp := make([]itemListResponse, 0, len(items))
-	for _, item := range items {
-		resp = append(resp, h.itemsH.toItemListResponseWithOverlay(r.Context(), viewerFromRequest(r, accessFilter), item, nil, userStates[item.ContentID], accessFilter.ImageSize))
-	}
-
-	writeJSON(w, http.StatusOK, browseResponse{
-		Total:   total,
-		HasMore: offset+len(resp) < total,
-		Items:   resp,
-	})
 }

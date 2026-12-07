@@ -9,13 +9,25 @@ import {
   unlinkNotificationDiscord,
 } from "@/api/v2/notificationDiscord";
 import type { QueryClient } from "@tanstack/react-query";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { captureProfileRequestContext, StaleApiRequestContextError } from "@/api/client";
+import { v2ErrorText } from "@/api/v2/request";
 import {
   captureNotificationAuthority,
   notificationScope,
   requireNotificationAuthority,
   listNotifications,
+  listNotificationSeries,
+  setNotificationSeriesMuted,
+  setManyNotificationSeriesMuted,
+  type NotifiedSeriesOptions,
+  type NotifiedSeriesStatus,
   unreadNotificationCount,
   notificationPreferences,
   updateNotificationPreferences,
@@ -39,6 +51,8 @@ import type {
 } from "@/api/types";
 import { notificationKeys } from "./keys";
 import { toast } from "sonner";
+import { codeNumber, t } from "@/i18n";
+import { isIssueNotification, issueNoticeBody, issueNoticeSubject } from "@/lib/issueText";
 
 const NOTIFICATIONS_PAGE_SIZE = 25;
 
@@ -49,7 +63,16 @@ export const notificationInboxKeys = {
   ],
   count: (scope = notificationScope()) => [...notificationKeys.unreadCount(), scope],
   preferences: (scope = notificationScope()) => [...notificationKeys.preferences(), scope],
+  series: (status: NotifiedSeriesStatus, scope = notificationScope()) => [
+    ...notificationKeys.series(status),
+    scope,
+  ],
 };
+/** Reloads every notified-series list: a mute or a preference moves series
+ * between them. */
+function invalidateSeries(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({ queryKey: notificationKeys.seriesAll() });
+}
 function invalidateInbox(queryClient: QueryClient, scope = notificationScope()) {
   for (const status of ["all", "unread"] as const)
     void queryClient.invalidateQueries({ queryKey: notificationInboxKeys.list(status, scope) });
@@ -84,6 +107,101 @@ export function useNotifications(status: "all" | "unread" = "all") {
   });
   return { ...query, restart: () => queryClient.resetQueries({ queryKey, exact: true }) };
 }
+/** The series whose new episodes can notify the profile, or whose
+ * notifications its preferences silence, ordered by title. */
+export function useNotificationSeries(
+  status: NotifiedSeriesStatus,
+  options: NotifiedSeriesOptions,
+  enabled = true,
+) {
+  const context = captureProfileRequestContext();
+  return useInfiniteQuery({
+    queryKey: [...notificationInboxKeys.series(status, notificationScope(context)), options],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      listNotificationSeries(status, options, pageParam, context ?? captureNotificationAuthority()),
+    getNextPageParam: (last) => last.next_cursor,
+    // A new search or sort keeps the previous list on screen until it loads.
+    placeholderData: keepPreviousData,
+    // Favorites, watchlist, and progress change the list from other pages, so
+    // reopening the view reads it again.
+    refetchOnMount: "always",
+    enabled: enabled && context !== null,
+    retry: false,
+  });
+}
+/** Mutes or unmutes one series, then reloads the series lists. A mute offers
+ * Undo. */
+export function useSetNotificationSeriesMuted() {
+  const queryClient = useQueryClient();
+  const context = captureNotificationAuthority();
+  const mutation = useMutation({
+    mutationFn: ({ seriesId, muted }: { seriesId: string; title: string; muted: boolean }) =>
+      setNotificationSeriesMuted(seriesId, muted, context),
+    retry: false,
+    onSettled: () => invalidateSeries(queryClient),
+    onSuccess: (_data, variables) => {
+      if (!variables.muted) return;
+      toast.success(t("web.notifications.queries.muted", { title: variables.title }), {
+        action: {
+          label: t("web.notifications.queries.undo"),
+          onClick: () => mutation.mutate({ ...variables, muted: false }),
+        },
+      });
+    },
+    onError: (error, variables) => {
+      if (error instanceof StaleApiRequestContextError) return;
+      toast.error(
+        variables.muted
+          ? t("web.notifications.queries.muteFailed")
+          : t("web.notifications.queries.unmuteFailed"),
+      );
+    },
+  });
+  return mutation;
+}
+/** Mutes or unmutes many series at once, then reloads the series lists. A
+ * mute offers Undo, which unmutes only the series this call muted. */
+export function useSetManyNotificationSeriesMuted() {
+  const queryClient = useQueryClient();
+  const context = captureNotificationAuthority();
+  const mutation = useMutation({
+    mutationFn: ({ seriesIds, muted }: { seriesIds: string[]; muted: boolean }) =>
+      setManyNotificationSeriesMuted(seriesIds, muted, context),
+    retry: false,
+    onSettled: () => invalidateSeries(queryClient),
+    onSuccess: (results, variables) => {
+      const changed = results
+        .filter((result) => result.outcome === "applied")
+        .map((result) => result.series_id);
+      // Series the viewer may not see, or that no longer exist, changed nothing.
+      const done = results.filter((result) => result.outcome !== "not_found").length;
+      const count = { count: done, count_text: String(done) };
+      if (!variables.muted) {
+        toast.success(t("web.notifications.queries.unmutedMany", count));
+        return;
+      }
+      toast.success(t("web.notifications.queries.mutedMany", count), {
+        action:
+          changed.length > 0
+            ? {
+                label: t("web.notifications.queries.undo"),
+                onClick: () => mutation.mutate({ seriesIds: changed, muted: false }),
+              }
+            : undefined,
+      });
+    },
+    onError: (error, variables) => {
+      if (error instanceof StaleApiRequestContextError) return;
+      toast.error(
+        variables.muted
+          ? t("web.notifications.queries.muteManyFailed")
+          : t("web.notifications.queries.unmuteManyFailed"),
+      );
+    },
+  });
+  return mutation;
+}
 export function useUnreadNotificationCount(enabled = true) {
   const context = captureProfileRequestContext();
   return useQuery({
@@ -105,7 +223,46 @@ export function useMarkNotificationRead() {
       applyNotificationRead(queryClient, { profile_id: context.profileId, id });
     },
     onError: () => {
-      toast.error("Failed to mark notification read");
+      toast.error(t("web.notifications.queries.markReadFailed"));
+      invalidateInbox(queryClient, notificationScope(context));
+    },
+  });
+}
+/** How many read requests a bulk mark-read keeps in flight. */
+const MARK_READ_CONCURRENCY = 6;
+/** Marks several notifications read, each through the one-notification
+ * operation so every other client hears its read event. */
+export function useMarkNotificationsRead() {
+  const queryClient = useQueryClient();
+  const context = captureNotificationAuthority();
+  return useMutation({
+    mutationFn: async (ids: string[]) => {
+      for (let start = 0; start < ids.length; start += MARK_READ_CONCURRENCY)
+        await Promise.all(
+          ids
+            .slice(start, start + MARK_READ_CONCURRENCY)
+            .map((id) => markNotificationRead(id, context)),
+        );
+    },
+    retry: false,
+    onMutate: async (ids: string[]) => {
+      requireNotificationAuthority(context);
+      // A list or count request already in flight could land after the reads
+      // and bring back the unread state, so cancel it; onSuccess reads again.
+      const scope = notificationScope(context);
+      await Promise.all(
+        [
+          notificationInboxKeys.list("all", scope),
+          notificationInboxKeys.list("unread", scope),
+          notificationInboxKeys.count(scope),
+        ].map((queryKey) => queryClient.cancelQueries({ queryKey })),
+      );
+      for (const id of ids)
+        applyNotificationRead(queryClient, { profile_id: context.profileId, id });
+    },
+    onSuccess: () => invalidateInbox(queryClient, notificationScope(context)),
+    onError: () => {
+      toast.error(t("web.notifications.queries.markReadFailed"));
       invalidateInbox(queryClient, notificationScope(context));
     },
   });
@@ -118,7 +275,7 @@ export function useMarkAllNotificationsRead() {
     retry: false,
     onSuccess: () => invalidateInbox(queryClient, notificationScope(context)),
     onError: () => {
-      toast.error("Failed to mark notifications read");
+      toast.error(t("web.notifications.queries.markAllReadFailed"));
       invalidateInbox(queryClient, notificationScope(context));
     },
   });
@@ -140,12 +297,12 @@ export function useUpdateNotificationPreferences() {
       updateNotificationPreferences(input, context),
     retry: false,
     onSuccess: (prefs) => {
-      queryClient.setQueryData(
-        notificationInboxKeys.preferences(notificationScope(context)),
-        prefs,
-      );
+      const scope = notificationScope(context);
+      queryClient.setQueryData(notificationInboxKeys.preferences(scope), prefs);
+      // Preferences decide which listed series notify.
+      invalidateSeries(queryClient);
     },
-    onError: () => toast.error("Failed to save notification preferences"),
+    onError: () => toast.error(t("web.notifications.queries.savePreferencesFailed")),
   });
 }
 
@@ -176,7 +333,7 @@ export function useUpdateEmailNotificationPreferences() {
     },
     onError: (error) => {
       if (error instanceof StaleApiRequestContextError) return;
-      toast.error(error instanceof Error ? error.message : "Failed to save email preferences");
+      toast.error(v2ErrorText(error, t("web.notifications.queries.saveEmailFailed")));
     },
   });
 }
@@ -217,13 +374,15 @@ export function useRequestEmailNotificationAddress() {
       });
       toast.success(
         receipt.current
-          ? "Verification request queued."
-          : "This verification request is no longer pending.",
+          ? t("web.notifications.queries.verificationQueued")
+          : t("web.notifications.queries.verificationNotPending"),
       );
     },
     onError: (error, intent) => {
       if (!current(intent) || error instanceof StaleApiRequestContextError) return;
-      toast.error(error instanceof Error ? error.message : "Failed to queue verification request");
+      toast.error(
+        error instanceof Error ? error.message : t("web.notifications.queries.verificationFailed"),
+      );
     },
   });
   type Options = NonNullable<Parameters<typeof mutation.mutate>[1]>;
@@ -290,7 +449,7 @@ export function useClearEmailNotificationAddress() {
         return;
       }
       if (error instanceof StaleApiRequestContextError) return;
-      toast.error(error instanceof Error ? error.message : "Failed to remove the custom address");
+      toast.error(v2ErrorText(error, t("web.notifications.queries.removeAddressFailed")));
     },
   });
   // Pending mutations can receive new observer options after a rerender.
@@ -331,7 +490,7 @@ export function useUpdateDiscordNotificationPreferences() {
     },
     onError: (error) => {
       if (error instanceof StaleApiRequestContextError) return;
-      toast.error(error instanceof Error ? error.message : "Failed to save discord preferences");
+      toast.error(v2ErrorText(error, t("web.notifications.queries.saveDiscordFailed")));
     },
   });
 }
@@ -344,7 +503,7 @@ export function useDiscordLinkInit() {
     retry: false,
     mutationFn: async () => {
       if (!context) throw new StaleApiRequestContextError();
-      if (inFlight.current) throw new Error("Discord linking is already starting.");
+      if (inFlight.current) throw new Error(t("web.notifications.queries.discordLinkInFlight"));
       inFlight.current = true;
       try {
         return await beginNotificationDiscordLink(context);
@@ -359,7 +518,9 @@ export function useDiscordLinkInit() {
       } catch {
         return;
       }
-      toast.error(error instanceof Error ? error.message : "Failed to start Discord link");
+      toast.error(
+        error instanceof Error ? error.message : t("web.notifications.queries.discordLinkFailed"),
+      );
     },
   });
 }
@@ -380,7 +541,7 @@ export function useUnlinkDiscord() {
         queryKey: [...notificationKeys.discordPreferences(), notificationScope(authority)],
         exact: true,
       });
-      toast.success("Discord account unlinked");
+      toast.success(t("web.notifications.queries.discordUnlinked"));
     },
     onError: () => {
       if (!context) return;
@@ -389,7 +550,7 @@ export function useUnlinkDiscord() {
       } catch {
         return;
       }
-      toast.error("Failed to unlink Discord account");
+      toast.error(t("web.notifications.queries.discordUnlinkFailed"));
     },
   });
 }
@@ -518,10 +679,92 @@ export function applyNotificationsSnapshot(queryClient: QueryClient, rows: AppNo
   });
 }
 
+/**
+ * The live toast for a notification that just arrived, or null when its type
+ * has none. Built when it arrives, so it reads in the language on screen then.
+ */
+export function notificationToast(
+  notification: AppNotification,
+): { title: string; description?: string } | null {
+  if (notification.type === "episode.available" && notification.series_title) {
+    return {
+      title: t("web.notifications.toast.newEpisode", { series: notification.series_title }),
+      description: [formatEpisodeCode(notification), notification.episode_title]
+        .filter(Boolean)
+        .join(" — "),
+    };
+  }
+  if (notification.type === "request.fulfilled") {
+    const follower = notification.reason_flags?.follower === true;
+    return {
+      title: notification.series_title
+        ? t("web.notifications.toast.seriesAvailable", { series: notification.series_title })
+        : follower
+          ? t("web.notifications.inbox.followedTitleAvailable")
+          : t("web.notifications.inbox.requestAvailableBody"),
+      description: follower
+        ? t("web.notifications.toast.followedArrived")
+        : t("web.notifications.toast.requestArrived"),
+    };
+  }
+  if (notification.type === "watchlist.available") {
+    return {
+      title: notification.series_title
+        ? t("web.notifications.toast.seriesAvailable", { series: notification.series_title })
+        : t("web.notifications.inbox.watchlistTitleAvailable"),
+      description: t("web.notifications.toast.watchlistArrived"),
+    };
+  }
+  if (notification.type === "request.approved" || notification.type === "request.declined") {
+    const approved = notification.type === "request.approved";
+    const title = notification.reason_flags?.title;
+    return {
+      title: title
+        ? t(
+            approved
+              ? "web.notifications.toast.requestApprovedTitle"
+              : "web.notifications.toast.requestDeclinedTitle",
+            { title },
+          )
+        : t(
+            approved
+              ? "web.notifications.inbox.requestApproved"
+              : "web.notifications.inbox.requestDeclined",
+          ),
+      description: approved ? undefined : notification.reason_flags?.reason,
+    };
+  }
+  if (isIssueNotification(notification.type)) {
+    const subject = issueNoticeSubject(notification.reason_flags);
+    return {
+      title: subject ?? t("web.issues.notice.untitled"),
+      description: issueNoticeBody(notification.type, notification.reason_flags.note),
+    };
+  }
+  if (notification.type === "webhook.auto_disabled") {
+    return {
+      title: t("web.notifications.inbox.webhookStopped"),
+      description: t("web.notifications.inbox.fixInSettings"),
+    };
+  }
+  if (notification.type === "plugin_destination.auto_disabled") {
+    return {
+      title: t("web.notifications.inbox.destinationStopped"),
+      description: t("web.notifications.inbox.fixInSettings"),
+    };
+  }
+  return null;
+}
+
 /** Formats the "S2E5" style episode code for a notification row. */
-export function formatEpisodeCode(notification: AppNotification): string | null {
+export function formatEpisodeCode(
+  notification: Pick<AppNotification, "season_number" | "episode_number">,
+): string | null {
   if (notification.season_number == null || notification.episode_number == null) {
     return null;
   }
-  return `S${notification.season_number}E${notification.episode_number}`;
+  return t("web.notifications.queries.episodeCode", {
+    season: codeNumber(notification.season_number),
+    episode: codeNumber(notification.episode_number),
+  });
 }

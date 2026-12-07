@@ -1,5 +1,6 @@
-// Package transcodeproxy owns the private HTTP completion contract shared by
-// Silo's integrated API proxy and its dedicated proxy node.
+// Package transcodeproxy owns the private HTTP relay to transcode nodes shared
+// by Silo's integrated API proxy and its dedicated proxy node: the node client
+// and the segment completion contract.
 package transcodeproxy
 
 import (
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 	"github.com/Silo-Server/silo-server/internal/telemetry"
 )
 
@@ -80,10 +82,36 @@ func FullRepresentationSize(resp *http.Response) int64 {
 	return size
 }
 
-// Acknowledge reports a completed downstream response to the transcode node.
-// The opaque generation token makes delayed acknowledgements harmless after a
-// restart or reconstruction.
-func Acknowledge(ctx context.Context, client *http.Client, targetURL, jwtSecret, generation string) error {
+// asyncAckSlots bounds concurrent post-response segment acknowledgements so a
+// stalled transcode node cannot accumulate unbounded goroutines.
+var asyncAckSlots = make(chan struct{}, 64)
+
+// AcknowledgeAsync dispatches Acknowledge off the HTTP response path once the
+// response bytes have already been flushed to the downstream client. If all
+// async slots are occupied it falls back to a synchronous acknowledgement so
+// backpressure stays bounded.
+func AcknowledgeAsync(ctx context.Context, client *http.Client, nodeURL, segmentPath string, keys nodeauth.Keyring, generation string, onErr func(error)) {
+	ackCtx := context.WithoutCancel(ctx)
+	select {
+	case asyncAckSlots <- struct{}{}:
+		go func() {
+			defer func() { <-asyncAckSlots }()
+			if err := Acknowledge(ackCtx, client, nodeURL, segmentPath, keys, generation); err != nil && onErr != nil {
+				onErr(err)
+			}
+		}()
+	default:
+		if err := Acknowledge(ackCtx, client, nodeURL, segmentPath, keys, generation); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}
+}
+
+// Acknowledge reports a completed downstream response to the transcode node at
+// nodeURL for the segment at segmentPath. The opaque generation token makes
+// delayed acknowledgements harmless after a restart or reconstruction. The
+// request is signed with the node's own key from keys.
+func Acknowledge(ctx context.Context, client *http.Client, nodeURL, segmentPath string, keys nodeauth.Keyring, generation string) error {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -93,11 +121,13 @@ func Acknowledge(ctx context.Context, client *http.Client, targetURL, jwtSecret,
 	// bounded lifetime so a successful delivery is not mistaken for a disconnect.
 	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ackCtx, http.MethodPost, targetURL+"/downloaded", nil)
+	req, err := http.NewRequestWithContext(ackCtx, http.MethodPost, nodeURL+segmentPath+"/downloaded", nil)
 	if err != nil {
 		return fmt.Errorf("build acknowledgement: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+jwtSecret)
+	if err := nodeauth.SignTranscode(req, nodeURL, keys); err != nil {
+		return fmt.Errorf("sign acknowledgement: %w", err)
+	}
 	req.Header.Set(GenerationHeader, generation)
 	resp, err := telemetry.DoTrustedNode(client, req, "stream_ack")
 	if err != nil {

@@ -5,6 +5,7 @@ import {
   type ProfileRequestContextSnapshot,
 } from "@/api/client";
 import { v2 } from "./request";
+import { t } from "@/i18n";
 export interface AdminSettingIdentity {
   scope:
     | "account"
@@ -43,6 +44,16 @@ function numericLibraryID(value: string) {
     throw new Error("Unsupported library ID in user settings.");
   return id;
 }
+function settingValueRow<
+  Row extends { scope: string; client_family?: string; library_id?: string },
+>(row: Row) {
+  return {
+    ...row,
+    scope: row.scope as AdminSettingIdentity["scope"],
+    client_family: row.client_family as AdminSettingIdentity["clientFamily"],
+    library_id: row.library_id === undefined ? undefined : numericLibraryID(row.library_id),
+  };
+}
 export async function listAdminSettingValues(
   userId: number,
   authority = captureAdminSettingAuthority(),
@@ -69,15 +80,9 @@ export async function listAdminSettingValues(
           visited.has(page.page.next_cursor))) ||
       (!page.page.has_more && page.page.next_cursor)
     )
-      throw new Error("Invalid settings page. Reload the settings.");
+      throw new Error(t("web.admin.errors.settingsPageInvalid"));
     revision = page.revision;
-    for (const row of page.items)
-      values.push({
-        ...row,
-        scope: row.scope as AdminSettingIdentity["scope"],
-        client_family: row.client_family as AdminSettingIdentity["clientFamily"],
-        library_id: row.library_id === undefined ? undefined : numericLibraryID(row.library_id),
-      });
+    for (const row of page.items) values.push(settingValueRow(row));
     cursor = page.page.has_more ? page.page.next_cursor : undefined;
     if (cursor) visited.add(cursor);
   } while (cursor);
@@ -99,7 +104,7 @@ export async function setAdminSettingValue(
     retryAuthentication: false,
   });
   current(authority);
-  return result;
+  return settingValueRow(result);
 }
 export async function deleteAdminSettingValue(
   userId: number,

@@ -7,7 +7,8 @@ import type {
 } from "@/api/types";
 import { normalizeQueryDefinition } from "@/api/types";
 import { v2, V2ProblemError } from "@/api/v2/request";
-import { requiredETag } from "@/api/personalCollections";
+import { withETag } from "@/api/v2/etag";
+import { t } from "@/i18n";
 
 type AdminCollection = components["schemas"]["AdminCollection"];
 export function adminCollectionFromV2(value: AdminCollection): LibraryCollection {
@@ -111,7 +112,7 @@ export async function saveAdminArtwork(
       );
     } catch (error) {
       artworkErrors.push(
-        `${type}: ${error instanceof Error ? error.message : "Artwork update failed"}`,
+        `${type}: ${error instanceof Error ? error.message : t("web.admin.errors.artworkUpdateFailed")}`,
       );
     }
   }
@@ -119,72 +120,56 @@ export async function saveAdminArtwork(
 }
 export function adminMutationMessage(error: unknown, fallback: string) {
   return error instanceof V2ProblemError && error.status === 412
-    ? "This collection changed. Reload and review your changes before trying again."
+    ? t("web.collections.api.changedElsewhere")
     : error instanceof Error
       ? error.message
       : fallback;
 }
 export async function fetchAdminCollectionSnapshot(id: string) {
-  let etag: string | null = null;
-  const collection = await v2("GET /api/v2/admin/collections/{id}", {
-    path: { id },
-    onResponse: (response) => {
-      etag = response.headers.get("ETag");
-    },
-  });
-  return { collection: adminCollectionFromV2(collection), etag: requiredETag(etag) };
+  const { body, etag } = await withETag("GET /api/v2/admin/collections/{id}", { path: { id } });
+  return { collection: adminCollectionFromV2(body), etag };
 }
 export async function fetchAdminGroupSnapshot(id: string) {
-  let etag: string | null = null;
-  const group = await v2("GET /api/v2/admin/collection-groups/{id}", {
+  const { body, etag } = await withETag("GET /api/v2/admin/collection-groups/{id}", {
     path: { id },
-    onResponse: (response) => {
-      etag = response.headers.get("ETag");
-    },
   });
-  return { group: adminGroupFromV2(group), etag: requiredETag(etag) };
+  return { group: adminGroupFromV2(body), etag };
 }
 export async function fetchAdminGroupOrderSnapshot(libraryId: number) {
-  let etag: string | null = null;
-  const body = await v2("GET /api/v2/admin/libraries/{library_id}/collection-groups/order", {
-    path: { library_id: String(libraryId) },
-    onResponse: (response) => {
-      etag = response.headers.get("ETag");
-    },
-  });
-  return { ...body, etag: requiredETag(etag) };
+  const { body, etag } = await withETag(
+    "GET /api/v2/admin/libraries/{library_id}/collection-groups/order",
+    { path: { library_id: String(libraryId) } },
+  );
+  return { ...body, etag };
 }
 export async function fetchAdminGroupCollectionOrderSnapshot(groupID: string, libraryId: number) {
-  let etag: string | null = null;
-  const body = await v2("GET /api/v2/admin/collection-groups/{group_id}/collections/order", {
-    path: { group_id: groupID },
-    query: { library_id: String(libraryId) },
-    onResponse: (response) => {
-      etag = response.headers.get("ETag");
-    },
-  });
-  return { ...body, etag: requiredETag(etag) };
+  const { body, etag } = await withETag(
+    "GET /api/v2/admin/collection-groups/{group_id}/collections/order",
+    { path: { group_id: groupID }, query: { library_id: String(libraryId) } },
+  );
+  return { ...body, etag };
 }
 export async function fetchAdminItemOrderSnapshot(id: string) {
-  let etag: string | null = null;
-  const body = await v2("GET /api/v2/admin/collections/{id}/items/order", {
+  const { body, etag } = await withETag("GET /api/v2/admin/collections/{id}/items/order", {
     path: { id },
-    onResponse: (response) => {
-      etag = response.headers.get("ETag");
-    },
   });
-  return { ...body, etag: requiredETag(etag) };
+  return { ...body, etag };
 }
 /** Read before opening the confirmation, with at most four requests in flight. */
+export type AdminCollectionDeleteSnapshot = {
+  id: string;
+  etag: string;
+  collection: LibraryCollection;
+};
 export async function prepareAdminCollectionDeletes(ids: string[]) {
-  const snapshots: { id: string; etag: string }[] = [];
+  const snapshots: AdminCollectionDeleteSnapshot[] = [];
   const unique = [...new Set(ids)];
   for (let offset = 0; offset < unique.length; offset += 4) {
     snapshots.push(
       ...(await Promise.all(
         unique
           .slice(offset, offset + 4)
-          .map(async (id) => ({ id, etag: (await fetchAdminCollectionSnapshot(id)).etag })),
+          .map(async (id) => ({ id, ...(await fetchAdminCollectionSnapshot(id)) })),
       )),
     );
   }
@@ -278,6 +263,6 @@ export async function fetchAdminBoardOrderSnapshot(libraryId: number, groupIds: 
     for (const [id, snapshot] of batch) collectionOrders.set(id, snapshot);
   }
   if ((await fetchAdminGroupOrderSnapshot(libraryId)).etag !== groupOrder.etag)
-    throw new Error("Collection order changed while loading. Reload before reordering.");
+    throw new Error(t("web.admin.errors.collectionOrderChanged"));
   return { groupOrder, collectionOrders };
 }

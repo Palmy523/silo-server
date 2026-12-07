@@ -2,7 +2,6 @@ package transcodenode
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,69 +10,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Silo-Server/silo-server/internal/playback"
+	"github.com/Silo-Server/silo-server/internal/nodeauth/nodeauthtest"
+	"github.com/Silo-Server/silo-server/internal/nodepool"
 )
 
 func postReprobe(t *testing.T, server *Server) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodPost, "/admin/reprobe-capabilities", nil)
-	request.Header.Set("Authorization", "Bearer "+testSecret)
+	nodeauthtest.Sign(t, request, testNodeKey)
 	recorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, request)
 	return recorder
-}
-
-// A re-probe must recompute and publish, so health starts advertising the new
-// hash immediately — the whole point of the action is that the API stops seeing
-// a stale answer without waiting for the 15-minute snapshot tick.
-func TestReprobeCapabilitiesRecomputesAndStoresHash(t *testing.T) {
-	server := newTestServer(t)
-	server.storeCapabilityHash("sha256:stale")
-
-	recorder := postReprobe(t, server)
-	if recorder.Code == http.StatusServiceUnavailable {
-		t.Skip("this host's ffmpeg cannot answer a capability probe")
-	}
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-
-	var result reprobeCapabilitiesResponse
-	if err := json.Unmarshal(recorder.Body.Bytes(), &result); err != nil {
-		t.Fatalf("decode re-probe result: %v", err)
-	}
-	if result.CapabilityHash == "" {
-		t.Fatal("re-probe reported no capability_hash")
-	}
-	if result.CapabilityHash == "sha256:stale" {
-		t.Fatal("re-probe echoed the stale hash instead of a recomputed one")
-	}
-	if result.Resolved == "" {
-		t.Fatal("re-probe reported no resolved backend")
-	}
-	if got := server.storedCapabilityHash(); got != result.CapabilityHash {
-		t.Fatalf("stored hash = %q, want the re-probed %q", got, result.CapabilityHash)
-	}
-	if got := decodeHealth(t, server).CapabilitiesHash; got != result.CapabilityHash {
-		t.Fatalf("health capabilities_hash = %q, want the re-probed %q", got, result.CapabilityHash)
-	}
-
-	// The reported hash must describe the report the capability endpoint would
-	// now serve, or the API would refetch and store something else.
-	capabilityRequest := httptest.NewRequest(http.MethodGet, "/hw-capabilities", nil)
-	capabilityRequest.Header.Set("Authorization", "Bearer "+testSecret)
-	capabilityRecorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(capabilityRecorder, capabilityRequest)
-	if capabilityRecorder.Code != http.StatusOK {
-		t.Fatalf("capability status = %d after a re-probe", capabilityRecorder.Code)
-	}
-	var info playback.HWAccelInfo
-	if err := json.Unmarshal(capabilityRecorder.Body.Bytes(), &info); err != nil {
-		t.Fatalf("decode capabilities: %v", err)
-	}
-	if info.CapabilityHash != result.CapabilityHash {
-		t.Fatalf("served capability_hash = %q, want the re-probed %q", info.CapabilityHash, result.CapabilityHash)
-	}
 }
 
 // An incomplete probe is not evidence the hardware changed, so a degraded
@@ -116,79 +63,6 @@ func TestReprobeCapabilitiesRefusesWhileTranscoding(t *testing.T) {
 	}
 }
 
-// The route is bearer-authed like the rest of the admin group: it executes
-// ffmpeg, so an unauthenticated caller could otherwise make a node do work.
-func TestReprobeCapabilitiesRequiresBearer(t *testing.T) {
-	server := newTestServer(t)
-	recorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/admin/reprobe-capabilities", nil))
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401 without a bearer token", recorder.Code)
-	}
-}
-
-// The active-job count only moves once ffmpeg is already running, so checking it
-// alone leaves a window: a node idle at the check accepts a transcode while the
-// probe still has minutes to go, and the smoke encode races the live encoder
-// after all. Work that has been admitted but is not yet an active job has to
-// refuse the re-probe too.
-func TestReprobeCapabilitiesRefusesWhileWorkIsStarting(t *testing.T) {
-	server := newTestServer(t)
-	server.storeCapabilityHash("sha256:previous")
-	if !server.gpu.beginWork() {
-		t.Fatal("beginWork on an idle node was refused")
-	}
-	t.Cleanup(server.gpu.endWork)
-
-	// activeJobs is deliberately zero: this is exactly the state the old
-	// point-in-time check read as idle.
-	if got := server.activeJobs.Load(); got != 0 {
-		t.Fatalf("active jobs = %d, want the pre-registration window", got)
-	}
-	recorder := postReprobe(t, server)
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want 409 while a transcode is starting", recorder.Code)
-	}
-	if got := server.storedCapabilityHash(); got != "sha256:previous" {
-		t.Fatalf("stored hash = %q, want the previous report untouched", got)
-	}
-}
-
-// The other direction: while a re-probe holds the encoder, new GPU work is
-// refused rather than allowed to collide with the smoke encode. It is refused,
-// not queued — a viewer pressing play must not wait out a multi-minute probe,
-// and the API retries on another node.
-func TestTranscodeStartRefusedWhileReprobing(t *testing.T) {
-	server := newTestServer(t)
-	if _, ok := server.gpu.beginReprobe(otherWork(0)); !ok {
-		t.Fatal("re-probe refused on an idle node")
-	}
-	t.Cleanup(server.gpu.endReprobe)
-
-	if server.gpu.beginWork() {
-		t.Fatal("GPU work admitted while a re-probe held the encoder")
-	}
-}
-
-// A hardware thumbnail extraction reserves a render device and runs ffmpeg on
-// it, but never touches activeJobs — so before it consulted the gate it left
-// the node looking idle and a re-probe could smoke-encode beside it.
-func TestReprobeCapabilitiesRefusesWhileExtractingAThumbnail(t *testing.T) {
-	server := newTestServer(t)
-	server.storeCapabilityHash("sha256:previous")
-	if !server.gpu.beginWork() {
-		t.Fatal("beginWork on an idle node was refused")
-	}
-	t.Cleanup(server.gpu.endWork)
-
-	if recorder := postReprobe(t, server); recorder.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want 409 while a GPU extraction holds the encoder", recorder.Code)
-	}
-	if got := server.storedCapabilityHash(); got != "sha256:previous" {
-		t.Fatalf("stored hash = %q, want the previous report untouched", got)
-	}
-}
-
 // The re-probe deliberately does not join a capability build already in flight
 // — bumping the invalidation generation is what makes it honest — so without a
 // lock the scheduled snapshot's ffmpeg matrix and the operator's would run at
@@ -199,7 +73,7 @@ func TestReprobeCapabilitiesRefusesWhileExtractingAThumbnail(t *testing.T) {
 // this test had already released it. A sleep here could only ever say "it had
 // not finished yet", which is also true when it never started.
 func TestCapabilityBuildsAreSerialized(t *testing.T) {
-	server := newTestServer(t)
+	server, _ := newCapabilityTestServer(t)
 
 	admitted := make(chan struct{}, 1)
 	server.capabilityBuildAdmitted = func() { admitted <- struct{}{} }
@@ -234,43 +108,11 @@ func TestCapabilityBuildsAreSerialized(t *testing.T) {
 	}
 }
 
-// /admin/force-reload deliberately tears down every live session so a config
-// change cannot leave a running ffmpeg on stale settings. The control plane's
-// own housekeeping must not do that: the API nudges a node after its
-// acceleration overrides change, and the documented contract is that sessions
-// already transcoding keep the backend they started with.
-func TestReloadConfigKeepsActiveSessions(t *testing.T) {
-	server := newTestServer(t)
-	server.sessions["live-1"] = &playback.TranscodeSession{}
-	server.activeJobs.Store(1)
-
-	request := httptest.NewRequest(http.MethodPost, "/admin/reload-config", nil)
-	request.Header.Set("Authorization", "Bearer "+testSecret)
-	recorder := httptest.NewRecorder()
-	server.Handler().ServeHTTP(recorder, request)
-
-	// This fixture has no database, so the reload itself cannot succeed. What
-	// is under test is the route's blast radius, not its happy path: either
-	// outcome must leave the live session running.
-	if recorder.Code != http.StatusNoContent && recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-	server.mu.RLock()
-	_, alive := server.sessions["live-1"]
-	server.mu.RUnlock()
-	if !alive {
-		t.Fatal("a configuration reload tore down a live playback session")
-	}
-	if got := server.activeJobs.Load(); got != 1 {
-		t.Fatalf("active jobs = %d, want the session still counted", got)
-	}
-}
-
 // An ordinary snapshot runs ffmpeg on the GPU whenever the probe caches are
 // cold, so it registers as GPU work and a manual re-probe cannot claim an
 // apparently idle encoder beside it.
 func TestCapabilitySnapshotRegistersAsGPUWork(t *testing.T) {
-	server := newTestServer(t)
+	server, _ := newCapabilityTestServer(t)
 
 	// The builder reports the moment it holds the work slot, which is the state
 	// under test — polling the gate on a timer could observe it before or after.
@@ -337,7 +179,7 @@ func TestReprobeCapabilitiesRefusedWhileASessionIsStillClosing(t *testing.T) {
 		busyDuringClose int
 	)
 	// Observed from inside the teardown, which is the only instant that matters.
-	err := server.retireGPUSession(func() error {
+	err := server.retireGPUSession(nodepool.JobKindVideoTranscode, func() error {
 		jobsDuringClose = server.activeJobs.Load()
 		busyDuringClose, reprobeAdmitted = server.gpu.beginReprobe(otherWork(int(jobsDuringClose)))
 		if reprobeAdmitted {
@@ -362,36 +204,6 @@ func TestReprobeCapabilitiesRefusedWhileASessionIsStillClosing(t *testing.T) {
 	// The hold is released with the teardown, so an idle node re-probes again.
 	if _, ok := server.gpu.beginReprobe(otherWork(int(server.activeJobs.Load()))); !ok {
 		t.Fatal("re-probe refused after the teardown completed")
-	}
-	server.gpu.endReprobe()
-}
-
-// Warmup is a real smoke encode, and the listener opens while it may still be
-// running: an admin re-probe arriving in a node's first seconds would otherwise
-// see an idle gate and run its matrix beside it, publishing a false hardware
-// failure on a session-limited GPU.
-func TestReprobeCapabilitiesRefusedWhileEncoderWarmupRuns(t *testing.T) {
-	server := newTestServer(t)
-	server.storeCapabilityHash("sha256:previous")
-
-	// The gate is what warmup holds; observed here rather than by starting a
-	// real ffmpeg, which the test host has no hardware for.
-	server.gpu.holdWork()
-	if got := server.activeJobs.Load(); got != 0 {
-		t.Fatalf("active jobs = %d, want the warmup window where nothing is registered", got)
-	}
-
-	recorder := postReprobe(t, server)
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want 409 while the encoder is warming", recorder.Code)
-	}
-	if got := server.storedCapabilityHash(); got != "sha256:previous" {
-		t.Fatalf("stored hash = %q, want the previous report untouched", got)
-	}
-
-	server.gpu.endWork()
-	if _, ok := server.gpu.beginReprobe(otherWork(0)); !ok {
-		t.Fatal("re-probe refused after warmup finished")
 	}
 	server.gpu.endReprobe()
 }

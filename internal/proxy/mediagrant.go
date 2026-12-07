@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/Silo-Server/silo-server/internal/logredact"
 
 	"github.com/go-chi/chi/v5"
 
@@ -37,9 +41,10 @@ type proxyGrantLookup interface {
 }
 
 // loginSessionValidator reports whether a login session is still active
-// (not revoked, not expired). Implemented by *auth.SessionRepository.
+// (not revoked, not expired) and its authority. Implemented by
+// *auth.SessionRepository.
 type loginSessionValidator interface {
-	IsValid(ctx context.Context, sessionID string) (bool, error)
+	ActiveSession(ctx context.Context, sessionID string, userID int) (auth.SessionAuthority, bool, error)
 }
 
 // grantErrorResponse mirrors the API's error body so a client sees one error
@@ -89,16 +94,51 @@ func (s *Server) authorizeGrant(w http.ResponseWriter, r *http.Request) (*playba
 		writeGrantError(w, http.StatusUnauthorized, "unauthorized", "Invalid or expired token")
 		return nil, false
 	}
-	valid, err := s.loginSessions.IsValid(r.Context(), claims.SessionID)
-	if err != nil || !valid {
-		if err != nil {
-			slog.WarnContext(r.Context(), "login session check failed", "component", "proxy", "error", err, "playback_session_id", sessionID)
+	// Overlap login-session check (Postgres), grant read (Redis), and
+	// session-id deny lookup (Redis) instead of paying three serial RTTs on
+	// every media request, while preserving exact error precedence and
+	// immediate revocation.
+	var (
+		authority       auth.SessionAuthority
+		valid           bool
+		authErr         error
+		card            *playback.RecipeCard
+		ok              bool
+		sessionIDDenied bool
+		wg              sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		authority, valid, authErr = s.loginSessions.ActiveSession(r.Context(), claims.SessionID, claims.UserID)
+	}()
+	go func() {
+		defer wg.Done()
+		card, ok = s.grants.Get(r.Context(), sessionID)
+	}()
+	if s.streamDeny != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sessionIDDenied = s.streamDeny.Denied(r.Context(), sessionID)
+		}()
+	}
+	wg.Wait()
+
+	if authErr != nil {
+		// The session could not be checked, which says nothing about the
+		// credential: a retryable 503, never a 401 that signs the client out.
+		if r.Context().Err() == nil {
+			slog.WarnContext(r.Context(), "login session check failed", "component", "proxy", "error", logredact.SanitizeText(authErr.Error()), "playback_session_id", sessionID)
 		}
+		w.Header().Set("Retry-After", strconv.Itoa(auth.SessionCheckRetryAfterSeconds))
+		writeGrantError(w, http.StatusServiceUnavailable, "service_unavailable", "Sign-in could not be checked right now; try again shortly")
+		return nil, false
+	}
+	if !valid {
 		writeGrantError(w, http.StatusUnauthorized, "unauthorized", "Session is no longer valid")
 		return nil, false
 	}
-
-	card, ok := s.grants.Get(r.Context(), sessionID)
 	if !ok || card == nil {
 		writeGrantError(w, http.StatusNotFound, "playback_session_not_found", "Playback session not found")
 		return nil, false
@@ -107,10 +147,24 @@ func (s *Server) authorizeGrant(w http.ResponseWriter, r *http.Request) (*playba
 		writeGrantError(w, http.StatusForbidden, "forbidden", "Session belongs to another user")
 		return nil, false
 	}
+	// A remote-playback handoff plays only its bound profile's sessions.
+	if authority.IsRemotePlayback() && card.ProfileID != authority.BoundProfileID {
+		writeGrantError(w, http.StatusForbidden, "forbidden", "Session belongs to another profile")
+		return nil, false
+	}
 	// The grant outlives the session it describes, so the deny marker is what
 	// stops a stopped, expired, or terminated session from serving here. Keep
 	// the JSON error shape the rest of this route family answers with.
-	if grantClaims := card.ToClaims(); s.sessionDenied(r.Context(), &grantClaims) {
+	denied := sessionIDDenied
+	if !denied && s.streamDeny != nil {
+		grantClaims := card.ToClaims()
+		if grantClaims.SessionID != "" && grantClaims.SessionID != sessionID && s.streamDeny.Denied(r.Context(), grantClaims.SessionID) {
+			denied = true
+		} else if transport := transcodeTransportIDFromClaims(&grantClaims); transport != "" && transport != sessionID && transport != grantClaims.SessionID && s.streamDeny.Denied(r.Context(), transport) {
+			denied = true
+		}
+	}
+	if denied {
 		writeGrantError(w, http.StatusGone, "playback_session_ended", "Playback session ended")
 		return nil, false
 	}
@@ -160,10 +214,13 @@ func (s *Server) handleGrantIdentity(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case card.PlayMethod == playback.PlayRemux:
+		if refuseRemuxRange(w, r) {
+			return
+		}
 		if remuxRunsOnTranscodeNodeV3(&claims) {
 			info := sessionInfo(s.tracker, &claims, "remux")
-			s.tracker.Track(r.Context(), info)
-			defer s.tracker.Remove(r.Context(), claims.SessionID)
+			release := s.tracker.Hold(r.Context(), info)
+			defer release(context.WithoutCancel(r.Context()))
 			s.relayGrantToTranscodeNode(w, r, &claims, "/remux/"+transcodeTransportIDFromClaims(&claims))
 		} else {
 			s.serveRemuxClaims(w, r, &claims)
@@ -180,6 +237,9 @@ func (s *Server) handleGrantTranscodeManifest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
+	if refuseSupersededGrantTransport(w, r, card) {
+		return
+	}
 	claims := card.ToClaims()
 	if !requireGrantPlaybackEndpointV3(w, &claims, proxyPlaybackEndpointTranscodeV3) {
 		return
@@ -193,12 +253,32 @@ func (s *Server) handleGrantTranscodeSegment(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
+	if refuseSupersededGrantTransport(w, r, card) {
+		return
+	}
 	claims := card.ToClaims()
 	if !requireGrantPlaybackEndpointV3(w, &claims, proxyPlaybackEndpointTranscodeV3) {
 		return
 	}
 	s.touchTranscodeSession(r, &claims)
 	s.relayGrantToTranscodeNode(w, r, &claims, "/transcode/"+transcodeTransportIDFromClaims(&claims)+"/segment/"+chi.URLParam(r, "name"))
+}
+
+// refuseSupersededGrantTransport answers a request from a playlist whose
+// transport a replan has replaced. The grant names the current transport; the
+// request must not be relayed to it, where an old segment number would
+// seek-restart the stream the client is switching to. A grant that names no
+// transport (a replan away from HLS) supersedes every marked HLS URL.
+func refuseSupersededGrantTransport(w http.ResponseWriter, r *http.Request, card *playback.RecipeCard) bool {
+	query := r.URL.Query()
+	superseded := playback.TransportSuperseded(card.SessionID, card.TranscodeTransportID, query) ||
+		(card.TranscodeTransportID == "" && query.Get(playback.TransportQueryParam) != "")
+	if !superseded {
+		return false
+	}
+	w.Header().Set(playback.ErrorHeader, playback.TransportSupersededCode)
+	writeGrantError(w, http.StatusNotFound, playback.TransportSupersededCode, playback.TransportSupersededMessage)
+	return true
 }
 
 func requireGrantPlaybackEndpointV3(w http.ResponseWriter, claims *streamtoken.Claims, endpoint proxyPlaybackEndpointV3) bool {
@@ -224,6 +304,7 @@ func (s *Server) relayGrantToTranscodeNode(w http.ResponseWriter, r *http.Reques
 	// the two grant transcode handlers take, so attaching once here is the
 	// equivalent hook. The proxy→node hop itself stays internal_relay.
 	attachStream(r.Context(), claims)
+	noteDelivery(r, claims)
 	cfg := s.watcher.Config()
 	forwardToken := ""
 	if cfg != nil && cfg.Auth.JWTSecret != "" {

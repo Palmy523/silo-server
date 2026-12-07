@@ -1,13 +1,16 @@
 package streamtoken
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
+	PlayMethodBandwidthProbe = "bandwidth_probe_v1"
 	// PlayMethodDownload identifies a token minted only after the API has
 	// authorized a file download. Proxy download routes reject playback tokens.
 	PlayMethodDownload = "download"
@@ -26,7 +29,39 @@ const (
 	// PlayMethodCopyFMP4Transcode makes the versioned copy-video timestamp and
 	// bitstream recipe fail closed on readers predating that recipe.
 	PlayMethodCopyFMP4Transcode = "transcode_copy_fmp4_v1"
+	// PlayMethodSubtitleRenditionsTranscode and
+	// PlayMethodSubtitleRenditionsCopyFMP4 mark a transcode, or a copy-video
+	// transcode, that serves on-demand subtitle renditions. Readers predating
+	// them refuse the token instead of rebuilding the stream with the selected
+	// track's rendition alone, which would answer every other track's
+	// playlist with that track's cues.
+	PlayMethodSubtitleRenditionsTranscode = "transcode_subtitle_renditions_v1"
+	PlayMethodSubtitleRenditionsCopyFMP4  = "transcode_copy_fmp4_subtitle_renditions_v1"
+	// PlayMethodThemeDirect and PlayMethodThemeAAC authorize a detail-page
+	// theme song: its original bytes, or its progressive AAC conversion. They
+	// are not playback sessions, and workers that predate them reject them, so
+	// a theme token can never reach a video route or an older worker.
+	PlayMethodThemeDirect = "theme_direct_v1"
+	PlayMethodThemeAAC    = "theme_aac_v1"
+	// PlayMethodConnectionReceipt marks a receipt: the signed statement a host
+	// sends with the probe bytes it served, naming the account, the device and
+	// the connection class that carried them. It authorizes no media route.
+	PlayMethodConnectionReceipt = "connection_receipt"
 )
+
+// ConnectionReceiptHeader is the response header that carries a connection
+// receipt.
+const ConnectionReceiptHeader = "Silo-Connection-Receipt"
+
+// Connection classes a receipt names.
+const (
+	ConnectionClassRegular = "regular"
+	ConnectionClassDirect  = "direct"
+)
+
+// ConnectionReceiptHostAPI is the receipt host of the API server. A media proxy
+// is "node:<id>".
+const ConnectionReceiptHostAPI = "api"
 
 // Claims holds everything a stateless proxy or transcode node needs
 // to serve a streaming session without database access.
@@ -40,23 +75,36 @@ const (
 // (uid/pid/mfid) are lookup keys re-resolved against the authority on
 // reconstruct; they are never trusted on their own.
 type Claims struct {
-	SessionID              string `json:"sid"`
-	MediaPath              string `json:"path"`
-	PlayMethod             string `json:"method"`
-	TranscodeAudio         bool   `json:"ta,omitempty"`
-	TranscodeNode          string `json:"tnode,omitempty"`
-	TranscodeTransportID   string `json:"tid,omitempty"`
-	RoutingWorkload        string `json:"rwl,omitempty"`
-	RoutingExecution       string `json:"rex,omitempty"`
-	RoutingExecutionNodeID int    `json:"rxnid,omitzero"`
-	RoutingEgress          string `json:"reg,omitempty"`
-	RoutingEgressNodeID    int    `json:"renid,omitempty"`
-	TargetCodec            string `json:"tc,omitempty"`
-	TargetRes              string `json:"tres,omitempty"`
-	AudioCodec             string `json:"ac,omitempty"`
-	AudioChannels          int    `json:"ach,omitempty"`
-	AudioTrackIndex        int    `json:"ati,omitempty"`
-	AudioOnly              bool   `json:"ao,omitempty"`
+	SessionID string `json:"sid"`
+	// MediaPath is the file the token serves. It never goes on the wire in
+	// the clear: Sign seals it into SealedMediaPath and Verify opens it, so a
+	// client holding the token cannot read where the file lives. A token
+	// signed before sealing still carries it here and still verifies.
+	MediaPath string `json:"path,omitempty"`
+	// SealedMediaPath is MediaPath sealed by sealMediaPath.
+	SealedMediaPath        string  `json:"spath,omitempty"`
+	PlayMethod             string  `json:"method"`
+	TranscodeAudio         bool    `json:"ta,omitempty"`
+	TranscodeNode          string  `json:"tnode,omitempty"`
+	TranscodeTransportID   string  `json:"tid,omitempty"`
+	RoutingNetworkProvider *string `json:"rnp,omitempty"`
+	StreamLocation         string  `json:"sl,omitempty"`
+	RoutingWorkload        string  `json:"rwl,omitempty"`
+	RoutingExecution       string  `json:"rex,omitempty"`
+	RoutingExecutionNodeID int     `json:"rxnid,omitzero"`
+	RoutingEgress          string  `json:"reg,omitempty"`
+	RoutingEgressNodeID    int     `json:"renid,omitempty"`
+	TargetCodec            string  `json:"tc,omitempty"`
+	TargetRes              string  `json:"tres,omitempty"`
+	AudioCodec             string  `json:"ac,omitempty"`
+	AudioChannels          int     `json:"ach,omitempty"`
+	AudioTrackIndex        int     `json:"ati,omitempty"`
+	RequireAudioTrack      bool    `json:"rat,omitempty"`
+	AudioOnly              bool    `json:"ao,omitempty"`
+	// CopyAudioCodec is the codec of the source audio track a remux copies.
+	// The progressive remux and fMP4 HLS segments add aac_adtstoasc for a
+	// copied AAC track. Absent in older tokens, which keep the plain copy.
+	CopyAudioCodec string `json:"cac,omitempty"`
 	// DVProfile is the file's Dolby Vision profile (0 = none); remux nodes
 	// use it to strip dangling profile 7 RPUs. Absent in older tokens, which
 	// decodes as 0 (no strip — the pre-existing behavior).
@@ -64,6 +112,10 @@ type Claims struct {
 	// RemuxDVMode freezes whether a Profile 7 remux preserves or strips DV
 	// metadata. Empty is the legacy auto behavior for old tokens.
 	RemuxDVMode string `json:"dvm,omitempty"`
+	// RemuxResumeLeadingPictureDrop asks a seeked progressive remux to drop
+	// open-GOP leading pictures when the executing FFmpeg supports it. It is
+	// best effort, so a node that predates the claim serves the plain copy.
+	RemuxResumeLeadingPictureDrop bool `json:"rlpd,omitempty"`
 
 	// Ownership / authorization lookup keys (re-resolved at reconstruct).
 	// Not trust assertions.
@@ -83,9 +135,18 @@ type Claims struct {
 	DownloadArtifactRowID        string `json:"darid,omitempty"`
 	DownloadArtifactSize         int64  `json:"dasz,omitempty"`
 	DownloadExecutionFingerprint string `json:"daef,omitempty"`
-	// DownloadFilename is the client-facing attachment name. Remote artifact
-	// ids are internal attempt handles and must never become saved filenames.
+	// DownloadFilename is the client-facing attachment name, for a source file
+	// and a prepared artifact alike: the API names the download for the
+	// caller, and remote artifact ids are internal attempt handles that must
+	// never become saved filenames.
 	DownloadFilename string `json:"dfn,omitempty"`
+	// ThemeID, ThemeSize and ThemeModifiedUnixNano identify the theme file a
+	// theme token authorizes. A worker refuses the file once its size or
+	// modification time no longer match, until a scan and a new token describe
+	// the replacement; a transcode node also re-approves the id and path.
+	ThemeID               int64 `json:"thid,omitempty"`
+	ThemeSize             int64 `json:"thsz,omitempty"`
+	ThemeModifiedUnixNano int64 `json:"thmt,omitempty"`
 
 	// Reconstruction recipe — the byte-affecting encode parameters, mirroring the
 	// former playback.RecipeCard. Zero for direct/remux tokens, which reconstruct
@@ -93,6 +154,9 @@ type Claims struct {
 	SourceVideoCodec           string  `json:"svc,omitempty"`
 	SourceVideoProfile         string  `json:"svp,omitempty"`
 	SourceVideoBitDepth        int     `json:"svb,omitempty"`
+	SourceVideoProgressive     bool    `json:"svpr,omitempty"`
+	SourceVideoWidth           int     `json:"svw,omitempty"`
+	SourceVideoHeight          int     `json:"svh,omitempty"`
 	SourceAudioChannels        int     `json:"sach,omitempty"`
 	SoftwareVideoDecode        bool    `json:"svd,omitempty"`
 	ToneMapPolicy              string  `json:"tmp,omitempty"`
@@ -108,7 +172,10 @@ type Claims struct {
 	ToneMapDVRPUPresent        bool    `json:"tmdr,omitempty"`
 	VideoBitstreamFilter       string  `json:"vbsf,omitempty"`
 	VideoSampleEntry           string  `json:"vse,omitempty"`
+	VideoRange                 string  `json:"vrg,omitempty"`
 	CopyVideoMPEGTS            bool    `json:"cvts,omitempty"`
+	KeyframePlaylist           bool    `json:"kfp,omitempty"`
+	KeyframePlanResume         bool    `json:"kfpr,omitempty"`
 	OutputSubdir               string  `json:"osd,omitempty"`
 	SeekSeconds                float64 `json:"seek,omitempty"`
 	StreamOriginSeconds        float64 `json:"origin,omitempty"`
@@ -118,13 +185,46 @@ type Claims struct {
 	SubtitleTrackIndex         int     `json:"sti,omitempty"`
 	SubtitleBurnIn             bool    `json:"sbi,omitempty"`
 	SubtitleCodec              string  `json:"sbc,omitempty"`
-	TargetBitrateKbps          int     `json:"tbr,omitempty"`
-	TotalDuration              float64 `json:"dur,omitempty"`
-	FastStart                  bool    `json:"fs,omitempty"`
-	ThrottleSeconds            int     `json:"ths,omitempty"`
-	TargetCodecAudio           string  `json:"tca,omitempty"`
-	TargetAudioChannels        int     `json:"tac,omitempty"`
-	TargetAudioBitrateKbps     int     `json:"tabr,omitempty"`
+	// SubtitleRendition emits the selected text track as the HLS WebVTT
+	// subtitle rendition of the transcode's own playlist.
+	SubtitleRendition      bool    `json:"srn,omitempty"`
+	TargetBitrateKbps      int     `json:"tbr,omitempty"`
+	TotalDuration          float64 `json:"dur,omitempty"`
+	FastStart              bool    `json:"fs,omitempty"`
+	ThrottleSeconds        int     `json:"ths,omitempty"`
+	TargetCodecAudio       string  `json:"tca,omitempty"`
+	TargetAudioChannels    int     `json:"tac,omitempty"`
+	TargetAudioBitrateKbps int     `json:"tabr,omitempty"`
+
+	// SubtitleRenditionTracks lists the on-demand subtitle renditions by
+	// container track number, in order, SubtitleRenditionDefault names the
+	// default one (0 for none), and SubtitleRenditionSourceSize and
+	// SubtitleRenditionSourceModTime the source version they read. A token
+	// that carries them has a PlayMethodSubtitleRenditions* method.
+	SubtitleRenditionTracks        []uint64 `json:"srt,omitempty"`
+	SubtitleRenditionDefault       uint64   `json:"srd,omitempty"`
+	SubtitleRenditionSourceSize    int64    `json:"srs,omitempty"`
+	SubtitleRenditionSourceModTime int64    `json:"srm,omitempty"`
+
+	// HLSVariableSubstitution records the client's hls_variable_substitution_v1
+	// delivery feature, so the relay and a reconstruct keep the playlist form
+	// the client negotiated. Absent in older tokens: the literal form.
+	HLSVariableSubstitution bool `json:"hvs,omitempty"`
+
+	// ProbeDevice is the device whose bandwidth probe a probe token authorizes,
+	// taken from the probe request's X-Silo-Device-Id. The serving proxy puts it
+	// in the receipt it sends. It is internal to Silo's token.
+	ProbeDevice string `json:"pdev,omitempty"`
+
+	// Connection receipt fields (PlayMethodConnectionReceipt; the account is
+	// UserID). DeviceID is the device, Host the serving host, ConnectionClass
+	// the class that carried the bytes. ConnectionKey and PathGeneration are
+	// set only for the direct class.
+	DeviceID        string `json:"did,omitempty"`
+	Host            string `json:"host,omitempty"`
+	ConnectionClass string `json:"class,omitempty"`
+	ConnectionKey   string `json:"key,omitempty"`
+	PathGeneration  uint64 `json:"gen,omitempty"`
 
 	// Recipe staleness hint, bumped on each re-mint after a recipe mutation
 	// (audio/quality/seek switch). An optional client-side hint only.
@@ -157,8 +257,23 @@ func (c *Claims) StartedAt() (time.Time, StartedAtSource) {
 	return time.Time{}, StartedAtSourceNone
 }
 
+// ErrNoSecret reports that no signing secret is configured. An empty HMAC key
+// is one anyone can sign with, so Sign and Verify refuse it rather than mint
+// or accept tokens that grant arbitrary media paths.
+var ErrNoSecret = errors.New("stream token: signing secret is not configured")
+
 // Sign creates a signed JWT string from the given claims.
 func Sign(c Claims, secret string, ttl time.Duration) (string, error) {
+	if strings.TrimSpace(secret) == "" {
+		return "", ErrNoSecret
+	}
+	if c.MediaPath != "" {
+		sealed, err := sealMediaPath(c.MediaPath, secret)
+		if err != nil {
+			return "", err
+		}
+		c.MediaPath, c.SealedMediaPath = "", sealed
+	}
 	now := time.Now()
 	c.RegisteredClaims = jwt.RegisteredClaims{
 		ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
@@ -168,8 +283,25 @@ func Sign(c Claims, secret string, ttl time.Duration) (string, error) {
 	return token.SignedString([]byte(secret))
 }
 
+// AuthorizesPlaybackMedia reports whether the token is a playback session's
+// stream reference: it names a session and a playback recipe, not a
+// download, a theme song or a bandwidth probe.
+func (c *Claims) AuthorizesPlaybackMedia() bool {
+	if c == nil || c.SessionID == "" || c.UserID <= 0 {
+		return false
+	}
+	switch c.PlayMethod {
+	case "", PlayMethodBandwidthProbe, PlayMethodDownload, PlayMethodToneMapDownload, PlayMethodThemeDirect, PlayMethodThemeAAC:
+		return false
+	}
+	return true
+}
+
 // Verify parses and validates a stream token JWT string.
 func Verify(tokenString, secret string) (*Claims, error) {
+	if strings.TrimSpace(secret) == "" {
+		return nil, ErrNoSecret
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (any, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
@@ -182,6 +314,13 @@ func Verify(tokenString, secret string) (*Claims, error) {
 	claims, ok := token.Claims.(*Claims)
 	if !ok || !token.Valid {
 		return nil, fmt.Errorf("invalid stream token claims")
+	}
+	if claims.SealedMediaPath != "" {
+		path, err := openMediaPath(claims.SealedMediaPath, secret)
+		if err != nil {
+			return nil, fmt.Errorf("invalid stream token claims: %w", err)
+		}
+		claims.MediaPath, claims.SealedMediaPath = path, ""
 	}
 	return claims, nil
 }

@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Silo-Server/silo-server/internal/access"
+	"github.com/Silo-Server/silo-server/internal/auditmutation"
+	"github.com/Silo-Server/silo-server/internal/auth/passwordhash"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -32,10 +35,15 @@ func IsDuplicate(err error) bool {
 }
 
 // CheckPassword verifies a plaintext password against the user's bcrypt hash.
-// This is a standalone function, not a repository method.
-func CheckPassword(user *models.User, password string) bool {
-	err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password))
-	return err == nil
+// This is a standalone function, not a repository method. The error is
+// passwordhash.ErrBusy when the server was too busy to check: the password
+// is then neither right nor wrong.
+func CheckPassword(ctx context.Context, user *models.User, password string) (bool, error) {
+	err := comparePasswordHash(ctx, []byte(user.PasswordHash), []byte(password))
+	if errors.Is(err, passwordhash.ErrBusy) {
+		return false, err
+	}
+	return err == nil, nil
 }
 
 // UserRepository provides CRUD operations for the users table.
@@ -50,20 +58,49 @@ func NewUserRepository(pool *pgxpool.Pool) *UserRepository {
 
 // allColumns is the list of columns returned by all SELECT queries.
 // Kept in one place so scanUser stays in sync.
-const allColumns = `id, email, username, password_hash, local_password_login_enabled, role, permissions, enabled,
+const allColumns = `id, email, username, password_hash, local_password_login_enabled, password_change_required, role, permissions, enabled,
 	library_ids, max_playback_quality, access_policy_revision,
-	max_streams, max_transcodes, transcode_allowed, audio_transcode_allowed, max_profiles, download_allowed,
-	download_transcode_allowed, requests_allowed, access_group_id, created_at, updated_at`
+	max_streams, max_transcodes, max_remote_stream_bitrate_kbps, max_local_stream_bitrate_kbps, transcode_allowed, audio_transcode_allowed, max_profiles, download_allowed,
+	download_transcode_allowed, requests_allowed, access_group_id, is_owner, break_glass, created_at, updated_at`
+
+// userLogin receives users.email, users.username, and users.password_hash,
+// all nullable: an account can have only one of a username and an email, and
+// no password hash. NULL reads as the model's empty value, which every lookup
+// by username or email ignores and no password matches.
+type userLogin struct{ email, username, passwordHash *string }
+
+func (l *userLogin) apply(u *models.User) {
+	u.Email, u.Username = derefString(l.email), derefString(l.username)
+	u.PasswordHash = derefString(l.passwordHash)
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// nullIfBlank stores an empty username or email as NULL, so accounts
+// without one never share the empty sign-in identifier.
+func nullIfBlank(s string) *string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return &s
+}
 
 // scanUser scans a single row into a *models.User.
 func scanUser(row pgx.Row) (*models.User, error) {
 	var u models.User
+	var login userLogin
 	err := row.Scan(
 		&u.ID,
-		&u.Email,
-		&u.Username,
-		&u.PasswordHash,
+		&login.email,
+		&login.username,
+		&login.passwordHash,
 		&u.LocalPasswordLoginEnabled,
+		&u.PasswordChangeRequired,
 		&u.Role,
 		&u.Permissions,
 		&u.Enabled,
@@ -72,6 +109,8 @@ func scanUser(row pgx.Row) (*models.User, error) {
 		&u.AccessPolicyRevision,
 		&u.MaxStreams,
 		&u.MaxTranscodes,
+		&u.MaxRemoteStreamBitrateKbps,
+		&u.MaxLocalStreamBitrateKbps,
 		&u.TranscodeAllowed,
 		&u.AudioTranscodeAllowed,
 		&u.MaxProfiles,
@@ -79,6 +118,8 @@ func scanUser(row pgx.Row) (*models.User, error) {
 		&u.DownloadTranscodeAllowed,
 		&u.RequestsAllowed,
 		&u.AccessGroupID,
+		&u.IsOwner,
+		&u.BreakGlass,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
@@ -88,6 +129,7 @@ func scanUser(row pgx.Row) (*models.User, error) {
 		}
 		return nil, fmt.Errorf("scanning user: %w", err)
 	}
+	login.apply(&u)
 	return &u, nil
 }
 
@@ -96,12 +138,14 @@ func scanUsers(rows pgx.Rows) ([]*models.User, error) {
 	var users []*models.User
 	for rows.Next() {
 		var u models.User
+		var login userLogin
 		err := rows.Scan(
 			&u.ID,
-			&u.Email,
-			&u.Username,
-			&u.PasswordHash,
+			&login.email,
+			&login.username,
+			&login.passwordHash,
 			&u.LocalPasswordLoginEnabled,
+			&u.PasswordChangeRequired,
 			&u.Role,
 			&u.Permissions,
 			&u.Enabled,
@@ -110,6 +154,8 @@ func scanUsers(rows pgx.Rows) ([]*models.User, error) {
 			&u.AccessPolicyRevision,
 			&u.MaxStreams,
 			&u.MaxTranscodes,
+			&u.MaxRemoteStreamBitrateKbps,
+			&u.MaxLocalStreamBitrateKbps,
 			&u.TranscodeAllowed,
 			&u.AudioTranscodeAllowed,
 			&u.MaxProfiles,
@@ -117,12 +163,15 @@ func scanUsers(rows pgx.Rows) ([]*models.User, error) {
 			&u.DownloadTranscodeAllowed,
 			&u.RequestsAllowed,
 			&u.AccessGroupID,
+			&u.IsOwner,
+			&u.BreakGlass,
 			&u.CreatedAt,
 			&u.UpdatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning user row: %w", err)
 		}
+		login.apply(&u)
 		users = append(users, &u)
 	}
 	if err := rows.Err(); err != nil {
@@ -136,10 +185,23 @@ func (r *UserRepository) Create(ctx context.Context, input models.CreateUserInpu
 	return createUser(ctx, r.pool, input)
 }
 
+// NewUserPermissions is the permissions a new account created from input
+// stores: the requested ones, or DefaultUserPermissions for a non-admin that
+// requests none, normalized. A check of what an account created later would
+// get (a backup restore comparing invitations) uses it too, so the two
+// cannot drift.
+func NewUserPermissions(input models.CreateUserInput) ([]string, error) {
+	permissions := append([]string(nil), input.Permissions...)
+	if input.Permissions == nil && input.Role != models.RoleAdmin {
+		permissions = DefaultUserPermissions()
+	}
+	return NormalizePermissions(permissions)
+}
+
 func createUser(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, input models.CreateUserInput) (*models.User, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+	hash, err := passwordhash.Generate(ctx, []byte(input.Password), passwordHashCost)
 	if err != nil {
 		return nil, fmt.Errorf("hashing password: %w", err)
 	}
@@ -150,11 +212,7 @@ func createUser(ctx context.Context, db interface {
 		localPasswordLoginEnabled = *input.LocalPasswordLoginEnabled
 	}
 
-	permissions := append([]string(nil), input.Permissions...)
-	if input.Permissions == nil && input.Role != "admin" {
-		permissions = DefaultUserPermissions()
-	}
-	permissions, err = NormalizePermissions(permissions)
+	permissions, err := NewUserPermissions(input)
 	if err != nil {
 		return nil, err
 	}
@@ -162,9 +220,9 @@ func createUser(ctx context.Context, db interface {
 	// Policy columns are written explicitly: a nil pointer stores NULL, which
 	// means "inherit from the access group" (the columns carry no defaults).
 	cols := []string{
-		"email", "username", "password_hash", "local_password_login_enabled", "role", "permissions",
-		"library_ids", "max_playback_quality", "max_streams", "max_transcodes",
-		"transcode_allowed", "audio_transcode_allowed", "download_allowed", "download_transcode_allowed",
+		"email", "username", "password_hash", "local_password_login_enabled", "password_change_required", "role", "permissions",
+		"library_ids", "max_playback_quality", "max_streams", "max_transcodes", "max_remote_stream_bitrate_kbps", "max_local_stream_bitrate_kbps",
+		"transcode_allowed", "audio_transcode_allowed", "max_profiles", "download_allowed", "download_transcode_allowed",
 		"requests_allowed",
 	}
 	args := []any{
@@ -172,24 +230,23 @@ func createUser(ctx context.Context, db interface {
 		NormalizeUsername(input.Username),
 		string(hash),
 		localPasswordLoginEnabled,
+		input.PasswordChangeRequired,
 		input.Role,
 		permissions,
 		input.LibraryIDs,
 		normalizeQualityOverride(input.MaxPlaybackQuality),
 		input.MaxStreams,
 		input.MaxTranscodes,
+		input.MaxRemoteStreamBitrateKbps,
+		input.MaxLocalStreamBitrateKbps,
 		input.TranscodeAllowed,
 		input.AudioTranscodeAllowed,
+		input.MaxProfiles,
 		input.DownloadAllowed,
 		input.DownloadTranscodeAllowed,
 		input.RequestsAllowed,
 	}
 
-	// Optional columns: nil means use DB default.
-	if input.MaxProfiles != nil {
-		cols = append(cols, "max_profiles")
-		args = append(args, *input.MaxProfiles)
-	}
 	accessGroupID := input.AccessGroupID
 	if input.Role == models.RoleAdmin {
 		accessGroupID = nil
@@ -198,11 +255,15 @@ func createUser(ctx context.Context, db interface {
 		cols = append(cols, "access_group_id")
 		args = append(args, *accessGroupID)
 	}
+	if input.Enabled != nil {
+		cols = append(cols, "enabled")
+		args = append(args, *input.Enabled)
+	}
 
 	// Build placeholders: $1, $2, ..., $N
-	placeholders := make([]string, len(args))
+	placeholders := make([]string, 0, len(args)+1)
 	for i := range args {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", i+1))
 	}
 	// Admins stay ungrouped: scope/action decisions are role-blind, so the
 	// default group's ceilings would cap the server owner (mirrors the
@@ -240,11 +301,31 @@ func (r *UserRepository) GetByID(ctx context.Context, id int) (*models.User, err
 func UserInTransaction(ctx context.Context, tx pgx.Tx, id int) (*models.User, error) {
 	return userByID(ctx, tx, id)
 }
+
+// UserByID reads an account through db, a pool or a transaction.
+func UserByID(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id int) (*models.User, error) {
+	return userByID(ctx, db, id)
+}
+
 func userByID(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, id int) (*models.User, error) {
-	return scanUser(db.QueryRow(ctx, `SELECT `+allColumns+` FROM users WHERE id=$1`, id))
+	return scanUser(db.QueryRow(ctx, userByIDQuery, id))
 }
+
+// QueueUser queues GetByID's read on batch. The returned function reads the
+// result from the sent batch, in the order the batch's reads were queued, with
+// GetByID's answer: ErrNotFound for a missing account.
+func QueueUser(batch *pgx.Batch, id int) func(pgx.BatchResults) (*models.User, error) {
+	batch.Queue(userByIDQuery, id)
+	return func(results pgx.BatchResults) (*models.User, error) {
+		return scanUser(results.QueryRow())
+	}
+}
+
+const userByIDQuery = `SELECT ` + allColumns + ` FROM users WHERE id=$1`
 
 // GetByUsername retrieves a user by their username (case-insensitive).
 func (r *UserRepository) GetByUsername(ctx context.Context, username string) (*models.User, error) {
@@ -328,14 +409,51 @@ func accessGroupSetClause(input models.UpdateUserInput, argIndex int) (setClause
 
 // Update modifies a user's fields. Only non-nil fields in the input are updated.
 // If the input contains a Password, it is bcrypt-hashed before storage.
+// It runs in its own transaction, so a promotion and the credential cleanup
+// it implies commit together.
 func (r *UserRepository) Update(ctx context.Context, id int, input models.UpdateUserInput) error {
-	return updateUser(ctx, r.pool, id, input)
+	passwordHash, err := hashUpdatePassword(ctx, &input)
+	if err != nil {
+		return err
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := updateUser(ctx, tx, id, input, passwordHash); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
+// hashUpdatePassword hashes the new password an update sets before the
+// caller opens its transaction, so the transaction never waits for a hashing
+// turn while it holds locks; nil when the update sets none.
+func hashUpdatePassword(ctx context.Context, input *models.UpdateUserInput) (*string, error) {
+	if input == nil || input.Password == nil {
+		return nil, nil
+	}
+	hash, err := passwordhash.Generate(ctx, []byte(*input.Password), passwordHashCost)
+	if err != nil {
+		return nil, fmt.Errorf("hashing password: %w", err)
+	}
+	hashed := string(hash)
+	return &hashed, nil
+}
+
+// updateUser writes input's fields. passwordHash is input.Password prepared by
+// hashUpdatePassword before the transaction; input.Password itself is not read.
 func updateUser(ctx context.Context, db interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, id int, input models.UpdateUserInput) error {
+}, id int, input models.UpdateUserInput, passwordHash *string) error {
+	currentRole, err := updateCurrentRole(ctx, db, id, input)
+	if err != nil {
+		return err
+	}
+	roleChanging := input.Role != nil && *input.Role != currentRole
+	promoting := roleChanging && *input.Role == models.RoleAdmin
 	var email *string
 	if input.Email != nil {
 		normalized := NormalizeEmail(*input.Email)
@@ -346,14 +464,9 @@ func updateUser(ctx context.Context, db interface {
 		normalized := NormalizeUsername(*input.Username)
 		username = &normalized
 	}
-	var passwordHash *string
-	if input.Password != nil {
-		hash, err := bcrypt.GenerateFromPassword([]byte(*input.Password), bcrypt.DefaultCost)
-		if err != nil {
-			return fmt.Errorf("hashing password: %w", err)
-		}
-		hashed := string(hash)
-		passwordHash = &hashed
+	previousUsername, err := updatePreviousUsername(ctx, db, id, username)
+	if err != nil {
+		return err
 	}
 	var permissions []string
 	if input.Permissions != nil {
@@ -371,6 +484,7 @@ func updateUser(ctx context.Context, db interface {
 		{column: "email", set: email != nil, value: email},
 		{column: "username", set: username != nil, value: username},
 		{column: "password_hash", set: passwordHash != nil, value: passwordHash},
+		{column: "password_change_required", set: passwordHash != nil, value: input.PasswordChangeRequired},
 		{column: "local_password_login_enabled", set: input.LocalPasswordLoginEnabled != nil, value: input.LocalPasswordLoginEnabled},
 		{column: "role", set: input.Role != nil, value: input.Role, bumpsAccessPolicy: true},
 		{column: "permissions", set: input.Permissions != nil, value: permissions, bumpsAccessPolicy: true},
@@ -384,12 +498,16 @@ func updateUser(ctx context.Context, db interface {
 		},
 		{column: "max_streams", set: input.MaxStreams.Set, value: input.MaxStreams.Value},
 		{column: "max_transcodes", set: input.MaxTranscodes.Set, value: input.MaxTranscodes.Value},
+		{column: "max_remote_stream_bitrate_kbps", set: input.MaxRemoteStreamBitrateKbps.Set, value: input.MaxRemoteStreamBitrateKbps.Value},
+		{column: "max_local_stream_bitrate_kbps", set: input.MaxLocalStreamBitrateKbps.Set, value: input.MaxLocalStreamBitrateKbps.Value},
 		{column: "transcode_allowed", set: input.TranscodeAllowed.Set, value: input.TranscodeAllowed.Value},
 		{column: "audio_transcode_allowed", set: input.AudioTranscodeAllowed.Set, value: input.AudioTranscodeAllowed.Value},
-		{column: "max_profiles", set: input.MaxProfiles != nil, value: input.MaxProfiles},
+		{column: "max_profiles", set: input.MaxProfiles.Set, value: input.MaxProfiles.Value},
 		{column: "download_allowed", set: input.DownloadAllowed.Set, value: input.DownloadAllowed.Value},
 		{column: "download_transcode_allowed", set: input.DownloadTranscodeAllowed.Set, value: input.DownloadTranscodeAllowed.Value},
 		{column: "requests_allowed", set: input.RequestsAllowed.Set, value: input.RequestsAllowed.Value},
+		{column: "access_group_pinned", set: input.AccessGroupPinned != nil, value: input.AccessGroupPinned},
+		breakGlassUpdateColumn(input),
 	}
 
 	setClauses := []string{}
@@ -461,27 +579,166 @@ func updateUser(ctx context.Context, db interface {
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	if username != nil && previousUsername != "" && previousUsername != *username {
+		if err := renamePrimaryProfileWithAccount(ctx, db, id, previousUsername, *username); err != nil {
+			return err
+		}
+	}
+	if roleChanging {
+		if err := endImpersonationsInvolving(ctx, db, id); err != nil {
+			return err
+		}
+	}
+	if promoting {
+		return revokeCredentialsIssuedToNonAdmin(ctx, db, id)
+	}
+	return nil
+}
 
+// breakGlassUpdateColumn writes the break-glass flag when the update names
+// it, and clears it when the update moves the account off the admin role,
+// which users_break_glass_admin would otherwise refuse.
+func breakGlassUpdateColumn(input models.UpdateUserInput) userUpdateColumn {
+	demoting := input.Role != nil && *input.Role != models.RoleAdmin
+	switch {
+	case demoting:
+		return userUpdateColumn{column: columnBreakGlass, set: true, value: false}
+	case input.BreakGlass != nil:
+		return userUpdateColumn{column: columnBreakGlass, set: true, value: *input.BreakGlass}
+	}
+	return userUpdateColumn{column: columnBreakGlass}
+}
+
+const columnBreakGlass = "break_glass"
+
+// updateCurrentRole returns account id's role before an update that sets
+// one, and "" for an update that leaves the role alone.
+func updateCurrentRole(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id int, input models.UpdateUserInput) (string, error) {
+	if input.Role == nil {
+		return "", nil
+	}
+	var role string
+	err := db.QueryRow(ctx, `SELECT role FROM users WHERE id=$1`, id).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return role, err
+}
+
+// endImpersonationsInvolving ends the impersonation sessions account id
+// started and those viewing the server as it. A demotion keeps the
+// account's own sessions (their access tokens must be refreshed to carry the
+// new role; a promotion's callers sign the account out), but a demoted admin
+// may no longer view as anyone, and a promoted account may only be viewed as
+// by the Owner. Refreshing an impersonation session would otherwise carry it
+// across the change.
+func endImpersonationsInvolving(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, id int) error {
+	if _, err := db.Exec(ctx, `
+		UPDATE auth_sessions SET revoked_at = NOW()
+		WHERE (impersonator_user_id = $1 OR (user_id = $1 AND impersonator_user_id IS NOT NULL))
+		  AND revoked_at IS NULL`, id); err != nil {
+		return fmt.Errorf("ending impersonation sessions after a role change: %w", err)
+	}
+	return nil
+}
+
+// revokeCredentialsIssuedToNonAdmin deletes the API keys and reset links of
+// an account being made an admin or the Owner. Other admins may have minted
+// them and kept them; afterwards they would carry authority that only the
+// Owner grants.
+func revokeCredentialsIssuedToNonAdmin(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, id int) error {
+	if _, err := db.Exec(ctx, `DELETE FROM api_keys WHERE user_id = $1`, id); err != nil {
+		return fmt.Errorf("revoking the promoted account's API keys: %w", err)
+	}
+	if _, err := db.Exec(ctx, `DELETE FROM password_reset_tokens WHERE user_id = $1`, id); err != nil {
+		return fmt.Errorf("deleting the promoted account's reset links: %w", err)
+	}
 	return nil
 }
 
 // CompareAndSwapPassword replaces the bcrypt hash only if it is still the one
 // the caller verified. Concurrent password changes using the same old password
-// therefore cannot both succeed with different replacements.
+// therefore cannot both succeed with different replacements. The account
+// chose this password itself, so it settles any temporary one.
 func (r *UserRepository) CompareAndSwapPassword(ctx context.Context, id int, expectedHash, newPassword string) error {
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	return r.compareAndSwapPassword(ctx, id, expectedHash, newPassword, nil)
+}
+
+// ReplaceTemporaryPassword is CompareAndSwapPassword for an account holding a
+// temporary password. Every other login session was opened with that
+// temporary password, possibly by someone else, and its next refresh would
+// lift the restriction; they are revoked in the same transaction, keeping
+// only keepSessionID, the session that chose the new password.
+func (r *UserRepository) ReplaceTemporaryPassword(ctx context.Context, id int, expectedHash, newPassword, keepSessionID string) error {
+	return r.compareAndSwapPassword(ctx, id, expectedHash, newPassword, func(tx pgx.Tx) error {
+		if err := lockIdentitiesBeforeSessions(ctx, tx, id, false); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE auth_sessions SET revoked_at = NOW()
+			WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`, id, keepSessionID); err != nil {
+			return fmt.Errorf("revoking temporary-password sessions: %w", err)
+		}
+		return nil
+	})
+}
+
+// ReplacePasswordSigningOutOthers is CompareAndSwapPassword that also signs
+// the account out everywhere except keepSessionID, the session that chose
+// the new password, in the same transaction (RevokeOtherSignInsInTransaction).
+// The caller runs the OnUserSessionsRevoked hook after it returns.
+func (r *UserRepository) ReplacePasswordSigningOutOthers(ctx context.Context, id int, expectedHash, newPassword, keepSessionID string) error {
+	return r.compareAndSwapPassword(ctx, id, expectedHash, newPassword, func(tx pgx.Tx) error {
+		return RevokeOtherSignInsInTransaction(ctx, tx, id, keepSessionID)
+	})
+}
+
+// compareAndSwapPassword runs alsoInTx, when set, in the transaction that
+// replaced the hash.
+func (r *UserRepository) compareAndSwapPassword(ctx context.Context, id int, expectedHash, newPassword string, alsoInTx func(pgx.Tx) error) error {
+	hash, err := passwordhash.Generate(ctx, []byte(newPassword), passwordHashCost)
 	if err != nil {
 		return fmt.Errorf("hashing password: %w", err)
 	}
 
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin password update: %w", err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck // rollback after commit is a no-op
+	// The account is one of the audit row's accounts; an impersonator is
+	// locked with it in id order rather than after the account's update.
+	if err := auditmutation.LockActors(ctx, tx); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE users
-		SET password_hash = $1, updated_at = NOW()
+		SET password_hash = $1, password_change_required = false, updated_at = NOW()
 		WHERE id = $2 AND password_hash = $3`, string(hash), id, expectedHash)
 	if err != nil {
 		return fmt.Errorf("updating password: %w", err)
 	}
 	if tag.RowsAffected() == 1 {
+		if alsoInTx != nil {
+			if err := alsoInTx(tx); err != nil {
+				return err
+			}
+		}
+		audit, err := auditmutation.RecordMutation(ctx, tx, auditmutation.ActionPasswordChanged, auditmutation.TargetUser,
+			strconv.Itoa(id), http.StatusNoContent, auditmutation.SecretChanged(auditmutation.FieldPassword))
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit password update: %w", err)
+		}
+		auditmutation.CommitMutation(ctx, audit)
 		return nil
 	}
 
@@ -603,14 +860,11 @@ func (r *UserRepository) ClaimInitialSetup(ctx context.Context, provision func(t
 		return fmt.Errorf("beginning initial setup: %w", err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", InitialSetupAdvisoryLock); err != nil {
-		return fmt.Errorf("acquiring initial setup lock: %w", err)
+	pending, err := claimSetupBoundary(ctx, tx)
+	if err != nil {
+		return err
 	}
-	var count int
-	if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
-		return fmt.Errorf("counting users: %w", err)
-	}
-	if count > 0 {
+	if !pending {
 		return ErrSetupAlreadyComplete
 	}
 	if err := provision(tx); err != nil {
@@ -622,6 +876,29 @@ func (r *UserRepository) ClaimInitialSetup(ctx context.Context, provision func(t
 	return nil
 }
 
+// NeedsSetup reports whether the users table is empty.
+func (r *UserRepository) NeedsSetup(ctx context.Context) (bool, error) {
+	return usersNeedSetup(ctx, r.pool)
+}
+
+func usersNeedSetup(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (bool, error) {
+	var exists bool
+	if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM users)").Scan(&exists); err != nil {
+		return false, fmt.Errorf("checking for users: %w", err)
+	}
+	return !exists, nil
+}
+
+// claimSetupBoundary serializes initial setup with account creation by an external provider.
+func claimSetupBoundary(ctx context.Context, tx pgx.Tx) (bool, error) {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", InitialSetupAdvisoryLock); err != nil {
+		return false, fmt.Errorf("acquiring initial setup lock: %w", err)
+	}
+	return usersNeedSetup(ctx, tx)
+}
+
 // CreateInvited commits an invite use only with the account and its optional
 // profile. A failed insert, profile write, or duplicate account rolls it back.
 func (r *UserRepository) CreateInvited(ctx context.Context, input models.CreateUserInput, code string, provision func(*models.User, pgx.Tx) error) (*models.User, error) {
@@ -630,6 +907,19 @@ func (r *UserRepository) CreateInvited(ctx context.Context, input models.CreateU
 		return nil, fmt.Errorf("beginning invited account: %w", err)
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
+	if err := EnsureLocalPasswordLoginAllowedInTransaction(ctx, tx); err != nil {
+		return nil, err
+	}
+	// The local-login guard holds the settings mutation lock until commit.
+	// Judge signup policy under that same lock before spending the invite.
+	enabled, err := readServerSetting(ctx, tx, "signup.enabled")
+	if err != nil {
+		return nil, err
+	}
+	const signupEnabledValue = "true"
+	if enabled != signupEnabledValue {
+		return nil, ErrSignupDisabled
+	}
 	if err := redeemCode(ctx, tx, code); err != nil {
 		return nil, err
 	}

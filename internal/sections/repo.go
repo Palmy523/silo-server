@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/idgen"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
@@ -33,13 +34,13 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 const sectionColumns = `id, scope, library_id, position, section_type, title, featured,
-	item_limit, config, enabled, created_at, updated_at`
+	item_limit, config, enabled, web_only, title_key, title_args, created_at, updated_at`
 
 func scanSection(row pgx.Row) (*PageSection, error) {
 	var s PageSection
 	err := row.Scan(
 		&s.ID, &s.Scope, &s.LibraryID, &s.Position, &s.SectionType, &s.Title,
-		&s.Featured, &s.ItemLimit, &s.Config, &s.Enabled, &s.CreatedAt, &s.UpdatedAt,
+		&s.Featured, &s.ItemLimit, &s.Config, &s.Enabled, &s.WebOnly, &s.TitleKey, &s.TitleArgs, &s.CreatedAt, &s.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -56,7 +57,7 @@ func scanSections(rows pgx.Rows) ([]*PageSection, error) {
 		var s PageSection
 		err := rows.Scan(
 			&s.ID, &s.Scope, &s.LibraryID, &s.Position, &s.SectionType, &s.Title,
-			&s.Featured, &s.ItemLimit, &s.Config, &s.Enabled, &s.CreatedAt, &s.UpdatedAt,
+			&s.Featured, &s.ItemLimit, &s.Config, &s.Enabled, &s.WebOnly, &s.TitleKey, &s.TitleArgs, &s.CreatedAt, &s.UpdatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning section row: %w", err)
@@ -77,12 +78,12 @@ func (r *Repository) create(ctx context.Context, s *PageSection) (*PageSection, 
 		s.Config = json.RawMessage(`{}`)
 	}
 
-	query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),NOW())
+	query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
 		RETURNING %s`, sectionColumns, sectionColumns)
 
 	return scanSection(r.query(ctx).QueryRow(ctx, query,
 		s.ID, s.Scope, s.LibraryID, s.Position, s.SectionType, s.Title,
-		s.Featured, s.ItemLimit, s.Config, s.Enabled,
+		s.Featured, s.ItemLimit, s.Config, s.Enabled, s.WebOnly, s.TitleKey, s.TitleArgs,
 	))
 }
 
@@ -160,16 +161,29 @@ func (r *Repository) ListTrendingDiscoverConfigs(ctx context.Context) ([]json.Ra
 	return out, rows.Err()
 }
 
+// ListEnabledSections returns the enabled sections of one type with their
+// identities, so profile overrides can contribute their effective configs.
+func (r *Repository) ListEnabledSections(ctx context.Context, sectionType SectionType) ([]*PageSection, error) {
+	rows, err := r.query(ctx).Query(ctx, fmt.Sprintf(`
+		SELECT %s FROM page_sections
+		WHERE section_type = $1 AND enabled = true`, sectionColumns), string(sectionType))
+	if err != nil {
+		return nil, fmt.Errorf("listing %s sections: %w", sectionType, err)
+	}
+	defer rows.Close()
+	return scanSections(rows)
+}
+
 // Update modifies an existing section.
 func (r *Repository) update(ctx context.Context, s *PageSection) error {
 	query := `UPDATE page_sections SET
 		position = $2, section_type = $3, title = $4, featured = $5,
-		item_limit = $6, config = $7, enabled = $8, updated_at = NOW()
+		item_limit = $6, config = $7, enabled = $8, web_only = $9, updated_at = NOW()
 		WHERE id = $1`
 
 	tag, err := r.query(ctx).Exec(ctx, query,
 		s.ID, s.Position, s.SectionType, s.Title, s.Featured,
-		s.ItemLimit, s.Config, s.Enabled,
+		s.ItemLimit, s.Config, s.Enabled, s.WebOnly,
 	)
 	if err != nil {
 		return fmt.Errorf("updating section: %w", err)
@@ -182,6 +196,8 @@ func (r *Repository) update(ctx context.Context, s *PageSection) error {
 
 // ClearFeaturedForSurface unsets featured on every other section in the same
 // home or library surface. This keeps the hero invariant owned by the backend.
+// web_only goes with featured, so a row that stops being the hero goes back
+// to every client.
 func (r *Repository) clearFeaturedForSurface(ctx context.Context, scope string, libraryID *int, exceptID string) error {
 	var libraryArg any
 	if libraryID != nil {
@@ -189,7 +205,7 @@ func (r *Repository) clearFeaturedForSurface(ctx context.Context, scope string, 
 	}
 	_, err := r.query(ctx).Exec(ctx, `
 		UPDATE page_sections
-		SET featured = false, updated_at = NOW()
+		SET featured = false, web_only = false, updated_at = NOW()
 		WHERE scope = $1
 		  AND library_id IS NOT DISTINCT FROM $2
 		  AND featured = true
@@ -270,7 +286,7 @@ func (r *Repository) CountLibraryCollectionReferences(ctx context.Context, colle
 	if collectionID == "" {
 		return 0, nil
 	}
-	query := "SELECT COUNT(*) FROM page_sections WHERE config->>'library_collection_id' = $1"
+	query := "SELECT COUNT(*) FROM page_sections WHERE " + catalog.SectionConfigReferencesCollection("config", "$1")
 	args := []any{collectionID}
 	if excludeSectionID != "" {
 		query += " AND id <> $2"
@@ -281,6 +297,91 @@ func (r *Repository) CountLibraryCollectionReferences(ctx context.Context, colle
 		return 0, fmt.Errorf("counting library collection section references: %w", err)
 	}
 	return count, nil
+}
+
+// LibraryCollectionReference is an admin Home or library page row that shows
+// a library collection. PageRowCount is the number of rows, turned off ones
+// included, on the page that holds it.
+type LibraryCollectionReference struct {
+	PageSection
+	PageRowCount int
+}
+
+// LibraryCollectionReferenceCount counts the admin page rows that show one
+// library collection. Home counts the turned-on rows on the Home page, the
+// ones viewers see. Total counts every row on Home and library pages, turned
+// off ones included, because each of them blocks a delete.
+type LibraryCollectionReferenceCount struct {
+	Home  int
+	Total int
+}
+
+// ListLibraryCollectionReferences lists the admin page rows whose config
+// points at the given library collection: Home rows first, then library pages
+// by library, each in page order. It reads page_sections only, so rows a
+// profile added to its own Home are not listed.
+func (r *Repository) ListLibraryCollectionReferences(ctx context.Context, collectionID string) ([]LibraryCollectionReference, error) {
+	rows, err := r.query(ctx).Query(ctx, `
+		SELECT s.id, s.scope, s.library_id, s.position, s.section_type, s.title, s.featured,
+			s.item_limit, s.config, s.enabled, s.web_only, s.created_at, s.updated_at,
+			(SELECT COUNT(*) FROM page_sections p
+			 WHERE p.scope = s.scope AND p.library_id IS NOT DISTINCT FROM s.library_id)
+		FROM page_sections s
+		WHERE `+catalog.SectionConfigReferencesCollection("s.config", "$1")+`
+		ORDER BY s.scope <> 'home', s.library_id, s.position, s.id`, collectionID)
+	if err != nil {
+		return nil, fmt.Errorf("listing library collection section references: %w", err)
+	}
+	defer rows.Close()
+	out := []LibraryCollectionReference{}
+	for rows.Next() {
+		var ref LibraryCollectionReference
+		s := &ref.PageSection
+		if err := rows.Scan(
+			&s.ID, &s.Scope, &s.LibraryID, &s.Position, &s.SectionType, &s.Title,
+			&s.Featured, &s.ItemLimit, &s.Config, &s.Enabled, &s.WebOnly, &s.CreatedAt, &s.UpdatedAt,
+			&ref.PageRowCount,
+		); err != nil {
+			return nil, fmt.Errorf("scanning library collection section reference: %w", err)
+		}
+		out = append(out, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing library collection section references: %w", err)
+	}
+	return out, nil
+}
+
+// CountLibraryCollectionReferencesByID counts, in one query, the admin page
+// rows that show each of the given library collections. A collection no row
+// shows has no entry.
+func (r *Repository) CountLibraryCollectionReferencesByID(ctx context.Context, collectionIDs []string) (map[string]LibraryCollectionReferenceCount, error) {
+	out := make(map[string]LibraryCollectionReferenceCount)
+	if len(collectionIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.query(ctx).Query(ctx, `
+		SELECT ref.id, COUNT(*) FILTER (WHERE s.scope = 'home' AND s.enabled), COUNT(*)
+		FROM page_sections s
+		CROSS JOIN LATERAL `+catalog.SectionConfigCollectionIDs("s.config")+` ref
+		WHERE ref.id = ANY($1::text[])
+		GROUP BY 1`, collectionIDs)
+	if err != nil {
+		return nil, fmt.Errorf("counting library collection section references: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var count LibraryCollectionReferenceCount
+		if err := rows.Scan(&id, &count.Home, &count.Total); err != nil {
+			return nil, fmt.Errorf("scanning library collection section reference count: %w", err)
+		}
+		out[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("counting library collection section references: %w", err)
+	}
+	return out, nil
 }
 
 // Reorder updates positions for multiple sections in a transaction.
@@ -342,11 +443,11 @@ func (r *Repository) restoreDefaults(ctx context.Context, scope string, libraryI
 		if cfg == nil {
 			cfg = json.RawMessage(`{}`)
 		}
-		query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),NOW())
+		query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
 			RETURNING %s`, sectionColumns, sectionColumns)
 		s, err := scanSection(tx.QueryRow(ctx, query,
 			id, d.Scope, d.LibraryID, d.Position, d.SectionType, d.Title,
-			d.Featured, d.ItemLimit, cfg, d.Enabled,
+			d.Featured, d.ItemLimit, cfg, d.Enabled, d.WebOnly, d.TitleKey, d.TitleArgs,
 		))
 		if err != nil {
 			return nil, fmt.Errorf("inserting default section %q: %w", d.Title, err)
@@ -399,6 +500,20 @@ func (r *Repository) nextHomePosition(ctx context.Context) (int, error) {
 }
 
 func (r *Repository) createGeneratedHomeLibraryRecentSections(ctx context.Context, libraryID int, libraryName, libraryType string) ([]*PageSection, error) {
+	if IsVideoLibraryType(libraryType) {
+		home, err := r.ListByScopeAll(ctx, "home", nil)
+		if err != nil {
+			return nil, fmt.Errorf("listing home sections: %w", err)
+		}
+		// Enabled home Recently Added rows covering this library's types
+		// (the split default rows, or a combined row from older defaults)
+		// already show the new library. Homes without them, or whose admin
+		// disabled them, still get per-library rows.
+		if hasEnabledHomeRecentlyAddedCovering(home, libraryType) {
+			return nil, nil
+		}
+	}
+
 	existing, err := r.listGeneratedHomeLibraryRecentSections(ctx, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("listing generated home sections: %w", err)
@@ -483,14 +598,15 @@ func (r *Repository) ensureHomeContinueListeningSection(ctx context.Context) (*P
 	if err != nil {
 		return nil, fmt.Errorf("generate section id: %w", err)
 	}
-	query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,'home',NULL,$2,$3,$4,false,20,$5,true,NOW(),NOW())
+	query := fmt.Sprintf(`INSERT INTO page_sections (%s) VALUES ($1,'home',NULL,$2,$3,$4,false,20,$5,true,false,$6,NULL,NOW(),NOW())
 		RETURNING %s`, sectionColumns, sectionColumns)
 	created, err := scanSection(tx.QueryRow(ctx, query,
 		id,
 		insertPosition,
 		SectionContinueWatching,
-		"Continue Listening",
+		titleContinueListening,
 		ContinueTypeConfig(ContinueTypeListening),
+		defaultTitleKeys[titleContinueListening],
 	))
 	if err != nil {
 		return nil, fmt.Errorf("creating home continue listening section: %w", err)
@@ -553,13 +669,39 @@ func (r *Repository) syncGeneratedHomeLibraryRecentTitles(ctx context.Context, l
 		return fmt.Errorf("listing generated home sections: %w", err)
 	}
 
+	// A row keyed as a generated library row still holds the server's
+	// title, whatever English wrote it, so it takes the library's current
+	// name. Reading that name here, rather than trusting this rename's,
+	// keeps a rename that lost a race from undoing a newer one, and lets
+	// the next rename repair a row an earlier sync missed. Other rows keep
+	// the text check against the old name.
+	var currentName string
+	if err := r.query(ctx).QueryRow(ctx, `SELECT name FROM media_folders WHERE id = $1`, libraryID).Scan(&currentName); err != nil {
+		return fmt.Errorf("reading library %d name: %w", libraryID, err)
+	}
 	for _, section := range sections {
-		if !ShouldSyncGeneratedHomeLibraryRecentTitle(section, oldLibraryName) {
+		keyed := section.TitleKey != "" && section.TitleKey == generatedHomeLibraryRecentTitleKey(section)
+		name := newLibraryName
+		switch {
+		case keyed && section.TitleArgs[titleArgLibrary] == currentName:
+			continue
+		case keyed:
+			name = currentName
+		case !ShouldSyncGeneratedHomeLibraryRecentTitle(section, oldLibraryName):
 			continue
 		}
-		section.Title = GeneratedHomeLibraryRecentSyncedTitle(section, newLibraryName)
+		section.Title = GeneratedHomeLibraryRecentSyncedTitle(section, name)
 		if err := r.Update(ctx, section); err != nil {
 			return fmt.Errorf("updating generated home section %s: %w", section.ID, err)
+		}
+		if !keyed {
+			continue
+		}
+		// The update changed the title, so the table's trigger cleared the
+		// key; the new title is still the server's, with the new name.
+		if _, err := r.query(ctx).Exec(ctx, `UPDATE page_sections SET title_key = $2, title_args = $3 WHERE id = $1`,
+			section.ID, section.TitleKey, map[string]string{titleArgLibrary: name}); err != nil {
+			return fmt.Errorf("keying generated home section %s: %w", section.ID, err)
 		}
 	}
 

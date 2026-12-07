@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { Check, Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
+import DefaultArtwork from "@/components/DefaultArtwork";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
+import { useT } from "@/i18n";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { decodeThumbhash } from "@/lib/thumbhash";
 import type { SectionItem } from "@/api/types";
@@ -16,17 +18,29 @@ export default function TasteSeed() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { profile } = useAuth();
-  useDocumentTitle("Pick what you love");
+  const t = useT();
+  useDocumentTitle(t("web.home.tasteSeed.title"));
 
   const isReturning = searchParams.get("from") === "settings";
+  // Finishing the picker opens the recommendations it just shaped; skipping
+  // it, or returning from settings, goes back where the user came from.
+  const exitPath = isReturning ? "/settings/personalize" : "/";
+  const donePath = isReturning ? "/settings/personalize" : "/recommendations";
 
   // Track only the user's explicit toggles. Final `selected` set is derived
   // from items + toggles each render, so already-favorited items are
   // automatically pre-selected without needing setState-in-effect.
   const [userToggles, setUserToggles] = useState<Map<string, boolean>>(new Map());
 
-  const { data, fetchNextPage, hasNextPage, isFetching, isFetchingNextPage, isPending } =
-    useTasteSeedItems(true);
+  const {
+    data,
+    fetchNextPage,
+    hasNextPage,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    isPending,
+  } = useTasteSeedItems(true);
   const submit = useSubmitTasteSeed();
 
   // Flatten paginated pages into a single item list.
@@ -48,6 +62,15 @@ export default function TasteSeed() {
     }
     return set;
   }, [items, userToggles]);
+
+  // A page can hydrate to no cards the profile may see. Keep paging until a
+  // card shows up or the catalog runs out, instead of settling on the empty
+  // state; the sentinel below only exists once cards render.
+  const waitingForCards = items.length === 0 && hasNextPage && !isFetchNextPageError;
+  useEffect(() => {
+    if (isPending || !waitingForCards || isFetchingNextPage) return;
+    void fetchNextPage();
+  }, [fetchNextPage, isFetchingNextPage, isPending, waitingForCards]);
 
   // Infinite-scroll trigger: load the next page when sentinel becomes visible.
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -82,77 +105,86 @@ export default function TasteSeed() {
     if (profile) {
       setTasteSeedDismissed(profile.id);
     }
-    navigate(isReturning ? "/settings/playback" : "/", { replace: true });
-  }, [navigate, profile, isReturning]);
+    navigate(exitPath, { replace: true });
+  }, [navigate, profile, exitPath]);
 
   const handleSubmit = useCallback(async () => {
     if (selected.size < MIN_PICKS) {
-      toast.error(`Pick at least ${MIN_PICKS} to continue`);
+      toast.error(t("web.home.tasteSeed.minPicks", { count: MIN_PICKS }));
       return;
     }
-    // Only submit IDs that aren't already favorited — the server will skip
-    // duplicates anyway, but trimming the request keeps it small.
-    const alreadyFavorited = new Set(
-      items.filter((i) => i.user_state?.is_favorite).map((i) => i.content_id),
-    );
-    const newPicks = Array.from(selected).filter((id) => !alreadyFavorited.has(id));
+    // Add the picks that aren't favourites yet and remove the favourites the
+    // user unselected. Only loaded cards count: a favourite on a page the
+    // user never scrolled to stays put.
+    const alreadyFavorited = items
+      .filter((i) => i.user_state?.is_favorite)
+      .map((i) => i.content_id);
+    const favoritedSet = new Set(alreadyFavorited);
+    const add = Array.from(selected).filter((id) => !favoritedSet.has(id));
+    const remove = alreadyFavorited.filter((id) => !selected.has(id));
 
-    if (newPicks.length === 0) {
-      // All selected items are already favorited — no work to do, but still
-      // record the dismissed flag so future logins skip the redirect.
+    if (add.length === 0 && remove.length === 0) {
+      // Nothing changed, but still record the dismissed flag so future
+      // logins skip the redirect.
       if (profile) {
         setTasteSeedDismissed(profile.id);
       }
-      navigate(isReturning ? "/settings/playback" : "/", { replace: true });
+      navigate(donePath, { replace: true });
       return;
     }
 
     try {
-      const result = await submit.mutateAsync(newPicks);
+      const result = await submit.mutateAsync({ add, remove });
       if (profile) {
         setTasteSeedDismissed(profile.id);
       }
-      toast.success(
-        result.added === 1
-          ? "Added 1 favorite — personalizing your home"
-          : `Added ${result.added} favorites — personalizing your home`,
-      );
-      navigate(isReturning ? "/settings/playback" : "/", { replace: true });
+      if (result.added > 0 || result.removed === 0) {
+        toast.success(t("web.home.tasteSeed.added", { count: result.added }));
+      }
+      if (result.removed > 0) {
+        toast.success(t("web.common.toast.favorites.removed"));
+      }
+      navigate(donePath, { replace: true });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save your picks");
+      toast.error(err instanceof Error ? err.message : t("web.home.tasteSeed.saveFailed"));
     }
-  }, [selected, items, submit, navigate, profile, isReturning]);
+  }, [selected, items, submit, navigate, profile, donePath, t]);
 
   const submitDisabled = selected.size < MIN_PICKS || submit.isPending;
 
   return (
     <div className="min-h-[100dvh]">
       {/* Sticky header with progress + actions */}
-      <header className="bg-background/80 supports-[backdrop-filter]:bg-background/60 border-border sticky top-0 z-30 border-b backdrop-blur">
+      <header className="bg-background/80 supports-[backdrop-filter]:bg-background/60 border-border sticky top-(--impersonation-banner-height) z-30 border-b backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-4 sm:px-6">
           <div className="min-w-0 flex-1">
             <h1 className="flex items-center gap-2 text-xl font-bold tracking-tight sm:text-2xl">
               <Sparkles className="text-primary h-5 w-5" aria-hidden="true" />
-              Pick what you love
+              {t("web.home.tasteSeed.title")}
             </h1>
             <p className="text-muted-foreground mt-0.5 text-sm">
               {selected.size === 0
-                ? `Select at least ${MIN_PICKS} titles to personalize your recommendations`
-                : `${selected.size} selected${selected.size < MIN_PICKS ? ` — ${MIN_PICKS - selected.size} more to continue` : ""}`}
+                ? t("web.home.tasteSeed.prompt", { count: MIN_PICKS })
+                : selected.size < MIN_PICKS
+                  ? t("web.home.tasteSeed.selectedCountMore", {
+                      remaining: MIN_PICKS - selected.size,
+                      count: selected.size,
+                    })
+                  : t("web.home.tasteSeed.selectedCount", { count: selected.size })}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button variant="ghost" onClick={handleSkip} disabled={submit.isPending}>
-              {isReturning ? "Cancel" : "Skip"}
+              {isReturning ? t("common.cancel") : t("web.home.tasteSeed.skip")}
             </Button>
             <Button onClick={handleSubmit} disabled={submitDisabled}>
               {submit.isPending ? (
                 <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Saving...
+                  <Loader2 className="me-2 h-4 w-4 animate-spin" />
+                  {t("web.home.tasteSeed.saving")}
                 </>
               ) : (
-                "Done"
+                t("web.home.tasteSeed.done")
               )}
             </Button>
           </div>
@@ -160,16 +192,14 @@ export default function TasteSeed() {
       </header>
 
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
-        {isPending ? (
+        {isPending || waitingForCards ? (
           <TasteSeedGridSkeleton />
         ) : items.length === 0 ? (
           <div className="text-muted-foreground flex flex-col items-center gap-3 py-24 text-center">
-            <p className="text-base font-medium">No items to show yet</p>
-            <p className="text-sm">
-              Once your library has matched content, you'll see popular titles here.
-            </p>
+            <p className="text-base font-medium">{t("web.home.tasteSeed.emptyTitle")}</p>
+            <p className="text-sm">{t("web.home.tasteSeed.emptyBody")}</p>
             <Button variant="ghost" className="mt-4" onClick={handleSkip}>
-              Continue
+              {t("web.home.tasteSeed.continue")}
             </Button>
           </div>
         ) : (
@@ -177,7 +207,7 @@ export default function TasteSeed() {
             <div
               role="listbox"
               aria-multiselectable="true"
-              aria-label="Popular titles to choose from"
+              aria-label={t("web.home.tasteSeed.gridLabel")}
               className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7"
             >
               {items.map((item) => (
@@ -193,13 +223,13 @@ export default function TasteSeed() {
             <div ref={sentinelRef} className="h-12" />
             {isFetchingNextPage && (
               <div className="text-muted-foreground flex justify-center py-4 text-sm">
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Loading more
+                <Loader2 className="me-2 h-4 w-4 animate-spin" />
+                {t("web.home.tasteSeed.loadingMore")}
               </div>
             )}
             {!hasNextPage && !isFetching && items.length > 0 && (
               <p className="text-muted-foreground py-6 text-center text-xs">
-                That's everything popular on this server.
+                {t("web.home.tasteSeed.end")}
               </p>
             )}
           </>
@@ -218,7 +248,10 @@ function TasteSeedCard({
   selected: boolean;
   onToggle: (contentId: string) => void;
 }) {
+  const t = useT();
   const [loaded, setLoaded] = useState(false);
+  // Keyed by URL so a re-signed poster is tried again.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const thumbhashUrl = item.poster_thumbhash ? decodeThumbhash(item.poster_thumbhash) : "";
 
   return (
@@ -226,9 +259,12 @@ function TasteSeedCard({
       type="button"
       role="option"
       aria-selected={selected}
-      aria-label={selected ? `Deselect ${item.title}` : `Select ${item.title}`}
+      aria-label={t(
+        selected ? "web.home.tasteSeed.deselectTitle" : "web.home.tasteSeed.selectTitle",
+        { title: item.title },
+      )}
       onClick={() => onToggle(item.content_id)}
-      className="group focus-visible:ring-ring relative block overflow-hidden rounded-xl text-left focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
+      className="group focus-visible:ring-ring relative block overflow-hidden rounded-xl text-start focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
     >
       <div
         className="relative aspect-[2/3] overflow-hidden rounded-xl"
@@ -242,18 +278,17 @@ function TasteSeedCard({
             : undefined
         }
       >
-        {item.poster_url ? (
+        {item.poster_url && failedUrl !== item.poster_url ? (
           <img
             src={item.poster_url}
             alt=""
             className={`h-full w-full object-cover transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`}
             loading="lazy"
             onLoad={() => setLoaded(true)}
+            onError={() => setFailedUrl(item.poster_url ?? null)}
           />
         ) : (
-          <div className="text-muted-foreground flex h-full w-full flex-col items-center justify-center gap-1 p-3 text-center text-xs">
-            <span className="line-clamp-3 font-medium">{item.title || "No Poster"}</span>
-          </div>
+          !thumbhashUrl && <DefaultArtwork mediaType={item.type} />
         )}
 
         {/* Dim overlay when unselected to make selected posters pop */}
@@ -265,7 +300,7 @@ function TasteSeedCard({
 
         {/* Selection check indicator */}
         <span
-          className={`absolute top-2 right-2 inline-flex size-7 items-center justify-center rounded-full border transition ${
+          className={`absolute end-2 top-2 inline-flex size-7 items-center justify-center rounded-full border transition ${
             selected
               ? "border-primary bg-primary text-primary-foreground"
               : "border-white/60 bg-black/40 text-transparent group-hover:bg-black/55"

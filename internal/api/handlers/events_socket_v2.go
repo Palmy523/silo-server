@@ -6,18 +6,19 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/Silo-Server/silo-server/internal/access"
 	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/auth"
-	"github.com/Silo-Server/silo-server/internal/clientip"
 	evt "github.com/Silo-Server/silo-server/internal/events"
-	"github.com/gorilla/websocket"
+	"github.com/Silo-Server/silo-server/internal/models"
 )
 
 const eventsSchemeHTTP = "http"
@@ -28,15 +29,19 @@ const EventsSocketProtocol = "silo.events.v2"
 const eventsTicketProtocolPrefix = "silo.ticket."
 const eventsSessionCheckInterval = 15 * time.Second
 
+// eventsAccessChangedGrace bounds how long the recheck waits for the
+// connection loop to send the access_changed frame before closing anyway.
+const eventsAccessChangedGrace = 2 * wsWriteTimeout
+
 type EventsSocketValidator func(context.Context, evt.SocketIdentity) (context.Context, *auth.Claims, error)
 
 type EventsSocketV2 struct {
 	Events   *EventsHandler
 	Tickets  *evt.SocketTicketStore
 	Validate EventsSocketValidator
-	// PublicOrigin is the configured external origin, never a forwarded header.
-	PublicOrigin  string
-	publicOrigin  atomic.Pointer[string]
+	// APIKeys binds an API-key ticket to the key's revision at mint. Without
+	// it API keys cannot mint.
+	APIKeys       SocketAPIKeys
 	checkInterval time.Duration
 }
 
@@ -44,16 +49,37 @@ func (h *EventsSocketV2) Mint(ctx context.Context, identity evt.SocketIdentity) 
 	if h == nil || h.Events == nil || h.Events.hub == nil || h.Tickets == nil || h.Validate == nil {
 		return "", evt.ErrSocketTicket
 	}
+	if identity.APIKeyID != 0 {
+		if h.APIKeys == nil {
+			return "", evt.ErrSocketTicket
+		}
+		key, err := socketAPIKey(ctx, h.APIKeys, identity)
+		if err != nil {
+			return "", err
+		}
+		identity.APIKeyRevision = key.Revision
+	}
 	validated, claims, err := h.Validate(ctx, identity)
 	if err != nil {
 		return "", err
 	}
+	identity.EffectiveRole = claims.Role
 	scope, ok := access.GetScope(validated)
+	// A monitoring key resolves no viewer scope: its revision stands in.
+	if identity.APIKeyID != 0 && !ok {
+		return h.Tickets.Mint(ctx, identity)
+	}
 	if !ok {
 		return "", evt.ErrSocketTicket
 	}
+	// A fingerprint of fallback preferences would differ from the profile's
+	// real scope once the read recovers and end the connection as an access
+	// change; refuse the ticket as for any other failed read, and let the
+	// client retry.
+	if scope.PreferencesDegraded {
+		return "", evt.ErrSocketAuthorityUnavailable
+	}
 	identity.AccessFingerprint = eventsScopeFingerprint(scope)
-	identity.EffectiveRole = claims.Role
 	return h.Tickets.Mint(ctx, identity)
 }
 
@@ -67,10 +93,6 @@ func (h *EventsSocketV2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Proof travels only in the handshake protocols, never a URL or cookie.
 	if r.Method != http.MethodGet || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || r.URL.Query().Has("token") || r.URL.Query().Has("ticket") {
 		http.Error(w, "invalid handshake", http.StatusBadRequest)
-		return
-	}
-	if !h.validOrigin(r) {
-		http.Error(w, "origin refused", http.StatusForbidden)
 		return
 	}
 	protocols := websocket.Subprotocols(r)
@@ -95,138 +117,316 @@ func (h *EventsSocketV2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	validated, claims, err := h.Validate(r.Context(), identity)
 	if err != nil {
-		http.Error(w, "realtime authority expired", http.StatusUnauthorized)
+		refuseSocketHandshake(w, err, "realtime authority expired")
 		return
 	}
-	deadline := time.Now().Add(evt.SocketMaxLifetime)
+	deadline := time.Now().Add(identity.MaxLifetime())
 	if identity.AccessExpiresAt.Before(deadline) {
 		deadline = identity.AccessExpiresAt
 	}
-	ctx, cancel := context.WithDeadline(validated, deadline)
-	defer cancel()
+	ctx, cancel := socketLifetime(validated, deadline)
+	defer cancel(nil)
 	// Poll the actual session/account/profile validator without extending the
-	// deadline. Revocation and policy changes close an otherwise healthy socket.
-	go func() {
-		interval := h.checkInterval
-		if interval <= 0 {
-			interval = eventsSessionCheckInterval
+	// deadline. Revocation and policy changes close an otherwise healthy
+	// socket with the close code their cause names.
+	accessChanged := make(chan struct{})
+	go recheckSocketAuthority(ctx, func(cause error) {
+		if !errors.Is(cause, errSocketAccessChanged) {
+			cancel(cause)
+			return
 		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				checkCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-				_, _, err := h.Validate(checkCtx, identity)
-				stop()
-				if err != nil {
-					cancel()
-					return
-				}
-			}
+		// The connection loop is the only data writer, so it sends the
+		// access_changed frame and close code. Canceling now would close the
+		// connection under it; cancel only if it does not finish in time,
+		// which still sends the close code.
+		close(accessChanged)
+		grace := time.NewTimer(eventsAccessChangedGrace)
+		defer grace.Stop()
+		select {
+		case <-ctx.Done():
+		case <-grace.C:
+			cancel(cause)
 		}
-	}()
-	h.Events.serveWebSocket(w, r.WithContext(ctx), claims, identity.ProfileID, websocket.Upgrader{Subprotocols: []string{EventsSocketProtocol}, CheckOrigin: h.validOrigin})
+	}, h.checkInterval, func(checkCtx context.Context) error {
+		_, _, err := h.Validate(checkCtx, identity)
+		return err
+	})
+	h.Events.serveWebSocket(w, r.WithContext(ctx), claims, identity.ProfileID, websocket.Upgrader{Subprotocols: []string{EventsSocketProtocol}, CheckOrigin: acceptAnyOrigin, EnableCompression: true}, accessChanged)
 }
 
-func (h *EventsSocketV2) validOrigin(r *http.Request) bool {
-	return socketOriginAllowed(r, h.currentPublicOrigin())
-}
-
-func (h *EventsSocketV2) currentPublicOrigin() string {
-	if origin := h.publicOrigin.Load(); origin != nil {
-		return *origin
-	}
-	return h.PublicOrigin
-}
-
-// SetPublicOrigin updates the browser origin accepted by new handshakes.
-func (h *EventsSocketV2) SetPublicOrigin(origin string) {
-	normalized := strings.TrimRight(origin, "/")
-	h.publicOrigin.Store(&normalized)
-}
-
-func socketOriginAllowed(r *http.Request, publicOrigin string) bool {
-	origins := r.Header.Values("Origin")
-	if len(origins) == 0 {
-		return true
-	} // Native clients authenticate with the same proof.
-	if len(origins) != 1 {
-		return false
-	}
-	origin, err := url.Parse(origins[0])
-	if err != nil || origin.User != nil || origin.Host == "" || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || (origin.Scheme != eventsSchemeHTTPS && origin.Scheme != eventsSchemeHTTP) {
-		return false
-	}
-	expected := publicOrigin
-	if expected == "" {
-		scheme := clientip.RequestScheme(r)
-		if scheme == "" {
-			return false
-		}
-		expected = scheme + "://" + r.Host
-	}
-	target, err := url.Parse(expected)
-	return err == nil && strings.EqualFold(origin.Host, target.Host) && origin.Scheme == target.Scheme
-}
+// acceptAnyOrigin is the CheckOrigin of every v2 socket. They authorize with a
+// single-use ticket in the handshake's subprotocols, never a cookie, and a page
+// on any origin may mint one with its own credential (docs/architecture/
+// api-contract.md, "Browser origins"). A nil CheckOrigin would restore
+// gorilla's same-host check.
+func acceptAnyOrigin(*http.Request) bool { return true }
 
 type eventsSessionValidator interface {
-	IsValid(context.Context, string) (bool, error)
+	ActiveSession(context.Context, string, int) (auth.SessionAuthority, bool, error)
 }
 
-// NewEventsSocketV2 reuses the current account, session and viewer authorities.
-func NewEventsSocketV2(events *EventsHandler, tickets *evt.SocketTicketStore, sessions eventsSessionValidator, users access.UserRepository, resolver apimw.ViewerResolver, primary apimw.PrimaryProfileChecker, publicURL string) *EventsSocketV2 {
-	h := &EventsSocketV2{Events: events, Tickets: tickets, PublicOrigin: publicURL}
-	h.Validate = newSocketAuthorityValidator(sessions, users, resolver, primary)
+// SocketAPIKeys reads the current configuration of an API key.
+type SocketAPIKeys interface {
+	GetMetadataByID(ctx context.Context, id int64) (*models.APIKeyMetadata, error)
+}
+
+// NewEventsSocketV2 reuses the current account, session and viewer
+// authorities, and with keys accepts tickets an admin:monitor:read API key
+// minted.
+func NewEventsSocketV2(events *EventsHandler, tickets *evt.SocketTicketStore, sessions eventsSessionValidator, users access.UserRepository, resolver apimw.ViewerResolver, actingAdmin apimw.ActingAdminDecider, keys SocketAPIKeys) *EventsSocketV2 {
+	h := &EventsSocketV2{Events: events, Tickets: tickets, APIKeys: keys}
+	h.Validate = bySocketCredential(newSocketAuthorityValidator(sessions, users, resolver, actingAdmin), newAPIKeySocketValidator(keys, users, resolver, actingAdmin))
 	return h
 }
 
-func newSocketAuthorityValidator(sessions eventsSessionValidator, users access.UserRepository, resolver apimw.ViewerResolver, primary apimw.PrimaryProfileChecker) EventsSocketValidator {
-	if sessions == nil || users == nil || resolver == nil || primary == nil {
+// bySocketCredential sends an API-key identity to keys and any other identity
+// to login. Only the events socket composes it; the sibling sockets use the
+// login validator alone, which refuses API-key identities.
+func bySocketCredential(login, keys EventsSocketValidator) EventsSocketValidator {
+	if login == nil {
 		return nil
 	}
 	return func(ctx context.Context, identity evt.SocketIdentity) (context.Context, *auth.Claims, error) {
-		checkCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		if identity.APIKeyID == 0 {
+			return login(ctx, identity)
+		}
+		if keys == nil {
+			return ctx, nil, evt.ErrSocketTicket
+		}
+		return keys(ctx, identity)
+	}
+}
+
+// newAPIKeySocketValidator checks an API-key socket identity against the key
+// and its account. The key must keep the configuration revision it had at
+// mint (editing its scopes, tier or label advances it) and the
+// admin:monitor:read scope, and its account must stay an enabled
+// administrator that the acting-admin decision admits with no profile, as it
+// does at the HTTP admin gate. A deleted key or a missing or disabled account
+// ends the credential; the rest are access changes.
+//
+// An identity minted with the user role is a user key's and takes
+// validateUserKeySocket instead.
+func newAPIKeySocketValidator(keys SocketAPIKeys, users access.UserRepository, resolver apimw.ViewerResolver, actingAdmin apimw.ActingAdminDecider) EventsSocketValidator {
+	if keys == nil || users == nil || actingAdmin == nil {
+		return nil
+	}
+	return func(ctx context.Context, identity evt.SocketIdentity) (context.Context, *auth.Claims, error) {
+		checkCtx, stop := context.WithTimeout(ctx, socketAuthorityCheckTimeout)
 		defer stop()
-		if identity.SessionID == "" || !identity.AccessExpiresAt.After(time.Now()) {
+		if identity.Role != eventsAdminRole {
+			return validateUserKeySocket(ctx, checkCtx, identity, keys, users, resolver)
+		}
+		if identity.APIKeyID <= 0 || identity.SessionID != "" || identity.ProfileID != "" {
 			return ctx, nil, evt.ErrSocketTicket
 		}
-		valid, err := sessions.IsValid(checkCtx, identity.SessionID)
-		if err != nil || !valid {
+		if !identity.AccessExpiresAt.After(time.Now()) {
+			return ctx, nil, errSocketLifetimeEnded
+		}
+		key, err := socketAPIKey(checkCtx, keys, identity)
+		if err != nil {
+			return ctx, nil, err
+		}
+		user, err := socketAccount(checkCtx, users, identity.UserID)
+		if err != nil {
+			return ctx, nil, err
+		}
+		if key.Revision != identity.APIKeyRevision || !slices.Contains(key.Scopes, auth.ScopeAdminMonitorRead) || user.Role != eventsAdminRole || identity.Role != eventsAdminRole {
+			return ctx, nil, errSocketAccessChanged
+		}
+		claims := &auth.Claims{UserID: identity.UserID, Role: eventsAdminRole, TokenType: auth.TokenTypeAPIKey, APIKeyID: key.ID, APIKeyScopes: key.Scopes}
+		acting, err := actingAdmin(checkCtx, apimw.ActingAdminRequest{Claims: claims, DeviceID: identity.DeviceID})
+		if err != nil {
+			return ctx, nil, socketAuthorityUnavailable(err)
+		}
+		if !acting {
+			return ctx, nil, errSocketAccessChanged
+		}
+		return apimw.SetClaims(ctx, claims), claims, nil
+	}
+}
+
+// validateUserKeySocket checks a user key's socket identity: the key must
+// keep the configuration revision it had at mint and an event scope
+// (auth.APIKeyEventScopes), a profile-bound key must act as its profile, and
+// the profile's viewer scope must still be the one the ticket was minted
+// under. The key skips the profile PIN, as it does over HTTP. A deleted key
+// or profile and a missing or disabled account end the credential; the rest
+// are access changes. The connection holds the user role whatever its
+// account's role is.
+func validateUserKeySocket(ctx, checkCtx context.Context, identity evt.SocketIdentity, keys SocketAPIKeys, users access.UserRepository, resolver apimw.ViewerResolver) (context.Context, *auth.Claims, error) {
+	if resolver == nil || identity.APIKeyID <= 0 || identity.SessionID != "" {
+		return ctx, nil, evt.ErrSocketTicket
+	}
+	if !identity.AccessExpiresAt.After(time.Now()) {
+		return ctx, nil, errSocketLifetimeEnded
+	}
+	key, err := socketAPIKey(checkCtx, keys, identity)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if _, err := socketAccount(checkCtx, users, identity.UserID); err != nil {
+		return ctx, nil, err
+	}
+	if key.Revision != identity.APIKeyRevision || !auth.HoldsAPIKeyEventScope(key.Scopes) ||
+		(key.ProfileID != "" && key.ProfileID != identity.ProfileID) {
+		return ctx, nil, errSocketAccessChanged
+	}
+	scope, err := resolver.Resolve(checkCtx, access.ResolveInput{UserID: identity.UserID, ProfileID: identity.ProfileID, SkipPINVerification: true})
+	if err != nil {
+		return ctx, nil, socketResolveError(err)
+	}
+	if identity.AccessFingerprint != "" && !scope.PreferencesDegraded && identity.AccessFingerprint != eventsScopeFingerprint(scope) {
+		return ctx, nil, errSocketAccessChanged
+	}
+	claims := &auth.Claims{UserID: identity.UserID, Role: string(scopeUser), TokenType: auth.TokenTypeAPIKey, APIKeyID: key.ID, APIKeyScopes: key.Scopes, APIKeyProfileID: key.ProfileID}
+	ctx = apimw.SetClaims(ctx, claims)
+	ctx = apimw.SetProfileID(ctx, identity.ProfileID)
+	return access.SetScope(ctx, scope), claims, nil
+}
+
+// refuseRemotePlaybackSocket narrows validate to sessions that are not a
+// remote-playback handoff, for a socket a handoff may not hold. The ticket
+// route is already closed to handoffs, but a ticket minted before the session
+// was bound, or by an older node during a rolling deploy, would otherwise
+// connect and pass every recheck.
+func refuseRemotePlaybackSocket(validate EventsSocketValidator) EventsSocketValidator {
+	if validate == nil {
+		return nil
+	}
+	return func(ctx context.Context, identity evt.SocketIdentity) (context.Context, *auth.Claims, error) {
+		validated, claims, err := validate(ctx, identity)
+		if err == nil && claims.IsRemotePlayback() {
 			return ctx, nil, evt.ErrSocketTicket
 		}
-		user, err := users.GetByID(checkCtx, identity.UserID)
-		if err != nil || user == nil || !user.Enabled || user.Role != identity.Role {
+		return validated, claims, err
+	}
+}
+
+// newSocketAuthorityValidator checks a socket identity against the current
+// login session, account and profile. The admin role holds only while
+// actingAdmin allows it, the decision the HTTP admin routes apply: as the
+// account's primary profile, or with no profile while the household does not
+// require one. Otherwise the identity validates with the user role.
+func newSocketAuthorityValidator(sessions eventsSessionValidator, users access.UserRepository, resolver apimw.ViewerResolver, actingAdmin apimw.ActingAdminDecider) EventsSocketValidator {
+	if sessions == nil || users == nil || resolver == nil || actingAdmin == nil {
+		return nil
+	}
+	return func(ctx context.Context, identity evt.SocketIdentity) (context.Context, *auth.Claims, error) {
+		checkCtx, stop := context.WithTimeout(ctx, socketAuthorityCheckTimeout)
+		defer stop()
+		if identity.SessionID == "" || identity.APIKeyID != 0 {
 			return ctx, nil, evt.ErrSocketTicket
 		}
-		scope, err := resolver.Resolve(checkCtx, access.ResolveInput{UserID: identity.UserID, SessionID: identity.SessionID, ProfileID: identity.ProfileID, ProfileToken: identity.ProfileToken})
-		if err != nil || !scope.ProfileVerified {
-			return ctx, nil, evt.ErrSocketTicket
+		if !identity.AccessExpiresAt.After(time.Now()) {
+			return ctx, nil, errSocketLifetimeEnded
 		}
-		if identity.AccessFingerprint != "" && identity.AccessFingerprint != eventsScopeFingerprint(scope) {
-			return ctx, nil, evt.ErrSocketTicket
+		// A revoked or expired session and a missing or disabled account end
+		// the credential. A changed role, scope or profile verification under
+		// a valid session is an access change the client can recover from by
+		// refetching and reconnecting.
+		// A remote-playback session's ticket names its bound profile; its
+		// role is "user" whatever the account's role is.
+		authority, valid, err := sessions.ActiveSession(checkCtx, identity.SessionID, identity.UserID)
+		if err != nil {
+			return ctx, nil, socketAuthorityUnavailable(err)
 		}
-		role := user.Role
-		if role == eventsAdminRole && identity.ProfileID != "" {
-			isPrimary, found, err := primary(checkCtx, identity.UserID, identity.ProfileID)
-			if err != nil || !found {
-				return ctx, nil, evt.ErrSocketTicket
+		if !valid {
+			return ctx, nil, errSocketCredentialInvalid
+		}
+		if authority.IsRemotePlayback() && identity.ProfileID != authority.BoundProfileID {
+			// An older release minted it without the bound profile; the
+			// client fetches a new ticket.
+			return ctx, nil, errSocketAccessChanged
+		}
+		if _, err := socketAccount(checkCtx, users, identity.UserID); err != nil {
+			return ctx, nil, err
+		}
+		if authority.Role != identity.Role {
+			return ctx, nil, errSocketAccessChanged
+		}
+		// The login-session claims the ticket stands for; Role is set below.
+		base := auth.Claims{ImpersonatorUserID: identity.ImpersonatorUserID, UserID: identity.UserID, SessionID: identity.SessionID, TokenType: auth.TokenTypeAccess}
+		scope, err := resolver.Resolve(checkCtx, access.ResolveInput{UserID: identity.UserID, SessionID: identity.SessionID, ProfileID: identity.ProfileID, ProfileToken: identity.ProfileToken, SkipPINVerification: base.SkipsProfilePIN()})
+		if errors.Is(err, access.ErrProfileUnverified) || (err == nil && !scope.ProfileVerified) {
+			return ctx, nil, errSocketAccessChanged
+		}
+		if err != nil {
+			return ctx, nil, socketResolveError(err)
+		}
+		// Preferences that fell back to their defaults say nothing about
+		// whether access changed, so this round skips the comparison.
+		if identity.AccessFingerprint != "" && !scope.PreferencesDegraded && identity.AccessFingerprint != eventsScopeFingerprint(scope) {
+			return ctx, nil, errSocketAccessChanged
+		}
+		role := authority.Role
+		if role == eventsAdminRole {
+			admin := base
+			admin.Role = role
+			acting, err := actingAdmin(checkCtx, apimw.ActingAdminRequest{
+				Claims:    &admin,
+				ProfileID: identity.ProfileID,
+				DeviceID:  identity.DeviceID,
+			})
+			if err != nil {
+				return ctx, nil, socketAuthorityUnavailable(err)
 			}
-			if !isPrimary {
+			if !acting {
 				role = string(scopeUser)
 			}
 		}
 		if identity.AccessFingerprint != "" && identity.EffectiveRole != role {
-			return ctx, nil, evt.ErrSocketTicket
+			return ctx, nil, errSocketAccessChanged
 		}
-		claims := &auth.Claims{ImpersonatorUserID: identity.ImpersonatorUserID, UserID: identity.UserID, SessionID: identity.SessionID, Role: role, TokenType: auth.TokenTypeAccess}
+		final := base
+		final.Role = role
+		claims := &final
+		authority.Narrow(claims)
 		ctx = apimw.SetClaims(ctx, claims)
 		ctx = apimw.SetProfileID(ctx, identity.ProfileID)
 		ctx = access.SetScope(ctx, scope)
 		return ctx, claims, nil
 	}
+}
+
+// socketAPIKey reads the identity's key: errSocketCredentialInvalid when it
+// is gone or belongs to another account, an unavailable error when the read
+// failed.
+func socketAPIKey(ctx context.Context, keys SocketAPIKeys, identity evt.SocketIdentity) (*models.APIKeyMetadata, error) {
+	key, err := keys.GetMetadataByID(ctx, identity.APIKeyID)
+	if errors.Is(err, auth.ErrAPIKeyNotFound) || (err == nil && (key == nil || key.UserID != identity.UserID)) {
+		return nil, errSocketCredentialInvalid
+	}
+	if err != nil {
+		return nil, socketAuthorityUnavailable(err)
+	}
+	return key, nil
+}
+
+// socketAccount reads the identity's account: errSocketCredentialInvalid when
+// it is gone or disabled, an unavailable error when the read failed.
+func socketAccount(ctx context.Context, users access.UserRepository, userID int) (*models.User, error) {
+	user, err := users.GetByID(ctx, userID)
+	if errors.Is(err, auth.ErrNotFound) || (err == nil && (user == nil || !user.Enabled)) {
+		return nil, errSocketCredentialInvalid
+	}
+	if err != nil {
+		return nil, socketAuthorityUnavailable(err)
+	}
+	return user, nil
+}
+
+// socketResolveError classifies a failed viewer-scope read: a deleted profile
+// or account ends the credential, a revoked profile verification is an access
+// change, and any other failure could not be checked.
+func socketResolveError(err error) error {
+	switch {
+	case errors.Is(err, access.ErrProfileNotFound), errors.Is(err, auth.ErrNotFound):
+		return errSocketCredentialInvalid
+	case errors.Is(err, access.ErrProfileUnverified):
+		return errSocketAccessChanged
+	}
+	return socketAuthorityUnavailable(err)
 }
 
 func eventsScopeFingerprint(scope access.Scope) string {

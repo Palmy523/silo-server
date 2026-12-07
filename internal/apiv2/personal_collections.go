@@ -15,26 +15,29 @@ import (
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
-// Section personal-collections: a profile's own collections and groups
-// (v1 /collections, CollectionHandler and UserCollectionImportHandler).
+// Section personal-collections: a profile's own collections and the ones
+// other profiles on its login share (v1 /collections, CollectionHandler and
+// UserCollectionImportHandler).
 
-// PersonalCollection is a collection the acting profile owns or may see.
+// PersonalCollection is a collection the acting profile owns, or another
+// profile's collection shared with every profile on the login. Only its
+// creator changes it.
 type PersonalCollection struct {
 	ID                         ID              `json:"id" example:"01J9Z8C3W4R5T6Y7U8I9O0P1Q4"`
 	ProfileID                  ID              `json:"profile_id" doc:"The profile the row is scoped to" example:"p-owner"`
 	CreatorProfileID           ID              `json:"creator_profile_id" example:"p-owner"`
 	Name                       string          `json:"name" example:"Rainy days"`
 	Description                string          `json:"description" example:""`
-	CollectionType             string          `json:"collection_type" doc:"manual, smart, or an import source (mdblist, tmdb, trakt)" example:"manual"`
-	IsShared                   bool            `json:"is_shared" example:"false"`
-	AllowedProfileIDs          []ID            `json:"allowed_profile_ids" doc:"Profiles a shared collection is limited to; empty means every profile on the account" example:"[]"`
+	CollectionType             string          `json:"collection_type" doc:"manual, smart, or an import source (mdblist, tmdb)" example:"manual"`
+	IsShared                   bool            `json:"is_shared" doc:"Every profile on the login sees the collection read-only, including profiles added later; otherwise only its creator does" example:"false"`
 	QueryDefinition            json.RawMessage `json:"query_definition" doc:"Smart-collection query document; {} for a manual collection"`
 	SortConfig                 json.RawMessage `json:"sort_config" doc:"Default sort document; {} when unset"`
-	SortOrder                  int             `json:"sort_order" example:"0"`
-	GroupID                    *ID             `json:"group_id" nullable:"true" doc:"null when ungrouped" example:"g1"`
-	SourceURL                  string          `json:"source_url" doc:"Where an imported collection is synced from; empty otherwise" example:""`
+	SortOrder                  int             `json:"sort_order" doc:"Position in its creator's own order of collections" example:"0"`
+	GroupID                    *ID             `json:"group_id" nullable:"true" doc:"Always null: personal collection groups are no longer supported" example:"g1"`
+	SourceURL                  string          `json:"source_url" doc:"Where an imported collection is synced from; empty otherwise; not validated as a URI" example:""`
 	SourceConfig               json.RawMessage `json:"source_config,omitempty" doc:"Import source document; absent for a manual or smart collection"`
 	SyncSchedule               string          `json:"sync_schedule" doc:"Empty when the collection is not synced" example:""`
+	SyncCadence                string          `json:"sync_cadence" enum:",daily,weekly,monthly,custom" doc:"The cadence sync_schedule names; empty when the collection is not synced, custom for a schedule no cadence name produces" example:""`
 	NextSyncAt                 *Instant        `json:"next_sync_at" nullable:"true" example:"2026-01-02T03:04:05.678Z"`
 	LastSyncAt                 *Instant        `json:"last_sync_at" nullable:"true" example:"2026-01-02T03:04:05.678Z"`
 	LastSyncStatus             string          `json:"last_sync_status" doc:"Empty until the first sync" example:""`
@@ -42,10 +45,12 @@ type PersonalCollection struct {
 	DisplayQueryDefinition     json.RawMessage `json:"display_query_definition,omitempty" doc:"Display filter fragment; absent when none"`
 	ItemCount                  int             `json:"item_count" example:"4"`
 	IncludeInServerCollections bool            `json:"include_in_server_collections" example:"false"`
-	PosterURL                  string          `json:"poster_url" doc:"Presigned, short-lived; empty when there is no poster" example:""`
+	PosterURL                  string          `json:"poster_url" format:"uri-reference" doc:"Presigned, short-lived; empty when there is no poster" example:""`
 	PosterThumbhash            string          `json:"poster_thumbhash" example:""`
+	PosterIsCollage            bool            `json:"poster_is_collage" doc:"poster_url is a collage of the collection's first titles the acting profile can see, composed by the server because the collection has no uploaded or imported poster. False for an uploaded or imported poster and whenever poster_url is empty: before the collage is built, when no title the profile can see has a poster, and on getCollection and updateCollection, which carry no poster_url for any poster because their body sits behind a strong ETag. See getCollectionCapabilities poster_collages" example:"false"`
 	CreatedAt                  Instant         `json:"created_at" example:"2026-01-02T03:04:05.678Z"`
 	UpdatedAt                  Instant         `json:"updated_at" example:"2026-01-02T03:04:05.678Z"`
+	Contains                   *bool           `json:"contains,omitempty" doc:"Whether the collection holds the listCollections contains_item title. Present only when contains_item is sent, and then only on the acting profile's own manual collections; false for a title the profile cannot access" example:"true"`
 }
 
 // CollectionGroup is an account-wide grouping of personal collections.
@@ -58,10 +63,16 @@ type CollectionGroup struct {
 }
 
 // PersonalCollectionCollection is the listCollections envelope: the
-// profile's visible collections plus the account's groups.
+// profile's own collections, then the shared collections of other profiles on
+// the login. Groups is always empty.
 type PersonalCollectionCollection struct {
 	Collection[PersonalCollection]
-	Groups []CollectionGroup `json:"groups" doc:"The account's collection groups in sort order; empty, never null"`
+	Groups []CollectionGroup `json:"groups" doc:"Always empty: personal collection groups are no longer supported"`
+}
+
+// PersonalCollectionListInput is the listCollections request.
+type PersonalCollectionListInput struct {
+	ContainsItem string `query:"contains_item" doc:"A title's content id. Each of the acting profile's own manual collections then carries contains. Accepted when getCollectionCapabilities reports contains_item" example:"01J9Z8C3W4R5T6Y7U8I9O0P1Q5"`
 }
 
 // PersonalCollectionCollectionOutput is the listCollections response.
@@ -84,14 +95,14 @@ type PersonalCollectionCreatedOutput struct {
 // PersonalCollectionCreate is the createCollection body.
 type PersonalCollectionCreate struct {
 	Name                       string          `json:"name" minLength:"1" example:"Rainy days"`
+	Description                *string         `json:"description,omitempty" nullable:"false" doc:"Empty when omitted. Send only when getCollectionCapabilities reports create_description; otherwise the request fails" example:"For wet afternoons"`
 	CollectionType             *string         `json:"collection_type,omitempty" nullable:"false" enum:"manual,smart" doc:"Defaults to manual" example:"manual"`
-	IsShared                   *bool           `json:"is_shared,omitempty" nullable:"false" example:"false"`
-	AllowedProfileIDs          *[]ID           `json:"allowed_profile_ids,omitempty" nullable:"false" doc:"Profiles a shared collection is limited to" example:"[]"`
+	IsShared                   *bool           `json:"is_shared,omitempty" nullable:"false" doc:"Show the collection to every profile on the login; defaults to false" example:"false"`
 	QueryDefinition            json.RawMessage `json:"query_definition,omitempty" doc:"Smart-collection query document; required to be valid when collection_type is smart"`
 	SortConfig                 json.RawMessage `json:"sort_config,omitempty" doc:"Default sort document"`
 	DisplayQueryDefinition     json.RawMessage `json:"display_query_definition,omitempty" doc:"Display filter fragment"`
 	IncludeInServerCollections *bool           `json:"include_in_server_collections,omitempty" nullable:"false" example:"false"`
-	PosterSourceURL            *string         `json:"poster_source_url,omitempty" nullable:"false" doc:"An image URL the server fetches and stores as the poster" example:""`
+	PosterSourceURL            *string         `json:"poster_source_url,omitempty" format:"uri-reference" nullable:"false" doc:"An image URL the server fetches and stores as the poster" example:""`
 }
 
 // PersonalCollectionCreateInput is the createCollection request.
@@ -102,8 +113,8 @@ type PersonalCollectionCreateInput struct {
 
 // CollectionOrder is the reorderCollections body.
 type CollectionOrder struct {
-	GroupID    *ID  `json:"group_id,omitempty" nullable:"true" doc:"The group whose collections are ordered; omitted or null orders the ungrouped section" example:"g1"`
-	OrderedIDs []ID `json:"ordered_ids" doc:"Every visible collection in the scope, exactly once, in the new order" example:"[\"01J9Z8C3W4R5T6Y7U8I9O0P1Q4\"]"`
+	GroupID    *ID  `json:"group_id,omitempty" nullable:"true" doc:"Omit or send null: personal collection groups are no longer supported, and any other value is a validation failure" example:"g1"`
+	OrderedIDs []ID `json:"ordered_ids" doc:"Each of the acting profile's own collections, exactly once, in the new order; another profile's collection is a validation failure" example:"[\"01J9Z8C3W4R5T6Y7U8I9O0P1Q4\"]"`
 }
 
 // CollectionOrderInput is the reorderCollections request.
@@ -117,8 +128,10 @@ type CollectionOrderInput struct {
 // detect before using a member.
 type CollectionCapabilities struct {
 	Capability
-	Groups                    bool                           `json:"groups" doc:"The acting account supports collection groups"`
+	Groups                    bool                           `json:"groups" doc:"Always false: personal collection groups are no longer supported"`
+	LoginSharing              bool                           `json:"login_sharing" doc:"is_shared shows a collection to every profile on the login, listCollections includes other profiles' shared collections, and only a collection's creator changes or orders it"`
 	Imports                   bool                           `json:"imports" doc:"The acting account supports imported collections"`
+	ImportSources             []string                       `json:"import_sources" enum:"mdblist,tmdb,tmdb_list" doc:"Import sources the acting account can create a collection from; empty when imports is false" example:"[\"mdblist\",\"tmdb\",\"tmdb_list\"]"`
 	Artwork                   bool                           `json:"artwork" doc:"The acting account supports collection artwork"`
 	ItemReorder               bool                           `json:"item_reorder" doc:"The acting account supports reordering collection items"`
 	DisplayFilterFields       []string                       `json:"display_filter_fields" doc:"Catalog query fields a display filter may use" example:"[\"type\",\"watched\"]"`
@@ -127,6 +140,39 @@ type CollectionCapabilities struct {
 	CollectionSortPreferences bool                           `json:"collection_sort_preferences" example:"true"`
 	EffectiveCollectionSort   bool                           `json:"effective_collection_sort" example:"true"`
 	SortPreferenceKinds       []string                       `json:"sort_preference_kinds" doc:"collection_kind values the sort-preference operations accept" example:"[\"library\",\"user\",\"watchlist\",\"favorites\"]"`
+	CreateDescription         bool                           `json:"create_description" doc:"createCollection stores a description for the acting account" example:"true"`
+	MDBListSearch             bool                           `json:"mdblist_search" doc:"searchMDBListLists and listTopMDBListLists return lists; false when the server has no MDBList API key" example:"true"`
+	MDBListAccountLists       bool                           `json:"mdblist_account_lists" doc:"listMyMDBListLists returns the lists of the acting profile's own MDBList account, and the profile's collections sync that account's private lists; false when the profile has no MDBList watch provider connection or the installed plugin can't read lists" example:"true"`
+	MDBListConnectable        bool                           `json:"mdblist_account_lists_connectable" doc:"The acting profile has no MDBList watch provider connection, and connecting MDBList in Settings › Watch providers would make mdblist_account_lists true; false when mdblist_account_lists is true or the server can't read MDBList lists for any profile" example:"false"`
+	ScheduleTimeZone          CollectionScheduleTimeZone     `json:"schedule_time_zone"`
+	SyncScheduleEditable      bool                           `json:"sync_schedule_editable" doc:"updateCollection accepts sync_schedule on a synced list; false when imports is false" example:"true"`
+	ContainsItem              bool                           `json:"contains_item" doc:"listCollections accepts contains_item and marks the acting profile's own manual collections with contains" example:"true"`
+	PreviewPosters            bool                           `json:"preview_posters" doc:"previewCollection items carry poster_url when the title has a poster" example:"true"`
+	PosterCollages            bool                           `json:"poster_collages" doc:"A collection with no uploaded or imported poster shows a collage of its first titles the acting profile can see in poster_url, marked by poster_is_collage, on listCollections, getLibraryCollections and listLibraryUserCollections, once the server has built it. False when the server has no artwork storage or the acting account's store keeps no artwork" example:"true"`
+}
+
+// importableCollectionSources are the import sources a new collection can be
+// created from.
+var importableCollectionSources = [...]string{importSourceMDBList, importSourceTMDB, importSourceTMDBList}
+
+// Import source names reported in import_sources.
+const (
+	importSourceMDBList  = "mdblist"
+	importSourceTMDB     = "tmdb"
+	importSourceTMDBList = "tmdb_list"
+)
+
+// collectionTypeManual is the collection_type of a collection whose titles
+// are added by hand.
+const collectionTypeManual = "manual"
+
+// collectionImportSources reports importableCollectionSources when imports
+// are supported and an empty list otherwise.
+func collectionImportSources(imports bool) []string {
+	if !imports {
+		return []string{}
+	}
+	return importableCollectionSources[:]
 }
 
 // CollectionDisplayFilterPresets are the preset values of the display filter.
@@ -209,9 +255,9 @@ type CollectionImportBase struct {
 	Description            *string         `json:"description,omitempty" nullable:"false" example:""`
 	Limit                  *int            `json:"limit,omitempty" nullable:"false" minimum:"1" doc:"Cap on synced items; the server's own maximum applies when omitted" example:"50"`
 	SyncSchedule           *string         `json:"sync_schedule,omitempty" nullable:"false" doc:"Sync cadence name; the server default when omitted" example:"daily"`
-	IsShared               *bool           `json:"is_shared,omitempty" nullable:"false" example:"false"`
-	PosterURL              *string         `json:"poster_url,omitempty" nullable:"false" doc:"A bundled template poster path or an image URL" example:""`
-	LibraryIDs             *[]ID           `json:"library_ids,omitempty" nullable:"false" doc:"Libraries the sync matches against; every library when omitted" example:"[\"1\"]"`
+	IsShared               *bool           `json:"is_shared,omitempty" nullable:"false" doc:"Show the collection to every profile on the login; defaults to false" example:"false"`
+	PosterURL              *string         `json:"poster_url,omitempty" format:"uri-reference" nullable:"false" doc:"A bundled template poster path or an image URL" example:""`
+	LibraryIDs             *[]ID           `json:"library_ids,omitempty" nullable:"false" doc:"Libraries the sync matches against, limited to the libraries the collection's owner can access; every library the owner can access when omitted" example:"[\"1\"]"`
 	DisplayQueryDefinition json.RawMessage `json:"display_query_definition,omitempty" doc:"Display filter fragment"`
 	SortConfig             json.RawMessage `json:"sort_config,omitempty" doc:"Default sort document"`
 }
@@ -219,7 +265,7 @@ type CollectionImportBase struct {
 // MDBListCollectionImport is the importMDBListCollection body.
 type MDBListCollectionImport struct {
 	CollectionImportBase
-	URL string `json:"url" minLength:"1" doc:"An MDBList list page (https://mdblist.com/lists/...)" example:"https://mdblist.com/lists/linaspurinis/top-watched-movies-of-the-week"`
+	URL string `json:"url" format:"uri" minLength:"1" doc:"An MDBList list page (https://mdblist.com/lists/...)" example:"https://mdblist.com/lists/linaspurinis/top-watched-movies-of-the-week"`
 }
 
 // MDBListCollectionImportInput is the importMDBListCollection request.
@@ -240,16 +286,15 @@ type TMDBCollectionImportInput struct {
 	Body TMDBCollectionImport
 }
 
-// TraktCollectionImport is the importTraktCollection body.
-type TraktCollectionImport struct {
+// TMDBListCollectionImport is the importTMDBListCollection body.
+type TMDBListCollectionImport struct {
 	CollectionImportBase
-	Preset    string  `json:"preset" minLength:"1" doc:"A Trakt preset name" example:"trending"`
-	MediaType *string `json:"media_type,omitempty" nullable:"false" doc:"movie or show; the preset's default when omitted" example:"movie"`
+	URL string `json:"url" format:"uri-reference" minLength:"1" doc:"A public TMDB list page (https://www.themoviedb.org/list/...) or its numeric ID" example:"https://www.themoviedb.org/list/310-my-movie-list"`
 }
 
-// TraktCollectionImportInput is the importTraktCollection request.
-type TraktCollectionImportInput struct {
-	Body TraktCollectionImport
+// TMDBListCollectionImportInput is the importTMDBListCollection request.
+type TMDBListCollectionImportInput struct {
+	Body TMDBListCollectionImport
 }
 
 // CollectionSyncResult is one sync run's outcome.
@@ -287,7 +332,7 @@ type MDBListList struct {
 	MediaType   string `json:"media_type" doc:"movie or show as MDBList reports it" example:"movie"`
 	Items       int    `json:"items" example:"100"`
 	Likes       int    `json:"likes" example:"250"`
-	URL         string `json:"url" doc:"The list page; empty when MDBList did not report one" example:"https://mdblist.com/lists/linaspurinis/top-watched-movies-of-the-week"`
+	URL         string `json:"url" format:"uri-reference" doc:"The list page; empty when MDBList did not report one" example:"https://mdblist.com/lists/linaspurinis/top-watched-movies-of-the-week"`
 }
 
 // MDBListListCollection is the MDBList discovery envelope.
@@ -301,6 +346,40 @@ type MDBListListCollectionOutput struct {
 	Body MDBListListCollection
 }
 
+// MDBListAccountList is a list of the MDBList account behind an API key: one
+// of its own, private ones included, or one it liked.
+type MDBListAccountList struct {
+	Name       string   `json:"name" example:"Weekend picks"`
+	URL        string   `json:"url" format:"uri" doc:"The list page, which a synced collection stores" example:"https://mdblist.com/lists/example-user/weekend-picks"`
+	MediaTypes []string `json:"media_types" enum:"movie,show" doc:"What the list holds; both for a list of movies and shows" example:"[\"movie\"]"`
+	Items      int      `json:"items" example:"42"`
+	Private    bool     `json:"private" doc:"Only the account can see the list; Silo reads it with the key" example:"true"`
+	Dynamic    bool     `json:"dynamic" doc:"MDBList updates the list from its filters" example:"false"`
+	Owned      bool     `json:"owned" doc:"false for a list the account liked" example:"true"`
+}
+
+// MDBListAccountListCollection is the envelope of an MDBList account's lists.
+type MDBListAccountListCollection struct {
+	Collection[MDBListAccountList]
+	Configured bool `json:"configured" doc:"false when there is no MDBList API key to read with; items is then empty and clients hide the choice" example:"true"`
+}
+
+// MDBListAccountListCollectionOutput is an MDBList account lists response.
+type MDBListAccountListCollectionOutput struct {
+	Body MDBListAccountListCollection
+}
+
+func mdblistAccountListsOf(v handlers.MDBListAccountListsView) *MDBListAccountListCollectionOutput {
+	items := make([]MDBListAccountList, 0, len(v.Lists))
+	for _, l := range v.Lists {
+		items = append(items, MDBListAccountList{
+			Name: l.Name, URL: l.URL, MediaTypes: l.MediaTypes, Items: l.Items,
+			Private: l.Private, Dynamic: l.Dynamic, Owned: l.Owned,
+		})
+	}
+	return &MDBListAccountListCollectionOutput{Body: MDBListAccountListCollection{Collection: NewCollection(items), Configured: v.Configured}}
+}
+
 // MDBListSearchInput is the searchMDBListLists request.
 type MDBListSearchInput struct {
 	Q string `query:"q" required:"true" minLength:"1" doc:"Free-text list search" example:"top watched"`
@@ -311,9 +390,10 @@ type MDBListSearchInput struct {
 // handler writes and an *handlers.APIError on failure.
 type PersonalCollectionService interface {
 	ListPersonalCollections(ctx context.Context, userID int, profileID string) (handlers.PersonalCollectionListView, error)
+	PersonalCollectionsHoldingItem(ctx context.Context, userID int, profileID, itemID string) (map[string]bool, error)
 	Capabilities() handlers.CollectionCapabilitiesView
 	CreatePersonalCollection(ctx context.Context, cmd handlers.PersonalCollectionCreateCommand) (handlers.PersonalCollectionView, error)
-	ReorderPersonalCollections(ctx context.Context, userID int, profileID string, groupID *string, orderedIDs []string) error
+	ReorderPersonalCollections(ctx context.Context, userID int, profileID string, orderedIDs []string) error
 	CreateCollectionGroup(ctx context.Context, userID int, req handlers.CollectionGroupCreateRequest) (handlers.CollectionGroupView, error)
 	UpdateCollectionGroup(ctx context.Context, userID int, id string, req handlers.CollectionGroupUpdateRequest) (handlers.CollectionGroupView, error)
 	DeleteCollectionGroup(ctx context.Context, userID int, id string) error
@@ -326,10 +406,15 @@ type PersonalCollectionService interface {
 type CollectionImportService interface {
 	ImportMDBList(ctx context.Context, userID int, profileID string, req handlers.UserImportMDBListRequest) (handlers.UserImportView, error)
 	ImportTMDB(ctx context.Context, userID int, profileID string, req handlers.UserImportTMDBRequest) (handlers.UserImportView, error)
-	ImportTrakt(ctx context.Context, userID int, profileID string, req handlers.UserImportTraktRequest) (handlers.UserImportView, error)
+	ImportTMDBList(ctx context.Context, userID int, profileID string, req handlers.UserImportTMDBListRequest) (handlers.UserImportView, error)
 	SearchMDBList(ctx context.Context, query string) (handlers.MDBListDiscoveryView, error)
 	TopMDBList(ctx context.Context) (handlers.MDBListDiscoveryView, error)
+	MDBListConfigured() bool
 }
+
+// groupsRemovedSummary describes each personal collection group operation,
+// kept (answering 501) until native clients tolerate its absence (#1615).
+const groupsRemovedSummary = "Not supported: personal collection groups were removed, and this operation answers capability_unsupported."
 
 const (
 	opReorderCollections      = "reorderCollections"
@@ -353,38 +438,46 @@ func registerPersonalCollections(reg *Registry) {
 	}
 
 	Register(reg, read(humaOp(http.MethodGet, Prefix+"/collections", "listCollections", "collections",
-		"List the collections the acting profile owns or may see, with the account's collection groups.")), reg.listCollections)
+		"List the acting profile's own collections in its order, then the collections other profiles on the login share, grouped by creator and each in its creator's order.")), reg.listCollections)
 
 	create := humaOp(http.MethodPost, Prefix+"/collections", "createCollection", "collections",
 		"Create a manual or smart collection for the acting profile. Not idempotent: a retry after a lost response creates a second collection.")
 	create.DefaultStatus = http.StatusCreated
-	Register(reg, write(create), reg.createCollection)
+	createOp := write(create)
+	// A description or poster the acting account's store cannot keep.
+	createOp.Errors = append(createOp.Errors, http.StatusNotImplemented)
+	Register(reg, createOp, reg.createCollection)
 
 	Register(reg, read(humaOp(http.MethodGet, Prefix+"/collections/capabilities", "getCollectionCapabilities", "collections",
 		"The collection features this server supports.")), reg.getCollectionCapabilities)
 
 	order := humaOp(http.MethodPut, Prefix+"/collections/order", opReorderCollections, "collections",
-		"Replace the order of the collections in one group (or the ungrouped section). Retries are not safe after an intervening mutation.")
+		"Replace the order of the acting profile's own collections. Retries are not safe after an intervening mutation.")
 	order.DefaultStatus = http.StatusOK
 	Register(reg, write(order), reg.reorderCollections)
 
+	groupOp := func(op huma.Operation) Operation {
+		o := write(op)
+		o.Errors = append(o.Errors, http.StatusNotImplemented)
+		return o
+	}
 	createGroup := humaOp(http.MethodPost, Prefix+"/collections/groups", "createCollectionGroup", "collections",
-		"Create an account-wide collection group. Not idempotent: a retry after a lost response creates a second group.")
+		groupsRemovedSummary)
 	createGroup.DefaultStatus = http.StatusCreated
-	Register(reg, write(createGroup), reg.createCollectionGroup)
+	Register(reg, groupOp(createGroup), reg.createCollectionGroup)
 
 	groupOrder := humaOp(http.MethodPut, Prefix+"/collections/groups/order", opReorderCollectionGroups, "collections",
-		"Replace the order of the account's collection groups. Retries are not safe after an intervening mutation.")
+		groupsRemovedSummary)
 	groupOrder.DefaultStatus = http.StatusOK
-	Register(reg, write(groupOrder), reg.reorderCollectionGroups)
+	Register(reg, groupOp(groupOrder), reg.reorderCollectionGroups)
 
-	Register(reg, write(humaOp(http.MethodPatch, Prefix+"/collections/groups/{id}", opUpdateCollectionGroup, "collections",
-		"Update a collection group; omitted members are unchanged. Retries are not safe after an intervening mutation.")), reg.updateCollectionGroup)
+	Register(reg, groupOp(humaOp(http.MethodPatch, Prefix+"/collections/groups/{id}", opUpdateCollectionGroup, "collections",
+		groupsRemovedSummary)), reg.updateCollectionGroup)
 
 	deleteGroup := humaOp(http.MethodDelete, Prefix+"/collections/groups/{id}", opDeleteCollectionGroup, "collections",
-		"Delete a collection group; its collections become ungrouped.")
+		groupsRemovedSummary)
 	deleteGroup.DefaultStatus = http.StatusNoContent
-	Register(reg, write(deleteGroup), reg.deleteCollectionGroup)
+	Register(reg, groupOp(deleteGroup), reg.deleteCollectionGroup)
 
 	importOp := func(path, id, summary string) huma.Operation {
 		op := humaOp(http.MethodPost, Prefix+path, id, "collections",
@@ -396,13 +489,15 @@ func registerPersonalCollections(reg *Registry) {
 		"Import an MDBList list as a synced collection.")), reg.importMDBListCollection)
 	Register(reg, write(importOp("/collections/import/tmdb", "importTMDBCollection",
 		"Import a TMDB preset as a synced collection.")), reg.importTMDBCollection)
-	Register(reg, write(importOp("/collections/import/trakt", "importTraktCollection",
-		"Import a Trakt preset as a synced collection.")), reg.importTraktCollection)
+	Register(reg, write(importOp("/collections/import/tmdb-list", "importTMDBListCollection",
+		"Import a public TMDB list as a synced collection.")), reg.importTMDBListCollection)
 
 	Register(reg, read(humaOp(http.MethodGet, Prefix+"/collections/import/mdblist/search", "searchMDBListLists", "collections",
 		"Search MDBList for lists to import.")), reg.searchMDBListLists)
 	Register(reg, read(humaOp(http.MethodGet, Prefix+"/collections/import/mdblist/top", "listTopMDBListLists", "collections",
 		"MDBList's most-liked lists.")), reg.listTopMDBListLists)
+	Register(reg, read(humaOp(http.MethodGet, Prefix+"/collections/import/mdblist/mine", "listMyMDBListLists", "collections",
+		"List the lists of the acting profile's own MDBList account, private ones included, read with its MDBList connection.")), reg.listMyMDBListLists)
 }
 
 func (reg *Registry) personalCollections() (PersonalCollectionService, *Problem) {
@@ -434,10 +529,16 @@ func collectionProblem(err error) *Problem {
 	case apiErr.Status == http.StatusBadRequest:
 		return NewProblem(TypeValidationFailed, "The request did not pass validation; see errors.").
 			WithErrors(ProblemError{Location: locationBody, Code: codeInvalid, Detail: apiErr.Message})
+	case apiErr.Status == http.StatusGone && apiErr.Code == codeUnsupportedSource:
+		return NewProblem(TypeUnsupportedSource, apiErr.Message)
 	case apiErr.Status == http.StatusNotImplemented:
 		return NewProblem(TypeCapabilityUnsupported, apiErr.Message)
 	case apiErr.Status == http.StatusServiceUnavailable:
-		return NewProblem(TypeDependencyUnavailable, apiErr.Message)
+		problem := NewProblem(TypeDependencyUnavailable, apiErr.Message)
+		if apiErr.RetryAfter > 0 {
+			problem = problem.WithRetryAfter(apiErr.RetryAfter)
+		}
+		return problem
 	case apiErr.Status == http.StatusBadGateway:
 		return NewProblem(TypeDependencyUnavailable, apiErr.Message).WithRetryAfter(30)
 	}
@@ -445,19 +546,15 @@ func collectionProblem(err error) *Problem {
 }
 
 func personalCollectionOf(v handlers.PersonalCollectionView) PersonalCollection {
-	ids := make([]ID, 0, len(v.AllowedProfileIDs))
-	for _, id := range v.AllowedProfileIDs {
-		ids = append(ids, ID(id))
-	}
 	out := PersonalCollection{
 		ID: ID(v.ID), ProfileID: ID(v.ProfileID), CreatorProfileID: ID(v.CreatorProfileID),
 		Name: v.Name, Description: v.Description, CollectionType: v.CollectionType, IsShared: v.IsShared,
-		AllowedProfileIDs: ids, QueryDefinition: jsonDocument(v.QueryDefinition), SortConfig: jsonDocument(v.SortConfig),
-		SortOrder: v.SortOrder, SourceURL: v.SourceURL, SyncSchedule: v.SyncSchedule,
+		QueryDefinition: jsonDocument(v.QueryDefinition), SortConfig: jsonDocument(v.SortConfig),
+		SortOrder: v.SortOrder, SourceURL: v.SourceURL, SyncSchedule: v.SyncSchedule, SyncCadence: usercollections.CadenceOf(v.SyncSchedule),
 		NextSyncAt: instantOfStamp(v.NextSyncAt), LastSyncAt: instantOfStamp(v.LastSyncAt),
 		LastSyncStatus: v.LastSyncStatus, LastSyncMessage: v.LastSyncMessage,
 		ItemCount: v.ItemCount, IncludeInServerCollections: v.IncludeInServerCollections,
-		PosterURL: v.PosterURL, PosterThumbhash: v.PosterThumbhash,
+		PosterURL: v.PosterURL, PosterThumbhash: v.PosterThumbhash, PosterIsCollage: v.PosterIsCollage && v.PosterURL != "",
 	}
 	if v.GroupID != nil {
 		out.GroupID = new(ID(*v.GroupID))
@@ -504,7 +601,7 @@ func intsOfIDs(ids []ID, member string) ([]int, *Problem) {
 	return out, nil
 }
 
-func (reg *Registry) listCollections(ctx context.Context, _ *struct{}) (*PersonalCollectionCollectionOutput, error) {
+func (reg *Registry) listCollections(ctx context.Context, in *PersonalCollectionListInput) (*PersonalCollectionCollectionOutput, error) {
 	svc, p := reg.personalCollections()
 	if p != nil {
 		return nil, p
@@ -513,25 +610,46 @@ func (reg *Registry) listCollections(ctx context.Context, _ *struct{}) (*Persona
 	if p != nil {
 		return nil, p
 	}
-	view, err := svc.ListPersonalCollections(ctx, userID, profileFrom(ctx))
+	profileID := profileFrom(ctx)
+	// Marked as /api/v2, the read shows collections' collages (#1618).
+	view, err := svc.ListPersonalCollections(handlers.WithNativeAPIV2(ctx), userID, profileID)
 	if err != nil {
 		return nil, collectionProblem(err)
 	}
+	marking := in.ContainsItem != ""
+	var holding map[string]bool
+	if marking {
+		if holding, err = svc.PersonalCollectionsHoldingItem(ctx, userID, profileID, in.ContainsItem); err != nil {
+			return nil, collectionProblem(err)
+		}
+	}
+	return personalCollectionListOutput(view, profileID, marking, holding), nil
+}
+
+// personalCollectionListOutput renders the collections profileID sees; when
+// marking, each of its own manual collections carries contains from holding.
+func personalCollectionListOutput(view handlers.PersonalCollectionListView, profileID string, marking bool, holding map[string]bool) *PersonalCollectionCollectionOutput {
 	items := make([]PersonalCollection, 0, len(view.Collections))
 	for _, c := range view.Collections {
-		items = append(items, personalCollectionOf(c))
+		item := personalCollectionOf(c)
+		// Only the profile's own manual collections take a title from Add
+		// to collection; every other collection leaves contains out.
+		if marking && c.CreatorProfileID == profileID && c.CollectionType == collectionTypeManual {
+			item.Contains = new(holding[c.ID])
+		}
+		items = append(items, item)
 	}
 	groups := make([]CollectionGroup, 0, len(view.Groups))
 	for _, g := range view.Groups {
 		groups = append(groups, collectionGroupOf(g))
 	}
-	return &PersonalCollectionCollectionOutput{Body: PersonalCollectionCollection{Collection: NewCollection(items), Groups: groups}}, nil
+	return &PersonalCollectionCollectionOutput{Body: PersonalCollectionCollection{Collection: NewCollection(items), Groups: groups}}
 }
 
 func (reg *Registry) getCollectionCapabilities(ctx context.Context, _ *CapabilityInput) (*CollectionCapabilitiesOutput, error) {
 	svc := reg.deps.PersonalCollections
 	if svc == nil {
-		return &CollectionCapabilitiesOutput{Body: CollectionCapabilities{Capability: Capability{State: StateNotConfigured}, DisplayFilterFields: []string{}, DisplayFilterPresets: CollectionDisplayFilterPresets{Watched: []string{}, Media: []string{}}, SortPreferenceKinds: []string{}}}, nil
+		return &CollectionCapabilitiesOutput{Body: CollectionCapabilities{Capability: Capability{State: StateNotConfigured}, DisplayFilterFields: []string{}, DisplayFilterPresets: CollectionDisplayFilterPresets{Watched: []string{}, Media: []string{}}, SortPreferenceKinds: []string{}, MDBListSearch: reg.mdblistSearch(), ScheduleTimeZone: reg.scheduleTimeZone()}}, nil
 	}
 	v := svc.Capabilities()
 	features := userstore.CollectionFeatures{}
@@ -548,8 +666,10 @@ func (reg *Registry) getCollectionCapabilities(ctx context.Context, _ *Capabilit
 			return nil, collectionProblem(err)
 		}
 	}
+	mdblistAccountLists, mdblistConnectable := reg.profileMDBListAccountListsState(ctx)
 	return &CollectionCapabilitiesOutput{Body: CollectionCapabilities{
-		Groups: features.Groups, Imports: features.Imports, Artwork: features.Artwork, ItemReorder: features.ItemReorder,
+		Groups: features.Groups, LoginSharing: true, Imports: features.Imports, Artwork: features.Artwork, ItemReorder: features.ItemReorder,
+		ImportSources:       collectionImportSources(features.Imports),
 		DisplayFilterFields: NonNil(v.DisplayFilterFields),
 		DisplayFilterPresets: CollectionDisplayFilterPresets{
 			Watched: NonNil(v.DisplayFilterPresets.Watched), Media: NonNil(v.DisplayFilterPresets.Media),
@@ -558,6 +678,15 @@ func (reg *Registry) getCollectionCapabilities(ctx context.Context, _ *Capabilit
 		CollectionSortPreferences: v.CollectionSortPreferences,
 		EffectiveCollectionSort:   v.EffectiveCollectionSort,
 		SortPreferenceKinds:       NonNil(v.SortPreferenceKinds),
+		CreateDescription:         features.Description,
+		MDBListSearch:             reg.mdblistSearch(),
+		MDBListAccountLists:       features.Imports && mdblistAccountLists,
+		MDBListConnectable:        features.Imports && mdblistConnectable,
+		ScheduleTimeZone:          reg.scheduleTimeZone(),
+		SyncScheduleEditable:      features.Imports,
+		ContainsItem:              true,
+		PreviewPosters:            true,
+		PosterCollages:            v.PosterCollages && features.Artwork,
 	}}, nil
 }
 
@@ -574,30 +703,9 @@ func (reg *Registry) createCollection(ctx context.Context, in *PersonalCollectio
 	if p != nil {
 		return nil, p
 	}
-	if p := rejectNonNullableNulls(in.RawBody, nil); p != nil {
+	req, p := personalCollectionCreateRequest(in.Body, in.RawBody)
+	if p != nil {
 		return nil, p
-	}
-	b := in.Body
-	req := handlers.PersonalCollectionCreateRequest{
-		Name:                   b.Name,
-		QueryDefinition:        b.QueryDefinition,
-		SortConfig:             b.SortConfig,
-		DisplayQueryDefinition: b.DisplayQueryDefinition,
-	}
-	if b.CollectionType != nil {
-		req.CollectionType = *b.CollectionType
-	}
-	if b.IsShared != nil {
-		req.IsShared = *b.IsShared
-	}
-	if b.AllowedProfileIDs != nil {
-		req.AllowedProfileIDs = stringsOfIDs(*b.AllowedProfileIDs)
-	}
-	if b.IncludeInServerCollections != nil {
-		req.IncludeInServerCollections = *b.IncludeInServerCollections
-	}
-	if b.PosterSourceURL != nil {
-		req.PosterSourceURL = *b.PosterSourceURL
 	}
 	view, err := svc.CreatePersonalCollection(ctx, handlers.PersonalCollectionCreateCommand{
 		UserID: userID, ProfileID: profileFrom(ctx), Request: req,
@@ -614,20 +722,23 @@ func (reg *Registry) reorderCollections(ctx context.Context, in *CollectionOrder
 	if p != nil {
 		return nil, p
 	}
-	group := ""
-	var groupID *string
 	if in.Body.GroupID != nil {
-		group = string(*in.Body.GroupID)
-		groupID = &group
+		return nil, collectionGroupScopeProblem(locationBody + ".group_id")
 	}
-	guarded, _, p := reg.prepareCollectionGuard(ctx, "order", group, CollectionPreconditions{IfMatch: in.IfMatch, IfNoneMatch: in.IfNoneMatch})
+	guarded, _, p := reg.prepareCollectionGuard(ctx, "order", "", CollectionPreconditions{IfMatch: in.IfMatch, IfNoneMatch: in.IfNoneMatch})
 	if p != nil {
 		return nil, p
 	}
-	if err := svc.ReorderPersonalCollections(guarded, claimsFrom(ctx).UserID, profileFrom(ctx), groupID, stringsOfIDs(in.Body.OrderedIDs)); err != nil {
-		return nil, reg.guardedCollectionError(ctx, "order", group, err)
+	if err := svc.ReorderPersonalCollections(guarded, claimsFrom(ctx).UserID, profileFrom(ctx), stringsOfIDs(in.Body.OrderedIDs)); err != nil {
+		return nil, reg.guardedCollectionError(ctx, "order", "", err)
 	}
-	return reg.getCollectionOrder(ctx, &CollectionOrderReadInput{GroupID: group})
+	return reg.getCollectionOrder(ctx, &CollectionOrderReadInput{})
+}
+
+// collectionGroupScopeProblem refuses a group-scoped collection order: each
+// profile has one flat order of its own collections.
+func collectionGroupScopeProblem(location string) *Problem {
+	return validationProblem(location, codeInvalid, "Personal collection groups are not supported; omit group_id.")
 }
 
 func (reg *Registry) createCollectionGroup(ctx context.Context, in *CollectionGroupCreateInput) (*CollectionGroupCreatedOutput, error) {
@@ -727,9 +838,15 @@ func collectionSyncResultOf(r *usercollections.SyncResult) *CollectionSyncResult
 }
 
 func importOutput(view handlers.UserImportView) *CollectionImportOutput {
+	return importOutputAt(Prefix+"/collections/", view)
+}
+
+// importOutputAt is importOutput with the created collection's Location under
+// base.
+func importOutputAt(base string, view handlers.UserImportView) *CollectionImportOutput {
 	c := personalCollectionOf(view.Collection)
 	return &CollectionImportOutput{
-		Location: Prefix + "/collections/" + string(c.ID),
+		Location: base + string(c.ID),
 		Body:     CollectionImportResult{Collection: c, Sync: collectionSyncResultOf(view.Sync)},
 	}
 }
@@ -763,16 +880,9 @@ func (reg *Registry) importTMDBCollection(ctx context.Context, in *TMDBCollectio
 	if p != nil {
 		return nil, p
 	}
-	shared, p := importSharedFields(in.Body.CollectionImportBase)
+	req, p := tmdbImportRequest(in.Body)
 	if p != nil {
 		return nil, p
-	}
-	req := handlers.UserImportTMDBRequest{UserImportSharedFields: shared, Preset: in.Body.Preset}
-	if in.Body.MediaType != nil {
-		req.MediaType = *in.Body.MediaType
-	}
-	if in.Body.TimeWindow != nil {
-		req.TimeWindow = *in.Body.TimeWindow
 	}
 	view, err := svc.ImportTMDB(ctx, userID, profileFrom(ctx), req)
 	if err != nil {
@@ -781,7 +891,7 @@ func (reg *Registry) importTMDBCollection(ctx context.Context, in *TMDBCollectio
 	return importOutput(view), nil
 }
 
-func (reg *Registry) importTraktCollection(ctx context.Context, in *TraktCollectionImportInput) (*CollectionImportOutput, error) {
+func (reg *Registry) importTMDBListCollection(ctx context.Context, in *TMDBListCollectionImportInput) (*CollectionImportOutput, error) {
 	svc, p := reg.collectionImports()
 	if p != nil {
 		return nil, p
@@ -794,11 +904,7 @@ func (reg *Registry) importTraktCollection(ctx context.Context, in *TraktCollect
 	if p != nil {
 		return nil, p
 	}
-	req := handlers.UserImportTraktRequest{UserImportSharedFields: shared, Preset: in.Body.Preset}
-	if in.Body.MediaType != nil {
-		req.MediaType = *in.Body.MediaType
-	}
-	view, err := svc.ImportTrakt(ctx, userID, profileFrom(ctx), req)
+	view, err := svc.ImportTMDBList(ctx, userID, profileFrom(ctx), handlers.UserImportTMDBListRequest{UserImportSharedFields: shared, URL: in.Body.URL})
 	if err != nil {
 		return nil, collectionProblem(err)
 	}

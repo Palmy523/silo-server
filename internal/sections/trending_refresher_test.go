@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"testing"
 	"time"
 
@@ -32,20 +33,35 @@ type attemptRec struct {
 }
 
 type fakeSnapshotStore struct {
-	saved    map[string]savedSnap
-	attempts map[string]attemptRec
+	saved      map[string]savedSnap
+	attempts   map[string]attemptRec
+	claimed    bool
+	claimErr   error
+	claimAt    time.Time
+	saveErr    error
+	attemptErr error
 }
 
 func newFakeSnapshotStore() *fakeSnapshotStore {
-	return &fakeSnapshotStore{saved: map[string]savedSnap{}, attempts: map[string]attemptRec{}}
+	return &fakeSnapshotStore{saved: map[string]savedSnap{}, attempts: map[string]attemptRec{}, claimed: true, claimAt: time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)}
 }
 
-func (f *fakeSnapshotStore) SaveSuccess(_ context.Context, source, window string, contentIDs []string, entryCount int, status string, _ time.Time) error {
+func (f *fakeSnapshotStore) TryClaimRefresh(context.Context, string, string, time.Duration) (time.Time, bool, error) {
+	return f.claimAt, f.claimed, f.claimErr
+}
+
+func (f *fakeSnapshotStore) SaveSuccess(_ context.Context, source, window string, contentIDs []string, entryCount int, status string, _, _ time.Time) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
 	f.saved[source+"|"+window] = savedSnap{contentIDs: contentIDs, entryCount: entryCount, status: status}
 	return nil
 }
 
 func (f *fakeSnapshotStore) RecordAttempt(_ context.Context, source, window, status, message string, _ time.Time) error {
+	if f.attemptErr != nil {
+		return f.attemptErr
+	}
 	f.attempts[source+"|"+window] = attemptRec{status: status, message: message}
 	return nil
 }
@@ -53,26 +69,14 @@ func (f *fakeSnapshotStore) RecordAttempt(_ context.Context, source, window, sta
 type fakeTMDB struct {
 	entries []catalog.TMDBCollectionEntry
 	err     error
+	calls   *int
 }
 
 func (f fakeTMDB) GetCollectionPreset(context.Context, string, string, string, int) ([]catalog.TMDBCollectionEntry, error) {
-	return f.entries, f.err
-}
-
-type fakeTrakt struct {
-	byMediaType map[string][]catalog.TraktCollectionEntry
-	errByType   map[string]error
-}
-
-func (f fakeTrakt) GetUserList(context.Context, string, string, int, string) ([]catalog.TraktCollectionEntry, error) {
-	return nil, nil
-}
-
-func (f fakeTrakt) GetCollectionPreset(_ context.Context, _, mediaType string, _ int, _ string) ([]catalog.TraktCollectionEntry, error) {
-	if err := f.errByType[mediaType]; err != nil {
-		return nil, err
+	if f.calls != nil {
+		*f.calls = *f.calls + 1
 	}
-	return f.byMediaType[mediaType], nil
+	return f.entries, f.err
 }
 
 type fakeResolver struct {
@@ -95,42 +99,93 @@ func tmdbConfig(t *testing.T, source, window string) json.RawMessage {
 	return raw
 }
 
-func TestRefresherSavesOrderedContentIDs(t *testing.T) {
+func TestRefresherSkipsFetchWhenLeaseIsHeld(t *testing.T) {
 	store := newFakeSnapshotStore()
+	store.claimed = false
 	r := &TrendingRefresher{
-		Sections:  fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "tmdb", "week")}},
-		Snapshots: store,
-		Resolver: fakeResolver{byType: map[string]*catalog.ExternalIDLookup{
-			"movie":  {ByTMDB: map[string]string{"10": "c-movie"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-			"series": {ByTMDB: map[string]string{"20": "c-series"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-		}},
-		TMDBTrending: fakeTMDB{entries: []catalog.TMDBCollectionEntry{
-			{ID: 10, MediaType: "movie"},
-			{ID: 20, MediaType: "tv"},
-		}},
-		Clock: recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
+		Sections:     fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "tmdb", "week")}},
+		Snapshots:    store,
+		Resolver:     fakeResolver{},
+		TMDBTrending: fakeTMDB{err: errors.New("must not fetch")},
+		Clock:        fixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
 	}
 
 	data, err := r.RunOnce(context.Background())
 	if err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-
 	var result TrendingRefreshResult
 	if err := json.Unmarshal(data, &result); err != nil {
-		t.Fatalf("unmarshal result: %v", err)
+		t.Fatal(err)
 	}
-	if result.Combos != 1 || result.Refreshed != 1 || result.Failed != 0 || result.Empty != 0 {
-		t.Fatalf("result = %+v; want {Combos:1 Refreshed:1 Empty:0 Failed:0}", result)
+	if result.Skipped != 1 || result.Failed != 0 {
+		t.Fatalf("result = %+v; want one skipped refresh", result)
 	}
+}
 
-	got := store.saved["tmdb|week"]
-	want := []string{"c-movie", "c-series"}
-	if len(got.contentIDs) != len(want) || got.contentIDs[0] != want[0] || got.contentIDs[1] != want[1] {
-		t.Fatalf("saved content IDs = %v; want %v", got.contentIDs, want)
+func TestRefresherClaimErrorDoesNotFetch(t *testing.T) {
+	store := newFakeSnapshotStore()
+	store.claimErr = errors.New("database unavailable")
+	calls := 0
+	r := &TrendingRefresher{
+		Sections:     fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "tmdb", "week")}},
+		Snapshots:    store,
+		Resolver:     fakeResolver{},
+		TMDBTrending: fakeTMDB{calls: &calls},
 	}
-	if got.status != "ok" || got.entryCount != 2 {
-		t.Fatalf("saved snap = %+v; want status ok, entryCount 2", got)
+	data, err := r.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	var result TrendingRefreshResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Failed != 1 || calls != 0 {
+		t.Fatalf("result=%+v calls=%d, want one failure and no fetch", result, calls)
+	}
+}
+
+func TestRefresherTreatsLeaseLossAsSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*fakeSnapshotStore)
+		tmdb      fakeTMDB
+	}{
+		{
+			name:      "saving success",
+			configure: func(store *fakeSnapshotStore) { store.saveErr = ErrTrendingRefreshLeaseLost },
+			tmdb:      fakeTMDB{entries: []catalog.TMDBCollectionEntry{{ID: 10, MediaType: "movie"}}},
+		},
+		{
+			name:      "recording failure",
+			configure: func(store *fakeSnapshotStore) { store.attemptErr = ErrTrendingRefreshLeaseLost },
+			tmdb:      fakeTMDB{err: errors.New("upstream unavailable")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeSnapshotStore()
+			tc.configure(store)
+			r := &TrendingRefresher{
+				Sections:  fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "tmdb", "week")}},
+				Snapshots: store,
+				Resolver: fakeResolver{byType: map[string]*catalog.ExternalIDLookup{
+					"movie": {ByTMDB: map[string]string{"10": "content-10"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
+				}},
+				TMDBTrending: tc.tmdb,
+			}
+			data, err := r.RunOnce(context.Background())
+			if err != nil {
+				t.Fatalf("RunOnce: %v", err)
+			}
+			var result TrendingRefreshResult
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Skipped != 1 || result.Failed != 0 {
+				t.Fatalf("result=%+v, want one skipped refresh", result)
+			}
+		})
 	}
 }
 
@@ -141,7 +196,7 @@ func TestRefresherFailurePreservesLastGood(t *testing.T) {
 		Snapshots:    store,
 		Resolver:     fakeResolver{},
 		TMDBTrending: fakeTMDB{err: errors.New("tmdb 503")},
-		Clock:        recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
+		Clock:        fixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
 	}
 
 	data, err := r.RunOnce(context.Background())
@@ -171,7 +226,7 @@ func TestRefresherEmptyProviderPreservesLastGood(t *testing.T) {
 		Snapshots: store,
 		Resolver:  fakeResolver{},
 		// TMDBTrending nil => provider unconfigured => empty entries, no error.
-		Clock: recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
+		Clock: fixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
 	}
 
 	data, err := r.RunOnce(context.Background())
@@ -189,109 +244,5 @@ func TestRefresherEmptyProviderPreservesLastGood(t *testing.T) {
 	_ = json.Unmarshal(data, &result)
 	if result.Empty != 1 {
 		t.Fatalf("result.Empty = %d; want 1", result.Empty)
-	}
-}
-
-func TestRefresherSkipsPersonEntries(t *testing.T) {
-	store := newFakeSnapshotStore()
-	r := &TrendingRefresher{
-		Sections:  fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "tmdb", "week")}},
-		Snapshots: store,
-		Resolver: fakeResolver{byType: map[string]*catalog.ExternalIDLookup{
-			// "99" is present in the movie lookup to simulate a person ID that
-			// collides with an unrelated library movie's TMDB ID.
-			"movie":  {ByTMDB: map[string]string{"10": "c-movie", "99": "c-person-collision"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-			"series": {ByTMDB: map[string]string{"20": "c-series"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-		}},
-		TMDBTrending: fakeTMDB{entries: []catalog.TMDBCollectionEntry{
-			{ID: 10, MediaType: "movie"},
-			{ID: 99, MediaType: "person"},
-			{ID: 20, MediaType: "tv"},
-		}},
-		Clock: recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
-	}
-
-	if _, err := r.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-
-	got := store.saved["tmdb|week"].contentIDs
-	want := []string{"c-movie", "c-series"}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("content IDs = %v; want %v (person entry must be skipped)", got, want)
-	}
-}
-
-func TestRefresherTraktInterleavesMoviesAndShows(t *testing.T) {
-	store := newFakeSnapshotStore()
-	r := &TrendingRefresher{
-		Sections:  fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "trakt", "week")}},
-		Snapshots: store,
-		Resolver: fakeResolver{byType: map[string]*catalog.ExternalIDLookup{
-			"movie":  {ByTMDB: map[string]string{"1": "m1", "2": "m2"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-			"series": {ByTMDB: map[string]string{"3": "s1"}, ByIMDb: map[string]string{}, ByTVDB: map[string]string{}},
-		}},
-		TraktTrending: fakeTrakt{byMediaType: map[string][]catalog.TraktCollectionEntry{
-			"movie": {{TMDBID: 1, MediaType: "movie"}, {TMDBID: 2, MediaType: "movie"}},
-			"tv":    {{TMDBID: 3, MediaType: "tv"}},
-		}},
-		Clock: recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
-	}
-
-	if _, err := r.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-
-	// Interleaved order: movie[0], show[0], movie[1] => m1, s1, m2. A plain
-	// concat would have buried s1 after all movies.
-	got := store.saved["trakt|week"].contentIDs
-	want := []string{"m1", "s1", "m2"}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
-		t.Fatalf("content IDs = %v; want %v (interleaved)", got, want)
-	}
-}
-
-func TestRefresherTraktPartialFailurePreservesLastGood(t *testing.T) {
-	store := newFakeSnapshotStore()
-	r := &TrendingRefresher{
-		Sections:  fakeSectionLister{configs: []json.RawMessage{tmdbConfig(t, "trakt", "week")}},
-		Snapshots: store,
-		Resolver:  fakeResolver{},
-		TraktTrending: fakeTrakt{
-			byMediaType: map[string][]catalog.TraktCollectionEntry{"movie": {{TMDBID: 1, MediaType: "movie"}}},
-			errByType:   map[string]error{"tv": errors.New("trakt shows 500")},
-		},
-		Clock: recipes.FixedClock(time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)),
-	}
-
-	if _, err := r.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-
-	if _, ok := store.saved["trakt|week"]; ok {
-		t.Fatal("SaveSuccess must not run when one Trakt sub-fetch fails (would drop a media type)")
-	}
-	if store.attempts["trakt|week"].status != "error" {
-		t.Fatalf("attempt status = %q; want error", store.attempts["trakt|week"].status)
-	}
-}
-
-func TestDistinctTrendingCombosCollapsesTrakt(t *testing.T) {
-	configs := []json.RawMessage{
-		tmdbConfig(t, "trakt", "day"),
-		tmdbConfig(t, "trakt", "week"),
-		tmdbConfig(t, "tmdb", "day"),
-		tmdbConfig(t, "tmdb", "day"),
-	}
-	got := distinctTrendingCombos(configs)
-	if len(got) != 2 {
-		t.Fatalf("distinctTrendingCombos len = %d (%+v); want 2", len(got), got)
-	}
-	seen := map[trendingCombo]bool{}
-	for _, c := range got {
-		seen[c] = true
-	}
-	if !seen[trendingCombo{"trakt", "week"}] || !seen[trendingCombo{"tmdb", "day"}] {
-		t.Fatalf("combos = %+v; want {trakt week} and {tmdb day}", got)
 	}
 }

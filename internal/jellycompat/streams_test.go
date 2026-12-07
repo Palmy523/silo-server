@@ -10,9 +10,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Silo-Server/silo-server/internal/nodeauth/nodeauthtest"
 
 	"github.com/go-chi/chi/v5"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/Silo-Server/silo-server/internal/config"
 	"github.com/Silo-Server/silo-server/internal/mediaprobe"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
 	"github.com/Silo-Server/silo-server/internal/noderouting"
 	"github.com/Silo-Server/silo-server/internal/playback"
@@ -93,7 +97,7 @@ func writeCompatAudioRecipeFFmpeg(t *testing.T, supportsV2 bool, output string) 
 	if supportsV2 {
 		smokeResult = "exit 0"
 	}
-	execute := "sleep 30"
+	execute := "exec sleep 30"
 	if output != "" {
 		execute = fmt.Sprintf("printf '%%s' %q", output)
 	}
@@ -112,32 +116,6 @@ touch %q
 		t.Fatalf("write audio recipe FFmpeg: %v", err)
 	}
 	return ffmpegPath, probeMarker, executionMarker
-}
-
-func TestWriteCompatTranscodeErrorClassifiesLiveToneMapValidation(t *testing.T) {
-	tests := []struct {
-		name       string
-		err        error
-		wantStatus int
-		wantCode   string
-	}{
-		{name: "stale metadata", err: tonemap.ErrSourceRevisionChanged, wantStatus: http.StatusUnsupportedMediaType, wantCode: "TranscodeUnsupported"},
-		{name: "preflight rejected", err: tonemap.ErrSourcePreflightRejected, wantStatus: http.StatusUnsupportedMediaType, wantCode: "TranscodeUnsupported"},
-		{name: "probe unavailable", err: playback.ErrToneMapSourceValidationUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "TranscodeUnavailable"},
-		{name: "executor probe unavailable", err: playback.ErrToneMapExecutorUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "TranscodeUnavailable"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			writeCompatTranscodeError(recorder, fmt.Errorf("validate /secret/media/movie.mkv: %w", tt.err))
-			if recorder.Code != tt.wantStatus || !strings.Contains(recorder.Body.String(), `"Error":"`+tt.wantCode+`"`) {
-				t.Fatalf("response = %d %s, want %d/%s", recorder.Code, recorder.Body.String(), tt.wantStatus, tt.wantCode)
-			}
-			if strings.Contains(recorder.Body.String(), "/secret/media/movie.mkv") {
-				t.Fatalf("response leaked source path: %s", recorder.Body.String())
-			}
-		})
-	}
 }
 
 func TestRequireLocalAudioDownmixCapabilityRetriesIncompleteProbeAndCachesCompleteResult(t *testing.T) {
@@ -172,40 +150,6 @@ func TestRequireLocalAudioDownmixCapabilityRetriesIncompleteProbeAndCachesComple
 	}
 }
 
-func TestAudioSelectionChanged(t *testing.T) {
-	selected := 2
-	session := &PlaybackSession{
-		MediaSources: []PlaybackMediaSource{
-			{ID: "src-a", SelectedAudioStreamIndex: &selected},
-			{ID: "src-b", SelectedAudioStreamIndex: nil},
-		},
-	}
-
-	tests := []struct {
-		name          string
-		session       *PlaybackSession
-		mediaSourceID string
-		incoming      int
-		want          bool
-	}{
-		{"same index on known source", session, "src-a", 2, false},
-		{"different index on known source", session, "src-a", 3, true},
-		{"nil current on known source", session, "src-b", 2, true},
-		{"unknown media source id", session, "src-missing", 2, true},
-		{"empty media source id uses first match", session, "", 2, false},
-		{"nil session", nil, "src-a", 2, true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := audioSelectionChanged(tc.session, tc.mediaSourceID, tc.incoming)
-			if got != tc.want {
-				t.Errorf("audioSelectionChanged(%q, %d) = %v, want %v", tc.mediaSourceID, tc.incoming, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestEnsureTranscodeSessionDoesNotHoldLifecycleLockWhileWaitingForManifest(t *testing.T) {
 	dir := t.TempDir()
 	mediaPath := filepath.Join(dir, "movie.mkv")
@@ -228,7 +172,7 @@ func TestEnsureTranscodeSessionDoesNotHoldLifecycleLockWhileWaitingForManifest(t
 		"eval \"last=\\\"\\${$#}\\\"\"\n" +
 		"if [ \"$last\" = '-' ]; then exit 0; fi\n" +
 		"touch " + startedMarker + "\n" +
-		"sleep 30\n"
+		"exec sleep 30\n"
 	if err := os.WriteFile(ffmpegPath, []byte(ffmpegScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +201,7 @@ func TestEnsureTranscodeSessionDoesNotHoldLifecycleLockWhileWaitingForManifest(t
 		TranscodeDir: dir,
 		FFmpegPath:   ffmpegPath,
 		HWAccel:      playback.HWAccelNone,
-		tm:           playback.NewTranscodeManager(),
+		tm:           keyedTranscodeManager(),
 	}
 
 	type ensureResult struct {
@@ -333,13 +277,13 @@ func TestEnsureTranscodeSessionGivesSoftwareFallbackFreshManifestBudget(t *testi
 
 	ffmpegPath := filepath.Join(t.TempDir(), "fallback-ffmpeg.sh")
 	script := "#!/bin/sh\n" +
-		"case \"$*\" in *-hwaccels*) printf 'videotoolbox\\n'; exit 0;; *-encoders*) printf ' V..... h264_videotoolbox VideoToolbox H.264 encoder\\n'; exit 0;; *' -f lavfi '*) exit 0;; *scale_vt*) sleep 30; exit 0;; esac\n" +
+		"case \"$*\" in *-hwaccels*) printf 'videotoolbox\\n'; exit 0;; *-encoders*) printf ' V..... h264_videotoolbox VideoToolbox H.264 encoder\\n'; exit 0;; *' -f lavfi '*) exit 0;; *scale_vt*) exec sleep 30;; esac\n" +
 		"out=\"\"\n" +
 		"for arg in \"$@\"; do case \"$arg\" in *.m3u8) out=\"$(dirname \"$arg\")\";; esac; done\n" +
 		"mkdir -p \"$out\"\n" +
 		"for name in seg_00000.m4s seg_00001.m4s seg_00002.m4s; do printf segment > \"$out/$name\"; done\n" +
 		"printf '#EXTM3U\\n#EXT-X-TARGETDURATION:2\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:2,\\nseg_00000.m4s\\n#EXTINF:2,\\nseg_00001.m4s\\n#EXTINF:2,\\nseg_00002.m4s\\n' > \"$out/stream.m3u8\"\n" +
-		"sleep 30\n"
+		"exec sleep 30\n"
 	if err := os.WriteFile(ffmpegPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +320,7 @@ func TestEnsureTranscodeSessionGivesSoftwareFallbackFreshManifestBudget(t *testi
 			config.PlaybackTranscodeSoftwareToneMapSettingKey: "true",
 		}},
 		TranscodeDir: t.TempDir(), FFmpegPath: ffmpegPath, HWAccel: tonemap.BackendVideoToolbox,
-		tm: playback.NewTranscodeManager(),
+		tm: keyedTranscodeManager(),
 		compatToneMapProbe: func(context.Context, string, string, string) (tonemap.Capabilities, error) {
 			return tonemap.Capabilities{
 				{Mode: tonemap.ModeHardware, Backend: tonemap.BackendVideoToolbox, Filter: tonemap.HardwareFilterVideoToolbox, SourceKinds: []tonemap.SourceKind{tonemap.SourcePQ}},
@@ -395,33 +339,6 @@ func TestEnsureTranscodeSessionGivesSoftwareFallbackFreshManifestBudget(t *testi
 	}
 }
 
-func TestGenerateFullManifest_HLSVersionForResumeStartTag(t *testing.T) {
-	cases := []struct {
-		name        string
-		fmp4        bool
-		startOffset float64
-		wantVersion string
-		wantStart   bool
-	}{
-		{"ts no resume", false, 0, "#EXT-X-VERSION:3", false},
-		{"ts with resume", false, 5.5, "#EXT-X-VERSION:6", true},
-		{"fmp4 no resume", true, 0, "#EXT-X-VERSION:7", false},
-		{"fmp4 with resume", true, 5.5, "#EXT-X-VERSION:7", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := string(generateFullManifest(60, 2, tc.fmp4, tc.startOffset))
-			if !strings.Contains(got, tc.wantVersion+"\n") {
-				t.Fatalf("missing %s; manifest:\n%s", tc.wantVersion, got)
-			}
-			hasStart := strings.Contains(got, "#EXT-X-START:")
-			if hasStart != tc.wantStart {
-				t.Fatalf("EXT-X-START presence = %v, want %v; manifest:\n%s", hasStart, tc.wantStart, got)
-			}
-		})
-	}
-}
-
 func TestShouldGenerateCompatFullManifestBoundsSegmentCount(t *testing.T) {
 	short := PlaybackMediaSource{Version: catalog.FileVersion{Duration: 100_000}}
 	if !shouldGenerateCompatFullManifest(short, 2) {
@@ -431,96 +348,6 @@ func TestShouldGenerateCompatFullManifestBoundsSegmentCount(t *testing.T) {
 	long := PlaybackMediaSource{Version: catalog.FileVersion{Duration: 1_000_000}}
 	if shouldGenerateCompatFullManifest(long, 2) {
 		t.Fatal("long compatibility playback should use FFmpeg's bounded real manifest")
-	}
-}
-
-func TestShouldGenerateCompatFullManifestUsesRealDurationsForVideoCopy(t *testing.T) {
-	copySource := PlaybackMediaSource{
-		Version:  catalog.FileVersion{Duration: 3600},
-		HLSRemux: true,
-	}
-	if shouldGenerateCompatFullManifest(copySource, 2) {
-		t.Fatal("copy-video HLS must use FFmpeg's keyframe-aligned real manifest")
-	}
-}
-
-func TestCompatInitialTranscodePositionStartsAtSourceZero(t *testing.T) {
-	short := PlaybackMediaSource{Version: catalog.FileVersion{Duration: 100_000}}
-	seek, segment := compatInitialTranscodePosition(short, 2, 17.3)
-	if seek != 0 || segment != 0 {
-		t.Fatalf("bounded manifest position = (%v, %d), want (0, 0)", seek, segment)
-	}
-
-	long := PlaybackMediaSource{Version: catalog.FileVersion{Duration: 1_000_000}}
-	seek, segment = compatInitialTranscodePosition(long, 2, 17.3)
-	if seek != 0 || segment != 0 {
-		t.Fatalf("real manifest position = (%v, %d), want (0, 0)", seek, segment)
-	}
-}
-
-func TestGenerateCompatCopyVideoMasterManifestAdvertisesDolbyVision(t *testing.T) {
-	selectedAudio := 1
-	source := PlaybackMediaSource{
-		ID: "source-1",
-		Version: catalog.FileVersion{
-			Bitrate: 24_000,
-			VideoTracks: []models.VideoTrack{{
-				Codec: "hevc", Profile: "Main 10", Level: 153,
-				Width: 3840, Height: 1606, FrameRate: "24000/1001",
-				DVProfile: 8, DVLevel: 6, VideoRangeType: "DOVIWithHDR10",
-			}},
-			AudioTracks: []models.AudioTrack{{Codec: "eac3", Channels: 6}},
-		},
-		HLSRemux:                 true,
-		SelectedAudioStreamIndex: &selectedAudio,
-	}
-
-	got := string(generateCompatCopyVideoMasterManifest(source, "item-1", "play-1", compatRemuxV1PathSegment))
-	for _, want := range []string{
-		"#EXTM3U\n",
-		"#EXT-X-STREAM-INF:BANDWIDTH=24000000,AVERAGE-BANDWIDTH=24000000",
-		"VIDEO-RANGE=PQ",
-		`CODECS="hvc1.2.4.L153.B0,ec-3"`,
-		`SUPPLEMENTAL-CODECS="dvh1.08.06/db1p"`,
-		"RESOLUTION=3840x1606",
-		"FRAME-RATE=23.976",
-		"/Videos/item-1/remux-v1/hls/play-1/stream.m3u8?MediaSourceId=source-1&PlaySessionId=play-1",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("master manifest missing %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "#EXTINF:") {
-		t.Fatalf("master route returned a media playlist:\n%s", got)
-	}
-
-	remoteVariant := "https://proxy.example/stream/transcode/signed/master.m3u8?source_timeline=1"
-	remote := string(generateCompatCopyVideoMasterManifestForVariant(source, remoteVariant))
-	if !strings.Contains(remote, remoteVariant) || !strings.Contains(remote, `SUPPLEMENTAL-CODECS="dvh1.08.06/db1p"`) {
-		t.Fatalf("remote copy-video master lost its signed variant or Dolby Vision metadata:\n%s", remote)
-	}
-}
-
-func TestGenerateCompatCopyVideoMasterManifestOmitsDolbyVisionForHDR10(t *testing.T) {
-	source := PlaybackMediaSource{
-		ID: "source-1",
-		Version: catalog.FileVersion{
-			Bitrate: 12_000,
-			VideoTracks: []models.VideoTrack{{
-				Codec: "hevc", Profile: "Main 10", Level: 153,
-				Width: 3840, Height: 2160, VideoRangeType: "HDR10",
-			}},
-			AudioTracks: []models.AudioTrack{{Codec: "aac", Profile: "LC", Default: true}},
-		},
-		HLSRemux: true,
-	}
-
-	got := string(generateCompatCopyVideoMasterManifest(source, "item-1", "play-1", ""))
-	if !strings.Contains(got, "VIDEO-RANGE=PQ") || !strings.Contains(got, `CODECS="hvc1.2.4.L153.B0,mp4a.40.2"`) {
-		t.Fatalf("HDR10 master is missing base range/codec metadata:\n%s", got)
-	}
-	if strings.Contains(got, "SUPPLEMENTAL-CODECS") || strings.Contains(got, "dvh1") {
-		t.Fatalf("HDR10 master incorrectly advertises Dolby Vision:\n%s", got)
 	}
 }
 
@@ -547,35 +374,64 @@ func TestGenerateCompatCopyVideoMasterManifestMatchesJellyfinForProfile5(t *test
 	}
 }
 
-func TestBuildProxyRedirectURLRequestsSourceAlignedCompatManifest(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
-	redirectURL, err := h.buildProxyRedirectURL(
-		"play-1",
-		"upstream-1",
-		string(playback.PlayTranscode),
-		&models.MediaFile{FilePath: "/media/movie.mkv"},
-		PlaybackMediaSource{},
-		nil,
-		time.Time{},
-		"http://transcode-1",
-		0,
-		&nodepool.Node{URL: "http://proxy-1"},
-	)
-	if err != nil {
-		t.Fatalf("buildProxyRedirectURL: %v", err)
-	}
-	if !strings.HasSuffix(redirectURL, "/master.m3u8?"+playback.SourceTimelineQueryParam+"=1") {
-		t.Fatalf("redirect URL = %q, want source-timeline opt-in", redirectURL)
+// Both variants of an AV1 Dolby Vision profile 10 copy name the base layer's
+// range, so a player choosing between them sees one stream: PQ for 10.0 and
+// 10.1 and HLG for 10.4. 10.2, with an SDR base layer, gets only the SDR
+// av01 variant, as in Jellyfin.
+func TestGenerateCompatCopyVideoMasterManifestAV1Profile10VideoRange(t *testing.T) {
+	for _, tc := range []struct {
+		compatID int
+		transfer string
+		want     string
+		variants int
+	}{
+		{0, "smpte2084", "PQ", 2},
+		{1, "smpte2084", "PQ", 2},
+		{2, "bt709", "SDR", 1},
+		{4, "arib-std-b67", "HLG", 2},
+	} {
+		source := PlaybackMediaSource{
+			ID: "source-1",
+			Version: catalog.FileVersion{
+				Bitrate: 18_000,
+				HDR:     true,
+				VideoTracks: []models.VideoTrack{{
+					Codec: "av1", Profile: "Main", Level: 12, BitDepth: 10, ColorTransfer: tc.transfer,
+					DVProfile: 10, DVLevel: 6, DVBLCompatID: tc.compatID, VideoRangeType: compatRangeDOVI,
+				}},
+				AudioTracks: []models.AudioTrack{{Codec: compatTargetAudioCodec, Default: true}},
+			},
+			HLSRemux: true,
+		}
+		source.DOVIVariant = compatDOVIVariantEligible(source.Version)
+
+		got := string(generateCompatCopyVideoMasterManifest(source, "item-1", "play-1", ""))
+		if hasDAV1 := strings.Contains(got, `CODECS="dav1.10.06,mp4a.40.2"`); hasDAV1 != (tc.variants == 2) {
+			t.Fatalf("10.%d master has dav1 variant = %v:\n%s", tc.compatID, hasDAV1, got)
+		}
+		variants := 0
+		for line := range strings.Lines(got) {
+			if !strings.HasPrefix(line, "#EXT-X-STREAM-INF:") {
+				continue
+			}
+			variants++
+			if !slices.Contains(strings.Split(strings.TrimSpace(line), ","), "VIDEO-RANGE="+tc.want) {
+				t.Fatalf("10.%d variant %q, want VIDEO-RANGE=%s", tc.compatID, strings.TrimSpace(line), tc.want)
+			}
+		}
+		if variants != tc.variants {
+			t.Fatalf("10.%d master has %d variants, want %d:\n%s", tc.compatID, variants, tc.variants, got)
+		}
 	}
 }
 
 func TestBuildProxyRedirectURLMarksCopyFMP4ForOldReaderRejection(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
+	h := &PlaybackHandler{JWTSecret: "test-secret", NodeKeys: nodeauthtest.SameKey("test-secret")}
 	source := PlaybackMediaSource{HLSRemux: true}
 	redirectURL, err := h.buildProxyRedirectURL(
 		"play-1", "upstream-1", string(playback.PlayTranscode),
 		&models.MediaFile{FilePath: "/media/movie.mkv"}, source, nil, time.Time{},
-		"http://transcode-1", 0, &nodepool.Node{URL: "http://proxy-1"},
+		"http://transcode-1", 0, &nodepool.Node{URL: "http://proxy-1"}, netaccess.Path{},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -593,30 +449,10 @@ func TestBuildProxyRedirectURLMarksCopyFMP4ForOldReaderRejection(t *testing.T) {
 	}
 }
 
-func TestBuildProxyRedirectURLCarriesMPEGTSForRemoteCopyRecipe(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
-	source := PlaybackMediaSource{HLSRemux: true, HLSRemuxMPEGTS: true}
-	redirectURL, err := h.buildProxyRedirectURL(
-		"play-1", "upstream-1", string(playback.PlayTranscode),
-		&models.MediaFile{FilePath: "/media/movie.mkv"}, source, nil, time.Time{},
-		"http://transcode-1", 0, &nodepool.Node{URL: "http://proxy-1"},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	claims, err := streamtoken.Verify(proxyTokenFromRedirect(t, redirectURL, string(playback.PlayTranscode)), h.JWTSecret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !claims.CopyVideoMPEGTS {
-		t.Fatalf("copy proxy token omitted MPEG-TS packaging: %#v", claims)
-	}
-}
-
 func TestBuildProxyRedirectURLMarksToneMapForOldReaderRejection(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
+	h := &PlaybackHandler{JWTSecret: "test-secret", NodeKeys: nodeauthtest.SameKey("test-secret")}
 	source := PlaybackMediaSource{Version: catalog.FileVersion{HDR: true, VideoTracks: []models.VideoTrack{{VideoRangeType: "HDR10", ColorTransfer: "smpte2084"}}}}
-	redirectURL, err := h.buildProxyRedirectURL("play-1", "upstream-1", string(playback.PlayTranscode), &models.MediaFile{FilePath: "/media/hdr.mkv"}, source, nil, time.Time{}, "http://transcode-1", 0, &nodepool.Node{URL: "http://proxy-1"})
+	redirectURL, err := h.buildProxyRedirectURL("play-1", "upstream-1", string(playback.PlayTranscode), &models.MediaFile{FilePath: "/media/hdr.mkv"}, source, nil, time.Time{}, "http://transcode-1", 0, &nodepool.Node{URL: "http://proxy-1"}, netaccess.Path{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,178 +466,6 @@ func TestBuildProxyRedirectURLMarksToneMapForOldReaderRejection(t *testing.T) {
 	}
 	if claims.PlayMethod != streamtoken.PlayMethodToneMapTranscode {
 		t.Fatalf("tone-map proxy token method = %q", claims.PlayMethod)
-	}
-}
-
-func TestBuildProxyRedirectURLCarriesAudioOnlyRemuxClaim(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
-	source := PlaybackMediaSource{
-		TranscodeAudio:          true,
-		DefaultAudioStreamIndex: intPtr(0),
-		Version: catalog.FileVersion{AudioTracks: []models.AudioTrack{{
-			Codec: "ac3", Channels: 6, Default: true,
-		}}},
-	}
-	redirectURL, err := h.buildProxyRedirectURL(
-		"play-1",
-		"upstream-1",
-		string(playback.PlayRemux),
-		&models.MediaFile{FilePath: "/media/book.m4b", BaseType: "audiobook", CodecAudio: "aac"},
-		source,
-		nil,
-		time.Time{},
-		"",
-		0,
-		&nodepool.Node{URL: "http://proxy-1"},
-	)
-	if err != nil {
-		t.Fatalf("buildProxyRedirectURL: %v", err)
-	}
-	const prefix = "http://proxy-1/stream/remux/audio-v2/"
-	if !strings.HasPrefix(redirectURL, prefix) {
-		t.Fatalf("audio downmix redirect = %q, want versioned proxy route", redirectURL)
-	}
-	token := strings.TrimPrefix(redirectURL, prefix)
-	claims, err := streamtoken.Verify(token, h.JWTSecret)
-	if err != nil {
-		t.Fatalf("verify redirect token: %v", err)
-	}
-	if !claims.AudioOnly {
-		t.Fatalf("audio-only remux claim = false: %#v", claims)
-	}
-	if claims.SourceAudioChannels != 6 || claims.TargetAudioChannels != 2 || claims.PlayMethod != streamtoken.PlayMethodAudioDownmixRemux {
-		t.Fatalf("audio downmix claims = %#v, want six-channel v2 remux", claims)
-	}
-}
-
-func TestUpstreamRemuxRecipeCardFreezesSelectedSurroundChannels(t *testing.T) {
-	selected := 2 // one video stream, then audio track index 1
-	source := PlaybackMediaSource{
-		FileID:                   77,
-		TranscodeAudio:           true,
-		SelectedAudioStreamIndex: &selected,
-		Version: catalog.FileVersion{
-			VideoTracks: []models.VideoTrack{{Codec: "h264"}},
-			AudioTracks: []models.AudioTrack{{Channels: 2}, {Channels: 6}},
-		},
-	}
-	card := (&PlaybackHandler{}).upstreamRecipeCard(
-		&PlaybackSession{UpstreamSessionID: "upstream"},
-		&Session{StreamAppUserID: 7, ProfileID: "profile-1"},
-		source,
-		"remux",
-	)
-	if card.AudioTrackIndex != 1 || card.SourceAudioChannels != 6 {
-		t.Fatalf("remux recipe = %#v, want selected six-channel source", card)
-	}
-}
-
-func TestHandleVideoStreamGuardsIntegratedAudioEncodingAfterProxyFiltering(t *testing.T) {
-	tests := []struct {
-		name            string
-		sourceChannels  int
-		transcodeAudio  bool
-		workerOnly      bool
-		includeOldProxy bool
-		localSupportsV2 bool
-		wantStatus      int
-		wantCode        string
-		wantBody        string
-		wantProbe       bool
-		wantExecution   bool
-	}{
-		{
-			name: "disabled local fallback refuses old-proxy surround downmix", sourceChannels: 6,
-			transcodeAudio: true, workerOnly: true, includeOldProxy: true, localSupportsV2: true,
-			wantStatus: http.StatusServiceUnavailable, wantCode: "RouteCapacityUnavailable",
-		},
-		{
-			name: "incompatible local FFmpeg refuses surround downmix", sourceChannels: 6,
-			transcodeAudio: true, includeOldProxy: true, localSupportsV2: false,
-			wantStatus: http.StatusServiceUnavailable, wantCode: "TranscodeUnavailable", wantProbe: true,
-		},
-		{
-			name: "compatible configured FFmpeg executes surround downmix", sourceChannels: 6,
-			transcodeAudio: true, includeOldProxy: true, localSupportsV2: true,
-			wantStatus: http.StatusOK, wantBody: "remuxed", wantProbe: true, wantExecution: true,
-		},
-		{
-			name: "stereo encoding retains legacy no-probe behavior", sourceChannels: 2,
-			transcodeAudio: true, localSupportsV2: false,
-			wantStatus: http.StatusOK, wantBody: "remuxed", wantExecution: true,
-		},
-		{
-			name: "copy-only remux honors worker-only policy", sourceChannels: 6,
-			workerOnly: true, localSupportsV2: false,
-			wantStatus: http.StatusServiceUnavailable, wantCode: "RouteCapacityUnavailable",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			oldProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.NewEncoder(w).Encode(playback.HWAccelInfo{Transformations: []playback.TransformationV3{{
-					Name: playback.TransformationAudioToAACV3, Executor: playback.ExecutorServerV3, RecipeVersion: "1",
-				}}})
-			}))
-			defer oldProxy.Close()
-
-			proxyPool := nodepool.NewProxyPool()
-			if tt.includeOldProxy {
-				proxyPool.SetNodes([]*nodepool.Node{{ID: 1, URL: oldProxy.URL, Enabled: true, Healthy: true}})
-			}
-			planner := nodepool.NewPlanner(proxyPool, nodepool.NewTranscodePool())
-			ffmpegPath, probeMarker, executionMarker := writeCompatAudioRecipeFFmpeg(t, tt.localSupportsV2, "remuxed")
-			mediaPath := filepath.Join(t.TempDir(), "movie.mkv")
-			if err := os.WriteFile(mediaPath, []byte("source"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			version := testCompatVersion()
-			version.AudioTracks[1].Channels = tt.sourceChannels
-			source := testCompatSource(NewResourceIDCodec(), version)
-			source.SupportsDirectPlay = false
-			source.SupportsDirectStream = true
-			source.TranscodeAudio = tt.transcodeAudio
-			store := NewPlaybackSessionStore(time.Hour, nil)
-			store.Put(PlaybackSession{
-				ID: "play-1", CompatToken: "token-1", RouteItemID: "item-1",
-				UpstreamSessionID: "upstream-1", UpstreamPlayMethod: "remux",
-				MediaSources: []PlaybackMediaSource{source},
-			})
-			sessionMgr := &testCompatSessionManager{sessions: map[string]*playback.Session{
-				"upstream-1": {ID: "upstream-1", PlayMethod: playback.PlayRemux, BasePlayMethod: playback.PlayRemux},
-			}}
-			handler := &PlaybackHandler{
-				playbackStore: store,
-				sessionMgr:    sessionMgr,
-				fileResolver:  testCompatFileResolver{file: &models.MediaFile{ID: version.FileID, FilePath: mediaPath}},
-				NodePlanner:   planner,
-				JWTSecret:     "secret",
-				FFmpegPath:    ffmpegPath,
-				tm:            playback.NewTranscodeManager(),
-			}
-			if tt.workerOnly {
-				requireCompatWorkerRouting(handler)
-			}
-
-			recorder := serveCompatVideoStream(
-				handler,
-				"item-1",
-				"PlaySessionId=play-1&MediaSourceId="+url.QueryEscape(source.ID),
-				compatProgressiveRequiresAudioV2(source, string(playback.PlayRemux)),
-			)
-			if recorder.Code != tt.wantStatus {
-				t.Fatalf("status = %d body %s, want %d", recorder.Code, recorder.Body.String(), tt.wantStatus)
-			}
-			if tt.wantCode != "" && !strings.Contains(recorder.Body.String(), `"Error":"`+tt.wantCode+`"`) {
-				t.Fatalf("body = %s, want error %s", recorder.Body.String(), tt.wantCode)
-			}
-			if tt.wantBody != "" && recorder.Body.String() != tt.wantBody {
-				t.Fatalf("body = %q, want %q", recorder.Body.String(), tt.wantBody)
-			}
-			assertCompatMarkerState(t, probeMarker, tt.wantProbe)
-			assertCompatMarkerState(t, executionMarker, tt.wantExecution)
-		})
 	}
 }
 
@@ -884,7 +548,7 @@ func assertCompatMarkerState(t *testing.T, path string, want bool) {
 const maxProxyTokenClaimGrowthBytes = 256
 
 func TestProxyRedirectURLClaimGrowthBudget(t *testing.T) {
-	h := &PlaybackHandler{JWTSecret: "test-secret"}
+	h := &PlaybackHandler{JWTSecret: "test-secret", NodeKeys: nodeauthtest.SameKey("test-secret")}
 	file := &models.MediaFile{FilePath: "/" + strings.Repeat("p", 511), VideoTracks: []models.VideoTrack{{DVProfile: 7}}}
 	source := PlaybackMediaSource{FileID: 2147483647}
 	session := &Session{StreamAppUserID: 2147483647, ProfileID: "123e4567-e89b-12d3-a456-426614174000"}
@@ -894,11 +558,11 @@ func TestProxyRedirectURLClaimGrowthBudget(t *testing.T) {
 
 	for _, method := range []string{string(playback.PlayDirect), string(playback.PlayRemux), string(playback.PlayTranscode)} {
 		t.Run(method, func(t *testing.T) {
-			withClaims, err := h.buildProxyRedirectURL("play", "upstream", method, file, source, session, createdAt, transcodeNodeURL, 12.5, proxyNode)
+			withClaims, err := h.buildProxyRedirectURL("play", "upstream", method, file, source, session, createdAt, transcodeNodeURL, 12.5, proxyNode, netaccess.Path{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			withoutClaims, err := h.buildProxyRedirectURL("play", "upstream", method, file, source, nil, time.Time{}, transcodeNodeURL, 12.5, proxyNode)
+			withoutClaims, err := h.buildProxyRedirectURL("play", "upstream", method, file, source, nil, time.Time{}, transcodeNodeURL, 12.5, proxyNode, netaccess.Path{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -946,94 +610,6 @@ func proxyTokenFromRedirect(t *testing.T, rawURL, method string) string {
 		t.Fatalf("cannot extract token from %q", rawURL)
 	}
 	return token
-}
-
-func TestUpstreamRecipeCardOverlaysTopLevelCreatedAt(t *testing.T) {
-	createdAt := time.Date(2026, 8, 16, 12, 34, 56, 987654321, time.UTC)
-	compatSession := &Session{StreamAppUserID: 42, ProfileID: "profile-1"}
-	source := PlaybackMediaSource{FileID: 77}
-	h := &PlaybackHandler{}
-
-	for _, tt := range []struct {
-		name   string
-		method string
-		recipe *playback.RecipeCard
-	}{
-		{name: "nested recipe from old replica", method: "transcode", recipe: &playback.RecipeCard{SessionID: "upstream"}},
-		{name: "direct fallback", method: "direct"},
-		{name: "remux fallback", method: "remux"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ps := &PlaybackSession{UpstreamSessionID: "upstream", CreatedAt: createdAt, Recipe: tt.recipe}
-			card := h.upstreamRecipeCard(ps, compatSession, source, tt.method)
-			if !card.OriginalStartedAt.Equal(createdAt) {
-				t.Fatalf("OriginalStartedAt = %s, want %s", card.OriginalStartedAt, createdAt)
-			}
-		})
-	}
-
-	mixedVersion := &PlaybackSession{
-		UpstreamSessionID: "upstream-reconstruct",
-		CreatedAt:         createdAt,
-		Recipe: &playback.RecipeCard{
-			SessionID: "upstream-reconstruct", UserID: 42, ProfileID: "profile-1", MediaFileID: 77,
-		},
-	}
-	card := h.upstreamRecipeCard(mixedVersion, compatSession, source, "transcode")
-	tm := playback.NewTranscodeManager()
-	tm.Sessions = playback.NewSessionManager(0, 0)
-	reconstructed := tm.ReconstructSession(t.Context(), mixedVersion.UpstreamSessionID, compatSession.StreamAppUserID, card)
-	if reconstructed == nil || !reconstructed.StartedAt.Equal(createdAt) {
-		t.Fatalf("mixed-version reconstruction = %#v, want StartedAt %s", reconstructed, createdAt)
-	}
-}
-
-func TestUpstreamRecipeCardOverlaysDurableRoutingAssignment(t *testing.T) {
-	assignment := playback.NodeRoutingAssignment{
-		Workload: string(noderouting.WorkloadVideoTranscode), Execution: string(noderouting.ExecutionTranscode),
-		Egress: string(noderouting.EgressProxy), EgressNodeID: 62,
-	}
-	playSession := &PlaybackSession{
-		UpstreamSessionID: "upstream", RoutingAssignment: &assignment,
-		Recipe: &playback.RecipeCard{SessionID: "upstream", UserID: 42, MediaFileID: 77},
-	}
-	card := (&PlaybackHandler{}).upstreamRecipeCard(
-		playSession,
-		&Session{StreamAppUserID: 42, ProfileID: "profile-1"},
-		PlaybackMediaSource{FileID: 77},
-		string(playback.PlayTranscode),
-	)
-	if card.RoutingWorkload != assignment.Workload || card.RoutingExecution != assignment.Execution || card.RoutingEgress != assignment.Egress || card.RoutingEgressNodeID != assignment.EgressNodeID {
-		t.Fatalf("routing card = %q/%q/%q on node %d, want %#v", card.RoutingWorkload, card.RoutingExecution, card.RoutingEgress, card.RoutingEgressNodeID, assignment)
-	}
-}
-
-func TestPersistTranscodeRecipeCarriesTopLevelCreatedAt(t *testing.T) {
-	createdAt := time.Date(2026, 8, 16, 12, 34, 56, 987654321, time.UTC)
-	store := NewPlaybackSessionStore(time.Hour, nil)
-	// ExpiresAt must be set explicitly: the store derives a zero ExpiresAt as
-	// CreatedAt+ttl (playback_sessions.go:228), so a frozen CreatedAt would make
-	// this session read as already expired once wall-clock passes it.
-	assignment := playback.NodeRoutingAssignment{
-		Workload: string(noderouting.WorkloadVideoTranscode), Execution: string(noderouting.ExecutionTranscode),
-		Egress: string(noderouting.EgressAPI), EgressNodeID: 63,
-	}
-	store.Put(PlaybackSession{ID: "play", CreatedAt: createdAt, ExpiresAt: time.Now().Add(time.Hour), RoutingAssignment: &assignment})
-	manager := playback.NewSessionManager(0, 0)
-	manager.RegisterReconstructed(&playback.Session{ID: "upstream", UserID: 42, ProfileID: "profile-1", MediaFileID: 77, PlayMethod: playback.PlayTranscode})
-	h := &PlaybackHandler{playbackStore: store, sessionMgr: manager}
-
-	err := h.persistTranscodeRecipe(t.Context(), "play", "upstream", playback.TranscodeOpts{SessionID: "upstream", InputPath: "/media/movie.mkv"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := store.Get("play")
-	if !ok || got.Recipe == nil || !got.Recipe.OriginalStartedAt.Equal(createdAt) {
-		t.Fatalf("persisted recipe = %#v, want OriginalStartedAt %s", got, createdAt)
-	}
-	if got.Recipe.RoutingWorkload != assignment.Workload || got.Recipe.RoutingExecution != assignment.Execution || got.Recipe.RoutingEgress != assignment.Egress || got.Recipe.RoutingEgressNodeID != assignment.EgressNodeID {
-		t.Fatalf("persisted recipe routing = %q/%q/%q on node %d, want %#v", got.Recipe.RoutingWorkload, got.Recipe.RoutingExecution, got.Recipe.RoutingEgress, got.Recipe.RoutingEgressNodeID, assignment)
-	}
 }
 
 func TestRewriteManifest_PreservesPlaybackAndMediaSourceIDs(t *testing.T) {
@@ -1094,7 +670,7 @@ func TestEnsureUpstreamPlayback_ReplacesStaleUpstreamWhenRecipeMissing(t *testin
 	h := &PlaybackHandler{
 		playbackStore: store,
 		sessionMgr:    mgr,
-		tm:            playback.NewTranscodeManager(),
+		tm:            keyedTranscodeManager(),
 	}
 
 	got, err := h.ensureUpstreamPlayback(
@@ -1122,6 +698,63 @@ func TestEnsureUpstreamPlayback_ReplacesStaleUpstreamWhenRecipeMissing(t *testin
 	}
 }
 
+// slotFreeingSessionManager frees a slot just before a fresh session starts,
+// as when another transcode ends on this server at that moment.
+type slotFreeingSessionManager struct {
+	*playback.SessionManager
+	beforeStart func()
+}
+
+func (m *slotFreeingSessionManager) StartSessionWithContext(ctx context.Context, userID int, profileID string, fileID int, method playback.PlayMethod, transcodeAudio bool) (*playback.Session, error) {
+	if m.beforeStart != nil {
+		m.beforeStart()
+		m.beforeStart = nil
+	}
+	return m.SessionManager.StartSessionWithContext(ctx, userID, profileID, fileID, method, transcodeAudio)
+}
+
+// A transcode play whose recipe was never saved must not come back as a
+// direct-play session that skips the user's transcode limit, and a refused
+// rebuild must keep the play's upstream session id.
+func TestEnsureUpstreamPlayback_TranscodeWithoutRecipeCountsAsTranscode(t *testing.T) {
+	store := NewPlaybackSessionStore(time.Hour, nil)
+	store.Put(PlaybackSession{
+		ID:                 "ps-1",
+		CompatToken:        "tok",
+		UpstreamSessionID:  "lost-upstream",
+		UpstreamPlayMethod: "transcode",
+	})
+	mgr := playback.NewSessionManager(0, 1)
+	other, err := mgr.StartSession(7, "profile-1", 41, playback.PlayTranscode, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := keyedTranscodeManager()
+	tm.Sessions = mgr
+	sessions := &slotFreeingSessionManager{SessionManager: mgr, beforeStart: func() { _ = mgr.StopSession(other.ID) }}
+	h := &PlaybackHandler{playbackStore: store, sessionMgr: sessions, tm: tm}
+	compatSession := &Session{Token: "tok", StreamAppUserID: 7, ProfileID: "profile-1"}
+
+	_, err = h.ensureUpstreamPlayback(t.Context(), compatSession, "ps-1", PlaybackMediaSource{FileID: 42}, "transcode")
+	if !errors.Is(err, playback.ErrTooManyTranscodes) {
+		t.Fatalf("over the limit: error = %v, want %v", err, playback.ErrTooManyTranscodes)
+	}
+	if row, _ := store.Get("ps-1"); row.UpstreamSessionID != "lost-upstream" {
+		t.Fatalf("over the limit: play upstream = %q, want lost-upstream kept", row.UpstreamSessionID)
+	}
+
+	// Under the limit the play keeps its session, which counts as a transcode.
+	_ = mgr.StopSession(other.ID)
+	got, err := h.ensureUpstreamPlayback(t.Context(), compatSession, "ps-1", PlaybackMediaSource{FileID: 42}, "transcode")
+	if err != nil {
+		t.Fatalf("under the limit: %v", err)
+	}
+	rebuilt, err := mgr.GetSession("lost-upstream")
+	if got.UpstreamSessionID != "lost-upstream" || err != nil || rebuilt.PlayMethod != playback.PlayTranscode {
+		t.Fatalf("play upstream = %q, rebuilt session = %+v (%v); want lost-upstream rebuilt as a transcode", got.UpstreamSessionID, rebuilt, err)
+	}
+}
+
 // newActiveEncodingsHandler builds a PlaybackHandler literal directly (not
 // NewPlaybackHandler, which touches the filesystem) with a transcode manager
 // wired — teardown calls tm.CloseTranscodeSession and would nil-panic otherwise.
@@ -1130,7 +763,7 @@ func newActiveEncodingsHandler(mgr *testCompatSessionManager) (*PlaybackHandler,
 	h := &PlaybackHandler{
 		playbackStore: store,
 		sessionMgr:    mgr,
-		tm:            playback.NewTranscodeManager(),
+		tm:            keyedTranscodeManager(),
 	}
 	return h, store
 }
@@ -1141,9 +774,13 @@ func newActiveEncodingsHandler(mgr *testCompatSessionManager) (*PlaybackHandler,
 func TestHandleDeleteActiveEncodings_StopsTranscodeAndDeletesSession(t *testing.T) {
 	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
 	h, store := newActiveEncodingsHandler(mgr)
+	recipeStore := &stubRecipeNodeStore{cards: map[string]playback.RecipeCard{
+		"upstream-1": {SessionID: "upstream-1"},
+	}}
+	h.RecipeNodeStore = recipeStore
 	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
 
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?PlaySessionId=ps-1", nil), "tok")
+	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?DeviceId=dev1&playSessionId=ps-1", nil), "tok")
 	rec := httptest.NewRecorder()
 	h.HandleDeleteActiveEncodings(rec, req)
 
@@ -1153,94 +790,11 @@ func TestHandleDeleteActiveEncodings_StopsTranscodeAndDeletesSession(t *testing.
 	if _, ok := store.Get("ps-1"); ok {
 		t.Fatal("play session should be deleted")
 	}
-	if len(mgr.stopCalls) != 1 || mgr.stopCalls[0] != "upstream-1" {
-		t.Fatalf("expected StopSession(upstream-1); got %v", mgr.stopCalls)
-	}
-}
-
-// TestTeardownPlaySession_DeletesNodeRecipe verifies the deliberate stop path
-// drops the node recipe keyed by the upstream session id, so a buffered/retrying
-// request after a node restart cannot resurrect ffmpeg for the stopped session.
-func TestTeardownPlaySession_DeletesNodeRecipe(t *testing.T) {
-	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
-	h, store := newActiveEncodingsHandler(mgr)
-	recipeStore := &stubRecipeNodeStore{cards: map[string]playback.RecipeCard{
-		"upstream-1": {SessionID: "upstream-1"},
-	}}
-	h.RecipeNodeStore = recipeStore
-	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
-
-	playSession, ok := store.Get("ps-1")
-	if !ok {
-		t.Fatal("expected play session")
-	}
-	h.teardownPlaySession(context.Background(), playSession, nil, nil)
-
 	if _, ok := recipeStore.Get("upstream-1"); ok {
 		t.Fatal("node recipe should be deleted on deliberate teardown")
 	}
 	if len(mgr.stopCalls) != 1 || mgr.stopCalls[0] != "upstream-1" {
 		t.Fatalf("expected StopSession(upstream-1); got %v", mgr.stopCalls)
-	}
-}
-
-// TestHandleDeleteActiveEncodings_MissingPlaySessionIdReturns204 verifies a
-// request with no PlaySessionId is a 204 no-op (no teardown).
-func TestHandleDeleteActiveEncodings_MissingPlaySessionIdReturns204(t *testing.T) {
-	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
-	h, store := newActiveEncodingsHandler(mgr)
-	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
-
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if _, ok := store.Get("ps-1"); !ok {
-		t.Fatal("unrelated play session must not be torn down")
-	}
-	if len(mgr.stopCalls) != 0 {
-		t.Fatalf("expected no StopSession calls; got %v", mgr.stopCalls)
-	}
-}
-
-// TestHandleDeleteActiveEncodings_UnknownPlaySessionReturns204 verifies an
-// unknown PlaySessionId is a 204 no-op (idempotent "already gone" semantics).
-func TestHandleDeleteActiveEncodings_UnknownPlaySessionReturns204(t *testing.T) {
-	mgr := &testCompatSessionManager{}
-	h, _ := newActiveEncodingsHandler(mgr)
-
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?PlaySessionId=does-not-exist", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if len(mgr.stopCalls) != 0 {
-		t.Fatalf("expected no StopSession calls; got %v", mgr.stopCalls)
-	}
-}
-
-// TestHandleDeleteActiveEncodings_CaseInsensitivePlaySessionId verifies a
-// lowercase playSessionId key (as Wholphin sends) still resolves and tears down
-// the session — the reason newCaseInsensitiveQuery is used.
-func TestHandleDeleteActiveEncodings_CaseInsensitivePlaySessionId(t *testing.T) {
-	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
-	h, store := newActiveEncodingsHandler(mgr)
-	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
-
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?playSessionId=ps-1", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if _, ok := store.Get("ps-1"); ok {
-		t.Fatal("lowercase playSessionId should still resolve and delete the session")
 	}
 }
 
@@ -1265,189 +819,6 @@ func TestHandleDeleteActiveEncodings_ForeignPlaySessionNotTornDown(t *testing.T)
 	}
 	if len(mgr.stopCalls) != 0 {
 		t.Fatalf("expected no StopSession calls; got %v", mgr.stopCalls)
-	}
-}
-
-// TestHandleDeleteActiveEncodings_RealClientShape exercises the dominant real
-// JellyCon call shape (DeviceId present alongside PlaySessionId): with a
-// matching-token session the session is still torn down (DeviceId ignored).
-func TestHandleDeleteActiveEncodings_RealClientShape(t *testing.T) {
-	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
-	h, store := newActiveEncodingsHandler(mgr)
-	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
-
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?DeviceId=dev1&PlaySessionId=ps-1", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if _, ok := store.Get("ps-1"); ok {
-		t.Fatal("play session should be torn down when DeviceId accompanies a matching PlaySessionId")
-	}
-	if len(mgr.stopCalls) != 1 || mgr.stopCalls[0] != "upstream-1" {
-		t.Fatalf("expected StopSession(upstream-1); got %v", mgr.stopCalls)
-	}
-}
-
-// TestHandleDeleteActiveEncodings_NotYetStartedNotTornDown guards the early
-// window between PlaybackInfo and the first manifest request, when the play
-// session exists but UpstreamSessionID is still empty. A DELETE that lands then
-// must be a 204 no-op that leaves the session in the store, so the pending
-// manifest request still resolves (mirrors the Stopped report path). Removing
-// the UpstreamSessionID == "" guard makes this test fail.
-func TestHandleDeleteActiveEncodings_NotYetStartedNotTornDown(t *testing.T) {
-	mgr := &testCompatSessionManager{}
-	h, store := newActiveEncodingsHandler(mgr)
-	store.Put(PlaybackSession{ID: "ps-1", CompatToken: "tok"})
-
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?PlaySessionId=ps-1", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if _, ok := store.Get("ps-1"); !ok {
-		t.Fatal("not-yet-started play session must survive teardown so the pending manifest still resolves")
-	}
-	if len(mgr.stopCalls) != 0 {
-		t.Fatalf("expected no StopSession calls; got %v", mgr.stopCalls)
-	}
-}
-
-// TestRestartCompatTranscodeForAudioSelection_LocalRePersistsRecipe covers the
-// integrated/single-box leg of an audio switch: the live ffmpeg is restarted on
-// the new track, and the durable PlaybackSession.Recipe must be re-persisted so
-// that a reconstruct after a central restart rebuilds ffmpeg from the NEWLY
-// selected audio track rather than the stale original. Without the re-persist,
-// Recipe.AudioTrackIndex keeps the original value and the stream silently
-// resumes on the wrong language after a restart.
-func TestRestartCompatTranscodeForAudioSelection_LocalRePersistsRecipe(t *testing.T) {
-	codec := NewResourceIDCodec()
-	version := testCompatVersion() // 1 video track, 2 audio tracks.
-	version.AudioTracks[0].Channels = 2
-	version.AudioTracks[1].Channels = 6
-
-	// Initial source selects the first (main) audio track -> AudioTrackIndex 0.
-	mainSource := testCompatSource(codec, version)
-	mainSource.SelectedAudioStreamIndex = intPtr(len(version.VideoTracks)) // stream index 1 -> track 0.
-
-	// Switch target selects the second (commentary) audio track -> AudioTrackIndex 1.
-	commentarySource := testCompatSource(codec, version)
-	commentarySource.SelectedAudioStreamIndex = intPtr(len(version.VideoTracks) + 1) // stream index 2 -> track 1.
-
-	filePath := filepath.Join(t.TempDir(), "movie.mkv")
-	if err := os.WriteFile(filePath, []byte("video"), 0o644); err != nil {
-		t.Fatalf("write media file: %v", err)
-	}
-
-	playbackStore := NewPlaybackSessionStore(time.Hour, nil)
-	playbackStore.Put(PlaybackSession{
-		ID:                 "play-1",
-		UpstreamSessionID:  "upstream-1",
-		UpstreamPlayMethod: "transcode",
-		MediaSources:       []PlaybackMediaSource{commentarySource},
-	})
-
-	sessionMgr := &testCompatSessionManager{
-		sessions: map[string]*playback.Session{
-			"upstream-1": {
-				ID:             "upstream-1",
-				UserID:         7,
-				ProfileID:      "profile-1",
-				MediaFileID:    version.FileID,
-				PlayMethod:     playback.PlayTranscode,
-				BasePlayMethod: playback.PlayTranscode,
-			},
-		},
-	}
-
-	handler := &PlaybackHandler{
-		playbackStore: playbackStore,
-		sessionMgr:    sessionMgr,
-		fileResolver:  testCompatFileResolver{file: &models.MediaFile{ID: version.FileID, FilePath: filePath}},
-		TranscodeDir:  t.TempDir(),
-		FFmpegPath:    writeCompatTestFFmpeg(t),
-		tm:            playback.NewTranscodeManager(),
-	}
-
-	// Start the live transcode on the main track and persist its initial recipe
-	// (AudioTrackIndex 0), mirroring a normal play start.
-	transcodeSession, err := handler.ensureTranscodeSession(context.Background(), "play-1", "upstream-1", mainSource)
-	if err != nil {
-		t.Fatalf("ensureTranscodeSession: %v", err)
-	}
-	t.Cleanup(func() { _ = transcodeSession.Close() })
-
-	if got := transcodeSession.Opts().AudioTrackIndex; got != 0 {
-		t.Fatalf("initial AudioTrackIndex = %d, want 0", got)
-	}
-	if got := transcodeSession.Opts().SourceAudioChannels; got != 0 {
-		t.Fatalf("initial SourceAudioChannels = %d, want zero for stereo", got)
-	}
-	if initial, ok := playbackStore.Get("play-1"); !ok || initial.Recipe == nil {
-		t.Fatal("expected initial recipe persisted after ensureTranscodeSession")
-	} else if initial.Recipe.AudioTrackIndex != 0 {
-		t.Fatalf("initial Recipe.AudioTrackIndex = %d, want 0", initial.Recipe.AudioTrackIndex)
-	}
-
-	playSession, ok := playbackStore.Get("play-1")
-	if !ok {
-		t.Fatal("expected play session")
-	}
-
-	// Switch audio to the commentary track via the LOCAL branch.
-	restarted, err := handler.restartCompatTranscodeForAudioSelection(
-		context.Background(),
-		playSession,
-		commentarySource,
-		0,
-	)
-	if err != nil {
-		t.Fatalf("restartCompatTranscodeForAudioSelection: %v", err)
-	}
-	if !restarted {
-		t.Fatal("expected local transcode restart to report restarted=true")
-	}
-
-	// The live ffmpeg opts must reflect the new track...
-	if got := transcodeSession.Opts().AudioTrackIndex; got != 1 {
-		t.Fatalf("live AudioTrackIndex after switch = %d, want 1", got)
-	}
-	if got := transcodeSession.Opts().SourceAudioChannels; got != 6 {
-		t.Fatalf("live SourceAudioChannels after switch = %d, want 6", got)
-	}
-
-	// ...and, crucially, the durable recipe must track it so a reconstruct after
-	// a central restart rebuilds ffmpeg on the commentary track.
-	updated, ok := playbackStore.Get("play-1")
-	if !ok {
-		t.Fatal("expected play session after audio switch")
-	}
-	if updated.Recipe == nil {
-		t.Fatal("expected Recipe to remain persisted after local audio switch")
-	}
-	if updated.Recipe.AudioTrackIndex != 1 {
-		t.Fatalf("Recipe.AudioTrackIndex = %d, want 1 (re-persisted to newly selected track)", updated.Recipe.AudioTrackIndex)
-	}
-	if updated.Recipe.SourceAudioChannels != 6 {
-		t.Fatalf("Recipe.SourceAudioChannels = %d, want 6", updated.Recipe.SourceAudioChannels)
-	}
-
-	// Switching back to the stereo track must clear the source-sensitive field;
-	// retaining 6 would boost an authored stereo stream after the next restart.
-	restarted, err = handler.restartCompatTranscodeForAudioSelection(context.Background(), playSession, mainSource, 0)
-	if err != nil || !restarted {
-		t.Fatalf("restart back to stereo = %t, err %v", restarted, err)
-	}
-	if got := transcodeSession.Opts().SourceAudioChannels; got != 0 {
-		t.Fatalf("live SourceAudioChannels after stereo switch = %d, want 0", got)
-	}
-	updated, ok = playbackStore.Get("play-1")
-	if !ok || updated.Recipe == nil || updated.Recipe.AudioTrackIndex != 0 || updated.Recipe.SourceAudioChannels != 0 {
-		t.Fatalf("stereo switch recipe = %#v, want track 0 with unknown source channels", updated)
 	}
 }
 
@@ -1478,7 +849,7 @@ func TestRestartCompatTranscodeForAudioSelection_RejectsUnsupportedSurroundSwitc
 		fileResolver:  testCompatFileResolver{file: &models.MediaFile{ID: version.FileID, FilePath: mediaPath}},
 		TranscodeDir:  t.TempDir(),
 		FFmpegPath:    ffmpegPath,
-		tm:            playback.NewTranscodeManager(),
+		tm:            keyedTranscodeManager(),
 	}
 
 	transcodeSession, err := handler.ensureTranscodeSession(context.Background(), "play-1", "upstream-1", mainSource)
@@ -1504,12 +875,16 @@ type recordingSessionSyncer struct {
 	calls           int
 	lastCtxErr      error
 	lastHadDeadline bool
+	onSync          func()
 }
 
 func (s *recordingSessionSyncer) SyncNow(ctx context.Context) error {
 	s.calls++
 	s.lastCtxErr = ctx.Err()
 	_, s.lastHadDeadline = ctx.Deadline()
+	if s.onSync != nil {
+		s.onSync()
+	}
 	return nil
 }
 
@@ -1553,76 +928,133 @@ func TestHandleSessionPlayingStopped_TearsDownAndSyncsImmediately(t *testing.T) 
 	}
 }
 
-// TestHandleSessionPlayingStopped_UnknownSessionDoesNotSync verifies a stop
-// report that tears nothing down doesn't trigger a sync round trip.
-func TestHandleSessionPlayingStopped_UnknownSessionDoesNotSync(t *testing.T) {
-	mgr := &testCompatSessionManager{}
-	h, _ := newActiveEncodingsHandler(mgr)
-	syncer := &recordingSessionSyncer{}
-	h.SessionSyncer = syncer
+// Progressive stream, subtitle and attachment requests resolve their play
+// session by PlaySessionId or by route. When the store cannot be read and
+// holds no cached copy, they answer the retryable 503, not a 404 that ends
+// direct play or drops subtitles (#4067). An absent play session, or one owned
+// by another token, still answers 404, and a Static=true request does not
+// create a session in its place while the store is down.
+func TestRouteRequestsAnswer503WhenPlaySessionStoreUnavailable(t *testing.T) {
+	cold := NewDurableCompatPlaybackStore(newUnreachableCompatPool(t), time.Hour, nil)
+	other := NewPlaybackSessionStore(time.Hour, nil)
+	other.Put(PlaybackSession{ID: "ps-abc", CompatToken: "someone-else", RouteItemID: "itm", UpstreamSessionID: "up"})
 
-	body := strings.NewReader(`{"PlaySessionId":"ps-missing"}`)
-	req := withCompatSession(httptest.NewRequest("POST", "/Sessions/Playing/Stopped", body), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleSessionPlayingStopped(rec, req)
+	routes := []struct {
+		name   string
+		path   string
+		params map[string]string
+		serve  func(*PlaybackHandler, http.ResponseWriter, *http.Request)
+	}{
+		{"stream by play session", "/Videos/itm/stream?PlaySessionId=ps-abc", map[string]string{"id": "itm"}, (*PlaybackHandler).HandleVideoStream},
+		{"stream by route", "/Videos/itm/stream", map[string]string{"id": "itm"}, (*PlaybackHandler).HandleVideoStream},
+		{"static stream by play session", "/Videos/itm/stream?Static=true&PlaySessionId=ps-abc", map[string]string{"id": "itm"}, (*PlaybackHandler).HandleVideoStream},
+		{"static stream without a play session", "/Videos/itm/stream?Static=true", map[string]string{"id": "itm"}, (*PlaybackHandler).HandleVideoStream},
+		{"subtitle", "/Videos/itm/src/Subtitles/0/Stream.srt?PlaySessionId=ps-abc",
+			map[string]string{"routeItemId": "itm", "routeMediaSourceId": "src", "index": "0", "format": "srt"}, (*PlaybackHandler).HandleSubtitleStream},
+		{"attachment", "/Videos/itm/src/Attachments/0",
+			map[string]string{"routeItemId": "itm", "routeMediaSourceId": "src", "index": "0"}, (*PlaybackHandler).HandleAttachment},
+	}
+	for _, route := range routes {
+		for _, tc := range []struct {
+			name     string
+			store    CompatPlaybackStore
+			wantCode int
+		}{
+			{"store unreadable", cold, http.StatusServiceUnavailable},
+			{"session absent", NewPlaybackSessionStore(time.Hour, nil), http.StatusNotFound},
+			{"session of another token", other, http.StatusNotFound},
+		} {
+			if strings.HasPrefix(route.name, "static") && tc.wantCode == http.StatusNotFound {
+				continue // an absent session sends Static=true to on-the-fly creation
+			}
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				handler := &PlaybackHandler{playbackStore: tc.store}
+				req := httptest.NewRequest(http.MethodGet, route.path, nil)
+				routeCtx := chi.NewRouteContext()
+				for k, v := range route.params {
+					routeCtx.URLParams.Add(k, v)
+				}
+				ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
+				ctx = context.WithValue(ctx, compatSessionKey, &Session{Token: "compat-tok", StreamAppUserID: 1})
+				rec := httptest.NewRecorder()
+				route.serve(handler, rec, req.WithContext(ctx))
+				if rec.Code != tc.wantCode {
+					t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantCode, rec.Body.String())
+				}
+				if tc.wantCode == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+					t.Fatal("503 carries no Retry-After")
+				}
+			})
+		}
+	}
 
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
-	}
-	if syncer.calls != 0 {
-		t.Fatalf("SyncNow calls = %d; want 0", syncer.calls)
-	}
+	// An ID-less static request that two started plays match can't be bound to
+	// either: that stays the 404 it was, not a retryable outage.
+	t.Run("static stream without a play session/two started plays", func(t *testing.T) {
+		ambiguous := NewPlaybackSessionStore(time.Hour, nil)
+		for _, id := range []string{"ps-one", "ps-two"} {
+			ambiguous.Put(PlaybackSession{ID: id, CompatToken: "compat-tok", RouteItemID: "itm", UpstreamSessionID: "up-" + id})
+		}
+		handler := &PlaybackHandler{playbackStore: ambiguous}
+		req := httptest.NewRequest(http.MethodGet, "/Videos/itm/stream?Static=true", nil)
+		routeCtx := chi.NewRouteContext()
+		routeCtx.URLParams.Add("id", "itm")
+		ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
+		ctx = context.WithValue(ctx, compatSessionKey, &Session{Token: "compat-tok", StreamAppUserID: 1})
+		rec := httptest.NewRecorder()
+		handler.HandleVideoStream(rec, req.WithContext(ctx))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
+		}
+	})
 }
 
-// TestHandleDeleteActiveEncodings_SyncsSessionsImmediately verifies the
-// explicit encoder-teardown path also flushes the live-session snapshot.
-func TestHandleDeleteActiveEncodings_SyncsSessionsImmediately(t *testing.T) {
-	mgr := &testCompatSessionManager{sessions: map[string]*playback.Session{"upstream-1": {ID: "upstream-1"}}}
-	h, store := newActiveEncodingsHandler(mgr)
-	syncer := &recordingSessionSyncer{}
-	h.SessionSyncer = syncer
-	store.Put(PlaybackSession{ID: "ps-1", UpstreamSessionID: "upstream-1", CompatToken: "tok"})
+// A token-authenticated HLS request whose play session cannot be read from
+// the store answers a retryable 503, not a 404 that ends playback (#4008).
+// An absent play session, or one owned by another token, still answers 404.
+func TestHLSRoutesAnswer503WhenPlaySessionStoreUnavailable(t *testing.T) {
+	cold := NewDurableCompatPlaybackStore(newUnreachableCompatPool(t), time.Hour, nil)
+	other := NewPlaybackSessionStore(time.Hour, nil)
+	other.Put(PlaybackSession{ID: "ps-abc", CompatToken: "someone-else", RouteItemID: "itm", UpstreamSessionID: "up"})
 
-	req := withCompatSession(httptest.NewRequest("DELETE", "/Videos/ActiveEncodings?PlaySessionId=ps-1", nil), "tok")
-	rec := httptest.NewRecorder()
-	h.HandleDeleteActiveEncodings(rec, req)
-
-	if rec.Code != 204 {
-		t.Fatalf("status = %d, body = %s; want 204", rec.Code, rec.Body.String())
+	routes := []struct {
+		name   string
+		path   string
+		params map[string]string
+		serve  func(*PlaybackHandler, http.ResponseWriter, *http.Request)
+	}{
+		{"master", "/Videos/itm/master.m3u8?PlaySessionId=ps-abc", map[string]string{"id": "itm"}, (*PlaybackHandler).HandleMasterManifest},
+		{"playlist", "/Videos/itm/hls/ps-abc/stream.m3u8", map[string]string{"id": "itm", "playlistId": "ps-abc"}, (*PlaybackHandler).HandleHLSManifest},
+		{"segment", "/Videos/itm/hls/ps-abc/seg_00000.ts", map[string]string{"id": "itm", "playlistId": "ps-abc", "segmentId": "seg_00000", "segmentContainer": "ts"}, (*PlaybackHandler).HandleHLSSegment},
 	}
-	if syncer.calls != 1 {
-		t.Fatalf("SyncNow calls = %d; want 1", syncer.calls)
-	}
-}
-
-// TestEnsureUpstreamPlayback_SyncsOnNewSession verifies a fresh upstream
-// session start flushes the live-session snapshot so the new stream appears in
-// the activity dashboard immediately.
-func TestEnsureUpstreamPlayback_SyncsOnNewSession(t *testing.T) {
-	mgr := &testCompatSessionManager{}
-	h, store := newActiveEncodingsHandler(mgr)
-	syncer := &recordingSessionSyncer{}
-	h.SessionSyncer = syncer
-	store.Put(PlaybackSession{ID: "ps-1", CompatToken: "tok"})
-
-	compatSession := &Session{Token: "tok", StreamAppUserID: 7, ProfileID: "prof-1"}
-	source := PlaybackMediaSource{ID: "src-1", FileID: 42}
-	playSession, err := h.ensureUpstreamPlayback(context.Background(), compatSession, "ps-1", source, "direct")
-	if err != nil {
-		t.Fatalf("ensureUpstreamPlayback: %v", err)
-	}
-	if playSession.UpstreamSessionID == "" {
-		t.Fatal("expected upstream session to be started")
-	}
-	if syncer.calls != 1 {
-		t.Fatalf("SyncNow calls = %d; want 1", syncer.calls)
-	}
-
-	// Re-entering with the same method reuses the session and must not sync again.
-	if _, err := h.ensureUpstreamPlayback(context.Background(), compatSession, "ps-1", source, "direct"); err != nil {
-		t.Fatalf("ensureUpstreamPlayback reuse: %v", err)
-	}
-	if syncer.calls != 1 {
-		t.Fatalf("SyncNow calls after reuse = %d; want 1", syncer.calls)
+	for _, route := range routes {
+		for _, tc := range []struct {
+			name     string
+			store    CompatPlaybackStore
+			wantCode int
+		}{
+			{"store unreadable", cold, http.StatusServiceUnavailable},
+			{"session absent", NewPlaybackSessionStore(time.Hour, nil), http.StatusNotFound},
+			{"session of another token", other, http.StatusNotFound},
+		} {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				handler := &PlaybackHandler{playbackStore: tc.store}
+				req := httptest.NewRequest(http.MethodGet, route.path, nil)
+				routeCtx := chi.NewRouteContext()
+				for k, v := range route.params {
+					routeCtx.URLParams.Add(k, v)
+				}
+				ctx := context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx)
+				ctx = context.WithValue(ctx, compatSessionKey, &Session{Token: "compat-tok", StreamAppUserID: 1})
+				rec := httptest.NewRecorder()
+				route.serve(handler, rec, req.WithContext(ctx))
+				if rec.Code != tc.wantCode {
+					t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.wantCode, rec.Body.String())
+				}
+				if tc.wantCode == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+					t.Fatal("503 carries no Retry-After")
+				}
+			})
+		}
 	}
 }

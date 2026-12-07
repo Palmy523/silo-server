@@ -3,9 +3,12 @@ import {
   Award,
   Building2,
   Calendar,
+  Check,
   Clock,
+  Download,
   Film,
   Globe,
+  Hourglass,
   Languages,
   LayoutTemplate,
   Monitor,
@@ -13,7 +16,9 @@ import {
   Shield,
   Star,
   Subtitles,
+  TriangleAlert,
   Tv,
+  Users,
   Volume2,
   type LucideIcon,
 } from "lucide-react";
@@ -38,7 +43,18 @@ const LUCIDE_ICONS: Partial<Record<OverlayIconId, LucideIcon>> = {
   volume: Volume2,
   calendar: Calendar,
   globe: Globe,
+  users: Users,
+  download: Download,
+  hourglass: Hourglass,
+  alert: TriangleAlert,
+  check: Check,
 };
+
+// The marks' text: format and brand names, the same in every language.
+const HDR_MARK = "HDR";
+const HDR10_MARK = "HDR10";
+const ATMOS_MARK = "ATMOS";
+const AV1_MARK = "AV1";
 
 // Inline brand marks. Each is a tiny SVG component that fills currentColor so
 // it inherits the badge's text color (the accent color in vibrant mode, white
@@ -56,7 +72,7 @@ function HDRMark(props: SVGProps<SVGSVGElement>) {
         textAnchor="middle"
         fontFamily="system-ui, sans-serif"
       >
-        HDR
+        {HDR_MARK}
       </text>
     </svg>
   );
@@ -73,7 +89,7 @@ function HDR10Mark(props: SVGProps<SVGSVGElement>) {
         textAnchor="middle"
         fontFamily="system-ui, sans-serif"
       >
-        HDR10
+        {HDR10_MARK}
       </text>
     </svg>
   );
@@ -99,7 +115,7 @@ function AtmosMark(props: SVGProps<SVGSVGElement>) {
         fontFamily="system-ui, sans-serif"
         letterSpacing="0.5"
       >
-        ATMOS
+        {ATMOS_MARK}
       </text>
     </svg>
   );
@@ -116,17 +132,8 @@ function AV1Mark(props: SVGProps<SVGSVGElement>) {
         textAnchor="middle"
         fontFamily="system-ui, sans-serif"
       >
-        AV1
+        {AV1_MARK}
       </text>
-    </svg>
-  );
-}
-
-function TomatoMark(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg viewBox="0 0 16 16" fill="currentColor" {...props}>
-      <circle cx="8" cy="9" r="5.5" />
-      <path d="M8 3.5c1-1.5 2.5-2 3.5-2C11 3 9.5 3.5 8 3.5z" />
     </svg>
   );
 }
@@ -139,7 +146,6 @@ const BRAND_ICONS: Partial<Record<OverlayIconId, BrandIcon>> = {
   "dolby-vision": DolbyVisionMark,
   atmos: AtmosMark,
   av1: AV1Mark,
-  tomato: TomatoMark,
 };
 
 interface OverlayIconProps {

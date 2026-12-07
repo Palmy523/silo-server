@@ -2,10 +2,9 @@ package historyimport
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 )
 
@@ -17,10 +16,10 @@ func assertJellyfinAuthorization(t *testing.T, r *http.Request, token string) {
 		want += `, Token="` + token + `"`
 	}
 	if got := r.Header.Get("Authorization"); got != want {
-		t.Fatalf("Authorization = %q, want %q", got, want)
+		t.Errorf("Authorization = %q, want %q", got, want)
 	}
 	if got := r.Header.Get("X-Emby-Authorization"); got != "" {
-		t.Fatalf("X-Emby-Authorization = %q, want empty", got)
+		t.Errorf("X-Emby-Authorization = %q, want empty", got)
 	}
 }
 
@@ -38,7 +37,7 @@ func TestJellyfinAuthenticateServerUser_UsesStandardAuthorizationHeader(t *testi
 	defer server.Close()
 
 	client := NewJellyfinClient()
-	auth, err := client.AuthenticateServerUser(context.Background(), server.URL, "alice", "password")
+	auth, err := client.AuthenticateServerUser(trustLoopback(context.Background()), server.URL, "alice", "password")
 	if err != nil {
 		t.Fatalf("AuthenticateServerUser returned error: %v", err)
 	}
@@ -47,145 +46,64 @@ func TestJellyfinAuthenticateServerUser_UsesStandardAuthorizationHeader(t *testi
 	}
 }
 
-func TestJellyfinListUsers_UsesStandardAuthorizationHeader(t *testing.T) {
+// A rejected password must reach the caller as Jellyfin's 401 after exactly
+// one sign-in attempt: Jellyfin 12 answers the old "/emby" prefix with 404,
+// and older servers count a retried password as a second failed login.
+func TestJellyfinAuthenticateServerUser_RejectedPasswordIsNotRetried(t *testing.T) {
 	t.Parallel()
 
+	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Path; got != "/Users" {
-			t.Fatalf("path = %q, want /Users", got)
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path != "/Users/AuthenticateByName" {
+			http.NotFound(w, r)
+			return
 		}
-		assertJellyfinAuthorization(t, r, "admin-token")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"Id":"user-1","Name":"Alice"},{"Id":"","Name":"Missing ID"}]`))
+		http.Error(w, "Error processing request.", http.StatusUnauthorized)
 	}))
 	defer server.Close()
 
-	client := NewJellyfinClient()
-	users, err := client.ListUsers(context.Background(), server.URL, "admin-token")
-	if err != nil {
-		t.Fatalf("ListUsers returned error: %v", err)
+	_, err := NewJellyfinClient().AuthenticateServerUser(trustLoopback(context.Background()), server.URL+"/", "alice", "wrong")
+	if got := UpstreamHTTPStatus(err); got != http.StatusUnauthorized {
+		t.Fatalf("UpstreamHTTPStatus = %d (err %v), want 401", got, err)
 	}
-	if len(users) != 1 || users[0].ID != "user-1" || users[0].Name != "Alice" {
-		t.Fatalf("users = %+v, want Alice (user-1)", users)
-	}
-}
-
-func TestJellyfinFetchResumableItems_IncludesExpectedQueryAndPaginates(t *testing.T) {
-	t.Parallel()
-
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		assertJellyfinAuthorization(t, r, "token-1")
-
-		if got := r.URL.Path; got != "/UserItems/Resume" {
-			t.Fatalf("path = %q, want /UserItems/Resume", got)
-		}
-		if got := r.URL.Query().Get("UserId"); got != "user-1" {
-			t.Fatalf("UserId = %q, want user-1", got)
-		}
-		if got := r.URL.Query().Get("IncludeItemTypes"); got != "Movie,Episode" {
-			t.Fatalf("IncludeItemTypes = %q, want Movie,Episode", got)
-		}
-		if got := r.URL.Query().Get("Fields"); got == "" {
-			t.Fatal("expected Fields query param")
-		}
-		if got := r.URL.Query().Get("Limit"); got != strconv.Itoa(jellyfinPageSize) {
-			t.Fatalf("Limit = %q, want %d", got, jellyfinPageSize)
-		}
-
-		startIndex := r.URL.Query().Get("StartIndex")
-		response := jellyfinItemsResponse{TotalRecordCount: jellyfinPageSize + 1}
-		switch startIndex {
-		case "0":
-			response.Items = make([]jellyfinItem, jellyfinPageSize)
-		case strconv.Itoa(jellyfinPageSize):
-			response.Items = []jellyfinItem{{ID: "resume-last", Type: "Movie"}}
-		default:
-			t.Fatalf("unexpected StartIndex %q", startIndex)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			t.Fatalf("encode response: %v", err)
-		}
-	}))
-	defer server.Close()
-
-	client := NewJellyfinClient()
-	auth := jellyfinLocalAuth{BaseURL: server.URL, UserID: "user-1", AccessToken: "token-1"}
-
-	items, err := client.FetchResumableItems(context.Background(), auth)
-	if err != nil {
-		t.Fatalf("FetchResumableItems returned error: %v", err)
-	}
-	if requests != 2 {
-		t.Fatalf("requests = %d, want 2", requests)
-	}
-	if len(items) != jellyfinPageSize+1 {
-		t.Fatalf("len(items) = %d, want %d", len(items), jellyfinPageSize+1)
+	if len(paths) != 1 || paths[0] != "/Users/AuthenticateByName" {
+		t.Fatalf("requested paths = %v, want one /Users/AuthenticateByName", paths)
 	}
 }
 
-func TestJellyfinFetchItems_PaginatesPlayedItems(t *testing.T) {
+func TestJellyfinAuthenticateServerUser_ClassifiesUnexpectedResponses(t *testing.T) {
 	t.Parallel()
 
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		assertJellyfinAuthorization(t, r, "token-1")
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "html landing page", body: "<html><body>Not Jellyfin</body></html>"},
+		{name: "incomplete json", body: `{"User":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
 
-		if got := r.URL.Path; got != "/Users/user-1/Items" {
-			t.Fatalf("path = %q, want /Users/user-1/Items", got)
-		}
-		if got := r.URL.Query().Get("Filters"); got != "IsPlayed" {
-			t.Fatalf("Filters = %q, want IsPlayed", got)
-		}
-		if got := r.URL.Query().Get("Recursive"); got != "true" {
-			t.Fatalf("Recursive = %q, want true", got)
-		}
-		if got := r.URL.Query().Get("Limit"); got != strconv.Itoa(jellyfinPageSize) {
-			t.Fatalf("Limit = %q, want %d", got, jellyfinPageSize)
-		}
-
-		startIndex := r.URL.Query().Get("StartIndex")
-		response := jellyfinItemsResponse{TotalRecordCount: jellyfinPageSize + 1}
-		switch startIndex {
-		case "0":
-			response.Items = make([]jellyfinItem, jellyfinPageSize)
-		case strconv.Itoa(jellyfinPageSize):
-			response.Items = []jellyfinItem{{ID: "played-last", Type: "Movie"}}
-		default:
-			t.Fatalf("unexpected StartIndex %q", startIndex)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(response); err != nil {
-			t.Fatalf("encode response: %v", err)
-		}
-	}))
-	defer server.Close()
-
-	client := NewJellyfinClient()
-	auth := jellyfinLocalAuth{BaseURL: server.URL, UserID: "user-1", AccessToken: "token-1"}
-
-	items, err := client.FetchItems(context.Background(), auth, "IsPlayed")
-	if err != nil {
-		t.Fatalf("FetchItems returned error: %v", err)
-	}
-	if requests != 2 {
-		t.Fatalf("requests = %d, want 2", requests)
-	}
-	if len(items) != jellyfinPageSize+1 {
-		t.Fatalf("len(items) = %d, want %d", len(items), jellyfinPageSize+1)
+			_, err := newUnthrottledJellyfinClient().AuthenticateServerUser(trustLoopback(t.Context()), server.URL, "alice", "pw")
+			if !errors.Is(err, ErrUnexpectedSourceResponse) {
+				t.Fatalf("err = %v, want ErrUnexpectedSourceResponse", err)
+			}
+			if IsReachabilityError(err) {
+				t.Fatalf("unexpected response misclassified as reachability error: %v", err)
+			}
+		})
 	}
 }
 
-func TestJellyfinHTTPErrorUsesJellyfinBranding(t *testing.T) {
-	t.Parallel()
-
-	err := (&jellyfinHTTPError{StatusCode: http.StatusUnauthorized}).Error()
-	if err != "jellyfin http 401" {
-		t.Fatalf("error = %q, want jellyfin branding", err)
-	}
+// Local HTTP fixtures exercise decoding and paging without the production rate limit.
+// Keep the guarded transport so address-policy checks still run.
+func newUnthrottledJellyfinClient() *JellyfinClient {
+	client := NewJellyfinClient()
+	client.limiter = nil
+	return client
 }

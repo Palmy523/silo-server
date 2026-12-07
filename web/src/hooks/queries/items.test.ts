@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ItemDetail } from "@/api/types";
 
 const mocks = vi.hoisted(() => ({
   api: vi.fn(),
   v2: vi.fn(),
   cancelItemDetailQueries: vi.fn(),
+  dropInactiveWatchDetail: vi.fn(),
   invalidateMediaSurfaceQueries: vi.fn(),
   scheduleMediaSurfaceInvalidation: vi.fn(),
   toastError: vi.fn(),
@@ -38,7 +38,7 @@ vi.mock("@/api/v2/request", async () => {
 });
 
 vi.mock("@/components/realtimeEventsContext", () => ({
-  useRealtimeEvents: () => ({ awaitAdminJob: vi.fn() }),
+  useRealtimeEventsActions: () => ({ awaitAdminJob: vi.fn() }),
 }));
 
 vi.mock("@/pages/ItemDetail/watchedState", async () => {
@@ -54,6 +54,7 @@ vi.mock("@/pages/ItemDetail/watchedState", async () => {
 
 vi.mock("./mediaSurfaceRefresh", () => ({
   cancelItemDetailQueries: (...args: unknown[]) => mocks.cancelItemDetailQueries(...args),
+  dropInactiveWatchDetail: (...args: unknown[]) => mocks.dropInactiveWatchDetail(...args),
   invalidateMediaSurfaceQueries: (...args: unknown[]) =>
     mocks.invalidateMediaSurfaceQueries(...args),
   scheduleMediaSurfaceInvalidation: (...args: unknown[]) =>
@@ -74,27 +75,24 @@ vi.mock("sonner", () => ({
   },
 }));
 
-import {
-  fetchWatchDetail,
-  redetectEpisodeIntro,
-  useRefreshItemMetadata,
-  useWatchedStateMutation,
-} from "./items";
+import { V2ProblemError } from "@/api/v2/request";
+import { useRefreshItemMetadata, useUploadItemImage, useWatchedStateMutation } from "./items";
 
 type WatchedMutationOptions = {
   mutationFn: (nextPlayed: boolean) => Promise<unknown>;
   onMutate?: (nextPlayed: boolean) => Promise<unknown>;
-  onError?: (error: unknown, nextPlayed: boolean) => void;
+  onError?: (error: unknown, nextPlayed: boolean, context?: unknown) => void;
   onSuccess?: (data: unknown, nextPlayed: boolean) => void;
-  onSettled?: () => Promise<unknown>;
+  onSettled?: (data?: unknown, error?: unknown) => Promise<unknown>;
 };
 
 type RefreshMetadataVariables = {
   item: { content_id: string; type: string };
   mode: "quick" | "complete";
+  onReplaced?: (contentID: string) => void;
 };
 
-type RefreshMetadataContext = { toastID: string | number };
+type RefreshMetadataContext = { toastID: string | number; startURL: string };
 
 type RefreshMetadataMutationOptions = {
   onMutate?: (variables: RefreshMetadataVariables) => RefreshMetadataContext;
@@ -110,7 +108,10 @@ type RefreshMetadataMutationOptions = {
   ) => void;
 };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
 
 describe("item query helpers", () => {
   beforeEach(() => {
@@ -143,64 +144,43 @@ describe("item query helpers", () => {
     mocks.useQueryClient.mockReturnValue({});
   });
 
-  it("reads watch detail through the v2 operation with file and library ids", async () => {
-    const detail = await fetchWatchDetail("ebook 1/isbn:978", 42, 12);
-
-    expect(mocks.v2).toHaveBeenCalledWith("GET /api/v2/watch/{id}", {
-      path: { id: "ebook 1/isbn:978" },
-      query: { file_id: "42", library_id: "12" },
-      signal: undefined,
-    });
-    expect(detail.content_id).toBe("ebook 1/isbn:978");
-    expect(detail.intro).toBeNull();
-  });
-
-  it("encodes item IDs in v2 admin item endpoints", async () => {
-    const { v2 } = await vi.importActual<typeof import("@/api/v2/request")>("@/api/v2/request");
-    mocks.v2.mockImplementationOnce(v2);
-    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ status: "started" }), {
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-    vi.stubGlobal("fetch", fetch);
-    await redetectEpisodeIntro("episode 1/id:abc");
-
-    expect(mocks.v2).toHaveBeenCalledWith("POST /api/v2/admin/items/{id}/redetect-intro", {
-      path: { id: "episode 1/id:abc" },
-      retryAuthentication: false,
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch.mock.calls[0]?.[0]).toBe(
-      "/api/v2/admin/items/episode%201%2Fid%3Aabc/redetect-intro",
-    );
-    expect(fetch.mock.calls[0]?.[1]?.method).toBe("POST");
-    expect(mocks.api).not.toHaveBeenCalled();
-  });
-
-  it("shows one spinning refresh notification and replaces it with success", async () => {
-    const invalidateQueries = vi.fn().mockResolvedValue(undefined);
-    mocks.useQueryClient.mockReturnValue({ invalidateQueries });
-
-    useRefreshItemMetadata();
-    const options = mocks.useMutation.mock.calls[
-      mocks.useMutation.mock.calls.length - 1
-    ]?.[0] as RefreshMetadataMutationOptions;
-    const variables: RefreshMetadataVariables = {
-      item: { content_id: "series-1", type: "series" },
-      mode: "quick",
+  it("shows why the server refused an uploaded image, not the generic summary", () => {
+    useUploadItemImage();
+    const options = mocks.useMutation.mock.calls[mocks.useMutation.mock.calls.length - 1]?.[0] as {
+      onError: (err: unknown) => void;
     };
 
-    const context = options.onMutate?.(variables);
-    expect(mocks.toastLoading).toHaveBeenCalledWith("Quick metadata refresh running…");
+    options.onError(
+      new V2ProblemError("uploadAdminItemImage", {
+        type: "https://silo.example/problems/validation_failed",
+        title: "Validation failed",
+        status: 422,
+        detail: "The request did not pass validation; see errors.",
+        errors: [
+          {
+            location: "body",
+            code: "invalid",
+            detail: "The file is not a JPEG, PNG or WebP image",
+          },
+        ],
+      } as ConstructorParameters<typeof V2ProblemError>[1]),
+    );
 
-    await options.onSuccess?.({ job: { result_payload: {} } }, variables, context);
-    expect(mocks.toastSuccess).toHaveBeenCalledWith("Metadata refreshed", {
-      id: "refresh-toast",
-    });
+    expect(mocks.toastError).toHaveBeenCalledWith("The file is not a JPEG, PNG or WebP image");
   });
 
-  it("warns when the refresh succeeded but artwork caching did not finish", async () => {
+  it.each([
+    // A job read through the API: the flag, with admin text that has not loaded formatting as "".
+    {
+      payload: { artwork_cache_incomplete: true, artwork_cache_warning: "" },
+      description: undefined,
+    },
+    // A job that arrived as a live event: only the server's own warning text.
+    {
+      payload: { artwork_cache_warning: "2 refreshed artwork image(s) failed to cache" },
+      description: "2 refreshed artwork image(s) failed to cache",
+    },
+  ])("warns when the refresh succeeded but artwork caching did not finish", async (shape) => {
     const invalidateQueries = vi.fn().mockResolvedValue(undefined);
     mocks.useQueryClient.mockReturnValue({ invalidateQueries });
 
@@ -219,7 +199,7 @@ describe("item query helpers", () => {
         job: {
           result_payload: {
             refresh_content_id: "series-1",
-            artwork_cache_warning: "2 refreshed artwork image(s) failed to cache",
+            ...shape.payload,
           },
         },
       },
@@ -230,73 +210,78 @@ describe("item query helpers", () => {
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
     expect(mocks.toastWarning).toHaveBeenCalledWith(
       "Metadata refreshed, but artwork caching did not finish",
-      {
-        id: "refresh-toast",
-        description: "2 refreshed artwork image(s) failed to cache",
-      },
+      { id: "refresh-toast", description: shape.description },
     );
     // The refresh still committed, so the caches must be invalidated anyway.
     expect(invalidateQueries).toHaveBeenCalled();
   });
 
-  it("replaces the spinning refresh notification with a failure", () => {
+  // A Complete Refresh can finish minutes later, after the admin has moved on.
+  // The page that started it may also have unmounted because the old ID now
+  // 404s, so following depends on the URL, not on that page still being mounted.
+  it.each([
+    { label: "still on the page that started it", laterURL: undefined, follows: true },
+    {
+      label: "after a skip link changed only the hash",
+      laterURL: "/item/movie-1?libraryId=5#main-content",
+      follows: true,
+    },
+    { label: "on another item", laterURL: "/item/movie-2?libraryId=5", follows: false },
+    { label: "on another library's page", laterURL: "/item/movie-1?libraryId=6", follows: false },
+    { label: "on another page", laterURL: "/search", follows: false },
+  ])("follows a replaced item only while $label", async ({ laterURL, follows }) => {
+    mocks.useQueryClient.mockReturnValue({
+      invalidateQueries: vi.fn().mockResolvedValue(undefined),
+    });
+    window.history.pushState(null, "", "/item/movie-1?libraryId=5");
+    const onReplaced = vi.fn();
+
     useRefreshItemMetadata();
     const options = mocks.useMutation.mock.calls[
       mocks.useMutation.mock.calls.length - 1
     ]?.[0] as RefreshMetadataMutationOptions;
     const variables: RefreshMetadataVariables = {
-      item: { content_id: "series-1", type: "series" },
-      mode: "quick",
+      item: { content_id: "movie-1", type: "movie" },
+      mode: "complete",
+      onReplaced,
     };
+
     const context = options.onMutate?.(variables);
+    if (laterURL) window.history.pushState(null, "", laterURL);
+    await options.onSuccess?.(
+      {
+        job: { result_payload: { refresh_content_id: "movie-1b", detail_content_id: "movie-1b" } },
+      },
+      variables,
+      context,
+    );
 
-    options.onError?.(new Error("Artwork download failed"), variables, context);
-    expect(mocks.toastError).toHaveBeenCalledWith("Artwork download failed", {
-      id: "refresh-toast",
-    });
-  });
-
-  it("toggles ebook read state through the watched endpoint", async () => {
-    useWatchedStateMutation({ content_id: "ebook 1/isbn:978", type: "ebook" });
-    const options = mocks.useMutation.mock.calls[
-      mocks.useMutation.mock.calls.length - 1
-    ]?.[0] as WatchedMutationOptions;
-
-    await options.mutationFn(true);
-    expect(mocks.v2).toHaveBeenCalledWith("POST /api/v2/watched/{id}", {
-      path: { id: "ebook 1/isbn:978" },
-      keepalive: true,
-    });
-
-    await options.mutationFn(false);
-    expect(mocks.v2).toHaveBeenCalledWith("DELETE /api/v2/watched/{id}", {
-      path: { id: "ebook 1/isbn:978" },
-      keepalive: true,
-    });
-  });
-
-  it("sends watched-state writes with keepalive so they survive tab close", async () => {
-    useWatchedStateMutation({ content_id: "series-1", type: "series" });
-    const options = mocks.useMutation.mock.calls[
-      mocks.useMutation.mock.calls.length - 1
-    ]?.[0] as WatchedMutationOptions;
-
-    // Marking a large series expands to every episode server-side; without
-    // keepalive the request dies with the document and nothing is marked.
-    await options.mutationFn(true);
-    expect(mocks.v2).toHaveBeenCalledWith("POST /api/v2/watched/{id}", {
-      path: { id: "series-1" },
-      keepalive: true,
-    });
+    if (follows) {
+      expect(onReplaced).toHaveBeenCalledWith("movie-1b");
+    } else {
+      expect(onReplaced).not.toHaveBeenCalled();
+    }
   });
 
   it("optimistically flips played state and reverts only that field on failure", async () => {
+    const queryClient = {};
+    mocks.useQueryClient.mockReturnValue(queryClient);
+    let finishCancellation!: () => void;
+    mocks.cancelItemDetailQueries.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishCancellation = resolve;
+      }),
+    );
     useWatchedStateMutation({ content_id: "series-1", type: "series" });
     const options = mocks.useMutation.mock.calls[
       mocks.useMutation.mock.calls.length - 1
     ]?.[0] as WatchedMutationOptions;
 
-    await options.onMutate?.(true);
+    const updating = options.onMutate?.(true);
+    expect(mocks.cancelItemDetailQueries).toHaveBeenCalledWith(queryClient, "series-1");
+    expect(mocks.updateCatalogItemDetail).not.toHaveBeenCalled();
+    finishCancellation();
+    await updating;
     expect(mocks.updateCatalogItemDetail).toHaveBeenCalledWith(
       expect.anything(),
       "series-1",
@@ -326,13 +311,51 @@ describe("item query helpers", () => {
     expect(
       revert({
         user_data: { played: true },
-        user_state: { played: true, is_favorite: true, in_watchlist: false },
+        user_state: { played: true, is_favorite: true, in_watchlist: true },
       }),
     ).toMatchObject({
       user_data: { played: false },
-      user_state: { played: false, is_favorite: true, in_watchlist: false },
+      user_state: { played: false, is_favorite: true, in_watchlist: true },
     });
     expect(mocks.toastError).toHaveBeenCalledWith("boom");
+  });
+
+  it("keeps a rewatch watched when marking it watched again fails", async () => {
+    mocks.cancelItemDetailQueries.mockResolvedValueOnce(undefined);
+    useWatchedStateMutation({ content_id: "movie-1", type: "movie", user_data: { played: true } });
+    const options = mocks.useMutation.mock.calls[
+      mocks.useMutation.mock.calls.length - 1
+    ]?.[0] as WatchedMutationOptions;
+
+    const context = await options.onMutate?.(true);
+    options.onError?.(new Error("boom"), true, context);
+    const revert = mocks.updateCatalogItemDetail.mock.calls.at(-1)?.[2] as (
+      detail: Record<string, unknown>,
+    ) => Record<string, unknown>;
+    expect(
+      revert({ user_data: { played: true }, user_state: { played: true, is_favorite: false } }),
+    ).toMatchObject({ user_data: { played: true }, user_state: { played: true } });
+  });
+
+  it("drops a closed player's cached position once a mark lands", () => {
+    const queryClient = {};
+    mocks.useQueryClient.mockReturnValue(queryClient);
+    const related = new Set(["series-1"]);
+    mocks.dropInactiveWatchDetail.mockReturnValueOnce(related);
+    useWatchedStateMutation({ content_id: "episode-1", type: "episode" });
+    const options = mocks.useMutation.mock.calls.at(-1)?.[0] as WatchedMutationOptions;
+
+    options.onSettled?.(undefined, null);
+    expect(mocks.dropInactiveWatchDetail).toHaveBeenCalledWith(queryClient, "episode-1");
+    expect(mocks.scheduleMediaSurfaceInvalidation).toHaveBeenLastCalledWith(
+      queryClient,
+      expect.objectContaining({ itemId: "episode-1", knownRelatedIds: related }),
+    );
+
+    // A failed mark left the position alone.
+    mocks.dropInactiveWatchDetail.mockClear();
+    options.onSettled?.(undefined, new Error("boom"));
+    expect(mocks.dropInactiveWatchDetail).not.toHaveBeenCalled();
   });
 
   it("uses read toast copy and refreshes surfaces for ebook watched toggles", async () => {
@@ -354,48 +377,6 @@ describe("item query helpers", () => {
       itemId: "ebook-1",
       watchedKeys: [],
       skipSimilarItems: true,
-    });
-  });
-
-  it("updates watched state optimistically before refreshing derived surfaces", async () => {
-    const queryClient = { getQueriesData: vi.fn(() => []) };
-    mocks.useQueryClient.mockReturnValue(queryClient);
-
-    useWatchedStateMutation({ content_id: "movie-1", type: "movie" });
-    const options = mocks.useMutation.mock.calls[
-      mocks.useMutation.mock.calls.length - 1
-    ]?.[0] as WatchedMutationOptions;
-
-    await options.onMutate?.(true);
-
-    expect(mocks.cancelItemDetailQueries).toHaveBeenCalledWith(queryClient, "movie-1");
-    expect(mocks.updateCatalogItemDetail).toHaveBeenCalledWith(
-      queryClient,
-      "movie-1",
-      expect.any(Function),
-    );
-    const updater = mocks.updateCatalogItemDetail.mock.calls[0]?.[2] as (
-      detail: ItemDetail,
-    ) => ItemDetail;
-    expect(
-      updater({ user_data: { played: false }, user_state: { played: false } } as ItemDetail),
-    ).toMatchObject({
-      user_data: { played: true },
-      user_state: { played: true },
-    });
-
-    options.onError?.(new Error("failed"), true);
-    const rollback = mocks.updateCatalogItemDetail.mock.calls[1]?.[2] as (
-      detail: ItemDetail,
-    ) => ItemDetail;
-    expect(
-      rollback({
-        user_data: { played: true },
-        user_state: { played: true, is_favorite: true, in_watchlist: true },
-      } as ItemDetail),
-    ).toMatchObject({
-      user_data: { played: false },
-      user_state: { played: false, is_favorite: true, in_watchlist: true },
     });
   });
 });

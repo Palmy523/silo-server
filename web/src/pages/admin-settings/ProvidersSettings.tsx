@@ -47,15 +47,20 @@ import {
 import { useRestartKeys, type RestartKeyMatcher } from "@/hooks/useRestartKeys";
 import { useSettingsForm } from "@/hooks/useSettingsForm";
 import { sortSubtitleProviders } from "@/lib/subtitleProviders";
+import { useT, type MessageKey } from "@/i18n";
 
 import { FieldGroup } from "./FieldGroup";
 import { MarkerProviderTiles } from "./MarkerProviderTiles";
 import { SettingField } from "./SettingField";
+import { WatchProviderTiles } from "./WatchProviderTiles";
+import { leadingGraphemes } from "@/lib/text";
 
 /**
  * MDBList is the only provider on this page whose credential is a server
- * setting; the subtitle providers have their own endpoints. The form is still
- * mounted so the page reads one sensitive-status list for every tile.
+ * setting; the subtitle and marker providers have their own endpoints, and
+ * watch providers are configured on their plugin pages. Every tile saves
+ * itself, so the page has no save bar: the form only reports which
+ * secrets are configured and reads the marker detection mode.
  */
 const KEYS = ["mdblist.api_key"];
 
@@ -71,10 +76,10 @@ async function timed<T>(run: () => Promise<T>): Promise<{ result: T; durationMs:
 }
 
 function DisconnectButton({
-  label = "Disconnect",
+  label,
   title,
   description,
-  actionLabel = "Clear",
+  actionLabel,
   onConfirm,
 }: {
   label?: string;
@@ -83,12 +88,13 @@ function DisconnectButton({
   actionLabel?: string;
   onConfirm: () => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
 
   return (
     <>
       <Button type="button" size="sm" variant="outline" onClick={() => setOpen(true)}>
-        {label}
+        {label ?? t("web.admin.settings.providers.disconnect")}
       </Button>
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogContent>
@@ -97,15 +103,15 @@ function DisconnectButton({
             <AlertDialogDescription>{description}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              variant="destructive"
               onClick={() => {
                 onConfirm();
                 setOpen(false);
               }}
             >
-              {actionLabel}
+              {actionLabel ?? t("web.admin.settings.providers.clear")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -120,7 +126,7 @@ function DisconnectButton({
 
 interface SubtitleProviderPresentation {
   name: string;
-  tagline: string;
+  tagline: MessageKey;
   monogram: string;
   monogramClass: string;
 }
@@ -128,19 +134,19 @@ interface SubtitleProviderPresentation {
 const SUBTITLE_PROVIDERS: Record<string, SubtitleProviderPresentation> = {
   opensubtitles: {
     name: "OpenSubtitles",
-    tagline: "Community subtitles",
+    tagline: "web.admin.settings.providers.subtitles.taglineCommunity",
     monogram: "OS",
     monogramClass: "bg-sky-500/20 text-sky-700 dark:text-sky-300",
   },
   subdl: {
     name: "SubDL",
-    tagline: "API key provider",
+    tagline: "web.admin.settings.providers.subtitles.taglineApiKey",
     monogram: "SD",
     monogramClass: "bg-orange-500/20 text-orange-700 dark:text-orange-300",
   },
   subsource: {
     name: "SubSource",
-    tagline: "API key provider",
+    tagline: "web.admin.settings.providers.subtitles.taglineApiKey",
     monogram: "SS",
     monogramClass: "bg-violet-500/20 text-violet-700 dark:text-violet-300",
   },
@@ -150,8 +156,8 @@ function presentationFor(providerName: string): SubtitleProviderPresentation {
   return (
     SUBTITLE_PROVIDERS[providerName] ?? {
       name: providerName,
-      tagline: "Subtitle provider",
-      monogram: providerName.slice(0, 2),
+      tagline: "web.admin.settings.providers.subtitles.taglineGeneric",
+      monogram: leadingGraphemes(providerName, 2),
       monogramClass: "bg-muted text-muted-foreground",
     }
   );
@@ -174,6 +180,7 @@ function SubtitleProviderTile({
   test: ProviderTestState | undefined;
   onTested: (test: ProviderTestState | undefined) => void;
 }) {
+  const t = useT();
   // `null` means "follow the server"; the switch only pins a value while the
   // admin has an unsaved change, so a refetch can't silently flip it back.
   const [enabledDraft, setEnabledDraft] = useState<boolean | null>(null);
@@ -185,16 +192,23 @@ function SubtitleProviderTile({
   const [loadingEditor, setLoadingEditor] = useState(false);
   const [saveAttempted, setSaveAttempted] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const loadGeneration = useRef(0);
   const updateProvider = useUpdateSubtitleProvider();
   const testProvider = useTestSubtitleProvider();
 
   const canonical = editor?.body ?? config;
-  const enabled = enabledDraft ?? canonical.enabled;
   const providerName = config.provider_name;
   const { name, tagline, monogram, monogramClass } = presentationFor(providerName);
   const usesAccount = providerName === "opensubtitles";
   const configured = usesAccount ? canonical.has_credentials : canonical.has_api_key;
+  const credentialTyped = usesAccount
+    ? username.trim() !== "" && password !== ""
+    : apiKey.trim() !== "";
+  // Typing the first credentials into a provider that has none is connecting
+  // it, so the switch follows unless the admin set it themselves; otherwise
+  // the save lands as "Connected · off" and nothing downloads.
+  const enabled = enabledDraft ?? (!configured && credentialTyped ? true : canonical.enabled);
 
   const draft = usesAccount ? { username, password } : { api_key: apiKey };
   // Tile drafts live outside useSettingsForm, so the navigation guard and
@@ -232,10 +246,12 @@ function SubtitleProviderTile({
     setApiKey(next);
   }
 
-  async function loadEditor() {
+  /** `status` stays up while the editor loads, e.g. the result of a save. */
+  async function loadEditor(status = "") {
     const generation = ++loadGeneration.current;
     setLoadingEditor(true);
-    setFeedback("");
+    setFeedback(status);
+    setLoadFailed(false);
     try {
       const intent = captureProviderEditIntent(providerName, scope);
       const loaded = await getProviderEditor(intent);
@@ -246,7 +262,9 @@ function SubtitleProviderTile({
     } catch {
       if (generation === loadGeneration.current) {
         setEditor(null);
-        setFeedback("Unable to load saved configuration. Reload before editing.");
+        // A save that landed stays reported on its own line: losing the
+        // reload after it must not read as the save itself failing.
+        setLoadFailed(true);
       }
     } finally {
       if (generation === loadGeneration.current) setLoadingEditor(false);
@@ -256,6 +274,11 @@ function SubtitleProviderTile({
   function save(clear: boolean) {
     if (!editor || saveAttempted || loadingEditor || updateProvider.isPending) return;
     setSaveAttempted(true);
+    const savedBody = clear
+      ? { ...editor.body, enabled: false, has_api_key: false, has_credentials: false }
+      : usesAccount
+        ? { ...editor.body, enabled, has_credentials: configured || credentialTyped }
+        : { ...editor.body, enabled, has_api_key: configured || credentialTyped };
     updateProvider.mutate(
       {
         editor,
@@ -266,13 +289,18 @@ function SubtitleProviderTile({
           if (!providerIntentActive(editor.intent)) return;
           resetDrafts();
           onTested(undefined);
-          setFeedback(providerSaveMessage(saved));
+          // The editor still holds the state and validator from before the
+          // save; reload them so the tile shows the stored account, the
+          // switch follows the saved value, and the next save is accepted.
+          // Until the reload lands, the locked tile shows what this save
+          // stored; its stale validator can't be sent, since the tile stays
+          // locked until the reload replaces it.
+          setEditor({ ...editor, body: savedBody });
+          void loadEditor(providerSaveMessage(saved));
         },
         onError: () => {
           if (!providerIntentActive(editor.intent)) return;
-          setFeedback(
-            "Save not confirmed. Your draft is retained. Reload saved configuration to review it before making another change.",
-          );
+          setFeedback(t("web.admin.settings.providers.subtitles.saveNotConfirmed"));
         },
       },
     );
@@ -292,15 +320,18 @@ function SubtitleProviderTile({
           onTested({
             ok: result.success,
             message: result.success
-              ? "Connection successful."
-              : (result.error ?? "Connection failed."),
+              ? t("web.admin.settings.providers.subtitles.testSucceeded")
+              : (result.error ?? t("web.admin.settings.providers.subtitles.testFailed")),
             at: Date.now(),
             durationMs: Date.now() - started,
           }),
         onError: (err) =>
           onTested({
             ok: false,
-            message: err instanceof Error ? err.message : "Connection failed.",
+            message:
+              err instanceof Error
+                ? err.message
+                : t("web.admin.settings.providers.subtitles.testFailed"),
             at: Date.now(),
             durationMs: Date.now() - started,
           }),
@@ -314,14 +345,17 @@ function SubtitleProviderTile({
 
   const connected = configured && enabled;
   const state = resolveProviderTileState({ expanded, test, connected });
-  const statePill = !expanded && configured && !enabled ? "Connected · off" : undefined;
+  const statePill =
+    !expanded && configured && !enabled
+      ? t("web.admin.settings.providers.subtitles.connectedOff")
+      : undefined;
   // Only a failure earns the extra line: "connected" is already in the header.
   const meta = !expanded && test && !test.ok ? test.message : undefined;
 
   return (
     <ProviderTile
       name={name}
-      tagline={tagline}
+      tagline={t(tagline)}
       monogram={monogram}
       monogramClass={monogramClass}
       state={state}
@@ -330,7 +364,12 @@ function SubtitleProviderTile({
       busy={updateProvider.isPending || testProvider.isPending}
       expanded={expanded}
       primaryAction={{
-        label: test && !test.ok ? "Fix" : configured ? "Manage" : "Connect",
+        label:
+          test && !test.ok
+            ? t("web.admin.settings.providers.subtitles.fix")
+            : configured
+              ? t("web.admin.settings.providers.subtitles.manage")
+              : t("web.admin.settings.providers.subtitles.connect"),
         onClick: () => {
           onExpand();
           if (!editor && !loadingEditor) void loadEditor();
@@ -342,26 +381,32 @@ function SubtitleProviderTile({
             disabled={!editor || loadingEditor || saveAttempted || updateProvider.isPending}
             checked={enabled}
             onCheckedChange={setEnabledDraft}
-            aria-label={`Enable ${name}`}
+            aria-label={t("web.admin.settings.providers.subtitles.enable", { name })}
           />
         ) : undefined
       }
     >
       {feedback && <p role="status">{feedback}</p>}
-      {loadingEditor && <p role="status">Loading saved configuration...</p>}
+      {loadFailed && <p role="status">{t("web.admin.settings.providers.subtitles.loadFailed")}</p>}
+      {loadingEditor && (
+        <p role="status">{t("web.admin.settings.providers.subtitles.loadingEditor")}</p>
+      )}
       <fieldset disabled={!editor || loadingEditor || saveAttempted || updateProvider.isPending}>
         {usesAccount ? (
           <>
             <SettingField
-              label="Username"
+              label={t("web.admin.settings.providers.subtitles.username")}
               value={username}
               onChange={handleUsernameChange}
+              autoComplete="off"
               description={
-                canonical.has_credentials ? "Leave blank to keep the saved username." : undefined
+                canonical.has_credentials
+                  ? t("web.admin.settings.providers.subtitles.usernameKeep")
+                  : undefined
               }
             />
             <SecretField
-              label="Password"
+              label={t("web.admin.settings.providers.subtitles.password")}
               value={password}
               configured={canonical.has_credentials}
               onChange={handlePasswordChange}
@@ -369,7 +414,7 @@ function SubtitleProviderTile({
           </>
         ) : (
           <SecretField
-            label="API key"
+            label={t("web.admin.settings.providers.subtitles.apiKey")}
             value={apiKey}
             configured={canonical.has_api_key}
             onChange={handleApiKeyChange}
@@ -377,7 +422,9 @@ function SubtitleProviderTile({
         )}
         <ProviderPanelActions test={test}>
           <Button type="button" size="sm" onClick={handleSave} disabled={updateProvider.isPending}>
-            {updateProvider.isPending ? "Saving..." : "Save"}
+            {updateProvider.isPending
+              ? t("web.admin.settings.providers.subtitles.saving")
+              : t("common.save")}
           </Button>
           <Button
             type="button"
@@ -386,20 +433,22 @@ function SubtitleProviderTile({
             onClick={handleTest}
             disabled={testProvider.isPending}
           >
-            {testProvider.isPending ? "Testing..." : "Test connection"}
+            {testProvider.isPending
+              ? t("web.admin.settings.providers.subtitles.testing")
+              : t("web.admin.settings.providers.subtitles.testConnection")}
           </Button>
           {configured ? (
             <DisconnectButton
-              title={`Clear ${name} credentials?`}
-              description={`Save ${name} as disabled and clear its stored credentials. Applying this change on this server is reported separately; other servers may still use older settings.`}
-              actionLabel="Clear and turn off"
+              title={t("web.admin.settings.providers.subtitles.clearTitle", { name })}
+              description={t("web.admin.settings.providers.subtitles.clearDescription", { name })}
+              actionLabel={t("web.admin.settings.providers.subtitles.clearAction")}
               onConfirm={handleClear}
             />
           ) : null}
         </ProviderPanelActions>
       </fieldset>
       <Button type="button" size="sm" variant="outline" onClick={onCollapse}>
-        Close
+        {t("web.admin.settings.providers.subtitles.close")}
       </Button>
       <Button
         type="button"
@@ -408,9 +457,11 @@ function SubtitleProviderTile({
         disabled={loadingEditor || updateProvider.isPending}
         onClick={() => void loadEditor()}
       >
-        Reload saved configuration (discard draft)
+        {t("web.admin.settings.providers.subtitles.reload")}
       </Button>
-      <p className="text-muted-foreground mt-2 text-xs">Test uses the values typed here.</p>
+      <p className="text-muted-foreground mt-2 text-xs">
+        {t("web.admin.settings.providers.subtitles.testNote")}
+      </p>
     </ProviderTile>
   );
 }
@@ -421,6 +472,7 @@ function SubtitleProviderTile({
 
 function MDBListTile({
   sensitiveConfigured,
+  managedByEnv,
   restartKeys,
   expanded,
   onExpand,
@@ -429,6 +481,8 @@ function MDBListTile({
   onTested,
 }: {
   sensitiveConfigured: string[];
+  /** The variable that sets the key from the server's environment, if any. */
+  managedByEnv?: string;
   restartKeys: RestartKeyMatcher;
   expanded: boolean;
   onExpand: () => void;
@@ -436,25 +490,30 @@ function MDBListTile({
   test: ProviderTestState | undefined;
   onTested: (test: ProviderTestState | undefined) => void;
 }) {
+  const t = useT();
   const updateSettings = useUpdateServerSettings();
   const checkConnection = useCheckAdminSettingsConnection();
   const [apiKey, setApiKey] = useState("");
   const [testing, setTesting] = useState(false);
 
   const configured = sensitiveConfigured.includes("mdblist.api_key");
-  const hasDraft = apiKey.trim() !== "";
+  const managed = managedByEnv != null;
+  // A key typed before the environment took it over is ignored where it is
+  // read, so the field, Test and the unsaved guard all use the environment's.
+  const draft = managed ? "" : apiKey;
+  const hasDraft = draft.trim() !== "";
   useReportUnsavedChanges(hasDraft);
 
   async function save() {
     if (!hasDraft) {
-      toast.info("Nothing to save for MDBList.");
+      toast.info(t("web.admin.settings.providers.mdblist.nothingToSave"));
       return;
     }
     try {
-      await updateSettings.mutateAsync({ "mdblist.api_key": apiKey });
+      await updateSettings.mutateAsync({ "mdblist.api_key": draft });
       setApiKey("");
       onTested(undefined);
-      toast.success("MDBList credentials saved");
+      toast.success(t("web.admin.settings.providers.mdblist.saved"));
     } catch {
       // The mutation surfaces the API error.
     }
@@ -465,7 +524,7 @@ function MDBListTile({
       await updateSettings.mutateAsync({ "mdblist.api_key": "" });
       setApiKey("");
       onTested(undefined);
-      toast.success("MDBList credentials cleared");
+      toast.success(t("web.admin.settings.providers.mdblist.cleared"));
     } catch {
       // The mutation surfaces the API error.
     }
@@ -478,7 +537,7 @@ function MDBListTile({
         checkConnection.mutateAsync({
           kind: "mdblist",
           body: {
-            values: { "mdblist.api_key": apiKey },
+            values: { "mdblist.api_key": draft },
             dirty_keys: hasDraft ? ["mdblist.api_key"] : [],
           },
         }),
@@ -487,7 +546,10 @@ function MDBListTile({
     } catch (error) {
       onTested({
         ok: false,
-        message: error instanceof Error ? error.message : "Connection check failed.",
+        message:
+          error instanceof Error
+            ? error.message
+            : t("web.admin.settings.providers.mdblist.testFailed"),
         at: Date.now(),
         durationMs: 0,
       });
@@ -502,7 +564,7 @@ function MDBListTile({
   return (
     <ProviderTile
       name="MDBList"
-      tagline="Ratings and lists"
+      tagline={t("web.admin.settings.providers.mdblist.tagline")}
       monogram="MD"
       monogramClass="bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
       state={state}
@@ -512,25 +574,32 @@ function MDBListTile({
       // A pending restart has to be visible without opening the tile.
       badge={restartKeys.has("mdblist.api_key") ? <RestartBadge /> : undefined}
       primaryAction={{
-        label: test && !test.ok ? "Fix" : configured ? "Manage" : "Connect",
+        label:
+          test && !test.ok
+            ? t("web.admin.settings.providers.mdblist.fix")
+            : configured
+              ? t("web.admin.settings.providers.mdblist.manage")
+              : t("web.admin.settings.providers.mdblist.connect"),
         onClick: onExpand,
       }}
     >
       <p className="text-muted-foreground mb-1 text-xs">
-        A key adds search and browse; list URLs import without one. Get a key at{" "}
-        <a
-          href="https://mdblist.com/preferences/#api"
-          target="_blank"
-          rel="noreferrer"
-          className="underline"
-        >
-          mdblist.com/preferences
-        </a>
-        .
+        {t("web.admin.settings.providers.mdblist.intro", {
+          link: (chunks) => (
+            <a
+              href="https://mdblist.com/preferences/#api"
+              target="_blank"
+              rel="noreferrer"
+              className="underline"
+            >
+              {chunks}
+            </a>
+          ),
+        })}
       </p>
       <SecretField
-        label="API key"
-        value={apiKey}
+        label={t("web.admin.settings.providers.mdblist.apiKey")}
+        value={draft}
         configured={configured}
         onChange={(next) => {
           // The failure describes the key that was tested, not the new one.
@@ -538,16 +607,21 @@ function MDBListTile({
           setApiKey(next);
         }}
         restartRequired={restartKeys.has("mdblist.api_key")}
+        managedByEnv={managedByEnv}
       />
       <ProviderPanelActions test={test}>
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => void save()}
-          disabled={updateSettings.isPending}
-        >
-          {updateSettings.isPending ? "Saving..." : "Save"}
-        </Button>
+        {managed ? null : (
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void save()}
+            disabled={updateSettings.isPending}
+          >
+            {updateSettings.isPending
+              ? t("web.admin.settings.providers.mdblist.saving")
+              : t("common.save")}
+          </Button>
+        )}
         <Button
           type="button"
           size="sm"
@@ -555,21 +629,23 @@ function MDBListTile({
           onClick={() => void runTest()}
           disabled={testing || (!configured && !hasDraft)}
         >
-          {testing ? "Testing..." : "Test connection"}
+          {testing
+            ? t("web.admin.settings.providers.mdblist.testing")
+            : t("web.admin.settings.providers.mdblist.testConnection")}
         </Button>
-        {configured ? (
+        {configured && !managed ? (
           <DisconnectButton
-            title="Clear MDBList credentials?"
-            description="MDBList search and browse stop working. Lists already imported by URL are unaffected."
+            title={t("web.admin.settings.providers.mdblist.clearTitle")}
+            description={t("web.admin.settings.providers.mdblist.clearDescription")}
             onConfirm={() => void clearAll()}
           />
         ) : null}
         <Button type="button" size="sm" variant="outline" onClick={onCollapse}>
-          Close
+          {t("web.admin.settings.providers.mdblist.close")}
         </Button>
       </ProviderPanelActions>
       <p className="text-muted-foreground mt-2 text-xs">
-        Test uses the key typed here, or the saved one.
+        {t("web.admin.settings.providers.mdblist.testNote")}
       </p>
     </ProviderTile>
   );
@@ -580,6 +656,7 @@ function MDBListTile({
 // ---------------------------------------------------------------------------
 
 export default function ProvidersSettings() {
+  const t = useT();
   const form = useSettingsForm({ keys: KEYS });
   const restartKeys = useRestartKeys();
   const { data, isLoading, scope } = useSubtitleProviders();
@@ -593,34 +670,67 @@ export default function ProvidersSettings() {
   }
 
   // Marker tiles can be perfectly set up and still never run: the detection
-  // mode on Library & Metadata decides whether Silo looks online at all. The
-  // key is read, not staged — this page never saves it.
-  const markerMode = form.getValue("markers.mode");
-  const offlineMarkerMode =
-    markerMode === "off" ? "Off" : markerMode === "local" ? "Detect on this server" : null;
+  // mode on Playback decides whether Silo looks online at all. The key is
+  // read, not staged — this page never saves it.
+  const markerMode = form.getValue("markers.mode") || "both";
+  const onlineMarkerLookupEnabled = markerMode === "online" || markerMode === "both";
 
   const providers = sortSubtitleProviders(data?.providers ?? []);
 
   if (form.isLoading || isLoading) {
     return (
-      <div className="max-w-5xl space-y-6" role="status" aria-label="Loading providers">
+      <div
+        className="max-w-5xl space-y-6"
+        role="status"
+        aria-label={t("web.admin.settings.providers.loading")}
+      >
         <Skeleton className="h-9 w-64" />
         <Skeleton className="h-12 w-full" />
         <Skeleton className="h-40 w-full" />
         <Skeleton className="h-40 w-full" />
-        <span className="sr-only">Loading providers</span>
+        <span className="sr-only">{t("web.admin.settings.providers.loading")}</span>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full max-w-5xl flex-col gap-7">
-      <SettingsPageHeader title="Subtitles & Metadata" />
+    <div className="space-y-5">
+      <SettingsPageHeader title={t("web.admin.settings.providers.title")} />
 
-      <FieldGroup label="Subtitle providers">
+      <FieldGroup label={t("web.admin.settings.providers.watchProvidersGroup")}>
+        <div className="py-3.5">
+          <WatchProviderTiles />
+        </div>
+      </FieldGroup>
+
+      {/*
+        The server's MDBList key only powers list search and browse in
+        collection imports; MDBList ratings come from its metadata plugin,
+        configured under Plugins like TMDB and TheTVDB.
+      */}
+      <FieldGroup label={t("web.admin.settings.providers.listsGroup")}>
+        <div className="py-3.5">
+          <ProviderTileGrid>
+            <MDBListTile
+              sensitiveConfigured={form.sensitiveConfigured}
+              managedByEnv={form.envVar("mdblist.api_key")}
+              restartKeys={restartKeys}
+              expanded={expandedTile === "mdblist"}
+              onExpand={() => setExpandedTile("mdblist")}
+              onCollapse={() => setExpandedTile(null)}
+              test={tests.mdblist}
+              onTested={(test) => recordTest("mdblist", test)}
+            />
+          </ProviderTileGrid>
+        </div>
+      </FieldGroup>
+
+      <FieldGroup label={t("web.admin.settings.providers.subtitlesGroup")}>
         <div className="py-3.5">
           {providers.length === 0 ? (
-            <p className="text-muted-foreground text-sm">No subtitle providers are available.</p>
+            <p className="text-muted-foreground text-sm">
+              {t("web.admin.settings.providers.subtitlesEmpty")}
+            </p>
           ) : (
             <ProviderTileGrid>
               {providers.map((provider) => (
@@ -640,36 +750,13 @@ export default function ProvidersSettings() {
         </div>
       </FieldGroup>
 
-      <FieldGroup label="Metadata providers">
-        <div className="space-y-3 py-3.5">
-          <ProviderTileGrid>
-            <MDBListTile
-              sensitiveConfigured={form.sensitiveConfigured}
-              restartKeys={restartKeys}
-              expanded={expandedTile === "mdblist"}
-              onExpand={() => setExpandedTile("mdblist")}
-              onCollapse={() => setExpandedTile(null)}
-              test={tests.mdblist}
-              onTested={(test) => recordTest("mdblist", test)}
-            />
-          </ProviderTileGrid>
-          <p className="text-muted-foreground text-xs">
-            TMDB and TheTVDB connect from{" "}
-            <Link to="/admin/plugins" className="underline underline-offset-2">
-              Plugins
-            </Link>
-            .
-          </p>
-        </div>
-      </FieldGroup>
-
       {/*
-        Marker providers are the online half of "Find intros and credits". The
-        detection mode itself stays on Library & Metadata; what each provider
-        does — lookup order, whether this server contributes back — is provider
+        Marker providers are the online half of "Marker source". The
+        detection mode itself stays on Playback; what each provider does —
+        lookup order, whether this server contributes back — is provider
         configuration and belongs beside the other providers.
       */}
-      <FieldGroup label="Marker providers">
+      <FieldGroup label={t("web.admin.settings.providers.markersGroup")}>
         <div className="space-y-3 py-3.5">
           <MarkerProviderTiles
             expandedTile={expandedTile}
@@ -677,32 +764,36 @@ export default function ProvidersSettings() {
             onCollapse={() => setExpandedTile(null)}
           />
           <p className="text-muted-foreground text-xs">
-            {offlineMarkerMode ? (
-              <>
-                Nothing here is searched right now:{" "}
-                <Link
-                  to="/admin/settings/library"
-                  className="hover:text-foreground font-medium underline underline-offset-2 transition-colors"
-                >
-                  Find intros and credits
-                </Link>{" "}
-                is set to {offlineMarkerMode}.
-              </>
-            ) : (
-              <>
-                Providers are searched when{" "}
-                <Link
-                  to="/admin/settings/library"
-                  className="hover:text-foreground font-medium underline underline-offset-2 transition-colors"
-                >
-                  Find intros and credits
-                </Link>{" "}
-                looks online.
-              </>
+            {t(
+              onlineMarkerLookupEnabled
+                ? "web.admin.settings.providers.markerLookupEnabled"
+                : "web.admin.settings.providers.markerLookupDisabled",
+              {
+                link: (chunks) => (
+                  <Link
+                    to="/admin/settings/playback"
+                    className="hover:text-foreground font-medium underline underline-offset-2 transition-colors"
+                  >
+                    {chunks}
+                  </Link>
+                ),
+              },
             )}
           </p>
         </div>
       </FieldGroup>
+
+      {/* An admin looking for metadata providers on a page called Providers
+          lands here, so say where they are. */}
+      <p className="text-muted-foreground text-xs">
+        {t("web.admin.settings.providers.metadataNote", {
+          link: (chunks) => (
+            <Link to="/admin/plugins" className="underline underline-offset-2">
+              {chunks}
+            </Link>
+          ),
+        })}
+      </p>
     </div>
   );
 }

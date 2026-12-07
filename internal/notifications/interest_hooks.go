@@ -12,19 +12,21 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Silo-Server/silo-server/internal/userstore"
+	"github.com/Silo-Server/silo-server/internal/watchlist"
 )
 
 // WrapUserStoreProvider decorates the shared user-store provider so every
-// favorites, watchlist, watch-progress, and watch-history mutation —
+// watch-progress, watch-history, and Next Up removal mutation —
 // regardless of which path performed it (REST handlers, jellycompat, history
 // imports, playback stop, watch sync) — queues an interest recompute. Hooking
 // the lowest shared layer keeps the seven-plus mutation call sites hook-free
 // and drift-free.
 //
 // Progress writes queue only on state *transitions* (a row appearing, the
-// in-progress flag flipping, completion crossing, rows being cleared):
-// progress sync ticks fire continuously during playback on a busy server, and
-// recomputing interest on every tick would be a pointless hot write path.
+// in-progress flag flipping, completion crossing, rows being cleared) and on
+// the first write of a new watch session: progress sync ticks fire
+// continuously during playback on a busy server, and recomputing interest on
+// every tick would be a pointless hot write path.
 func WrapUserStoreProvider(inner userstore.UserStoreProvider, system *System) userstore.UserStoreProvider {
 	if inner == nil || system == nil {
 		return inner
@@ -51,6 +53,35 @@ type interestTrackingProviderWithProfileTransaction struct {
 type interestTrackingProvider struct {
 	inner  userstore.UserStoreProvider
 	system *System
+}
+
+// ListAllSectionOverrides preserves the optional account-wide enumeration
+// capability of the wrapped store.
+func (s *interestTrackingStore) ListAllSectionOverrides(ctx context.Context) ([]userstore.SectionOverride, error) {
+	enumerator, ok := s.UserStore.(userstore.SectionOverrideEnumerator)
+	if !ok {
+		return nil, errors.New("section override enumeration is not supported")
+	}
+	return enumerator.ListAllSectionOverrides(ctx)
+}
+
+// ManualCollectionsHolding preserves Add to collection's membership read;
+// both backing stores implement it.
+func (s *interestTrackingStore) ManualCollectionsHolding(ctx context.Context, creatorProfileID, mediaItemID string) ([]string, error) {
+	reader, ok := s.UserStore.(userstore.CollectionMembershipReader)
+	if !ok {
+		return nil, errors.New("collection membership reads are not supported")
+	}
+	return reader.ManualCollectionsHolding(ctx, creatorProfileID, mediaItemID)
+}
+
+// CollectionsHolding preserves the title page's "Also in" membership read.
+func (s *interestTrackingStore) CollectionsHolding(ctx context.Context, mediaItemID string) ([]string, error) {
+	reader, ok := s.UserStore.(userstore.CollectionMembershipReader)
+	if !ok {
+		return nil, errors.New("collection membership reads are not supported")
+	}
+	return reader.CollectionsHolding(ctx, mediaItemID)
 }
 
 func (p *interestTrackingProvider) ForUser(ctx context.Context, userID int) (userstore.UserStore, error) {
@@ -200,11 +231,16 @@ var _ userstore.SettingMutationTransactioner = (*interestTrackingStoreWithDevice
 // on the backing store, so they live on the wrapper types above rather than
 // being forwarded unconditionally.
 var _ userstore.WatchedBatchWriter = (*interestTrackingStore)(nil)
+var _ userstore.ItemViewerStateQueuer = (*interestTrackingStore)(nil)
 var _ userstore.VisibleHistoryAdder = (*interestTrackingStore)(nil)
 var _ userstore.HistoryVisibilityStore = (*interestTrackingStore)(nil)
 var _ userstore.WatchedBatchWriter = (*interestTrackingStoreWithDevices)(nil)
 var _ userstore.VisibleHistoryAdder = (*interestTrackingStoreWithDevices)(nil)
 var _ userstore.HistoryVisibilityStore = (*interestTrackingStoreWithDevices)(nil)
+var _ userstore.ItemUserFlagStore = (*interestTrackingStore)(nil)
+var _ userstore.CollectionItemsAppender = (*interestTrackingStore)(nil)
+var _ userstore.CollectionSortPreferenceLister = (*interestTrackingStore)(nil)
+var _ userstore.AudioPreferenceBatchReader = (*interestTrackingStore)(nil)
 var _ userstore.SeriesEpisodeRollupStore = (*interestTrackingStoreWithRollup)(nil)
 var _ userstore.SeriesEpisodeRollupStore = (*interestTrackingStoreWithDevicesAndRollup)(nil)
 var _ userstore.DeviceRegistry = (*interestTrackingStoreWithDevicesAndRollup)(nil)
@@ -228,6 +264,26 @@ func (s *interestTrackingStore) WithPreferenceSettingsTransaction(
 		return fmt.Errorf("wrapped user store does not support atomic preference settings synchronization")
 	}
 	return transactioner.WithPreferenceSettingsTransaction(ctx, fn)
+}
+
+// AppendCollectionItems preserves the wrapped store's batch collection add.
+// Collection membership does not affect notification interests.
+func (s *interestTrackingStore) AppendCollectionItems(ctx context.Context, collectionID string, mediaItemIDs []string) ([]string, error) {
+	appender, ok := s.UserStore.(userstore.CollectionItemsAppender)
+	if !ok {
+		return nil, errors.New("wrapped user store does not support adding several collection items at once")
+	}
+	return appender.AppendCollectionItems(ctx, collectionID, mediaItemIDs)
+}
+
+// ListCollectionSortPreferences preserves the wrapped store's sort
+// preference list.
+func (s *interestTrackingStore) ListCollectionSortPreferences(ctx context.Context, profileID string) ([]userstore.CollectionSortPreference, error) {
+	lister, ok := s.UserStore.(userstore.CollectionSortPreferenceLister)
+	if !ok {
+		return nil, errors.New("wrapped user store does not list collection sort preferences")
+	}
+	return lister.ListCollectionSortPreferences(ctx, profileID)
 }
 
 // CompareAndSetSettingValue preserves the semantic-document CAS capability of
@@ -275,22 +331,35 @@ type progressState struct {
 	exists     bool
 	inProgress bool
 	completed  bool
+	// updatedAt is the stored row's stamp, zero when unknown. It is not part
+	// of the transition comparison.
+	updatedAt time.Time
 }
+
+// progressSessionGap separates watch sessions. A progress write that lands
+// more than this long after the stored row's stamp, by its own stamp or by
+// the clock, queues a recompute even without a state transition: resuming
+// playback, or a late import, lifts an active series drop and can make an
+// episode partly watched since the Next Up anchor, while playback ticks
+// within one session stay free.
+const progressSessionGap = 10 * time.Minute
 
 func (s *interestTrackingStore) currentProgressState(ctx context.Context, profileID, mediaItemID string) progressState {
 	entry, err := s.GetProgress(ctx, profileID, mediaItemID)
 	if err != nil || entry == nil {
 		return progressState{}
 	}
+	updatedAt, _ := time.Parse(time.RFC3339, entry.UpdatedAt)
 	return progressState{
 		exists:     true,
 		inProgress: !entry.Completed && entry.PositionSeconds > 0,
 		completed:  entry.Completed,
+		updatedAt:  updatedAt,
 	}
 }
 
 func progressStateFromValues(position, duration float64, thresholds userstore.ProgressThresholds) progressState {
-	completed := duration > 0 && position/duration > userstore.WatchedFraction(thresholds.WatchedPct)
+	completed := thresholds.Watched(position, duration)
 	return progressState{
 		exists:     true,
 		inProgress: !completed && position > 0,
@@ -298,90 +367,152 @@ func progressStateFromValues(position, duration float64, thresholds userstore.Pr
 	}
 }
 
-func (s *interestTrackingStore) queueOnTransition(profileID, mediaItemID string, before, after progressState) {
-	if before != after {
+// queueOnTransition queues a recompute when a write changes the row's state,
+// when it starts a new watch session (see progressSessionGap), or when it is
+// the row's first write since the profile last changed Home on this node: a
+// resume right after a removal lifts it at once, before the removal's
+// deferred recompute runs. writtenAt is the stamp the write records.
+func (s *interestTrackingStore) queueOnTransition(profileID, mediaItemID string, before, after progressState, writtenAt time.Time) {
+	resumed := before.exists && !before.updatedAt.IsZero() &&
+		(writtenAt.Sub(before.updatedAt) > progressSessionGap || time.Since(before.updatedAt) > progressSessionGap ||
+			s.updater.changedHomeSince(s.userID, profileID, before.updatedAt))
+	before.updatedAt, after.updatedAt = time.Time{}, time.Time{}
+	if before != after || resumed {
 		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
+	}
+	if after.completed && !before.completed {
+		s.noteCompletion(profileID)
 	}
 }
 
-// --- Favorites & watchlist: every mutation queues (user-action frequency).
-
-func (s *interestTrackingStore) AddFavorite(ctx context.Context, profileID, mediaItemID string) error {
-	err := s.UserStore.AddFavorite(ctx, profileID, mediaItemID)
-	if err == nil {
-		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
-	}
-	return err
+// noteCompletion marks that the profile finished an episode. A completion
+// moves Home's Next Up anchor, which decides whether an older partly watched
+// episode keeps its series off Next Up (partlyWatchedSinceAnchor). Noting it
+// like a Home change makes the next write to such an episode queue a
+// recompute even inside the session gap, where a position-only write would
+// otherwise queue none.
+func (s *interestTrackingStore) noteCompletion(profileID string) {
+	s.updater.noteHomeChange(s.userID, profileID, time.Now())
 }
 
-func (s *interestTrackingStore) AddFavoriteAt(ctx context.Context, profileID, mediaItemID string, addedAt time.Time) (bool, error) {
-	inserted, err := s.UserStore.AddFavoriteAt(ctx, profileID, mediaItemID, addedAt)
-	if err == nil && inserted {
-		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
-	}
-	return inserted, err
-}
+// --- Home dismissals: a card removed from Next Up stops the next_up reason
+// (see homeHides). Continue Watching removals change no interest.
 
-func (s *interestTrackingStore) RemoveFavorite(ctx context.Context, profileID, mediaItemID string) error {
-	err := s.UserStore.RemoveFavorite(ctx, profileID, mediaItemID)
-	if err == nil {
-		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
-	}
-	return err
-}
-
-func (s *interestTrackingStore) AddToWatchlist(ctx context.Context, profileID, mediaItemID string) error {
-	err := s.UserStore.AddToWatchlist(ctx, profileID, mediaItemID)
-	if err == nil {
-		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
-	}
-	return err
-}
-
-func (s *interestTrackingStore) RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) error {
-	err := s.UserStore.RemoveFromWatchlist(ctx, profileID, mediaItemID)
-	if err == nil {
-		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
+func (s *interestTrackingStore) UpsertHomeDismissal(ctx context.Context, dismissal userstore.HomeItemDismissal) error {
+	err := s.UserStore.UpsertHomeDismissal(ctx, dismissal)
+	if err == nil && dismissal.Surface != userstore.HomeSurfaceContinueWatching {
+		s.updater.queueHomeChange(s.userID, dismissal.ProfileID, dismissal.MediaItemID)
 	}
 	return err
 }
 
-// --- Progress: queue on transitions only.
+func (s *interestTrackingStore) DeleteHomeDismissal(ctx context.Context, profileID, surface, mediaItemID string) error {
+	err := s.UserStore.DeleteHomeDismissal(ctx, profileID, surface, mediaItemID)
+	if err == nil && surface != userstore.HomeSurfaceContinueWatching {
+		s.updater.queueHomeChange(s.userID, profileID, mediaItemID)
+	}
+	return err
+}
+
+// RemoveFromWatchlist also forgets the record of a title entry promoted onto
+// the item, so the watchlist arrival notice does not tell a profile about a
+// title it took off its watchlist, whichever path removed it. A failed
+// cleanup leaves a record that can tell the profile once, inside the fanout
+// staleness horizon; retention then removes it.
+func (s *interestTrackingStore) RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error) {
+	removed, err := s.UserStore.RemoveFromWatchlist(ctx, profileID, mediaItemID)
+	if err == nil && removed && s.system != nil && s.system.pool != nil {
+		if forgetErr := watchlist.ForgetPromotion(ctx, s.system.pool, s.userID, profileID, mediaItemID); forgetErr != nil {
+			slog.WarnContext(ctx, "forget watchlist promotion failed", "component", "notifications",
+				"user_id", s.userID, "profile_id", profileID, "error", forgetErr)
+		}
+	}
+	return removed, err
+}
+
+// --- Progress: queue on transitions and new watch sessions only.
 
 func (s *interestTrackingStore) UpdateProgress(ctx context.Context, profileID, mediaItemID string, position, duration float64, thresholds userstore.ProgressThresholds) error {
 	before := s.currentProgressState(ctx, profileID, mediaItemID)
 	err := s.UserStore.UpdateProgress(ctx, profileID, mediaItemID, position, duration, thresholds)
 	if err == nil {
-		s.queueOnTransition(profileID, mediaItemID, before, progressStateFromValues(position, duration, thresholds))
+		s.queueOnTransition(profileID, mediaItemID, before, progressStateFromValues(position, duration, thresholds), time.Now())
 	}
 	return err
+}
+
+var _ userstore.SequencedPlaybackProgressWriter = (*interestTrackingStore)(nil)
+
+func (s *interestTrackingStore) WriteSequencedPlaybackProgress(
+	ctx context.Context, sessionID string, sequence int64, profileID, mediaItemID string,
+	position, duration float64, thresholds userstore.ProgressThresholds, hints userstore.VersionHints,
+) (written, completed bool, err error) {
+	before := s.currentProgressState(ctx, profileID, mediaItemID)
+	written, completed, err = userstore.WritePlaybackProgress(ctx, s.UserStore, sessionID, sequence, profileID, mediaItemID, position, duration, thresholds, hints)
+	if written {
+		s.queueOnTransition(profileID, mediaItemID, before, progressStateFromValues(position, duration, thresholds), time.Now())
+	}
+	return written, completed, err
+}
+
+var _ userstore.PlaybackStopWriter = (*interestTrackingStore)(nil)
+
+func (s *interestTrackingStore) CommitPlaybackStop(ctx context.Context, stop userstore.PlaybackStopWrite) ([]userstore.WatchHistoryEntry, bool, error) {
+	spanned, alreadyRecorded, err := userstore.CommitPlaybackStop(ctx, s.UserStore, stop)
+	if err == nil && !alreadyRecorded {
+		s.updater.QueueItemMutation(s.userID, stop.Entry.ProfileID, stop.Entry.MediaItemID)
+		if stop.Entry.Completed {
+			s.queueItemMutations(stop.Entry.ProfileID, spanned)
+		}
+	}
+	return spanned, alreadyRecorded, err
 }
 
 func (s *interestTrackingStore) SetProgress(ctx context.Context, profileID, mediaItemID string, position, duration float64, thresholds userstore.ProgressThresholds) error {
 	before := s.currentProgressState(ctx, profileID, mediaItemID)
 	err := s.UserStore.SetProgress(ctx, profileID, mediaItemID, position, duration, thresholds)
 	if err == nil {
-		s.queueOnTransition(profileID, mediaItemID, before, progressStateFromValues(position, duration, thresholds))
+		s.queueOnTransition(profileID, mediaItemID, before, progressStateFromValues(position, duration, thresholds), time.Now())
 	}
 	return err
+}
+
+// timestampedAfter is the state a timestamped write leaves. Both stores keep
+// completion sticky on these writes, so a rewatch tick with completed=false
+// leaves a completed row completed.
+func timestampedAfter(before progressState, position float64, completed bool) progressState {
+	completed = completed || before.completed
+	return progressState{exists: true, inProgress: !completed && position > 0, completed: completed}
 }
 
 func (s *interestTrackingStore) SetProgressAt(ctx context.Context, profileID, mediaItemID string, position, duration float64, completed bool, updatedAt time.Time) error {
 	before := s.currentProgressState(ctx, profileID, mediaItemID)
 	err := s.UserStore.SetProgressAt(ctx, profileID, mediaItemID, position, duration, completed, updatedAt)
 	if err == nil {
-		after := progressState{exists: true, inProgress: !completed && position > 0, completed: completed}
-		s.queueOnTransition(profileID, mediaItemID, before, after)
+		s.queueOnTransition(profileID, mediaItemID, before, timestampedAfter(before, position, completed), updatedAt)
 	}
 	return err
+}
+
+func (s *interestTrackingStore) ListJellycompatProgressDates(ctx context.Context, profileID string, ids []string) (map[string]string, error) {
+	reader, ok := s.UserStore.(interface {
+		ListJellycompatProgressDates(context.Context, string, []string) (map[string]string, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return reader.ListJellycompatProgressDates(ctx, profileID, ids)
+}
+
+func (s *interestTrackingStore) ListJellycompatPlayedByDate(ctx context.Context, profileID string, types []string, libraryID *int, ascending bool, limit, offset int) ([]userstore.WatchProgress, error) {
+	return userstore.ListJellycompatPlayedByDate(ctx, s.UserStore, profileID, types, libraryID, ascending, limit, offset)
 }
 
 func (s *interestTrackingStore) SetProgressIfNewer(ctx context.Context, profileID, mediaItemID string, position, duration float64, completed bool, updatedAt time.Time) (bool, error) {
 	before := s.currentProgressState(ctx, profileID, mediaItemID)
 	applied, err := s.UserStore.SetProgressIfNewer(ctx, profileID, mediaItemID, position, duration, completed, updatedAt)
 	if err == nil && applied {
-		after := progressState{exists: true, inProgress: !completed && position > 0, completed: completed}
-		s.queueOnTransition(profileID, mediaItemID, before, after)
+		s.queueOnTransition(profileID, mediaItemID, before, timestampedAfter(before, position, completed), updatedAt)
 	}
 	return applied, err
 }
@@ -390,7 +521,7 @@ func (s *interestTrackingStore) MarkWatched(ctx context.Context, profileID, medi
 	before := s.currentProgressState(ctx, profileID, mediaItemID)
 	err := s.UserStore.MarkWatched(ctx, profileID, mediaItemID, duration)
 	if err == nil {
-		s.queueOnTransition(profileID, mediaItemID, before, progressState{exists: true, completed: true})
+		s.queueOnTransition(profileID, mediaItemID, before, progressState{exists: true, completed: true}, time.Now())
 	}
 	return err
 }
@@ -405,6 +536,7 @@ func (s *interestTrackingStore) MarkProgressBatch(ctx context.Context, profileID
 			}
 			s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
 		}
+		s.noteCompletion(profileID)
 	}
 	return err
 }
@@ -415,6 +547,14 @@ func (s *interestTrackingStore) ClearProgress(ctx context.Context, profileID, me
 		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
 	}
 	return err
+}
+
+func (s *interestTrackingStore) ClearResumePosition(ctx context.Context, profileID, mediaItemID string, at time.Time) (bool, error) {
+	cleared, err := s.UserStore.ClearResumePosition(ctx, profileID, mediaItemID, at)
+	if err == nil && cleared {
+		s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
+	}
+	return cleared, err
 }
 
 func (s *interestTrackingStore) ClearProgressBatch(ctx context.Context, profileID string, mediaItemIDs []string, updatedAt time.Time) error {
@@ -443,6 +583,16 @@ func (s *interestTrackingStore) AddHistoryIfMissing(ctx context.Context, entry u
 
 func (s *interestTrackingStore) RemoveHistoryItems(ctx context.Context, profileID string, mediaItemIDs []string, removedAt time.Time) error {
 	err := s.UserStore.RemoveHistoryItems(ctx, profileID, mediaItemIDs, removedAt)
+	if err == nil {
+		for _, mediaItemID := range mediaItemIDs {
+			s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
+		}
+	}
+	return err
+}
+
+func (s *interestTrackingStore) ClearWatchedState(ctx context.Context, profileID string, mediaItemIDs []string, clearedAt time.Time) error {
+	err := s.UserStore.ClearWatchedState(ctx, profileID, mediaItemIDs, clearedAt)
 	if err == nil {
 		for _, mediaItemID := range mediaItemIDs {
 			s.updater.QueueItemMutation(s.userID, profileID, mediaItemID)
@@ -498,6 +648,7 @@ func (s *interestTrackingStore) queueItemMutations(profileID string, entries []u
 	for _, entry := range entries {
 		s.updater.QueueItemMutation(s.userID, profileID, entry.MediaItemID)
 	}
+	s.noteCompletion(profileID)
 }
 
 // queueTargetMutations queues by requested target rather than written entry,
@@ -506,6 +657,7 @@ func (s *interestTrackingStore) queueTargetMutations(profileID string, targets [
 	for _, target := range targets {
 		s.updater.QueueItemMutation(s.userID, profileID, target.MediaItemID)
 	}
+	s.noteCompletion(profileID)
 }
 
 // AddVisibleHistory forwards the watermark-aware history insert. The generic
@@ -529,6 +681,26 @@ func (s *interestTrackingStore) VisibleHistoryTimestamps(ctx context.Context, pr
 	return visibility.VisibleHistoryTimestamps(ctx, profileID, mediaItemIDs, at)
 }
 
+// ItemUserFlags forwards the one-statement list and played read, reporting
+// false when the backing store has none so callers make the per-table reads.
+func (s *interestTrackingStore) ItemUserFlags(ctx context.Context, profileID string, mediaItemIDs, playedIDs []string) (map[string]userstore.ItemUserFlags, bool, error) {
+	reader, ok := s.UserStore.(userstore.ItemUserFlagStore)
+	if !ok {
+		return nil, false, nil
+	}
+	return reader.ItemUserFlags(ctx, profileID, mediaItemIDs, playedIDs)
+}
+
+// ListAudioPreferences forwards the batched audio preference read, reporting
+// false when the backing store has none so callers read each preference.
+func (s *interestTrackingStore) ListAudioPreferences(ctx context.Context, profileID string, seriesIDs []string) (map[string]*userstore.AudioPreference, bool, error) {
+	reader, ok := s.UserStore.(userstore.AudioPreferenceBatchReader)
+	if !ok {
+		return nil, false, nil
+	}
+	return reader.ListAudioPreferences(ctx, profileID, seriesIDs)
+}
+
 func (s *interestTrackingStore) DeleteHistoryBySource(ctx context.Context, profileID string, mediaItemIDs []string, source userstore.WatchHistorySource) error {
 	err := s.UserStore.DeleteHistoryBySource(ctx, profileID, mediaItemIDs, source)
 	if err == nil {
@@ -543,16 +715,34 @@ func (s *interestTrackingStore) DeleteHistoryBySource(ctx context.Context, profi
 // profiles may live outside Postgres, so no cascade covers these tables.
 // The purge is best-effort: a failure is logged, never surfaced as a
 // profile-deletion failure (the retention task prunes leftovers).
-func (s *interestTrackingStore) DeleteProfile(ctx context.Context, id string) error {
-	err := s.UserStore.DeleteProfile(ctx, id)
+func (s *interestTrackingStore) DeleteProfile(ctx context.Context, id string) ([]string, error) {
+	collectionIDs, err := s.UserStore.DeleteProfile(ctx, id)
 	if err == nil {
-		purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if purgeErr := s.system.PurgeProfile(purgeCtx, id); purgeErr != nil {
-			slog.WarnContext(ctx, "notifications: profile purge failed", "component", "notifications", "profile_id", id, "error", purgeErr)
-		}
+		s.purgeProfile(ctx, id)
 	}
-	return err
+	return collectionIDs, err
+}
+
+func (s *interestTrackingStore) purgeProfile(ctx context.Context, id string) {
+	purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if purgeErr := s.system.PurgeProfile(purgeCtx, s.userID, id); purgeErr != nil {
+		slog.WarnContext(ctx, "notifications: profile purge failed", "component", "notifications", "profile_id", id, "error", purgeErr)
+	}
+}
+
+// DeleteProfileAudited is DeleteProfile through the wrapped store's audited
+// delete. A backend without one deletes the profile without an audit row.
+func (s *interestTrackingStore) DeleteProfileAudited(ctx context.Context, id string, audit func(pgx.Tx, *userstore.Profile) error) ([]string, error) {
+	deleter, ok := s.UserStore.(userstore.AuditedProfileDeleter)
+	if !ok {
+		return s.DeleteProfile(ctx, id)
+	}
+	collectionIDs, err := deleter.DeleteProfileAudited(ctx, id, audit)
+	if err == nil {
+		s.purgeProfile(ctx, id)
+	}
+	return collectionIDs, err
 }
 
 // Preserve the optional device settings capability without claiming support
@@ -615,10 +805,46 @@ func (p *interestTrackingProvider) SupportsAtomicSectionProfileReset(pool *pgxpo
 	return ok && provider.SupportsAtomicSectionProfileReset(pool)
 }
 
-func (s *interestTrackingStore) ListAdminSettingValuesPage(ctx context.Context, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
+// The decorator hooks writes only, so reading the shared tables directly
+// misses nothing it does.
+func (p *interestTrackingProvider) StoresAccountsIn(pool *pgxpool.Pool) bool {
+	provider, ok := p.inner.(interface{ StoresAccountsIn(*pgxpool.Pool) bool })
+	return ok && provider.StoresAccountsIn(pool)
+}
+
+func (s *interestTrackingStore) ListAdminSettingValuesPage(ctx context.Context, filter userstore.AdminSettingValueFilter, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
 	pager, ok := s.UserStore.(userstore.AdminSettingValuePager)
 	if !ok {
 		return nil, false, fmt.Errorf("administrator setting pagination is unsupported")
 	}
-	return pager.ListAdminSettingValuesPage(ctx, after, limit)
+	return pager.ListAdminSettingValuesPage(ctx, filter, after, limit)
+}
+
+// ApplyJellycompatProgress preserves the atomic leaf edit through the production
+// decorator and queues derived state only after its transaction commits.
+func (s *interestTrackingStore) ApplyJellycompatProgress(ctx context.Context, profileID string, edit userstore.JellycompatProgressEdit) error {
+	writer, ok := s.UserStore.(userstore.JellycompatProgressEditor)
+	if !ok {
+		return fmt.Errorf("atomic user progress updates unavailable")
+	}
+	if err := writer.ApplyJellycompatProgress(ctx, profileID, edit); err != nil {
+		return err
+	}
+	s.updater.QueueItemMutation(s.userID, profileID, edit.MediaItemID)
+	return nil
+}
+
+// ApplyJellycompatParent queues parent and child interest changes only after
+// their shared transaction commits.
+func (s *interestTrackingStore) ApplyJellycompatParent(ctx context.Context, profileID string, edit userstore.JellycompatParentEdit) error {
+	writer, ok := s.UserStore.(userstore.JellycompatParentEditor)
+	if !ok {
+		return fmt.Errorf("atomic parent user data updates unavailable")
+	}
+	if err := writer.ApplyJellycompatParent(ctx, profileID, edit); err != nil {
+		return err
+	}
+	s.queueTargetMutations(profileID, edit.Targets)
+	s.updater.QueueItemMutation(s.userID, profileID, edit.MediaItemID)
+	return nil
 }

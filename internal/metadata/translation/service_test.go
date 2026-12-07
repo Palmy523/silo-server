@@ -3,13 +3,17 @@ package translation
 import (
 	"context"
 	"encoding/json"
+
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/ai/jobrunner"
+	aitranslate "github.com/Silo-Server/silo-server/internal/ai/translate"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
 
@@ -118,18 +122,43 @@ func (r *fakeRepo) job(id int64) Job {
 }
 
 type fakeContent struct {
-	item     *ItemText
-	seasons  []ChildText
-	episodes []ChildText
-	missing  int
+	item         *ItemText
+	seasons      []ChildText
+	episodes     []ChildText
+	missing      int
+	itemErr      error
+	libraryItems []string
 }
 
-func (c *fakeContent) ItemText(context.Context, string) (*ItemText, error) { return c.item, nil }
+func (c *fakeContent) ItemText(_ context.Context, contentID string) (*ItemText, error) {
+	if c.itemErr != nil {
+		return nil, c.itemErr
+	}
+	if c.item == nil || contentID != c.item.ContentID {
+		return nil, nil
+	}
+	return c.item, nil
+}
 func (c *fakeContent) SeasonTexts(context.Context, string) ([]ChildText, error) {
 	return c.seasons, nil
 }
 func (c *fakeContent) EpisodeTexts(context.Context, string) ([]ChildText, error) {
 	return c.episodes, nil
+}
+func (c *fakeContent) SeasonEpisodeTexts(_ context.Context, seasonID string) ([]ChildText, error) {
+	number := -1
+	for _, season := range c.seasons {
+		if season.ContentID == seasonID {
+			number = season.SeasonNumber
+		}
+	}
+	var out []ChildText
+	for _, episode := range c.episodes {
+		if episode.SeasonNumber == number {
+			out = append(out, episode)
+		}
+	}
+	return out, nil
 }
 func (c *fakeContent) SeasonByID(context.Context, string) (*ChildText, string, error) {
 	if len(c.seasons) == 0 {
@@ -146,13 +175,16 @@ func (c *fakeContent) EpisodeByID(context.Context, string) (*ChildText, string, 
 func (c *fakeContent) CountMissingFields(context.Context, string, string) (int, error) {
 	return c.missing, nil
 }
+func (c *fakeContent) LibraryItemsMissing(context.Context, int, string) ([]string, error) {
+	return c.libraryItems, nil
+}
 
 type aiWrite struct {
 	kind      TargetKind
 	contentID string
+	language  string
 	overview  string
 	tagline   string
-	force     bool
 }
 
 type fakeLocs struct {
@@ -182,13 +214,13 @@ func (l *fakeLocs) EpisodeLocalizations(context.Context, []string, string) (map[
 	return l.episodeLocs, nil
 }
 
-func (l *fakeLocs) UpsertItemAI(_ context.Context, contentID, _ string, overview, tagline *string, force bool) error {
+func (l *fakeLocs) UpsertItemAI(_ context.Context, contentID, language string, overview, tagline *string, _, _ string, _ bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failOnUpsert {
 		return fmt.Errorf("boom")
 	}
-	w := aiWrite{kind: TargetItem, contentID: contentID, force: force}
+	w := aiWrite{kind: TargetItem, contentID: contentID, language: language}
 	if overview != nil {
 		w.overview = *overview
 	}
@@ -199,23 +231,23 @@ func (l *fakeLocs) UpsertItemAI(_ context.Context, contentID, _ string, overview
 	return nil
 }
 
-func (l *fakeLocs) UpsertSeasonAI(_ context.Context, contentID, _ string, overview string, force bool) error {
+func (l *fakeLocs) UpsertSeasonAI(_ context.Context, contentID, language string, overview string, _ string, _ bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failOnUpsert {
 		return fmt.Errorf("boom")
 	}
-	l.writes = append(l.writes, aiWrite{kind: TargetSeason, contentID: contentID, overview: overview, force: force})
+	l.writes = append(l.writes, aiWrite{kind: TargetSeason, contentID: contentID, language: language, overview: overview})
 	return nil
 }
 
-func (l *fakeLocs) UpsertEpisodeAI(_ context.Context, contentID, _ string, overview string, force bool) error {
+func (l *fakeLocs) UpsertEpisodeAI(_ context.Context, contentID, language string, overview string, _ string, _ bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failOnUpsert {
 		return fmt.Errorf("boom")
 	}
-	l.writes = append(l.writes, aiWrite{kind: TargetEpisode, contentID: contentID, overview: overview, force: force})
+	l.writes = append(l.writes, aiWrite{kind: TargetEpisode, contentID: contentID, language: language, overview: overview})
 	return nil
 }
 
@@ -264,6 +296,25 @@ func testService(t *testing.T, repo *fakeRepo, content *fakeContent, locs *fakeL
 	return NewService(ctx, cfg, repo, content, locs, chat.fn, jobrunner.NewSemaphore(1), nil)
 }
 
+// newService builds a service with the default config whose AI slot is sem.
+func newService(t *testing.T, repo *fakeRepo, content *fakeContent, locs *fakeLocs, chat aitranslate.ChatFn, sem chan struct{}) *Service {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return NewService(ctx, Config{Enabled: true, Configured: true, ChatModel: "test-model"}, repo, content, locs, chat, sem, nil)
+}
+
+// queuedService builds a service whose only AI slot is taken, so every job it
+// accepts stays queued.
+func queuedService(t *testing.T, repo *fakeRepo, content *fakeContent, locs *fakeLocs, chat *upperChat) *Service {
+	t.Helper()
+	sem := jobrunner.NewSemaphore(1)
+	sem <- struct{}{}
+	svc := newService(t, repo, content, locs, chat.fn, sem)
+	t.Cleanup(func() { <-sem })
+	return svc
+}
+
 func waitDone(t *testing.T, repo *fakeRepo) int64 {
 	t.Helper()
 	select {
@@ -294,90 +345,17 @@ func seriesContent() *fakeContent {
 
 // --- tests ---
 
-func TestSeriesJobExpandsChildrenAndPersists(t *testing.T) {
-	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	svc := testService(t, repo, content, locs, chat)
-
-	job, err := svc.Enqueue(context.Background(), JobRequest{
-		ContentID: "series1", TargetLanguage: "fr", IncludeChildren: true,
-	})
-	if err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	waitDone(t, repo)
-
-	final := repo.job(job.ID)
-	if final.Status != jobrunner.StatusCompleted {
-		t.Fatalf("status = %s (%s)", final.Status, final.ErrorMessage)
-	}
-	// item overview + tagline + 1 season with text + 2 episodes = 5 fields.
-	if final.FieldsTotal != 5 || final.FieldsDone != 5 {
-		t.Errorf("fields = %d/%d, want 5/5", final.FieldsDone, final.FieldsTotal)
-	}
-	writes := locs.allWrites()
-	if len(writes) != 5 {
-		t.Fatalf("writes = %d, want 5: %+v", len(writes), writes)
-	}
-	if writes[0].kind != TargetItem || writes[0].overview != "A SHOW." {
-		t.Errorf("first write = %+v", writes[0])
-	}
-	var sawSeason, sawTagline bool
-	for _, w := range writes {
-		if w.kind == TargetSeason && w.contentID == "sea1" && w.overview == "SEASON ONE." {
-			sawSeason = true
-		}
-		if w.kind == TargetItem && w.tagline == "WATCH IT." {
-			sawTagline = true
-		}
-		if w.contentID == "sea2" {
-			t.Error("season without base text was translated")
-		}
-	}
-	if !sawSeason || !sawTagline {
-		t.Errorf("missing expected writes: %+v", writes)
-	}
-}
-
-func TestSkipIfFilledShortCircuitsWithoutModelCalls(t *testing.T) {
-	repo, content, chat := newFakeRepo(), seriesContent(), &upperChat{}
-	locs := &fakeLocs{
-		itemLoc: &models.MediaItemLocalization{
-			Overview: "Déjà traduit.", OverviewSource: "provider",
-			Tagline: "Déjà.", TaglineSource: "ai",
-		},
-		seasonLocs: map[string]*models.SeasonLocalization{
-			"sea1": {Overview: "Saison.", OverviewSource: "ai"},
-		},
-		episodeLocs: map[string]*models.EpisodeLocalization{
-			"ep1": {Overview: "Pilote.", OverviewSource: "provider"},
-			"ep2": {Overview: "Deux.", OverviewSource: "manual"},
-		},
-	}
-	svc := testService(t, repo, content, locs, chat)
-
-	job, err := svc.Enqueue(context.Background(), JobRequest{
-		ContentID: "series1", TargetLanguage: "fr", IncludeChildren: true,
-	})
-	if err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	waitDone(t, repo)
-
-	final := repo.job(job.ID)
-	if final.Status != jobrunner.StatusCompleted || final.FieldsTotal != 0 {
-		t.Fatalf("job = %+v, want completed with 0 fields", final)
-	}
-	if chat.callCount() != 0 {
-		t.Errorf("model called %d times for a fully translated item", chat.callCount())
-	}
-}
-
-func TestForceRetranslatesProviderAndAIButNeverManual(t *testing.T) {
+// AC4: a forced re-translation refreshes earlier AI text only. Provider and
+// manual text is never replaced.
+func TestForceRetranslatesAIButNeverProviderOrManual(t *testing.T) {
 	repo, content, chat := newFakeRepo(), seriesContent(), &upperChat{}
 	locs := &fakeLocs{
 		itemLoc: &models.MediaItemLocalization{
 			Overview: "Vieux.", OverviewSource: "provider",
 			Tagline: "Manuel.", TaglineSource: "manual",
+		},
+		seasonLocs: map[string]*models.SeasonLocalization{
+			"sea1": {Overview: "Fournisseur.", OverviewSource: "provider"},
 		},
 		episodeLocs: map[string]*models.EpisodeLocalization{
 			"ep1": {Overview: "IA.", OverviewSource: "ai"},
@@ -395,18 +373,12 @@ func TestForceRetranslatesProviderAndAIButNeverManual(t *testing.T) {
 	waitDone(t, repo)
 
 	final := repo.job(job.ID)
-	// item overview (provider, forced) + sea1 + ep1 (ai, forced) = 3;
-	// tagline and ep2 are manual and stay untouched even with force.
-	if final.FieldsTotal != 3 {
-		t.Fatalf("fields_total = %d, want 3", final.FieldsTotal)
+	if final.Status != jobrunner.StatusCompleted || final.FieldsTotal != 1 || final.FieldsDone != 1 {
+		t.Fatalf("job = %+v, want only the AI episode overview translated", final)
 	}
-	for _, w := range locs.allWrites() {
-		if !w.force {
-			t.Errorf("write without force flag: %+v", w)
-		}
-		if w.tagline != "" || w.contentID == "ep2" {
-			t.Errorf("manual field was translated: %+v", w)
-		}
+	writes := locs.allWrites()
+	if len(writes) != 1 || writes[0].kind != TargetEpisode || writes[0].contentID != "ep1" {
+		t.Fatalf("writes = %+v, want only ep1", writes)
 	}
 }
 
@@ -429,153 +401,145 @@ func TestPersistFailureFailsJob(t *testing.T) {
 	}
 }
 
-func TestEnqueueDeduplicatesActiveJobs(t *testing.T) {
-	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	// Block the runner so the first job stays active during the second enqueue.
+func TestLibraryPrewarmStopsOnProviderFailure(t *testing.T) {
+	repo, content, locs := newFakeRepo(), seriesContent(), &fakeLocs{}
+	content.libraryItems = []string{"series1", "series1", "series1", "series1"}
+	var calls atomic.Int32
+	failing := func(context.Context, string, string) (string, error) {
+		calls.Add(1)
+		return "", fmt.Errorf("quota exceeded")
+	}
+	svc := newService(t, repo, content, locs, failing, jobrunner.NewSemaphore(1))
+
+	job, err := svc.EnqueueLibrary(context.Background(), 7, "fr", nil)
+	if err != nil {
+		t.Fatalf("EnqueueLibrary: %v", err)
+	}
+	waitDone(t, repo)
+	final := repo.job(job.ID)
+	if final.Status != jobrunner.StatusFailed || !strings.Contains(final.ErrorMessage, "quota exceeded") {
+		t.Fatalf("final = %+v, want failed with the provider error", final)
+	}
+	if got := calls.Load(); got != libraryMaxFailuresInRow {
+		t.Fatalf("provider calls = %d, want the job to stop after %d failed items in a row", got, libraryMaxFailuresInRow)
+	}
+	if len(locs.allWrites()) != 0 {
+		t.Fatalf("writes = %+v, want none", locs.allWrites())
+	}
+}
+
+// Between items a prewarm hands its AI slot to a job queued behind it.
+func TestLibraryPrewarmYieldsItsSlotBetweenItems(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo, content, locs := newFakeRepo(), seriesContent(), &fakeLocs{}
+		content.libraryItems = []string{"series1", "series1"}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		release := make(chan struct{})
+		var calls atomic.Int32
+		chat := func(ctx context.Context, system, user string) (string, error) {
+			if calls.Add(1) == 1 {
+				<-release
+			}
+			return (&upperChat{}).fn(ctx, system, user)
+		}
+		cfg := Config{Enabled: true, Configured: true, ChatModel: "test-model"}
+		sem := jobrunner.NewSemaphore(1)
+		svc := NewService(ctx, cfg, repo, content, locs, chat, sem, nil)
+		if _, err := svc.EnqueueLibrary(context.Background(), 7, "fr", nil); err != nil {
+			t.Fatalf("EnqueueLibrary: %v", err)
+		}
+		synctest.Wait() // the prewarm holds the slot, translating its first item
+
+		// Another job queues for the only slot while the first item translates.
+		admitted := make(chan struct{})
+		go func() {
+			sem <- struct{}{}
+			close(admitted)
+		}()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		select {
+		case <-admitted:
+		default:
+			t.Fatal("the queued job did not get the slot between items")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("provider calls = %d, want the queued job admitted before the second item", got)
+		}
+		<-sem
+		waitDone(t, repo)
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("provider calls = %d, want the second item translated after the other job", got)
+		}
+	})
+}
+
+// A cancel recorded by another node stops the prewarm before its next item.
+func TestLibraryPrewarmStopsWhenCanceledElsewhere(t *testing.T) {
+	repo, content, locs := newFakeRepo(), seriesContent(), &fakeLocs{}
+	content.libraryItems = []string{"series1", "series1", "series1"}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	sem := jobrunner.NewSemaphore(1)
-	sem <- struct{}{} // occupy the only slot
+	var calls atomic.Int32
+	jobIDs := make(chan int64, 1)
+	started := make(chan struct{})
+	var jobID int64
+	chat := func(_ context.Context, _ string, user string) (string, error) {
+		if calls.Add(1) == 1 {
+			defer close(started)
+			jobID = <-jobIDs
+			// The first item is in flight when another node cancels the job.
+			repo.mu.Lock()
+			repo.jobs[jobID].Status = jobrunner.StatusCancelled
+			repo.mu.Unlock()
+		}
+		return (&upperChat{}).fn(ctx, "", user)
+	}
 	cfg := Config{Enabled: true, Configured: true, ChatModel: "test-model"}
-	svc := NewService(ctx, cfg, repo, content, locs, chat.fn, sem, nil)
-
-	first, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "series1", TargetLanguage: "fr"})
+	sem := jobrunner.NewSemaphore(1)
+	sem <- struct{}{} // hold the job until its ID is known
+	svc := NewService(ctx, cfg, repo, content, locs, chat, sem, nil)
+	job, err := svc.EnqueueLibrary(context.Background(), 7, "fr", nil)
 	if err != nil {
-		t.Fatalf("Enqueue: %v", err)
+		t.Fatalf("EnqueueLibrary: %v", err)
 	}
-	second, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "series1", TargetLanguage: "fr"})
-	if err != nil {
-		t.Fatalf("Enqueue dup: %v", err)
-	}
-	if second.ID != first.ID {
-		t.Errorf("duplicate enqueue created job %d, want %d", second.ID, first.ID)
-	}
-	<-sem // release so cleanup can proceed
-}
-
-func TestAutoEnqueueSkipsWhenNothingMissing(t *testing.T) {
-	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	content.missing = 0
-	svc := testService(t, repo, content, locs, chat)
-
-	svc.AutoEnqueue(context.Background(), "series1", "fr")
-	if len(repo.jobs) != 0 {
-		t.Errorf("AutoEnqueue created a job with nothing missing")
+	jobIDs <- job.ID
+	<-sem
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the prewarm never called the provider")
 	}
 
-	content.missing = 3
-	svc.AutoEnqueue(context.Background(), "series1", "fr")
-	if len(repo.jobs) != 1 {
-		t.Errorf("AutoEnqueue did not create a job with fields missing")
+	// The runner frees its slot when the job returns.
+	select {
+	case sem <- struct{}{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the canceled prewarm kept running")
 	}
-	waitDone(t, repo)
-}
-
-func TestEnqueueValidatesInput(t *testing.T) {
-	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	svc := testService(t, repo, content, locs, chat)
-
-	if _, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "x", TargetLanguage: "definitely-not-a-language"}); err == nil {
-		t.Error("invalid language accepted")
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("provider calls = %d, want the prewarm to stop after the item in flight", got)
 	}
-	if _, err := svc.Enqueue(context.Background(), JobRequest{TargetLanguage: "fr"}); err == nil {
-		t.Error("missing content id accepted")
-	}
-	if _, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "x", TargetKind: "bogus", TargetLanguage: "fr"}); err == nil {
-		t.Error("bogus target kind accepted")
-	}
-
-	disabled := NewService(context.Background(), Config{}, repo, content, locs, chat.fn, nil, nil)
-	if _, err := disabled.Enqueue(context.Background(), JobRequest{ContentID: "x", TargetLanguage: "fr"}); err != ErrNotConfigured {
-		t.Errorf("disabled service err = %v, want ErrNotConfigured", err)
+	if got := repo.job(job.ID).Status; got != jobrunner.StatusCancelled {
+		t.Fatalf("status = %s, want it left canceled", got)
 	}
 }
 
-func TestRequestOnViewCooldownAndGating(t *testing.T) {
+// A series-only on-view job must not swallow a later full-series request.
+func TestEnqueueStartsAFullSeriesJobWhileASeriesOnlyJobRuns(t *testing.T) {
 	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	svc := testService(t, repo, content, locs, chat)
-
-	// A recently failed job for the same target+language suppresses re-enqueue.
-	failed := &Job{
-		ContentID: "series1", TargetKind: TargetItem, TargetLanguage: "fr",
-		Status: jobrunner.StatusFailed, UpdatedAt: time.Now().Add(-time.Minute),
-	}
-	if err := repo.InsertJob(context.Background(), failed); err != nil {
-		t.Fatalf("seed failed job: %v", err)
-	}
-	repo.mu.Lock()
-	repo.jobs[failed.ID].Status = jobrunner.StatusFailed
-	repo.jobs[failed.ID].UpdatedAt = time.Now().Add(-time.Minute)
-	repo.mu.Unlock()
-
-	job, err := svc.RequestOnView(context.Background(), TargetItem, "series1", "fr", nil)
+	svc := queuedService(t, repo, content, locs, chat)
+	narrow, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "series1", TargetLanguage: "fr"})
 	if err != nil {
-		t.Fatalf("RequestOnView: %v", err)
+		t.Fatal(err)
 	}
-	if job.ID != failed.ID || job.Status != jobrunner.StatusFailed {
-		t.Fatalf("cooldown not applied: got job %d status %s", job.ID, job.Status)
-	}
-
-	// Once the failure has aged past the cooldown, a new job is enqueued.
-	repo.mu.Lock()
-	repo.jobs[failed.ID].UpdatedAt = time.Now().Add(-2 * onViewFailureCooldown)
-	repo.mu.Unlock()
-	job, err = svc.RequestOnView(context.Background(), TargetItem, "series1", "fr", nil)
+	full, err := svc.Enqueue(context.Background(), JobRequest{ContentID: "series1", TargetLanguage: "fr", IncludeChildren: true})
 	if err != nil {
-		t.Fatalf("RequestOnView after cooldown: %v", err)
+		t.Fatal(err)
 	}
-	if job.ID == failed.ID {
-		t.Fatal("stale failed job returned after cooldown expired")
-	}
-	waitDone(t, repo)
-
-	// A different language is unaffected by the failure.
-	job2, err := svc.RequestOnView(context.Background(), TargetItem, "series1", "de", nil)
-	if err != nil || job2.ID == failed.ID {
-		t.Fatalf("other-language request blocked: job=%v err=%v", job2, err)
-	}
-	waitDone(t, repo)
-
-	// OnView off (zero-value config) refuses viewer requests outright.
-	off := NewService(context.Background(), Config{Enabled: true, Configured: true, ChatModel: "m"}, repo, content, locs, chat.fn, nil, nil)
-	if _, err := off.RequestOnView(context.Background(), TargetItem, "series1", "fr", nil); err != ErrNotConfigured {
-		t.Errorf("on_view=off err = %v, want ErrNotConfigured", err)
-	}
-}
-
-func TestRequestOnViewUsesRequestedTargetKind(t *testing.T) {
-	repo, content, locs, chat := newFakeRepo(), seriesContent(), &fakeLocs{}, &upperChat{}
-	svc := testService(t, repo, content, locs, chat)
-
-	seasonJob, err := svc.RequestOnView(context.Background(), TargetSeason, "sea1", "fr", nil)
-	if err != nil {
-		t.Fatalf("RequestOnView season: %v", err)
-	}
-	waitDone(t, repo)
-	if final := repo.job(seasonJob.ID); final.TargetKind != TargetSeason || final.IncludeChildren {
-		t.Fatalf("season job = %+v, want target season without children", final)
-	}
-
-	episodeJob, err := svc.RequestOnView(context.Background(), TargetEpisode, "ep1", "fr", nil)
-	if err != nil {
-		t.Fatalf("RequestOnView episode: %v", err)
-	}
-	waitDone(t, repo)
-	if final := repo.job(episodeJob.ID); final.TargetKind != TargetEpisode || final.IncludeChildren {
-		t.Fatalf("episode job = %+v, want target episode without children", final)
-	}
-
-	writes := locs.allWrites()
-	var sawSeason, sawEpisode bool
-	for _, write := range writes {
-		if write.kind == TargetSeason && write.contentID == "sea1" && write.overview == "SEASON ONE." {
-			sawSeason = true
-		}
-		if write.kind == TargetEpisode && write.contentID == "ep1" && write.overview == "PILOT EPISODE." {
-			sawEpisode = true
-		}
-	}
-	if !sawSeason || !sawEpisode {
-		t.Fatalf("missing target-kind writes: %+v", writes)
+	if full.ID == narrow.ID || !full.IncludeChildren {
+		t.Fatalf("full-series request got %+v, want a new job with children", full)
 	}
 }

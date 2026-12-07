@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Silo-Server/silo-server/internal/netguard"
 )
 
 const (
@@ -29,8 +31,10 @@ const (
 	// plexMetadataBatchSize caps how many rating keys one /library/metadata/{a,b,c}
 	// request carries. The PMS accepts comma-separated keys; batching keeps a
 	// history sweep of thousands of id-less items to a handful of requests under
-	// the shared upstream rate limit.
-	plexMetadataBatchSize = 50
+	// the shared upstream rate limit. Full movie metadata is heavy: on a loaded
+	// PMS 1.43 server a cold batch of 50 movies took over 40s, past the client
+	// timeout, so batches stay small enough to finish well inside it.
+	plexMetadataBatchSize = 20
 )
 
 type PlexClient struct {
@@ -46,10 +50,44 @@ type PlexAccount struct {
 }
 
 func NewPlexClient() *PlexClient {
+	httpClient := netguard.NewClient(30 * time.Second)
+	httpClient.CheckRedirect = checkPlexRedirect
 	return &PlexClient{
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: httpClient,
 		limiter:    sharedHistoryImportUpstreamLimiter,
 	}
+}
+
+// checkPlexRedirect bounds the redirect chain and drops the Plex credential
+// once the chain leaves the host it was sent to.
+//
+// net/http strips Authorization, Cookie, and WWW-Authenticate across a
+// cross-host redirect but knows nothing about X-Plex-Token, so a redirect from
+// a user-supplied or advertised Plex address to another host would otherwise
+// hand that host the user's token. Same-host redirects (including a port
+// change) keep it.
+//
+// The comparison is against via[0], not the previous hop: net/http re-copies
+// the original request's headers onto every redirect, so deleting the header
+// here clears it for this hop alone. A chain that leaves the origin host and
+// then redirects within the new host would otherwise get the token back.
+//
+// A redirect from HTTPS to cleartext HTTP drops the token too, even on the
+// same host, so a token sent over an encrypted connection never follows a
+// downgrade.
+func checkPlexRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 Plex redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	origin := via[0].URL
+	downgrade := strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")
+	if downgrade || !strings.EqualFold(origin.Hostname(), req.URL.Hostname()) {
+		req.Header.Del("X-Plex-Token")
+	}
+	return nil
 }
 
 func (c *PlexClient) CreatePin(ctx context.Context) (pinID int, pinCode string, err error) {
@@ -123,9 +161,11 @@ func (c *PlexClient) GetResources(ctx context.Context, token string) ([]PlexServ
 			Name:             entry.Name,
 			ClientIdentifier: entry.ClientIdentifier,
 			AccessToken:      entry.AccessToken,
+			ConnectionURLs:   make([]string, 0, len(entry.Connections)),
 			Owned:            entry.Owned,
 		}
 		for _, conn := range entry.Connections {
+			server.ConnectionURLs = append(server.ConnectionURLs, conn.URI)
 			if conn.Local {
 				server.LocalURL = conn.URI
 				server.HasLocalURL = true
@@ -155,22 +195,24 @@ func (c *PlexClient) GetCurrentUser(ctx context.Context, token string) (*PlexAcc
 	return &account, nil
 }
 
+type plexMediaContainerBody struct {
+	Size      int        `json:"size"`
+	TotalSize int        `json:"totalSize"`
+	Offset    int        `json:"offset"`
+	Metadata  []PlexItem `json:"Metadata"`
+	// Video mirrors Metadata: the discover API inconsistently keys some
+	// responses on "Video" instead of "Metadata" (movie items in
+	// particular), so both must be decoded.
+	Video     []PlexItem `json:"Video"`
+	Directory []struct {
+		Key   string `json:"key"`
+		Type  string `json:"type"`
+		Title string `json:"title"`
+	} `json:"Directory"`
+}
+
 type plexMediaContainer struct {
-	MediaContainer struct {
-		Size      int        `json:"size"`
-		TotalSize int        `json:"totalSize"`
-		Offset    int        `json:"offset"`
-		Metadata  []PlexItem `json:"Metadata"`
-		// Video mirrors Metadata: the discover API inconsistently keys some
-		// responses on "Video" instead of "Metadata" (movie items in
-		// particular), so both must be decoded.
-		Video     []PlexItem `json:"Video"`
-		Directory []struct {
-			Key   string `json:"key"`
-			Type  string `json:"type"`
-			Title string `json:"title"`
-		} `json:"Directory"`
-	} `json:"MediaContainer"`
+	MediaContainer plexMediaContainerBody `json:"MediaContainer"`
 }
 
 // items returns the container's media entries regardless of whether the
@@ -199,11 +241,23 @@ type PlexItem struct {
 	Guid                 PlexGuids `json:"Guid"`
 }
 
+func (item PlexItem) retainedSize() int64 {
+	return sizeOf[PlexItem]() + stringBytes(item.RatingKey, item.Key, item.Type, item.Title, item.GrandparentTitle, item.GrandparentRatingKey) + item.Guid.retainedSize()
+}
+
 type PlexGuid struct {
 	ID string `json:"id"`
 }
 
 type PlexGuids []PlexGuid
+
+func (g PlexGuids) retainedSize() int64 {
+	size := int64(len(g)) * sizeOf[PlexGuid]()
+	for _, guid := range g {
+		size += int64(len(guid.ID))
+	}
+	return size
+}
 
 func (g *PlexGuids) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
@@ -237,9 +291,18 @@ func (c *PlexClient) FetchLibrarySections(ctx context.Context, baseURL, token st
 		return nil, err
 	}
 	c.setPlexHeaders(req, token)
-	var container plexMediaContainer
+	// Decoded through a pointer so an absent MediaContainer is distinguishable
+	// from an empty one: a stale reverse proxy that answers 200 with unrelated
+	// JSON would otherwise decode into a zero container, win the connection
+	// race against the real server, and import no history at all.
+	var container struct {
+		MediaContainer *plexMediaContainerBody `json:"MediaContainer"`
+	}
 	if err := c.doJSON(req, &container); err != nil {
 		return nil, fmt.Errorf("fetching Plex library sections: %w", err)
+	}
+	if container.MediaContainer == nil {
+		return nil, fmt.Errorf("fetching Plex library sections: response is missing MediaContainer")
 	}
 	var sections []struct{ Key, Type, Title string }
 	for _, dir := range container.MediaContainer.Directory {
@@ -248,43 +311,83 @@ func (c *PlexClient) FetchLibrarySections(ctx context.Context, baseURL, token st
 	return sections, nil
 }
 
-func (c *PlexClient) FetchWatchedItems(ctx context.Context, baseURL, token, sectionKey string, mediaType int) ([]PlexItem, error) {
-	return c.fetchSectionItems(ctx, baseURL, token, sectionKey, mediaType, true)
+// Plex section listings. Watched items include titles marked watched without
+// playback. In-progress items have a saved resume position; unlike
+// /library/onDeck that has no Continue Watching age window and never adds
+// unstarted next-up episodes.
+const (
+	plexSectionExcludedElements = "Media,Genre,Role,Director,Writer,Country,Rating"
+	plexSectionExcludedFields   = "summary,thumb,art,grandparentArt,grandparentThumb,parentThumb,tagline"
+
+	plexFilterWatched    = "unwatched"
+	plexFilterInProgress = "inProgress"
+)
+
+func plexFilterValue(filterKey string) string {
+	switch filterKey {
+	case plexFilterWatched:
+		return "0"
+	case plexFilterInProgress:
+		return "1"
+	}
+	return ""
 }
 
-func (c *PlexClient) FetchSectionItems(ctx context.Context, baseURL, token, sectionKey string, mediaType int) ([]PlexItem, error) {
-	return c.fetchSectionItems(ctx, baseURL, token, sectionKey, mediaType, false)
-}
-
-func (c *PlexClient) fetchSectionItems(ctx context.Context, baseURL, token, sectionKey string, mediaType int, watchedOnly bool) ([]PlexItem, error) {
-	var allItems []PlexItem
-	offset := 0
+// forEachSectionPage visits a section listing page by page, starting at
+// offset. visit gets each page and the offset it started at.
+func (c *PlexClient) forEachSectionPage(ctx context.Context, baseURL, token, sectionKey string, mediaType int, filterKey string, offset int, visit func(items []PlexItem, pageStart int) error) error {
+	var budget listingBudget
 	for {
+		if err := budget.startPage(); err != nil {
+			return fmt.Errorf("fetching Plex section items (section %s, type %d): %w", sectionKey, mediaType, err)
+		}
 		query := url.Values{}
 		query.Set("type", strconv.Itoa(mediaType))
-		if watchedOnly {
-			query.Set("unwatched", "0")
+		if filterKey != "" {
+			query.Set(filterKey, plexFilterValue(filterKey))
 		}
 		query.Set("includeGuids", "1")
+		// Only watch state and ids are read; Plex answers the page without the
+		// rest, which also makes a page cheaper for it to build.
+		query.Set("excludeElements", plexSectionExcludedElements)
+		query.Set("excludeFields", plexSectionExcludedFields)
 		query.Set("X-Plex-Container-Start", strconv.Itoa(offset))
 		query.Set("X-Plex-Container-Size", strconv.Itoa(plexPageSize))
 		reqURL := fmt.Sprintf("%s/library/sections/%s/all?%s", baseURL, url.PathEscape(sectionKey), query.Encode())
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		c.setPlexHeaders(req, token)
 		var container plexMediaContainer
-		if err := c.doJSON(req, &container); err != nil {
-			return nil, fmt.Errorf("fetching Plex section items (section %s, type %d, offset %d): %w", sectionKey, mediaType, offset, err)
+		err = c.doJSONWithBudget(req, &container, &budget)
+		if err == nil {
+			err = budget.addItems(len(container.items()))
 		}
-		allItems = append(allItems, container.MediaContainer.Metadata...)
-		offset += len(container.MediaContainer.Metadata)
-		if offset >= container.MediaContainer.TotalSize || len(container.MediaContainer.Metadata) == 0 {
-			break
+		if err != nil {
+			return fmt.Errorf("fetching Plex section items (section %s, type %d, offset %d): %w", sectionKey, mediaType, offset, err)
+		}
+		pageItems := container.items()
+		if err := visit(pageItems, offset); err != nil {
+			return err
+		}
+		offset += len(pageItems)
+		if offset >= container.MediaContainer.TotalSize || len(pageItems) == 0 {
+			return nil
 		}
 	}
-	return allItems, nil
+}
+
+// fetchInProgressItems reads a section's in-progress list, which is held for
+// the watched listing to merge against.
+func (c *PlexClient) fetchInProgressItems(ctx context.Context, baseURL, token, sectionKey string, mediaType int) ([]PlexItem, error) {
+	var items []PlexItem
+	err := c.forEachSectionPage(ctx, baseURL, token, sectionKey, mediaType, plexFilterInProgress, 0, collectHeld(ctx, &items))
+	if err != nil {
+		releaseItems(ctx, items)
+		return nil, err
+	}
+	return items, nil
 }
 
 // FetchWatchlist pages through the user's account-level watchlist on the
@@ -302,8 +405,12 @@ func (c *PlexClient) FetchWatchlist(ctx context.Context, accountToken string) ([
 		base = plexDiscoverBaseURL
 	}
 	var allItems []PlexItem
+	var budget listingBudget
 	offset := 0
 	for {
+		if err := budget.startPage(); err != nil {
+			return nil, nil, fmt.Errorf("fetching Plex watchlist: %w", err)
+		}
 		query := url.Values{}
 		query.Set("includeGuids", "1")
 		query.Set("X-Plex-Container-Start", strconv.Itoa(offset))
@@ -315,7 +422,14 @@ func (c *PlexClient) FetchWatchlist(ctx context.Context, accountToken string) ([
 		}
 		c.setPlexHeaders(req, accountToken)
 		var container plexMediaContainer
-		if err := c.doJSON(req, &container); err != nil {
+		err = c.doJSONWithBudget(req, &container, &budget)
+		if err == nil {
+			err = budget.addItems(len(container.items()))
+		}
+		if err == nil {
+			err = retainItems(ctx, container.items())
+		}
+		if err != nil {
 			return nil, nil, fmt.Errorf("fetching Plex watchlist (offset %d): %w", offset, err)
 		}
 		items := container.items()
@@ -330,27 +444,57 @@ func (c *PlexClient) FetchWatchlist(ctx context.Context, accountToken string) ([
 	var firstErr error
 	unresolved := 0
 	attempted := 0
+	failureStreak := 0
+	gaveUp := false
+	unreached := 0
 	for i := range allItems {
 		if hasMatchablePlexGuid(allItems[i].Guid) {
 			continue
 		}
 		attempted++
+		if gaveUp {
+			// The lookup gave up below; still count what it never asked about so
+			// the warning names every item that stays unmatched.
+			unreached++
+			unresolved++
+			continue
+		}
 		detail, err := c.fetchWatchlistItemMetadata(ctx, base, accountToken, allItems[i].RatingKey)
+		// Unlike other lookup failures, a source over the size limits fails the run.
+		if errors.Is(err, ErrUpstreamResponseTooLarge) {
+			return nil, nil, err
+		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 		if err != nil || detail == nil {
 			unresolved++
+			// A 404 means that one entry is gone; anything else (auth, outage,
+			// timeout) repeats on every remaining entry, so stop asking.
+			if err != nil && !isPlexHTTPStatus(err, http.StatusNotFound) {
+				failureStreak++
+				gaveUp = failureStreak >= plexMetadataFailureStreakLimit
+			} else {
+				failureStreak = 0
+			}
 			continue
 		}
+		failureStreak = 0
 		allItems[i].Guid, allItems[i].Year = applyPlexMetadataFallback(
 			allItems[i].Guid, allItems[i].Year, detail)
 		if !hasMatchablePlexGuid(allItems[i].Guid) {
 			unresolved++
 		}
 	}
+	// Giving up on the last unresolved item skipped nothing, so it is not an
+	// early stop the run has to explain.
+	aborted := unreached > 0
+	if aborted {
+		slog.WarnContext(ctx, "plex history import: giving up on watchlist metadata after repeated failures",
+			"component", "historyimport", "unreached", unreached, "attempted", attempted, "error", firstErr)
+	}
 	if unresolved > 0 {
-		warnings = append(warnings, plexUnresolvedIDsWarning("watchlist", "items", unresolved, attempted, firstErr))
+		warnings = append(warnings, plexUnresolvedIDsWarning(plexWatchlistIDScope, "items", unresolved, attempted, firstErr, aborted))
 	}
 	return allItems, warnings, nil
 }
@@ -372,20 +516,10 @@ func (c *PlexClient) fetchWatchlistItemMetadata(ctx context.Context, base, accou
 	if len(items) == 0 {
 		return nil, nil
 	}
-	return &items[0], nil
-}
-
-func (c *PlexClient) FetchOnDeck(ctx context.Context, baseURL, token string) ([]PlexItem, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/library/onDeck?includeGuids=1", nil)
-	if err != nil {
+	if err := retainItems(ctx, items[:1]); err != nil {
 		return nil, err
 	}
-	c.setPlexHeaders(req, token)
-	var container plexMediaContainer
-	if err := c.doJSON(req, &container); err != nil {
-		return nil, fmt.Errorf("fetching Plex on-deck items: %w", err)
-	}
-	return container.MediaContainer.Metadata, nil
+	return &items[0], nil
 }
 
 func (c *PlexClient) FetchMetadata(ctx context.Context, baseURL, token, ratingKey string) (*PlexItem, error) {
@@ -420,7 +554,7 @@ func (c *PlexClient) FetchMetadataBatch(ctx context.Context, baseURL, token stri
 	if err := c.doJSON(req, &container); err != nil {
 		return nil, fmt.Errorf("fetching Plex metadata for %s: %w", strings.Join(ratingKeys, ","), err)
 	}
-	return container.items(), nil
+	return keepRequested(container.items(), ratingKeys, func(item PlexItem) string { return item.RatingKey }), nil
 }
 
 // Authenticate exchanges Plex account credentials for an auth token via plex.tv.
@@ -456,6 +590,11 @@ func (c *PlexClient) setPlexHeaders(req *http.Request, token string) {
 }
 
 func (c *PlexClient) doJSON(req *http.Request, out any) error {
+	return c.doJSONWithBudget(req, out, nil)
+}
+
+// doJSONWithBudget is doJSON for one page of a listing; budget may be nil.
+func (c *PlexClient) doJSONWithBudget(req *http.Request, out any, budget *listingBudget) error {
 	if err := c.limiter.Wait(req.Context(), req.URL); err != nil {
 		return err
 	}
@@ -465,14 +604,14 @@ func (c *PlexClient) doJSON(req *http.Request, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body := readUpstreamErrorBody(resp.Body)
 		return &plexHTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 	if out == nil {
-		io.Copy(io.Discard, resp.Body) //nolint:errcheck
+		discardUpstreamBody(resp.Body)
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return decodeUpstreamJSON(req.Context(), resp.Body, out, budget)
 }
 
 type plexHTTPError struct {
@@ -532,12 +671,15 @@ func (c *PlexClient) ListAccounts(ctx context.Context, baseURL, token string) ([
 
 // PlexHistoryItem is a single entry from the PMS session history endpoint.
 // It shares fields with plexItem but comes from the history API rather than the library API.
+// History rows are sparse: PMS 1.43 sends no Guid, year, duration, or
+// grandparentRatingKey, only grandparentKey (/library/metadata/{key}).
 type PlexHistoryItem struct {
 	RatingKey            string    `json:"ratingKey"`
 	Key                  string    `json:"key"`
 	Type                 string    `json:"type"`
 	Title                string    `json:"title"`
 	GrandparentTitle     string    `json:"grandparentTitle"`
+	GrandparentKey       string    `json:"grandparentKey"`
 	GrandparentRatingKey string    `json:"grandparentRatingKey"`
 	ParentIndex          int       `json:"parentIndex"`
 	Index                int       `json:"index"`
@@ -548,12 +690,18 @@ type PlexHistoryItem struct {
 	Guid                 PlexGuids `json:"Guid"`
 }
 
-// FetchUserHistory returns the complete watch history for a specific account on the
-// Plex Media Server. Requires an admin token.
-func (c *PlexClient) FetchUserHistory(ctx context.Context, baseURL, token, accountID string) ([]PlexHistoryItem, error) {
-	var allItems []PlexHistoryItem
-	offset := 0
+func (item PlexHistoryItem) retainedSize() int64 {
+	return sizeOf[PlexHistoryItem]() + stringBytes(item.RatingKey, item.Key, item.Type, item.Title, item.GrandparentTitle, item.GrandparentKey, item.GrandparentRatingKey) + item.Guid.retainedSize()
+}
+
+// forEachUserHistoryPage visits a Plex account's watch history, newest play
+// first, page by page from offset. Requires an admin token.
+func (c *PlexClient) forEachUserHistoryPage(ctx context.Context, baseURL, token, accountID string, offset int, visit func(items []PlexHistoryItem, pageStart int) error) error {
+	var budget listingBudget
 	for {
+		if err := budget.startPage(); err != nil {
+			return fmt.Errorf("fetching Plex user history (account %s): %w", accountID, err)
+		}
 		query := url.Values{}
 		query.Set("accountID", accountID)
 		query.Set("sort", "viewedAt:desc")
@@ -563,7 +711,7 @@ func (c *PlexClient) FetchUserHistory(ctx context.Context, baseURL, token, accou
 		reqURL := fmt.Sprintf("%s/status/sessions/history/all?%s", strings.TrimRight(baseURL, "/"), query.Encode())
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		c.setPlexHeaders(req, token)
 		var container struct {
@@ -573,16 +721,37 @@ func (c *PlexClient) FetchUserHistory(ctx context.Context, baseURL, token, accou
 				Metadata  []PlexHistoryItem `json:"Metadata"`
 			} `json:"MediaContainer"`
 		}
-		if err := c.doJSON(req, &container); err != nil {
-			return nil, fmt.Errorf("fetching Plex user history (account %s, offset %d): %w", accountID, offset, err)
+		err = c.doJSONWithBudget(req, &container, &budget)
+		if err == nil {
+			err = budget.addItems(len(container.MediaContainer.Metadata))
 		}
-		allItems = append(allItems, container.MediaContainer.Metadata...)
-		offset += len(container.MediaContainer.Metadata)
-		if offset >= container.MediaContainer.TotalSize || len(container.MediaContainer.Metadata) == 0 {
-			break
+		if err != nil {
+			return fmt.Errorf("fetching Plex user history (account %s, offset %d): %w", accountID, offset, err)
+		}
+		page := container.MediaContainer.Metadata
+		for i := range page {
+			if page[i].GrandparentRatingKey == "" {
+				page[i].GrandparentRatingKey = plexRatingKeyFromMetadataPath(page[i].GrandparentKey)
+			}
+		}
+		if err := visit(page, offset); err != nil {
+			return err
+		}
+		offset += len(page)
+		if offset >= container.MediaContainer.TotalSize || len(page) == 0 {
+			return nil
 		}
 	}
-	return allItems, nil
+}
+
+// plexRatingKeyFromMetadataPath returns the rating key of a PMS metadata path
+// such as "/library/metadata/4000", or "" for any other shape.
+func plexRatingKeyFromMetadataPath(path string) string {
+	key, ok := strings.CutPrefix(path, "/library/metadata/")
+	if !ok || key == "" || strings.Contains(key, "/") {
+		return ""
+	}
+	return key
 }
 
 func (c *PlexClient) Scrobble(ctx context.Context, baseURL, token, ratingKey string) error {

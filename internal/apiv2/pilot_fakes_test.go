@@ -19,6 +19,8 @@ import (
 	"github.com/Silo-Server/silo-server/internal/auth"
 	mediacatalog "github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
+	"github.com/Silo-Server/silo-server/internal/plugins"
 	"github.com/Silo-Server/silo-server/internal/sections"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
@@ -32,6 +34,8 @@ type fakeAccounts struct {
 	wizardErr       error
 	users           map[int]handlers.UserView
 	err             error
+	// signOuts records each accepted ChangePassword's signOutOtherSessions.
+	signOuts *[]bool
 }
 
 func (f fakeAccounts) NeedsSetup(context.Context) (bool, error) { return f.needsSetup, f.err }
@@ -48,6 +52,10 @@ func (f fakeAccounts) CurrentUser(_ context.Context, claims *auth.Claims) (handl
 		return handlers.UserView{}, &handlers.APIError{Status: 500, Code: TypeInternalError.ID, Message: "An unexpected error occurred"}
 	}
 	return view, nil
+}
+
+func (f fakeAccounts) OAuthUserView(_ context.Context, user *models.User) handlers.UserView {
+	return f.users[user.ID]
 }
 
 // passwordChangeAllowed mirrors the v1 rule: a plain login session on the
@@ -73,6 +81,7 @@ func (f fakeAccounts) AccountPasswordCapability(_ context.Context, claims *auth.
 	return handlers.AccountPasswordCapabilityView{
 		Configured: true, ChangePassword: passwordChangeAllowed(claims, profileID) && f.users[claims.UserID].Username != "off",
 		RequiresCurrentPassword: true, MinimumPasswordLength: auth.MinimumPasswordLength, MaximumPasswordBytes: auth.MaximumPasswordBytes,
+		SignOutOtherSessions: true,
 	}, nil
 }
 
@@ -88,7 +97,7 @@ func (f fakeAccounts) AuthorizePasswordChange(_ context.Context, claims *auth.Cl
 
 // ChangePassword answers the way the real seam does: "pw" is every account's
 // current password (as in Login), the limits are the auth package's.
-func (f fakeAccounts) ChangePassword(_ context.Context, _ *auth.Claims, current, next string) error {
+func (f fakeAccounts) ChangePassword(_ context.Context, _ *auth.Claims, current, next string, signOutOtherSessions bool) error {
 	switch {
 	case f.err != nil:
 		return f.err
@@ -101,6 +110,9 @@ func (f fakeAccounts) ChangePassword(_ context.Context, _ *auth.Claims, current,
 	case next == "oauth-only":
 		return &handlers.APIError{Status: 409, Code: "password_login_disabled", Message: "This account does not use local password sign-in"}
 	}
+	if f.signOuts != nil {
+		*f.signOuts = append(*f.signOuts, signOutOtherSessions)
+	}
 	return nil
 }
 
@@ -112,14 +124,9 @@ type fakeProgressQuery struct {
 	Limit     int
 }
 
-// fakeProgress stands in for handlers.ProgressHandler.ListProgressPage: a
-// keyset store over entries plus the library filter (libraries maps
-// media_item_id to its library; a nil map leaves the filter a no-op, a
-// non-nil one puts unknown ids in no library), applied the way the real seam
-// does — fetch, filter, re-fetch until limit+1 matches.
+// fakeProgress supplies pages for transport tests and records the query.
 type fakeProgress struct {
-	entries   []userstore.WatchProgress
-	libraries map[string]int
+	entries []userstore.WatchProgress
 	// calls records each query so a test can assert the window and filter
 	// the handler asked for.
 	calls []fakeProgressQuery
@@ -153,21 +160,7 @@ func (f *fakeProgress) ListProgressPage(_ context.Context, _ int, profileID stri
 	if f.err != nil {
 		return nil, false, f.err
 	}
-	want := limit + 1
-	var matches []userstore.WatchProgress
-	for len(matches) < want {
-		batch := f.page(profileID, status, after, want)
-		for _, e := range batch {
-			if libraryID == 0 || f.libraries == nil || f.libraries[e.MediaItemID] == libraryID {
-				matches = append(matches, e)
-			}
-		}
-		if len(batch) < want {
-			break
-		}
-		last := batch[len(batch)-1]
-		after = &userstore.ProgressKey{UpdatedAt: last.UpdatedAt, MediaItemID: last.MediaItemID}
-	}
+	matches := f.page(profileID, status, after, limit+1)
 	if len(matches) > limit {
 		return matches[:limit], true, nil
 	}
@@ -230,6 +223,7 @@ type fakeProfiles struct {
 	sessions         []handlers.PlaybackSessionView
 	err              error
 	avatarStore      bool
+	maxProfiles      int
 	// noAvatarStore makes UploadAvatar answer the v1 503 (no upload store).
 	noAvatarStore bool
 	// lockedPrimary, when set, is the PIN-locked primary profile the fake
@@ -239,11 +233,24 @@ type fakeProfiles struct {
 	lockedPrimary string
 }
 
+// AvatarUploadEnabled matches UploadAvatar: only noAvatarStore refuses.
+func (f *fakeProfiles) AvatarUploadEnabled() bool { return !f.noAvatarStore }
+
 func (f *fakeProfiles) ListProfiles(_ context.Context, _ int) (handlers.ProfileListView, error) {
 	if f.err != nil {
 		return handlers.ProfileListView{}, f.err
 	}
-	return handlers.ProfileListView{Profiles: []handlers.ProfileView{f.view}, AvatarUploadEnabled: f.avatarStore}, nil
+	return handlers.ProfileListView{Profiles: []handlers.ProfileView{f.view}, AvatarUploadEnabled: f.avatarStore, MaxProfiles: f.maxProfiles}, nil
+}
+
+func (f *fakeProfiles) GetProfile(_ context.Context, _ int, profileID string) (handlers.ProfileView, error) {
+	if f.err != nil {
+		return handlers.ProfileView{}, f.err
+	}
+	if profileID != f.view.ID {
+		return handlers.ProfileView{}, &handlers.APIError{Status: http.StatusNotFound, Code: "not_found", Message: "Profile not found"}
+	}
+	return f.view, nil
 }
 
 func (f *fakeProfiles) CreateProfile(_ context.Context, cmd handlers.ProfileCreateCommand) (handlers.ProfileView, error) {
@@ -252,7 +259,7 @@ func (f *fakeProfiles) CreateProfile(_ context.Context, cmd handlers.ProfileCrea
 		return handlers.ProfileView{}, f.err
 	}
 	if f.lockedPrimary != "" && cmd.ActiveProfileID == f.lockedPrimary {
-		if err := cmd.VerifyProfile(f.lockedPrimary); err != nil {
+		if err := cmd.VerifyProfile(&userstore.Profile{ID: f.lockedPrimary}); err != nil {
 			return handlers.ProfileView{}, &handlers.APIError{Status: http.StatusForbidden, Code: codeProfileManagement, Message: "Profile management requires verifying the primary profile PIN"}
 		}
 	}
@@ -267,7 +274,7 @@ func (f *fakeProfiles) UpdateProfile(_ context.Context, cmd handlers.ProfileUpda
 		return handlers.ProfileView{}, f.err
 	}
 	if f.lockedPrimary != "" && cmd.ActiveProfileID == f.lockedPrimary {
-		if err := cmd.VerifyProfile(f.lockedPrimary); err != nil {
+		if err := cmd.VerifyProfile(&userstore.Profile{ID: f.lockedPrimary}); err != nil {
 			return handlers.ProfileView{}, &handlers.APIError{Status: http.StatusForbidden, Code: codeProfileManagement, Message: "Profile management requires verifying the primary profile PIN"}
 		}
 	}
@@ -278,12 +285,12 @@ func (f *fakeProfiles) UpdateProfile(_ context.Context, cmd handlers.ProfileUpda
 // canManageHouseholdAs it runs the command's verifier for a PIN-locked
 // primary profile and answers an unverified one with the 403
 // profile_management the real service returns.
-func (f *fakeProfiles) manage(activeProfileID string, verify func(string) error) error {
+func (f *fakeProfiles) manage(activeProfileID string, verify func(*userstore.Profile) error) error {
 	if f.err != nil {
 		return f.err
 	}
 	if f.lockedPrimary != "" && activeProfileID == f.lockedPrimary {
-		if err := verify(f.lockedPrimary); err != nil {
+		if err := verify(&userstore.Profile{ID: f.lockedPrimary}); err != nil {
 			return &handlers.APIError{Status: http.StatusForbidden, Code: codeProfileManagement, Message: "Profile management requires verifying the primary profile PIN"}
 		}
 	}
@@ -373,7 +380,7 @@ func fixtureProfilelessSession() handlers.PlaybackSessionView {
 	duration := 8520
 	return handlers.PlaybackSessionView{
 		SessionID: "ps-9c1d", UserID: 1, Username: "laura",
-		MediaFileID: 7, RequestedMediaFileID: 7, ContentID: "tt0111161", MediaTitle: "The Shawshank Redemption", MediaType: "movie",
+		MediaFileID: 7, RequestedMediaFileID: 7, MediaItemID: "tt0111161", MediaTitle: "The Shawshank Redemption", MediaType: "movie",
 		PosterURL: "https://media.example/poster-7.jpg", PlayMethod: "direct", ReportingNode: "api", EffectivePlayMethod: "direct",
 		FileDuration: &duration, StartedAt: fixedTime(), UpdatedAt: fixedTime().Add(2 * time.Minute),
 		PositionSeconds: 120, IsPaused: true, HasPlaybackControl: false,
@@ -389,8 +396,8 @@ func fixtureSession() handlers.PlaybackSessionView {
 	season, episode, duration, kbps, channels, node := 1, 3, 2640, 12000, 6, 3
 	return handlers.PlaybackSessionView{
 		SessionID: "ps-7f3a", UserID: 1, Username: "laura", ProfileID: "p-owner", ProfileName: "Laura",
-		MediaFileID: 42, RequestedMediaFileID: 42, ContentID: "ep-123", MediaTitle: "Pilot", MediaType: "episode",
-		SeriesName: "Example Show", EpisodeName: "Pilot", SeasonNumber: &season, EpisodeNumber: &episode,
+		MediaFileID: 42, RequestedMediaFileID: 42, MediaItemID: "ep-123", MediaTitle: "Pilot", MediaType: "episode",
+		SeriesTitle: "Example Show", SeasonNumber: &season, EpisodeNumber: &episode,
 		PosterURL: "https://media.example/poster-42.jpg", PlayMethod: "transcode", ReportingNode: "node-3", NodeDisplayName: "Basement",
 		FileDuration: &duration, StartedAt: fixedTime(), UpdatedAt: fixedTime().Add(time.Minute),
 		PositionSeconds: 61.5, IsPaused: false, HasPlaybackControl: true,
@@ -470,8 +477,8 @@ func pilotDeps(progress *fakeProgress, profiles *fakeProfiles) Dependencies {
 	deps := parityDeps(false)
 	deps.Accounts = fakeAccounts{
 		users: map[int]handlers.UserView{
-			1: {ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", Permissions: []string{"marker_edit"}, DownloadAllowed: true},
-			2: {ID: 2, Username: "ada", Email: "ada@example.test", Role: "admin", Permissions: []string{"marker_edit", "metadata_curation"}},
+			1: {ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", PolicyPermissions: []string{"marker_edit"}, DownloadAllowed: true},
+			2: {ID: 2, Username: "ada", Email: "ada@example.test", Role: "admin", PolicyPermissions: []string{"marker_edit", "metadata_curation"}},
 		},
 	}
 	if progress == nil {
@@ -479,7 +486,10 @@ func pilotDeps(progress *fakeProgress, profiles *fakeProfiles) Dependencies {
 	}
 	deps.Devices = fixtureDevices()
 	deps.Sessions = &fakeSessionService{signupOn: true}
-	deps.OAuth = fakeOAuth{codes: map[string]auth.OAuthCompletion{"c0de": {AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600, NextURL: "/me"}}}
+	deps.OAuth = fakeOAuth{codes: map[string]auth.OAuthCompletion{
+		"c0de":   {AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600, NextURL: "/me", UserID: 1, SessionID: "s1", Kind: auth.OAuthFlowWeb},
+		"n4tive": {AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600, NextURL: "/", UserID: 1, SessionID: "s2", Kind: auth.OAuthFlowNative},
+	}}
 	deps.Progress = progress
 	if profiles == nil {
 		profiles = &fakeProfiles{view: fixtureProfileView(), sessions: []handlers.PlaybackSessionView{fixtureSession(), fixtureProfilelessSession()}}
@@ -487,17 +497,16 @@ func pilotDeps(progress *fakeProgress, profiles *fakeProfiles) Dependencies {
 	deps.Profiles = profiles
 	deps.Libraries = fakeLibraries{known: []int{1, 2, 3, 4}}
 	deps.ProfileSections = &fakeProfileSections{rows: fixtureSectionOverrides()}
-	deps.SectionFlags = fakeSectionFlags{allow: true}
 	two, yes := 2, true
 	groupID := int64(2)
 	last := fixedTime()
 	deps.AdminUsers = fakeAdminUsers{users: []handlers.AdminUserView{
 		{ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", Permissions: []string{}, Enabled: true,
 			MaxStreams: &two, DownloadAllowed: &yes, MaxProfiles: 5, AccessGroupID: &groupID,
-			EffectivePolicy: handlers.EffectivePolicyView{LibraryIDs: []int{3}, MaxPlaybackQuality: "1080p", MaxStreams: 2, TranscodeAllowed: true, Permissions: []string{}},
+			EffectivePolicy: handlers.EffectivePolicyView{LibraryIDs: []int{3}, MaxPlaybackQuality: "1080p", MaxStreams: 2, MaxProfiles: 5, TranscodeAllowed: true, Permissions: []string{}},
 			CreatedAt:       fixedTime(), UpdatedAt: fixedTime(), LastActiveAt: &last},
 		{ID: 2, Username: "ada", Role: "admin", Permissions: []string{"marker_edit"}, Enabled: true, LibraryIDs: []int{}, MaxProfiles: 5,
-			EffectivePolicy: handlers.EffectivePolicyView{Permissions: []string{"marker_edit", "metadata_curation"}},
+			EffectivePolicy: handlers.EffectivePolicyView{MaxProfiles: 5, Permissions: []string{"marker_edit", "metadata_curation"}},
 			CreatedAt:       fixedTime(), UpdatedAt: fixedTime()},
 	}}
 	deps.SettingsContract, deps.Settings, deps.PluginSettings, deps.SettingValues = settingsFakes()
@@ -701,7 +710,7 @@ func (f *fakeSettingValuesSeam) identity(req handlers.SettingIdentityRequest) (h
 			if req.ProfileID != "p-other" {
 				return handlers.SettingValueView{}, settingAPIError(404, "not_found", "profile_id", "Profile not found")
 			}
-			if err := req.VerifyProfile(v.ProfileID); err != nil {
+			if err := req.VerifyProfile(&userstore.Profile{ID: v.ProfileID}); err != nil {
 				return handlers.SettingValueView{}, settingAPIError(403, "forbidden", "", "Profile verification required")
 			}
 			v.ProfileID = req.ProfileID
@@ -861,7 +870,7 @@ func (f *fakeSettingValuesSeam) effective(q handlers.EffectiveSettingsQuery, key
 		if q.ProfileID != "p-other" {
 			return nil, settingAPIError(404, "not_found", "profile_id", "Profile not found")
 		}
-		if err := q.VerifyProfile(profileID); err != nil {
+		if err := q.VerifyProfile(&userstore.Profile{ID: profileID}); err != nil {
 			return nil, settingAPIError(403, "forbidden", "", "Profile verification required")
 		}
 		profileID = q.ProfileID
@@ -965,7 +974,7 @@ func (f *fakeProfileSections) ListProfileOverrides(_ context.Context, q handlers
 	return f.rows, nil
 }
 
-func (f *fakeProfileSections) SaveProfileOverrides(_ context.Context, q handlers.SectionOverridesQuery, writes []handlers.SectionOverrideWrite) error {
+func (f *fakeProfileSections) SaveProfileOverrides(_ context.Context, q handlers.SectionOverridesQuery, _ []string, writes []handlers.SectionOverrideWrite) error {
 	f.lastQuery, f.lastWrites = q, writes
 	return f.err
 }
@@ -985,14 +994,26 @@ func (f *fakeProfileSections) ResolveProfileSectionSettings(_ context.Context, u
 		return nil, f.err
 	}
 	return []sections.ResolvedSection{
-		{ID: "s-continue", SectionType: "continue_watching", Title: "Continue Watching", ItemLimit: 20, Position: 0, Customized: true, Hidden: true},
+		{ID: "s-continue", SectionType: "continue_watching", Title: "Keep watching", DefaultTitle: "Continue Watching", ItemLimit: 20, Position: 0, Customized: true, Hidden: true},
 		{ID: "u-gems", SectionType: "hidden_gems", Title: "Hidden gems", ItemLimit: 12, Position: 1, IsCustom: true, Config: json.RawMessage(`{"library_ids":[3]}`)},
 	}, nil
 }
 
-type fakeSectionFlags struct{ allow bool }
-
-func (f fakeSectionFlags) AllowProfileCustomSections(context.Context) bool { return f.allow }
+func (f *fakeProfileSections) GetProfileSectionBaseline(_ context.Context, userID int, scope string, libraryID *int) (handlers.ProfileSectionBaseline, error) {
+	f.lastQuery = handlers.SectionOverridesQuery{UserID: userID, Scope: scope}
+	if libraryID != nil {
+		f.lastQuery.LibraryID = strconv.Itoa(*libraryID)
+	}
+	if f.err != nil {
+		return handlers.ProfileSectionBaseline{}, f.err
+	}
+	return handlers.ProfileSectionBaseline{
+		SectionIDs: []string{"s-continue", "s-disabled"},
+		VisibleSections: []sections.ResolvedSection{
+			{ID: "s-continue", SectionType: "continue_watching", Title: "Continue Watching", TitleKey: "home.section.continueWatching"},
+		},
+	}, nil
+}
 
 func fixtureSectionOverrides() []userstore.SectionOverride {
 	pos, featured, limit := 2, false, 10
@@ -1020,7 +1041,19 @@ type fakeDeviceRequest struct {
 	// approvedBy is set once approved; a poll then collects tokens.
 	approvedBy int
 	profileID  string
+	// opened marks a pending request an approver has looked up.
+	opened bool
+	// binding is the session binding it was started with; a poll must then
+	// carry fakeBindingSecret.
+	binding string
 }
+
+// fakeBindingSecret is the binding secret of fakeBinding: 32 zero bytes, and
+// base64url of their SHA-256, both unpadded.
+const (
+	fakeBindingSecret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	fakeBinding       = "Zmh6rfhivXdsj8GLjp-OIAiXFIVu4jOzkCpZHQ1fKSU"
+)
 
 func (f fakeDevices) DeviceLoginConfigured() bool { return f.configured }
 
@@ -1036,9 +1069,9 @@ func (f fakeDevices) StartDeviceLogin(_ context.Context, in auth.DeviceLoginStar
 		return nil, &handlers.APIError{Status: 400, Code: "bad_request", Message: "Invalid device login purpose", Field: "client_purpose"}
 	}
 	return &auth.DeviceLoginStartResult{
-		DeviceCode: "dev-1", UserCode: "ABCD-1234", MatchCode: "42",
-		VerificationURI: in.BaseURL + "/link", VerificationURIComplete: in.BaseURL + "/link?code=ABCD-1234",
-		ExpiresAt: fixedTime().Add(10 * time.Minute), ExpiresIn: 600, Interval: 5,
+		DeviceCode: "dev-1", UserCode: "4821-7730", MatchCode: "warm pony",
+		VerificationURI: in.BaseURL + "/activate", VerificationURIComplete: in.BaseURL + "/activate?code=48217730",
+		ExpiresAt: fixedTime().Add(15 * time.Minute), ExpiresIn: 900, Interval: 5,
 		DeviceName: in.DeviceName, DevicePlatform: in.DevicePlatform, ClientPurpose: purpose, Temporary: in.Temporary,
 	}, nil
 }
@@ -1051,6 +1084,10 @@ func (f fakeDevices) find(in auth.DeviceLoginLookupInput) (*fakeDeviceRequest, e
 		return r, nil
 	}
 	if r := f.requests[in.UserCode]; r != nil && in.UserCode != "" {
+		// As the service: a Quick Connect code is found only for an account.
+		if r.Purpose == auth.DeviceLoginPurposeQuickConnect && in.AccountID == 0 {
+			return nil, &handlers.APIError{Status: 404, Code: "not_found", Message: "Device login request not found"}
+		}
 		return r, nil
 	}
 	return nil, &handlers.APIError{Status: 404, Code: "not_found", Message: "Device login request not found"}
@@ -1061,15 +1098,16 @@ func (f fakeDevices) LookupDeviceLogin(_ context.Context, in auth.DeviceLoginLoo
 	if err != nil {
 		return nil, err
 	}
-	info := &auth.DeviceLoginInfo{Status: r.Status, UserCode: "ABCD-1234", MatchCode: "42", DeviceName: "Living room TV",
-		DevicePlatform: "tvos", IPAddressHint: "192.168.1.x", ExpiresAt: r.ExpiresAt, ClientPurpose: r.Purpose, Temporary: r.Temporary}
+	info := &auth.DeviceLoginInfo{Status: r.Status, UserCode: "4821-7730", MatchCode: "warm pony", DeviceName: "Living room TV",
+		DevicePlatform: "tvos", IPAddressHint: "192.168.1.x", ExpiresAt: r.ExpiresAt, RequestedAt: fixedTime(), ClientPurpose: r.Purpose, Temporary: r.Temporary,
+		Binding: r.binding}
 	if r.Status == "expired" {
 		info.UserCode, info.MatchCode = "", ""
 	}
 	return info, nil
 }
 
-func (f fakeDevices) PollDeviceLogin(_ context.Context, deviceCode string) (*handlers.DeviceLoginPollView, error) {
+func (f fakeDevices) PollDeviceLogin(_ context.Context, deviceCode, bindingSecret string) (*handlers.DeviceLoginPollView, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -1077,10 +1115,16 @@ func (f fakeDevices) PollDeviceLogin(_ context.Context, deviceCode string) (*han
 	if r == nil {
 		return nil, &handlers.APIError{Status: 404, Code: "not_found", Message: "Device login request not found"}
 	}
-	view := &handlers.DeviceLoginPollView{Status: r.Status, PollAfter: 5}
+	if r.binding != "" && bindingSecret != fakeBindingSecret {
+		return nil, &handlers.APIError{Status: 403, Code: handlers.DeviceBindingMismatchCode, Message: "The binding secret does not match the binding this request was started with"}
+	}
+	view := &handlers.DeviceLoginPollView{Status: r.Status, PollAfter: 5, Opened: r.opened && r.Status == auth.DeviceLoginStatusPending}
+	if r.Status == auth.DeviceLoginStatusPending {
+		view.ExpiresAt = r.ExpiresAt
+	}
 	if r.Status == auth.DeviceLoginStatusApproved {
 		view.Tokens = &handlers.TokenPairView{AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600,
-			User: handlers.UserView{ID: r.approvedBy, Username: "laura", Email: "laura@example.test", Role: "user", Permissions: []string{}, DownloadAllowed: true}}
+			User: handlers.UserView{ID: r.approvedBy, Username: "laura", Email: "laura@example.test", Role: "user", PolicyPermissions: []string{}, DownloadAllowed: true}}
 		if r.Temporary {
 			view.Temporary = true
 			view.ProfileID = r.profileID
@@ -1103,8 +1147,25 @@ func (f fakeDevices) decide(in auth.DeviceLoginLookupInput, want string) (handle
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 409, Code: "consumed", Message: "Device login request has already been used"}
 	case auth.DeviceLoginStatusDenied:
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 409, Code: "denied", Message: "Device login request has already been denied"}
+	case auth.DeviceLoginStatusCanceled:
+		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 409, Code: "denied", Message: "Device login request was canceled on the device"}
 	}
 	return handlers.DeviceLoginDecision{Status: want}, nil
+}
+
+func (f fakeDevices) CancelDeviceLogin(_ context.Context, deviceCode string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	r := f.requests[deviceCode]
+	if r == nil {
+		return "", &handlers.APIError{Status: 404, Code: "not_found", Message: "Device login request not found"}
+	}
+	switch r.Status {
+	case auth.DeviceLoginStatusPending, auth.DeviceLoginStatusApproved:
+		return auth.DeviceLoginStatusCanceled, nil
+	}
+	return r.Status, nil
 }
 
 func (f fakeDevices) ApproveDeviceLogin(_ context.Context, in auth.DeviceLoginLookupInput, userID int) (handlers.DeviceLoginDecision, error) {
@@ -1112,7 +1173,7 @@ func (f fakeDevices) ApproveDeviceLogin(_ context.Context, in auth.DeviceLoginLo
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 401, Code: "unauthorized", Message: "Authentication required"}
 	}
 	r, err := f.find(in)
-	if err == nil && r.Purpose == auth.DeviceLoginPurposeRemote {
+	if err == nil && r.Purpose != auth.DeviceLoginPurposeLogin {
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 409, Code: "purpose_mismatch", Message: "Device login purpose does not match this approval route"}
 	}
 	return f.decide(in, auth.DeviceLoginStatusApproved)
@@ -1123,7 +1184,7 @@ func (f fakeDevices) ApproveDeviceHandoff(_ context.Context, in auth.DeviceLogin
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 403, Code: "profile_required", Message: "An active verified profile is required"}
 	}
 	r, err := f.find(in)
-	if err == nil && r.Purpose != auth.DeviceLoginPurposeRemote {
+	if err == nil && r.Purpose != auth.DeviceLoginPurposeRemote && r.Purpose != auth.DeviceLoginPurposeQuickConnect {
 		return handlers.DeviceLoginDecision{}, &handlers.APIError{Status: 409, Code: "purpose_mismatch", Message: "Device login purpose does not match this approval route"}
 	}
 	return f.decide(in, auth.DeviceLoginStatusApproved)
@@ -1143,11 +1204,19 @@ func fixtureDevices() fakeDevices {
 	approved := &fakeDeviceRequest{Status: auth.DeviceLoginStatusApproved, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp, approvedBy: 1}
 	handoff := &fakeDeviceRequest{Status: auth.DeviceLoginStatusApproved, Purpose: auth.DeviceLoginPurposeRemote, Temporary: true, ExpiresAt: exp, approvedBy: 1, profileID: "p-owner"}
 	remotePending := &fakeDeviceRequest{Status: auth.DeviceLoginStatusPending, Purpose: auth.DeviceLoginPurposeRemote, Temporary: true, ExpiresAt: exp}
+	opened := &fakeDeviceRequest{Status: auth.DeviceLoginStatusPending, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp, opened: true}
+	canceled := &fakeDeviceRequest{Status: auth.DeviceLoginStatusCanceled, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp}
+	bound := &fakeDeviceRequest{Status: auth.DeviceLoginStatusApproved, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp, approvedBy: 1, binding: fakeBinding}
 	return fakeDevices{configured: true, requests: map[string]*fakeDeviceRequest{
-		"dev-pending": pending, "br-pending": pending, "ABCD-1234": pending,
+		"dev-pending": pending, "br-pending": pending, "4821-7730": pending, "48217730": pending,
+		"dev-opened":   opened,
+		"dev-canceled": canceled, "br-canceled": canceled,
 		"dev-approved": approved,
+		"dev-bound":    bound,
+		"1357-2468":    bound,
 		"dev-handoff":  handoff,
 		"br-remote":    remotePending,
+		"482177":       {Status: auth.DeviceLoginStatusPending, Purpose: auth.DeviceLoginPurposeQuickConnect, ExpiresAt: exp},
 		"br-expired":   {Status: "expired", Purpose: auth.DeviceLoginPurposeLogin},
 		"br-consumed":  {Status: auth.DeviceLoginStatusConsumed, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp},
 		"br-denied":    {Status: auth.DeviceLoginStatusDenied, Purpose: auth.DeviceLoginPurposeLogin, ExpiresAt: exp},
@@ -1160,6 +1229,7 @@ type fakeSessionService struct {
 	// sessions overrides the default live-session set; pageCalls records
 	// every ListSessionsPage query.
 	sessions  []*models.AuthSession
+	current   *models.AuthSession
 	pageCalls []sessionPageQuery
 	// loggedOut, ended and revoked record the session ids the calls received.
 	loggedOut []string
@@ -1168,12 +1238,29 @@ type fakeSessionService struct {
 	setupDone bool
 	signupOn  bool
 	err       error
-	// lastLogin is the input the most recent Login received.
-	lastLogin handlers.LoginInput
+	// localLoginOff leaves the local provider out of discovery, as the
+	// server does while auth.local_password_login is off.
+	localLoginOff bool
+	// lastLogin is the input the most recent Login received, and
+	// lastLoginDevice the device its context carried for the session.
+	lastLogin       handlers.LoginInput
+	lastLoginDevice auth.ClientDevice
+	// networkPeer makes discovery list the network provider (installation
+	// 5) to a request that came through a provider's overlay.
+	// NetworkSignIn signs laura in at installation 5 and answers installation
+	// 7 as a request from off the overlay; lastNetwork is its last input.
+	networkPeer  bool
+	lastNetwork  handlers.NetworkSignInInput
+	demoLoginErr error
 }
 
-func (f *fakeSessionService) Login(_ context.Context, in handlers.LoginInput) (handlers.TokenPairView, error) {
+func (f *fakeSessionService) CurrentLoginSession(context.Context, int, string) (*models.AuthSession, error) {
+	return f.current, nil
+}
+
+func (f *fakeSessionService) Login(ctx context.Context, in handlers.LoginInput) (handlers.TokenPairView, error) {
 	f.lastLogin = in
+	f.lastLoginDevice = auth.ClientDeviceFromContext(ctx)
 	if f.err != nil {
 		return handlers.TokenPairView{}, f.err
 	}
@@ -1183,9 +1270,13 @@ func (f *fakeSessionService) Login(_ context.Context, in handlers.LoginInput) (h
 	switch {
 	case in.Username == "laura" && in.Password == "pw":
 		return handlers.TokenPairView{AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600,
-			User: handlers.UserView{ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", Permissions: []string{"marker_edit"}, DownloadAllowed: true}}, nil
+			User: handlers.UserView{ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", PolicyPermissions: []string{"marker_edit"}, DownloadAllowed: true}}, nil
 	case in.Username == "off":
 		return handlers.TokenPairView{}, &handlers.APIError{Status: 403, Code: "user_disabled", Message: "User account is disabled"}
+	case in.Username == "newcomer":
+		// The directory admitted the person; the server has no account and
+		// does not create one. v1 answers not_permitted with this cause.
+		return handlers.TokenPairView{}, (&handlers.APIError{Status: 403, Code: "not_permitted", Message: "This account is not permitted to sign in to this server"}).WithCause(auth.ErrAccountRequired)
 	}
 	return handlers.TokenPairView{}, &handlers.APIError{Status: 401, Code: "invalid_credentials", Message: "Invalid username or password"}
 }
@@ -1209,11 +1300,45 @@ func (f *fakeSessionService) EndImpersonation(_ context.Context, claims *auth.Cl
 	return nil
 }
 
-func (f *fakeSessionService) ListProviders() []auth.LoginProviderInfo {
-	return []auth.LoginProviderInfo{
-		{ID: "local", DisplayName: "Silo account", Mode: "credentials", Default: true},
-		{ID: "plugin-3", DisplayName: "Example SSO", Mode: "oauth", IconURL: "https://plugins.example.test/icon.svg", InstallationID: 3},
+func (f *fakeSessionService) DiscoverProviders(ctx context.Context) (auth.ProviderDiscovery, error) {
+	sso := auth.LoginProviderInfo{ID: "plugin-3", DisplayName: "Example SSO", Mode: auth.ProviderModeOAuth, IconURL: "https://plugins.example.test/icon.svg", InstallationID: 3}
+	var discovery auth.ProviderDiscovery
+	if f.localLoginOff {
+		sso.Default = true
+		discovery = auth.ProviderDiscovery{Providers: []auth.LoginProviderInfo{sso}}
+	} else {
+		discovery = auth.ProviderDiscovery{Providers: []auth.LoginProviderInfo{
+			{ID: "local", DisplayName: "Silo account", Mode: auth.ProviderModeCredentials, Default: true}, sso,
+		}, PasswordLogin: true}
 	}
+	if f.networkPeer && !netaccess.PathFromContext(ctx).IsDefault() {
+		discovery.Providers = append(discovery.Providers, auth.LoginProviderInfo{
+			ID: "plugin:5:tailscale", DisplayName: "Tailscale", Mode: auth.ProviderModeNetwork, InstallationID: 5,
+			NetworkIdentity: &auth.NetworkIdentityPreview{DisplayName: "Laura Example", Username: "laura@example.test"},
+		})
+	}
+	return discovery, nil
+}
+
+func (f *fakeSessionService) NetworkSignIn(_ context.Context, in handlers.NetworkSignInInput) (handlers.TokenPairView, error) {
+	f.lastNetwork = in
+	switch in.InstallationID {
+	case 5:
+	case 7:
+		return handlers.TokenPairView{}, &handlers.APIError{Status: 403, Code: "network_identity_required", Message: "Open this server through the provider's network address to sign in this way"}
+	default:
+		return handlers.TokenPairView{}, &handlers.APIError{Status: 404, Code: "not_found", Message: "No enabled network sign-in provider has this installation"}
+	}
+	return handlers.TokenPairView{AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600,
+		User: handlers.UserView{ID: 1, Username: "laura", Email: "laura@example.test", Role: "user", PolicyPermissions: []string{"marker_edit"}, DownloadAllowed: true}}, nil
+}
+
+func (f *fakeSessionService) DemoLogin(_ context.Context, _ handlers.DemoLoginInput) (handlers.TokenPairView, error) {
+	if f.demoLoginErr != nil {
+		return handlers.TokenPairView{}, f.demoLoginErr
+	}
+	return handlers.TokenPairView{AccessToken: "demo-acc", RefreshToken: "demo-ref", ExpiresIn: 3600,
+		User: handlers.UserView{ID: 9, Username: "demo", Email: "demo@example.test", Role: "user"}}, nil
 }
 
 func (f *fakeSessionService) Refresh(_ context.Context, token string) (handlers.RefreshedTokensView, error) {
@@ -1222,6 +1347,15 @@ func (f *fakeSessionService) Refresh(_ context.Context, token string) (handlers.
 		return handlers.RefreshedTokensView{AccessToken: "acc2", RefreshToken: "ref2", ExpiresIn: 3600}, nil
 	case "revoked":
 		return handlers.RefreshedTokensView{}, &handlers.APIError{Status: 401, Code: "session_revoked", Message: "Session has been revoked"}
+	case "provider-down":
+		// A due provider re-check could not reach the provider under the
+		// fail_closed outage policy (the v1 handler answers 401 with this
+		// cause).
+		return handlers.RefreshedTokensView{}, fmt.Errorf("refresh: %w", auth.ErrProviderUnavailable)
+	case "store-down":
+		// The session store could not be read (the v1 handler answers 503
+		// service_unavailable with this cause).
+		return handlers.RefreshedTokensView{}, fmt.Errorf("refresh: %w", auth.ErrSessionCheckUnavailable)
 	}
 	return handlers.RefreshedTokensView{}, &handlers.APIError{Status: 401, Code: "invalid_token", Message: "Invalid or expired refresh token"}
 }
@@ -1242,7 +1376,7 @@ func (f *fakeSessionService) liveSessions(userID int) []*models.AuthSession {
 	}
 	expires := fixedTime().Add(30 * 24 * time.Hour)
 	return []*models.AuthSession{
-		{ID: "s3", UserID: userID, DeviceName: "Silo/1.0 (tvOS)", IPAddress: "127.0.0.1", CreatedAt: fixedTime().Add(time.Hour), ExpiresAt: expires},
+		{ID: "s3", UserID: userID, DeviceName: "Living Room Apple TV", DeviceID: "8d2f6a4e-3c1b-4e5f-9a7d-0b1c2d3e4f50", DevicePlatform: "tvOS", IPAddress: "127.0.0.1", CreatedAt: fixedTime().Add(time.Hour), ExpiresAt: expires},
 		{ID: "s2", UserID: userID, DeviceName: "Silo/1.0 (iOS)", IPAddress: "127.0.0.2", CreatedAt: fixedTime().Add(time.Hour), ExpiresAt: expires},
 		{ID: "s1", UserID: userID, DeviceName: "", IPAddress: "", CreatedAt: fixedTime(), ExpiresAt: expires},
 	}
@@ -1269,12 +1403,37 @@ func (f *fakeSessionService) ListSessionsPage(_ context.Context, userID int, aft
 	return page, false, nil
 }
 
-func (f *fakeSessionService) RevokeSession(_ context.Context, sessionID string, _ int) error {
+// ListSessionsPageByID and SessionLimitedToItself: the fake's caller is never
+// limited to itself; the Postgres tests cover that listing.
+func (f *fakeSessionService) ListSessionsPageByID(context.Context, int, string, int) ([]*models.AuthSession, bool, error) {
+	return nil, false, f.err
+}
+
+func (f *fakeSessionService) SessionLimitedToItself(context.Context, string) (bool, error) {
+	return false, f.err
+}
+
+func (f *fakeSessionService) RevokeSession(ctx context.Context, sessionID string, userID int) error {
+	return f.RevokeSessionChecked(ctx, sessionID, userID, nil)
+}
+
+// fakeSessionOwners are the sessions RevokeSessionChecked knows: s1 and s9
+// are account 1's (memberToken is s1), s2 is account 2's.
+var fakeSessionOwners = map[string]int{"s1": 1, "s9": 1, "s2": 2}
+
+// RevokeSessionChecked answers like the real seam: an unknown session or
+// another account's is not found, before check runs.
+func (f *fakeSessionService) RevokeSessionChecked(_ context.Context, sessionID string, userID int, check func(*models.AuthSession) error) error {
 	if f.err != nil {
 		return f.err
 	}
-	if sessionID != "s1" && sessionID != "s9" {
+	if owner, ok := fakeSessionOwners[sessionID]; !ok || owner != userID {
 		return &handlers.APIError{Status: 404, Code: "not_found", Message: "Session not found"}
+	}
+	if check != nil {
+		if err := check(&models.AuthSession{ID: sessionID, UserID: userID}); err != nil {
+			return &handlers.APIError{Status: 500, Code: "internal_error", Message: "An unexpected error occurred"}
+		}
 	}
 	f.revoked = append(f.revoked, sessionID)
 	return nil
@@ -1288,10 +1447,14 @@ func (f *fakeSessionService) SetupInitialUser(_ context.Context, in handlers.Reg
 		return handlers.TokenPairView{}, &handlers.APIError{Status: 401, Code: "setup_complete", Message: "Initial setup has already been completed"}
 	}
 	return handlers.TokenPairView{AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600,
-		User: handlers.UserView{ID: 1, Username: in.Username, Email: in.Email, Role: "admin", Permissions: []string{"marker_edit", "metadata_curation"}, DownloadAllowed: true}}, nil
+		User: handlers.UserView{ID: 1, Username: in.Username, Email: in.Email, Role: "admin", PolicyPermissions: []string{}, DownloadAllowed: true}}, nil
 }
 
 func (f *fakeSessionService) SignupEnabled(context.Context) (bool, error) { return f.signupOn, f.err }
+
+func (f *fakeSessionService) PasswordPolicy(context.Context) (auth.PasswordPolicy, error) {
+	return auth.DefaultPasswordPolicy(), f.err
+}
 
 func (f *fakeSessionService) Signup(_ context.Context, in handlers.RegistrationInput) (handlers.TokenPairView, error) {
 	if f.err != nil {
@@ -1311,41 +1474,83 @@ func (f *fakeSessionService) Signup(_ context.Context, in handlers.RegistrationI
 		return handlers.TokenPairView{}, &handlers.APIError{Status: 400, Code: "duplicate", Message: "Username or email already taken"}
 	}
 	return handlers.TokenPairView{AccessToken: "acc", RefreshToken: "ref", ExpiresIn: 3600,
-		User: handlers.UserView{ID: 3, Username: in.Username, Email: in.Email, Role: "user", Permissions: []string{}, DownloadAllowed: true}}, nil
+		User: handlers.UserView{ID: 3, Username: in.Username, Email: in.Email, Role: "user", PolicyPermissions: []string{}, DownloadAllowed: true}}, nil
 }
 
-func (f *fakeSessionService) PluginLaunchToken(claims *auth.Claims, profileID string) (string, error) {
+func (f *fakeSessionService) PluginLaunchToken(_ context.Context, claims *auth.Claims, profileID string) (string, error) {
 	if claims == nil || claims.SessionID == "" {
 		return "", &handlers.APIError{Status: 401, Code: "unauthorized", Message: "Invalid or missing authentication token"}
 	}
 	return "plugin-" + claims.SessionID + "-" + strings.TrimSpace(profileID), nil
 }
 
-// fakeOAuth stands in for *auth.OAuthHandler: one redeemable code and a
-// fixed provider handshake.
+// fakeOAuth stands in for *auth.OAuthHandler: redeemable codes (a native
+// one bound to fixtureNativeVerifier), a fixed provider handshake on
+// installation 3, and link tickets for the password "right password".
 type fakeOAuth struct {
 	codes map[string]auth.OAuthCompletion
 }
 
-func (fakeOAuth) CallbackURL(prefix string, installID int) string {
-	return "https://silo.example.test" + prefix + "/auth/oauth/" + strconv.Itoa(installID) + "/callback"
+// fixtureNativeVerifier is the verifier the fixture's native code "n4tive"
+// is bound to (RFC 7636 appendix B).
+const fixtureNativeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+// fixtureCompletionCookie is the completion cookie of the browser the
+// fixture web code was issued to.
+const fixtureCompletionCookie = "browser-binding"
+
+// completionCookie is the Cookie header of that browser.
+var completionCookie = map[string]string{"Cookie": auth.OAuthCompletionCookieName + "=" + fixtureCompletionCookie}
+
+func (fakeOAuth) CallbackURL(prefix string, installID int, mode string) string {
+	return plugins.OAuthCallbackURL("https://silo.example.test", prefix, installID, mode)
 }
 
-func (fakeOAuth) Init(_ context.Context, installID int, next, redirectURI string) (string, error) {
-	if installID != 3 {
-		return "", &auth.OAuthHandshakeError{Status: 502, Message: "auth plugin unavailable"}
+func (fakeOAuth) PublicURL(path string, query url.Values) string {
+	if len(query) > 0 {
+		path += "?" + query.Encode()
 	}
-	return "https://sso.example.test/authorize?redirect_uri=" + url.QueryEscape(redirectURI) + "&next=" + url.QueryEscape(next), nil
+	return "https://silo.example.test" + path
 }
 
-func (fakeOAuth) Callback(_ context.Context, in auth.OAuthCallbackInput) string {
-	if in.InstallID != 3 || in.State != "st" || in.Code != "pc" {
-		return "/login?error=oauth_failed&reason=state_invalid"
+func (fakeOAuth) NativeSignInAvailable() bool { return true }
+
+func (fakeOAuth) ServeStart(w http.ResponseWriter, r *http.Request, req auth.OAuthStartRequest, bounceURL string, bounceStatus int) {
+	if req.InstallID != 3 {
+		http.Error(w, "auth plugin unavailable", http.StatusBadGateway)
+		return
 	}
-	return "https://silo.example.test/login/oauth-complete?code=c0de"
+	if req.LinkTicket != "" && !req.Native {
+		http.Error(w, "link_ticket is accepted by the native start only", http.StatusBadRequest)
+		return
+	}
+	if req.Native && (!auth.ValidCodeChallenge(req.CodeChallenge) || !auth.ValidAppState(req.AppState)) {
+		http.Error(w, "code_challenge must be an S256 challenge", http.StatusBadRequest)
+		return
+	}
+	if bounceURL != "" && r.URL.Query().Get(auth.OAuthBounceParameter) == "" && r.Host != "silo.example.test" {
+		http.Redirect(w, r, bounceURL, bounceStatus)
+		return
+	}
+	redirectURI := "https://silo.example.test" + req.Prefix + "/auth/oauth/3/callback"
+	http.SetCookie(w, &http.Cookie{Name: "silo_oauth_fixture", Value: "binder", Path: req.Prefix + "/auth/oauth/3/callback", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 600})
+	http.Redirect(w, r, "https://sso.example.test/authorize?redirect_uri="+url.QueryEscape(redirectURI)+"&next="+url.QueryEscape(req.Next), http.StatusFound)
 }
 
-func (f fakeOAuth) Complete(_ context.Context, code string) (auth.OAuthCompletion, error) {
+func (fakeOAuth) ServeCallback(w http.ResponseWriter, r *http.Request, _ string, installID int) {
+	q := r.URL.Query()
+	if q.Get("state") == "" || (q.Get("code") == "" && q.Get("error") == "") {
+		http.Error(w, "missing code or state", http.StatusBadRequest)
+		return
+	}
+	location := "https://silo.example.test/login/oauth-complete?code=c0de"
+	if installID != 3 || q.Get("state") != "st" || q.Get("code") != "pc" {
+		location = "/login?error=oauth_failed&reason=state_invalid"
+	}
+	http.Redirect(w, r, location, http.StatusFound)
+}
+
+func (f fakeOAuth) Complete(_ context.Context, code, verifier, browser string) (auth.OAuthCompletion, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return auth.OAuthCompletion{}, auth.ErrOAuthCodeRequired
@@ -1354,5 +1559,74 @@ func (f fakeOAuth) Complete(_ context.Context, code string) (auth.OAuthCompletio
 	if !ok {
 		return auth.OAuthCompletion{}, auth.ErrOAuthCompletionInvalid
 	}
+	if c.Kind != auth.OAuthFlowNative && browser != fixtureCompletionCookie {
+		return auth.OAuthCompletion{}, auth.ErrOAuthCompletionBrowser
+	}
+	if (c.Kind == auth.OAuthFlowNative) != (verifier != "") || (verifier != "" && verifier != fixtureNativeVerifier) {
+		return auth.OAuthCompletion{}, auth.ErrOAuthInvalidGrant
+	}
+	c.User = &models.User{ID: c.UserID}
 	return c, nil
+}
+
+func (fakeOAuth) LinkingAvailable() bool { return true }
+
+func (fakeOAuth) IssueLinkTicket(_ context.Context, userID, installationID int, password string) (auth.OAuthLinkTicket, error) {
+	switch {
+	case installationID != 3:
+		return auth.OAuthLinkTicket{}, auth.ErrUnknownAuthInstallation
+	case password == "no local password":
+		return auth.OAuthLinkTicket{}, auth.ErrPasswordLoginDisabled
+	case password != "right password":
+		return auth.OAuthLinkTicket{}, auth.ErrLinkTicketPassword
+	}
+	return auth.OAuthLinkTicket{Ticket: fixtureLinkTicket, UserID: userID, InstallationID: installationID,
+		ExpiresAt: time.Date(2026, 1, 2, 3, 9, 5, 678000000, time.UTC)}, nil
+}
+
+func (fakeOAuth) ProviderLogoutAvailable() bool { return true }
+
+func (f fakeOAuth) PostLogoutRedirectURL() string { return f.PublicURL("/login", nil) }
+
+func (fakeOAuth) ProviderLogoutURL(_ context.Context, userID int) (string, error) {
+	if userID == 1 {
+		return "https://sso.example.test/logout?post_logout_redirect_uri=https%3A%2F%2Fsilo.example.test%2Flogin", nil
+	}
+	return "", nil
+}
+
+// fixtureLinkTicket is the ticket IssueLinkTicket hands out; fixtureLinkCode
+// the code a native linking flow parked for account 1.
+const (
+	fixtureLinkTicket = "9d2c5f0e8b7a41c3a6e5d4c3b2a19087f6e5d4c3b2a1908f7e6d5c4b3a291807"
+	fixtureLinkCode   = "l1nk"
+)
+
+// OnPublicOrigin treats the fake public origin and httptest's default host
+// as public.
+func (fakeOAuth) OnPublicOrigin(r *http.Request) bool {
+	return r.Host == "silo.example.test" || r.Host == "example.com"
+}
+
+func (fakeOAuth) StartLink(_ context.Context, userID int, prefix, ticket, next string) (auth.OAuthStartResult, error) {
+	if ticket != fixtureLinkTicket || userID != 1 {
+		return auth.OAuthStartResult{}, auth.ErrOAuthLinkTicketInvalid
+	}
+	callback := "https://silo.example.test" + prefix + "/auth/oauth/3/callback"
+	return auth.OAuthStartResult{
+		AuthorizeURL: "https://sso.example.test/authorize?prompt=login&redirect_uri=" + url.QueryEscape(callback) + "&next=" + url.QueryEscape(next),
+		Cookie:       &http.Cookie{Name: "silo_oauth_fixture", Value: "binder", Path: prefix + "/auth/oauth/3/callback", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 600},
+	}, nil
+}
+
+func (fakeOAuth) CompleteLink(_ context.Context, userID int, code, verifier string) error {
+	switch {
+	case strings.TrimSpace(code) == "":
+		return auth.ErrOAuthCodeRequired
+	case code != fixtureLinkCode || userID != 1:
+		return auth.ErrOAuthCompletionInvalid
+	case verifier != fixtureNativeVerifier:
+		return auth.ErrOAuthInvalidGrant
+	}
+	return nil
 }

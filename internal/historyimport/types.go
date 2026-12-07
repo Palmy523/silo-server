@@ -91,9 +91,14 @@ type PlexServer struct {
 	AccessToken      string `json:"access_token"`
 	RemoteURL        string `json:"remote_url"`
 	LocalURL         string `json:"local_url"`
-	Owned            bool   `json:"owned"`
-	HasRemoteURL     bool   `json:"has_remote_url"`
-	HasLocalURL      bool   `json:"has_local_url"`
+	// ConnectionURLs is every address plex.tv advertised for this server, in
+	// the order it advertised them. RemoteURL and LocalURL are picked out of
+	// this same list. Sessions persisted before this field existed decode with
+	// it empty, so those two remain the fallback.
+	ConnectionURLs []string `json:"connection_urls,omitempty"`
+	Owned          bool     `json:"owned"`
+	HasRemoteURL   bool     `json:"has_remote_url"`
+	HasLocalURL    bool     `json:"has_local_url"`
 }
 
 type PlexSession struct {
@@ -157,6 +162,17 @@ type Run struct {
 	CreatedAt         time.Time         `json:"created_at"`
 	StartedAt         *time.Time        `json:"started_at,omitempty"`
 	CompletedAt       *time.Time        `json:"completed_at,omitempty"`
+	// PlayedSince is the lookback cutoff an admin run was queued with; nil
+	// reads the full history. The runner reads it and /api/v2 admin run
+	// responses show it; v1 does not.
+	PlayedSince *time.Time `json:"-"`
+}
+
+// AdminRunOptions shapes an admin-queued run. The zero value is a full import.
+type AdminRunOptions struct {
+	// PlayedSince limits the played-history read to items last played at or
+	// after it. Only Jellyfin sources support it.
+	PlayedSince *time.Time
 }
 
 type UnmatchedSample struct {
@@ -186,6 +202,10 @@ type Record struct {
 	LastPlayedAt    *time.Time
 	PositionSeconds float64
 	DurationSeconds float64
+	// AllowedLibraryIDs limits which episodes a whole-series or whole-season
+	// marker expands to (MatchLeaves): those in these libraries, with their
+	// series in one too. Nil means every library; empty means none.
+	AllowedLibraryIDs []int
 	// Watchlisted marks an entry from the source account's watchlist: the
 	// matched item is added to the importing profile's watchlist instead of
 	// receiving watch state.
@@ -196,7 +216,46 @@ type Record struct {
 	Favorite     bool
 	FavoriteOnly bool
 	PreferTMDB   bool
-	UpdatedAt    time.Time
+	// HiddenFromResume marks an in-progress item the user hid from the
+	// source's Continue Watching. Its progress is still imported, and the
+	// profile gets a matching Continue Watching dismissal. A show between
+	// episodes has no such item; see ContinueWatchingRow.
+	HiddenFromResume bool
+	// RepeatOfWatch marks a favorite whose item was already delivered as a
+	// watch record, so one item counts once in the run's totals.
+	RepeatOfWatch bool
+	// SourceSeriesID is the source's own ID of an episode's series, which
+	// ties the episode to the source's Continue Watching row.
+	SourceSeriesID string
+	UpdatedAt      time.Time
+}
+
+// ContinueWatchingRow is the shows a source's own Continue Watching row lists.
+// A show the import brought into the profile's Continue Watching or Next Up
+// that the row leaves out was hidden at the source, and is dropped (see
+// Service.reconcileContinueWatching).
+type ContinueWatchingRow struct {
+	// SourceSeriesIDs are the source's IDs of the listed shows.
+	SourceSeriesIDs map[string]bool
+	// Series identifies the listed shows by provider ID (Kind KindSeries),
+	// so a show the source holds under several IDs, such as one per library,
+	// counts as listed whichever copy the user watched.
+	Series []Record
+	// IncludesNextUp reports that the row lists at least one unstarted
+	// episode, so it shows shows between episodes. Without it only shows
+	// with an episode in progress can be judged from the row.
+	IncludesNextUp bool
+	// UnfinishedSourceSeries are the source's IDs of shows it counts as
+	// having episodes left to watch. A finished show is missing from the row
+	// without having been hidden.
+	UnfinishedSourceSeries map[string]bool
+}
+
+// ContinueWatchingRowReporter is a Provider that can report its source's
+// Continue Watching row after Fetch. ok is false when the row was not read
+// reliably; nothing is hidden then.
+type ContinueWatchingRowReporter interface {
+	ContinueWatchingRow() (row ContinueWatchingRow, ok bool)
 }
 
 type Match struct {
@@ -221,7 +280,10 @@ type CreateRunInput struct {
 	PlexSessionID    string `json:"plex_session_id,omitempty"`
 	PlexServerID     string `json:"plex_server_id,omitempty"`
 	PlexBaseURL      string `json:"plex_base_url,omitempty"`
-	PlexToken        string `json:"plex_token,omitempty"`
+	// PlexBaseURLs carries the other addresses advertised for the same server.
+	// PlexBaseURL stays the preferred one, for clients that send only it.
+	PlexBaseURLs []string `json:"plex_base_urls,omitempty"`
+	PlexToken    string   `json:"plex_token,omitempty"`
 	// PlexAccountToken is the plex.tv account token from a browser-side
 	// PIN/OAuth flow. PlexToken is a PMS access token in that flow and is
 	// rejected by account-level APIs (the watchlist), so clients that hold
@@ -265,10 +327,9 @@ type ExecutionSummary struct {
 	Warnings              []string
 	UnmatchedSamples      []UnmatchedSample
 	UnmatchedReasonCounts map[string]int
-}
-
-type localProgressRow struct {
-	UpdatedAt time.Time
+	// HiddenSuppressed counts records refused because the profile removed
+	// them from its history.
+	HiddenSuppressed int
 }
 
 // --- Admin types ---

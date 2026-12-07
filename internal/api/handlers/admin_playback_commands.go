@@ -38,19 +38,35 @@ import (
 //     instead of being locked out for as long as the skew lasts.
 //
 // The ledger lives with the realtime lane the command is delivered on: both
-// are per-process, like the v1 dispatch itself. It is bounded per session and
-// released once the session is gone: terminate and the stop fallback drop it
-// directly, and a throttled sweep on the command path prunes the ledgers of
-// sessions that ended by any other route (client stop, liveness reap), so a
-// long-lived replica does not retain one entry per session ever commanded.
+// are per-process. A command that reaches a replica without the lane is
+// relayed to the replica holding it (admin_playback_relay.go), so the one
+// ledger next to the lane orders every command for the session. It is
+// bounded per session and released once the session is gone: terminate and
+// the stop fallback drop it directly, and a throttled sweep on the command
+// path prunes the ledgers of sessions that ended by any other route (client
+// stop, liveness reap), so a long-lived replica does not retain one entry per
+// session ever commanded.
 
 // Command outcomes and delivery states on the wire.
 const (
 	AdminPlaybackCommandApplied  = "applied"
 	AdminPlaybackCommandReplayed = "replayed"
 
+	// AdminPlaybackDeliveryDispatched means the command was written to the
+	// session's realtime connection. It does not say whether the player
+	// confirmed it; a connection whose peer died without closing still takes
+	// the write.
 	AdminPlaybackDeliveryDispatched        = "dispatched"
 	AdminPlaybackDeliveryFallbackScheduled = "fallback_scheduled"
+	// AdminPlaybackDeliveryAcknowledged means the player answered a message
+	// with a completed result. A player may answer before showing it.
+	AdminPlaybackDeliveryAcknowledged = "acknowledged"
+
+	// adminPlaybackMessageResultWait bounds how long a message waits for the
+	// player's result after the write. A connected player answers in
+	// milliseconds. A relayed message adds this wait to the relay's reply
+	// timeout (ControlRelay.ForwardWaiting, admin_playback_relay.go).
+	adminPlaybackMessageResultWait = 3 * time.Second
 
 	// adminPlaybackCommandLedgerLimit bounds the receipts remembered per
 	// session; the oldest sequence is evicted first.
@@ -124,6 +140,18 @@ type adminPlaybackCommandReceipt struct {
 	actorID  int
 	payload  string
 	delivery string
+	// answer is set for a message: its wait for the player's result, which
+	// decides the delivery a replay reports.
+	answer *adminPlaybackMessageAnswer
+}
+
+// adminPlaybackMessageAnswer is the outcome of one message's wait for the
+// player's result. delivery is written once, before done closes, and read
+// only after done closes, so the request that sent the message and every
+// replay of it report the same answer without taking the ledger lock.
+type adminPlaybackMessageAnswer struct {
+	done     chan struct{}
+	delivery string
 }
 
 type adminPlaybackCommandLedger struct {
@@ -144,27 +172,55 @@ func (h *AdminPlaybackControlHandler) AdminPlaybackCommandsAvailable() bool {
 }
 
 // Command applies one sequenced administrator command to a playback session.
+// It runs on the replica holding the session's control lane: a request that
+// lands elsewhere is relayed there (admin_playback_relay.go), so one ledger
+// orders every command for the session.
 func (h *AdminPlaybackControlHandler) Command(ctx context.Context, in AdminPlaybackCommandInput) (AdminPlaybackCommandView, error) {
 	if !h.AdminPlaybackCommandsAvailable() {
 		return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandUnavailable
 	}
+	if _, err := validateAdminPlaybackCommand(in); err != nil {
+		return AdminPlaybackCommandView{}, err
+	}
+	if view, relayed, err := h.relayCommand(ctx, in); relayed {
+		return view, err
+	}
+	return h.commandLocal(ctx, in)
+}
+
+// validateAdminPlaybackCommand checks the input and returns the command's
+// payload.
+func validateAdminPlaybackCommand(in AdminPlaybackCommandInput) (json.RawMessage, error) {
 	if in.SessionID == "" || in.Sequence <= 0 || in.Sequence > AdminPlaybackCommandMaxSequence || in.ActorID <= 0 || !canonicalCommandID(in.CommandID) {
-		return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandInvalid
+		return nil, ErrAdminPlaybackCommandInvalid
 	}
 	var payload json.RawMessage
 	switch in.Name {
 	case playback.CommandPause, playback.CommandUnpause, playback.CommandStop:
 	case playback.CommandDisplayMessage:
 		if in.Message == "" {
-			return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandInvalid
+			return nil, ErrAdminPlaybackCommandInvalid
 		}
-		encoded, err := json.Marshal(map[string]string{displayMessageTitleKey: in.Title, displayMessageTextKey: in.Message})
-		if err != nil {
-			return AdminPlaybackCommandView{}, err
+		fields := map[string]string{displayMessageTextKey: in.Message}
+		if in.Title != "" {
+			// An untitled message carries no title key rather than an empty one.
+			fields[displayMessageTitleKey] = in.Title
 		}
-		payload = encoded
+		payload, _ = json.Marshal(fields) // a string map always encodes
 	default:
-		return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandInvalid
+		return nil, ErrAdminPlaybackCommandInvalid
+	}
+	return payload, nil
+}
+
+// commandLocal applies the command on this replica's lane and ledger.
+func (h *AdminPlaybackControlHandler) commandLocal(ctx context.Context, in AdminPlaybackCommandInput) (AdminPlaybackCommandView, error) {
+	if !h.AdminPlaybackCommandsAvailable() {
+		return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandUnavailable
+	}
+	payload, err := validateAdminPlaybackCommand(in)
+	if err != nil {
+		return AdminPlaybackCommandView{}, err
 	}
 
 	receipt := adminPlaybackCommandReceipt{sequence: in.Sequence, name: in.Name, actorID: in.ActorID, payload: string(payload) + "\x00" + in.Reason}
@@ -174,13 +230,21 @@ func (h *AdminPlaybackControlHandler) Command(ctx context.Context, in AdminPlayb
 	// dispatcher only performs one bounded lane write, so holding the lock
 	// through dispatch costs nothing and means a concurrent duplicate or stale
 	// command can never be dispatched alongside the winner, nor observe a
-	// receipt whose delivery is still unknown: it either waits and replays the
-	// completed receipt, or the dispatch failed, the slot was released, and
+	// receipt before its dispatch finished: it either waits and replays the
+	// recorded receipt, or the dispatch failed, the slot was released, and
 	// the duplicate is admitted on its own. Failures are never recorded. The
 	// lookup is under the lock too, so a session that ends between lookup and
 	// admission cannot be given a fresh ledger after its own was dropped.
+	// A message then waits for the player's result after the lock is
+	// released, so one unresponsive player never delays other commands; a
+	// replay of it waits for the same answer, also outside the lock.
 	h.commandMu.Lock()
-	defer h.commandMu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			h.commandMu.Unlock()
+		}
+	}()
 	session, err := h.playback.sessionMgr.GetSession(in.SessionID)
 	if err != nil {
 		if errors.Is(err, playback.ErrSessionNotFound) {
@@ -201,7 +265,19 @@ func (h *AdminPlaybackControlHandler) Command(ctx context.Context, in AdminPlayb
 		if prior.sequence != receipt.sequence || prior.name != receipt.name || prior.actorID != receipt.actorID || prior.payload != receipt.payload {
 			return AdminPlaybackCommandView{}, ErrAdminPlaybackCommandConflict
 		}
-		return AdminPlaybackCommandView{CommandID: in.CommandID, Sequence: in.Sequence, Outcome: AdminPlaybackCommandReplayed, Delivery: prior.delivery}, nil
+		view := AdminPlaybackCommandView{CommandID: in.CommandID, Sequence: in.Sequence, Outcome: AdminPlaybackCommandReplayed, Delivery: prior.delivery}
+		if prior.answer != nil {
+			// A retry while the first request still waits must not report
+			// "dispatched" before the player's time is up.
+			locked = false
+			h.commandMu.Unlock()
+			if h.beforeReplayWait != nil {
+				h.beforeReplayWait()
+			}
+			<-prior.answer.done
+			view.Delivery = prior.answer.delivery
+		}
+		return view, nil
 	}
 	if in.Sequence <= ledger.latest {
 		return AdminPlaybackCommandView{}, &AdminPlaybackCommandStaleError{Latest: ledger.latest}
@@ -209,15 +285,59 @@ func (h *AdminPlaybackControlHandler) Command(ctx context.Context, in AdminPlayb
 	if requiresLivePlaybackControl(in.Name) && (session == nil || !session.HasRealtimeConnection) {
 		return AdminPlaybackCommandView{}, ErrAdminPlaybackRealtimeRequired
 	}
+	var answered <-chan playback.RealtimeResultStatus
+	if in.Name == playback.CommandDisplayMessage {
+		var release func()
+		answered, release = h.playback.awaitRealtimeResult(in.SessionID, in.CommandID)
+		defer release()
+	}
 	delivery, err := h.dispatchSequenced(ctx, in, payload)
 	if err != nil {
 		return AdminPlaybackCommandView{}, err
 	}
 	receipt.delivery = delivery
+	if answered != nil {
+		receipt.answer = &adminPlaybackMessageAnswer{done: make(chan struct{})}
+	}
 	ledger.latest = in.Sequence
 	ledger.receipts[in.CommandID] = receipt
 	ledger.trim()
-	return AdminPlaybackCommandView{CommandID: in.CommandID, Sequence: in.Sequence, Outcome: AdminPlaybackCommandApplied, Delivery: delivery}, nil
+	view := AdminPlaybackCommandView{CommandID: in.CommandID, Sequence: in.Sequence, Outcome: AdminPlaybackCommandApplied, Delivery: delivery}
+	if answered == nil {
+		return view, nil
+	}
+	locked = false
+	h.commandMu.Unlock()
+	awaitMessageResult(receipt.answer, answered)
+	view.Delivery = receipt.answer.delivery
+	return view, nil
+}
+
+// awaitMessageResult waits a bounded time for the player's result to a
+// message that was written to its lane and records the outcome on answer. It
+// takes no lock, so a player's answer is reported without queuing behind
+// other sessions' lane writes. The wait does not follow the caller's context:
+// it is short, and stopping early would report a healthy player as
+// unconfirmed.
+func awaitMessageResult(answer *adminPlaybackMessageAnswer, answered <-chan playback.RealtimeResultStatus) {
+	defer close(answer.done)
+	answer.delivery = AdminPlaybackDeliveryDispatched
+	timer := time.NewTimer(adminPlaybackMessageResultWait)
+	defer timer.Stop()
+	var status playback.RealtimeResultStatus
+	select {
+	case status = <-answered:
+	case <-timer.C:
+		// select picks at random when the answer lands with the deadline.
+		select {
+		case status = <-answered:
+		default:
+		}
+	}
+	// A rejection ends the wait at once and stays "dispatched".
+	if status == playback.RealtimeResultStatusCompleted {
+		answer.delivery = AdminPlaybackDeliveryAcknowledged
+	}
 }
 
 // dispatchSequenced sends the command exactly as the frozen v1 handlers do:
@@ -247,7 +367,7 @@ func (h *AdminPlaybackControlHandler) dispatchSequenced(_ context.Context, in Ad
 	command.DeadlineMS = int(deadline / time.Millisecond)
 	fallback := func() {
 		h.playback.forgetRealtimeCommand(in.CommandID)
-		err := h.playback.stopPlaybackSessionByID(context.Background(), in.SessionID, true)
+		err := h.endSessionForAdmin(in.SessionID)
 		// The ledger goes only once the session is gone. A stop that failed
 		// leaves the session live, and its applied-once ordering with it.
 		if err == nil || errors.Is(err, playback.ErrSessionNotFound) {

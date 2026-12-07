@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Download, Ear, Loader2, Search } from "lucide-react";
 
 import type { FileVersion, SubtitleResult } from "@/api/types";
+import { readableErrorText } from "@/api/v2/request";
+import { LineTitle, TitleLineParts } from "@/components/TitleLine";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,12 +26,16 @@ import {
   detectSubtitleLanguage,
   useDownloadSubtitle,
   useDownloadedSubtitles,
+  useSubtitleProviderStatus,
   useUploadSubtitle,
 } from "@/hooks/queries/subtitles";
 import { cn } from "@/lib/utils";
-import { LANGUAGES, getLanguageName } from "@/player/utils/languageNames";
+import { languageOptions, getLanguageName } from "@/player/utils/languageNames";
 import { SubtitleUploadForm } from "@/components/subtitles/SubtitleUploadForm";
 import { buildQualitySummary } from "./VersionFlyout";
+import { formatLocale } from "@/lib/appLocale";
+import { useT } from "@/i18n";
+import { leadingGraphemes } from "@/lib/text";
 
 interface SubtitleSearchDialogProps {
   open: boolean;
@@ -80,9 +86,13 @@ export default function SubtitleSearchDialog({
   version,
   title,
 }: SubtitleSearchDialogProps) {
+  const t = useT();
   const downloadSubtitleMutation = useDownloadSubtitle();
   const uploadSubtitleMutation = useUploadSubtitle();
   const downloadedQuery = useDownloadedSubtitles(open ? version?.file_id : undefined);
+  const providerStatusQuery = useSubtitleProviderStatus();
+  // Fail open: only an explicit `enabled: false` hides online search.
+  const onlineSearchEnabled = providerStatusQuery.data?.enabled !== false;
   const searchAbortRef = useRef<AbortController | null>(null);
 
   const [selectedLanguage, setSelectedLanguage] = useState("en");
@@ -158,13 +168,13 @@ export default function SubtitleSearchDialog({
     } catch (err) {
       if (controller.signal.aborted) return;
       setResults([]);
-      setSearchError(err instanceof Error ? err.message : "Search failed");
+      setSearchError(readableErrorText(err, t("web.detail.subtitleSearch.failed")));
     } finally {
       if (!controller.signal.aborted) {
         setSearching(false);
       }
     }
-  }, [selectedLanguage, version]);
+  }, [selectedLanguage, t, version]);
 
   const handleDownload = useCallback(
     async (result: SubtitleResult) => {
@@ -224,57 +234,71 @@ export default function SubtitleSearchDialog({
   }, [downloadedQuery]);
 
   const versionLabel = version ? buildQualitySummary(version) : "";
+  const hearingImpairedLabel = t("web.detail.mediaInfo.hearingImpairedShort");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-3xl overflow-hidden sm:max-w-3xl">
+      <DialogContent className="flex max-w-3xl flex-col overflow-hidden sm:max-w-3xl">
         <DialogHeader className="min-w-0">
-          <DialogTitle>Add Subtitles</DialogTitle>
-          <DialogDescription className="truncate">
-            {title}
-            {versionLabel ? ` \u00B7 ${versionLabel}` : ""}
+          <DialogTitle>{t("web.detail.subtitleSearch.title")}</DialogTitle>
+          <DialogDescription className="flex flex-wrap justify-center overflow-hidden sm:justify-start">
+            <TitleLineParts>
+              {versionLabel ? (
+                // The title keeps its whole width first; the version takes
+                // what it leaves, or the next line, cut in its own direction.
+                t("web.detail.subtitleSearch.descriptionWithVersion", {
+                  title: <LineTitle className="basis-auto">{title}</LineTitle>,
+                  version: <LineTitle>{versionLabel}</LineTitle>,
+                })
+              ) : (
+                <LineTitle>{title}</LineTitle>
+              )}
+            </TitleLineParts>
           </DialogDescription>
         </DialogHeader>
 
         <TooltipProvider delayDuration={250}>
-          <div className="min-w-0 space-y-4">
+          <div className="overlay-scroll min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pe-1">
             {version && (
               <SubtitleUploadForm
                 mediaFileId={version.file_id}
                 upload={handleUpload}
                 detectLanguage={handleDetectLanguage}
                 onSuccess={handleUploadSuccess}
-                onError={setSearchError}
                 defaultLanguage={selectedLanguage}
               />
             )}
 
-            <div className="space-y-2">
-              <p className="text-sm font-medium">Search online</p>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <Select value={selectedLanguage} onValueChange={setSelectedLanguage}>
-                  <SelectTrigger className="w-full sm:w-[220px]">
-                    <SelectValue placeholder="Language" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {LANGUAGES.map((language) => (
-                      <SelectItem key={language.code} value={language.code}>
-                        {language.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+            {onlineSearchEnabled && (
+              <div className="space-y-2">
+                <p className="text-sm font-medium">{t("web.detail.subtitleSearch.searchOnline")}</p>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <Select value={selectedLanguage} onValueChange={setSelectedLanguage}>
+                    <SelectTrigger className="w-full sm:w-[220px]">
+                      <SelectValue
+                        placeholder={t("web.detail.subtitleSearch.languagePlaceholder")}
+                      />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {languageOptions().map((language) => (
+                        <SelectItem key={language.code} value={language.code}>
+                          {language.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
 
-                <Button onClick={handleSearch} disabled={!version || searching}>
-                  {searching ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <Search className="size-4" />
-                  )}
-                  Search
-                </Button>
+                  <Button onClick={handleSearch} disabled={!version || searching}>
+                    {searching ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Search className="size-4" />
+                    )}
+                    {t("web.detail.subtitleSearch.searchButton")}
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
 
             {searchError && (
               <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
@@ -295,11 +319,11 @@ export default function SubtitleSearchDialog({
               </div>
             )}
 
-            {parsedResults.length > 0 ? (
-              <div className="-mr-1 max-h-[28rem] min-w-0 space-y-2 overflow-x-hidden overflow-y-auto pr-1">
+            {!onlineSearchEnabled ? null : parsedResults.length > 0 ? (
+              <div className="min-w-0 space-y-2">
                 {parsedResults.map(({ result, key, names }) => {
                   const provider = providerInfo[result.provider] ?? {
-                    abbr: result.provider.slice(0, 2).toUpperCase(),
+                    abbr: leadingGraphemes(result.provider, 2).toUpperCase(),
                     className: "bg-muted text-muted-foreground",
                   };
                   const tone = scoreTone(result.score);
@@ -321,7 +345,9 @@ export default function SubtitleSearchDialog({
                           tone.bg,
                           tone.ring,
                         )}
-                        aria-label={`Match score ${score}`}
+                        aria-label={t("web.detail.subtitleSearch.matchScore", {
+                          score: score,
+                        })}
                       >
                         <span
                           className={cn(
@@ -333,34 +359,36 @@ export default function SubtitleSearchDialog({
                         </span>
                         <span
                           className={cn(
-                            "text-[9px] tracking-[0.12em] uppercase opacity-70",
+                            "text-[0.5625rem] tracking-[0.12em] uppercase opacity-70",
                             tone.text,
                           )}
                         >
-                          Score
+                          {t("web.detail.subtitleSearch.scoreLabel")}
                         </span>
                       </div>
 
                       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge className={cn("h-5 px-1.5 text-[10px]", provider.className)}>
+                          <Badge className={cn("h-5 px-1.5 text-[0.625rem]", provider.className)}>
                             {provider.abbr}
                           </Badge>
-                          <Badge variant="outline" className="h-5 px-1.5 text-[10px] uppercase">
+                          <Badge variant="outline" className="h-5 px-1.5 text-[0.625rem] uppercase">
                             {result.format}
                           </Badge>
-                          <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                          <Badge variant="outline" className="h-5 px-1.5 text-[0.625rem]">
                             {getLanguageName(result.language)}
                           </Badge>
                           {result.hearing_impaired && (
-                            <Badge variant="outline" className="h-5 gap-1 px-1.5 text-[10px]">
-                              <Ear className="size-2.5" /> HI
+                            <Badge variant="outline" className="h-5 gap-1 px-1.5 text-[0.625rem]">
+                              <Ear className="size-2.5" /> {hearingImpairedLabel}
                             </Badge>
                           )}
                           {result.downloads > 0 && (
-                            <span className="text-muted-foreground ml-0.5 text-[11px] tabular-nums">
-                              {result.downloads.toLocaleString()}{" "}
-                              {result.downloads === 1 ? "download" : "downloads"}
+                            <span className="text-muted-foreground ms-0.5 text-[0.6875rem] tabular-nums">
+                              {t("web.detail.subtitleSearch.downloadCount", {
+                                count: result.downloads,
+                                count_text: result.downloads.toLocaleString(formatLocale()),
+                              })}
                             </span>
                           )}
                         </div>
@@ -369,7 +397,7 @@ export default function SubtitleSearchDialog({
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <p
-                                className="text-foreground hover:text-foreground/90 block cursor-default truncate font-mono text-[13px] leading-snug"
+                                className="text-foreground hover:text-foreground/90 block cursor-default truncate font-mono text-[0.8125rem] leading-snug"
                                 tabIndex={0}
                               >
                                 {primary}
@@ -382,8 +410,10 @@ export default function SubtitleSearchDialog({
                             >
                               {hasExtras ? (
                                 <div className="space-y-1.5">
-                                  <p className="text-muted-foreground font-sans text-[10px] tracking-[0.12em] uppercase">
-                                    {names.length} release name{names.length === 1 ? "" : "s"}
+                                  <p className="text-muted-foreground font-sans text-[0.625rem] tracking-[0.12em] uppercase">
+                                    {t("web.detail.subtitleSearch.releaseNameCount", {
+                                      count: names.length,
+                                    })}
                                   </p>
                                   <ul className="space-y-1 leading-snug">
                                     {names.map((name, i) => (
@@ -398,7 +428,7 @@ export default function SubtitleSearchDialog({
                           </Tooltip>
 
                           {hasExtras && expanded && (
-                            <ul className="border-border/60 text-muted-foreground space-y-0.5 border-l pl-2 font-mono text-[12px] leading-snug">
+                            <ul className="border-border/60 text-muted-foreground space-y-0.5 border-s ps-2 font-mono text-[0.75rem] leading-snug">
                               {extras.map((name, i) => (
                                 <li key={i} className="truncate" title={name}>
                                   {name}
@@ -410,7 +440,7 @@ export default function SubtitleSearchDialog({
                             <button
                               type="button"
                               onClick={() => toggleExpanded(key)}
-                              className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-[11px] font-medium transition-colors"
+                              className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-[0.6875rem] font-medium transition-colors"
                             >
                               <ChevronDown
                                 className={cn(
@@ -419,8 +449,10 @@ export default function SubtitleSearchDialog({
                                 )}
                               />
                               {expanded
-                                ? "Collapse"
-                                : `${extras.length} more variant${extras.length === 1 ? "" : "s"}`}
+                                ? t("web.detail.subtitleSearch.collapse")
+                                : t("web.detail.subtitleSearch.moreVariants", {
+                                    count: extras.length,
+                                  })}
                             </button>
                           )}
                         </div>
@@ -439,7 +471,9 @@ export default function SubtitleSearchDialog({
                           ) : (
                             <Download className="size-4" />
                           )}
-                          {isDownloading ? "Downloading" : "Download"}
+                          {isDownloading
+                            ? t("web.detail.subtitleSearch.downloading")
+                            : t("web.detail.actions.download")}
                         </Button>
                       </div>
                     </div>
@@ -451,7 +485,7 @@ export default function SubtitleSearchDialog({
               !searching &&
               !searchError && (
                 <div className="text-muted-foreground rounded-xl border border-dashed px-4 py-6 text-center text-sm">
-                  No subtitles found for this version and language.
+                  {t("web.detail.subtitleSearch.noResults")}
                 </div>
               )
             )}

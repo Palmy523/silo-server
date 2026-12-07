@@ -51,31 +51,36 @@ func digest128(value []byte) [16]byte {
 
 func snapshotHashFields(snapshot Snapshot) (map[string][]byte, error) {
 	fields := make(map[string][]byte, len(snapshot.Sessions)+len(snapshot.Transfers)+1)
+	sessionCount, transferCount := 0, 0
+	for _, session := range snapshot.Sessions {
+		encoded, err := encodeSession(session)
+		if err != nil {
+			snapshot.Truncated = true
+			continue
+		}
+		fields["s:"+session.SessionID] = encoded
+		sessionCount++
+	}
+	for _, transfer := range snapshot.Transfers {
+		encoded, err := encodeTransfer(transfer)
+		if err != nil {
+			snapshot.Truncated = true
+			continue
+		}
+		fields["t:"+transfer.ID] = encoded
+		transferCount++
+	}
 	meta, err := encodeMeta(publisherMeta{
 		PublisherID: snapshot.PublisherID, NodeID: snapshot.NodeID, Epoch: snapshot.PublisherEpoch,
 		Sequence: snapshot.Sequence, CapturedAtUnixNano: timeToUnixNano(snapshot.CapturedAt), Truncated: snapshot.Truncated,
 		DroppedObservations: snapshot.DroppedObservations, DroppedBytes: snapshot.DroppedBytes,
 		UnattributedObservations: snapshot.UnattributedObservations, UnattributedBytes: snapshot.UnattributedBytes,
-		SessionCount: len(snapshot.Sessions), TransferCount: len(snapshot.Transfers),
+		SessionCount: sessionCount, TransferCount: transferCount,
 	})
 	if err != nil {
 		return nil, err
 	}
 	fields[publisherMetaField] = meta
-	for _, session := range snapshot.Sessions {
-		encoded, encodeErr := encodeSession(session)
-		if encodeErr != nil {
-			return nil, fmt.Errorf("encode session %q: %w", session.SessionID, encodeErr)
-		}
-		fields["s:"+session.SessionID] = encoded
-	}
-	for _, transfer := range snapshot.Transfers {
-		encoded, encodeErr := encodeTransfer(transfer)
-		if encodeErr != nil {
-			return nil, fmt.Errorf("encode transfer %q: %w", transfer.ID, encodeErr)
-		}
-		fields["t:"+transfer.ID] = encoded
-	}
 	return fields, nil
 }
 
@@ -131,10 +136,20 @@ func (s *RedisStore) Publish(ctx context.Context, snapshot Snapshot) error {
 	// post-write field count; a mismatch means the key was reconstructed from
 	// the delta alone and the next publish must be full. Costs one pipelined
 	// command and self-heals in one sweep instead of up to FullResyncEvery.
+	//
+	// A failover to a replica that missed recent publishes keeps the count but
+	// rolls every field back. Meta changes on every publish, so reading it before
+	// this delta's writes and comparing it with the meta last written here makes
+	// the next publish full in that case too.
 	var fieldCount *redis.IntCmd
+	var storedMeta *redis.SliceCmd
+	lastMeta := s.published[publisherMetaField]
 	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		if full {
 			pipe.Del(ctx, key)
+		} else {
+			// HMGET, not HGET: a missing key reads as nil instead of failing the transaction.
+			storedMeta = pipe.HMGet(ctx, key, publisherMetaField)
 		}
 		for start := 0; start < len(dels); start += redisFieldChunk {
 			end := min(start+redisFieldChunk, len(dels))
@@ -178,6 +193,13 @@ func (s *RedisStore) Publish(ctx context.Context, snapshot Snapshot) error {
 	s.needFullResync = false
 	if fieldCount != nil {
 		if held, hlenErr := fieldCount.Result(); hlenErr != nil || held != int64(len(fields)) {
+			s.needFullResync = true
+		}
+	}
+	if storedMeta != nil {
+		if values, metaErr := storedMeta.Result(); metaErr != nil {
+			s.needFullResync = true
+		} else if stored, ok := values[0].(string); !ok || digest128([]byte(stored)) != lastMeta {
 			s.needFullResync = true
 		}
 	}
@@ -240,7 +262,13 @@ func (s *RedisStore) LoadAll(ctx context.Context) (PublisherSet, error) {
 		return set, err
 	}
 	maxFields := s.maxFieldsPerPublisher()
-	readPipe := s.client.Pipeline()
+	// Each publish is one transaction; reading every publisher's hash in one
+	// transaction too makes the set a single cut of Redis. A plain pipeline
+	// lets publishes land between its reads, so two API servers could each
+	// build a view that is newer for one publisher and older for another,
+	// and the session egress a client diffs across them would step back
+	// without any write being lost.
+	readPipe := s.client.TxPipeline()
 	reads := make(map[string]*redis.MapStringStringCmd, len(set.Members))
 	for _, member := range set.Members {
 		length, lengthErr := hlens[member.PublisherID].Result()
@@ -324,6 +352,11 @@ func decodeSnapshotHash(publisherID string, fields map[string]string, maxSession
 		problem.Reason = publisherReasonMetaMissing
 		return Snapshot{}, problem, nil
 	}
+	if len(metaBytes) > maxMetaEncodedBytes {
+		problem.DecodeErrors = 1
+		problem.Reason = publisherReasonOversized
+		return Snapshot{}, problem, errRecordBounds
+	}
 	meta, err := decodeMeta([]byte(metaBytes))
 	if err != nil {
 		problem.DecodeErrors = 1
@@ -352,6 +385,10 @@ func decodeSnapshotHash(publisherID string, fields map[string]string, maxSession
 			if len(snapshot.Sessions) >= maxSessions {
 				continue
 			}
+			if len(field) > maxIdentityBytes+2 || len(fields[field]) > maxSessionEncodedBytes {
+				problem.DecodeErrors++
+				continue
+			}
 			value, decodeErr := decodeSession([]byte(fields[field]))
 			if decodeErr != nil {
 				problem.DecodeErrors++
@@ -361,6 +398,10 @@ func decodeSnapshotHash(publisherID string, fields map[string]string, maxSession
 		case strings.HasPrefix(field, "t:"):
 			decodedTransfers++
 			if len(snapshot.Transfers) >= maxTransfers {
+				continue
+			}
+			if len(field) > maxTransferIDBytes+2 || len(fields[field]) > maxTransferEncodedBytes {
+				problem.DecodeErrors++
 				continue
 			}
 			value, decodeErr := decodeTransfer([]byte(fields[field]))

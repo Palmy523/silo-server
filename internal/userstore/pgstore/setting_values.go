@@ -102,9 +102,28 @@ func listSettingValuesForResolution(ctx context.Context, db preferenceSettingsEx
 	if len(q.Keys) == 0 {
 		return nil, nil
 	}
+	return collectSettingValuesForResolution(db.Query(ctx, settingResolutionQuery, settingResolutionArgs(userID, q)...))
+}
 
-	rows, err := db.Query(ctx, `
-		SELECT `+settingValueColumns+`
+// QueueSettingValuesForResolution queues ListSettingValuesForResolution's read
+// for the account on batch. The returned function reads the result from the
+// sent batch, in the order the batch's reads were queued, with the answer
+// ListSettingValuesForResolution would give.
+func QueueSettingValuesForResolution(
+	batch *pgx.Batch, userID int, query userstore.SettingResolutionQuery,
+) func(pgx.BatchResults) ([]userstore.SettingValue, error) {
+	q := query.Normalized()
+	if len(q.Keys) == 0 {
+		return func(pgx.BatchResults) ([]userstore.SettingValue, error) { return nil, nil }
+	}
+	batch.Queue(settingResolutionQuery, settingResolutionArgs(userID, q)...)
+	return func(results pgx.BatchResults) ([]userstore.SettingValue, error) {
+		return collectSettingValuesForResolution(results.Query())
+	}
+}
+
+const settingResolutionQuery = `
+		SELECT ` + settingValueColumns + `
 		FROM user_setting_values
 		WHERE user_id = $1
 		  AND key = ANY($2::text[])
@@ -122,9 +141,14 @@ func listSettingValuesForResolution(ctx context.Context, db preferenceSettingsEx
 			        )
 			      )
 		ORDER BY key, scope, COALESCE(profile_id, ''), COALESCE(client_family, ''), COALESCE(device_id, ''),
-		         COALESCE(library_id, 0), COALESCE(series_id, '')`,
-		userID, q.Keys, q.ProfileIDs, string(q.ClientFamily), q.DeviceID, q.LibraryIDs, q.SeriesIDs,
-	)
+		         COALESCE(library_id, 0), COALESCE(series_id, '')`
+
+// settingResolutionArgs binds a normalized query to settingResolutionQuery.
+func settingResolutionArgs(userID int, q userstore.SettingResolutionQuery) []any {
+	return []any{userID, q.Keys, q.ProfileIDs, string(q.ClientFamily), q.DeviceID, q.LibraryIDs, q.SeriesIDs}
+}
+
+func collectSettingValuesForResolution(rows pgx.Rows, err error) ([]userstore.SettingValue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing setting values for resolution: %w", err)
 	}
@@ -563,9 +587,25 @@ func nullableInt(value int) *int {
 	return &value
 }
 
-func (s *PostgresUserStore) ListAdminSettingValuesPage(ctx context.Context, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
+func (s *PostgresUserStore) ListAdminSettingValuesPage(ctx context.Context, filter userstore.AdminSettingValueFilter, after userstore.SettingIdentity, limit int) ([]userstore.SettingValue, bool, error) {
 	limit = max(1, min(limit, 200))
-	rows, err := s.pool.Query(ctx, `SELECT `+settingValueColumns+` FROM user_setting_values WHERE user_id=$1 AND (key,scope,COALESCE(profile_id,''),COALESCE(client_family,''),COALESCE(device_id,''),COALESCE(library_id,0),COALESCE(series_id,''))>($2,$3,$4,$5,$6,$7,$8) ORDER BY key,scope,COALESCE(profile_id,''),COALESCE(client_family,''),COALESCE(device_id,''),COALESCE(library_id,0),COALESCE(series_id,'') LIMIT $9`, s.userID, after.Key, string(after.Scope), after.ProfileID, string(after.ClientFamily), after.DeviceID, after.LibraryID, after.SeriesID, limit+1)
+	query := `SELECT ` + settingValueColumns + ` FROM user_setting_values WHERE user_id=$1 AND (key,scope,COALESCE(profile_id,''),COALESCE(client_family,''),COALESCE(device_id,''),COALESCE(library_id,0),COALESCE(series_id,''))>($2,$3,$4,$5,$6,$7,$8)`
+	args := []any{s.userID, after.Key, string(after.Scope), after.ProfileID, string(after.ClientFamily), after.DeviceID, after.LibraryID, after.SeriesID}
+	if filter.Scope != "" {
+		args = append(args, string(filter.Scope))
+		query += fmt.Sprintf(" AND scope=$%d", len(args))
+	}
+	if filter.ProfileID != "" {
+		args = append(args, filter.ProfileID)
+		query += fmt.Sprintf(" AND profile_id=$%d", len(args))
+	}
+	if len(filter.Keys) > 0 {
+		args = append(args, filter.Keys)
+		query += fmt.Sprintf(" AND key=ANY($%d)", len(args))
+	}
+	args = append(args, limit+1)
+	query += fmt.Sprintf(` ORDER BY key,scope,COALESCE(profile_id,''),COALESCE(client_family,''),COALESCE(device_id,''),COALESCE(library_id,0),COALESCE(series_id,'') LIMIT $%d`, len(args))
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}

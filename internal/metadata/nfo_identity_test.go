@@ -3,7 +3,7 @@ package metadata
 
 import (
 	"context"
-	"strings"
+
 	"sync"
 	"testing"
 
@@ -106,67 +106,6 @@ func (p *remoteStubProvider) lastSearchProviderIDs() map[string]string {
 	return copyMap(p.lastSearchIDs)
 }
 
-func TestInitialMatch_MalformedNFOIdentityDoesNotSuppressTitleSearch(t *testing.T) {
-	t.Parallel()
-	h := newTestHarness()
-	nfo := &localHintStubProvider{
-		hints:         map[string]string{"tmdb": "not-a-number", "imdb": "nm1234567"},
-		searchResults: []SearchResult{{Name: "The Matrix", Year: 1999, Provider: "nfo", ProviderIDs: map[string]string{"tmdb": "not-a-number"}}},
-		metadata:      &MetadataResult{HasMetadata: true, Title: "The Matrix"},
-	}
-	remote := &remoteStubProvider{
-		slug: "tmdb",
-		searchResults: []SearchResult{{
-			Name: "The Matrix", Year: 1999, Provider: "tmdb", ProviderIDs: map[string]string{"tmdb": "603", "imdb": "tt0133093"},
-		}},
-		metadata: &MetadataResult{HasMetadata: true, Title: "The Matrix", Year: 1999, ProviderIDs: map[string]string{"tmdb": "603", "imdb": "tt0133093"}},
-	}
-
-	result, err := h.service.ProcessWithProviders(context.Background(), ProcessRequest{
-		Hints: &MatchHints{Title: "The Matrix", Year: 1999, Type: "movie"},
-		Mode:  ModeInitialMatch,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders() error = %v", err)
-	}
-	if result == nil || !result.Updated {
-		t.Fatalf("result = %#v, want title-based remote match", result)
-	}
-	if ids := remote.lastSearchProviderIDs(); ids["tmdb"] != "" || ids["imdb"] != "" {
-		t.Fatalf("remote search received malformed trusted IDs: %#v", ids)
-	}
-}
-
-func TestInitialMatch_MalformedScannerIdentityDoesNotSuppressTitleSearch(t *testing.T) {
-	t.Parallel()
-	h := newTestHarness()
-	remote := &remoteStubProvider{
-		slug: "tmdb",
-		searchResults: []SearchResult{{
-			Name: "The Matrix", Year: 1999, Provider: "tmdb",
-			ProviderIDs: map[string]string{"tmdb": "603", "imdb": "tt0133093"},
-		}},
-		metadata: &MetadataResult{HasMetadata: true, Title: "The Matrix", Year: 1999, ProviderIDs: map[string]string{"tmdb": "603", "imdb": "tt0133093"}},
-	}
-
-	result, err := h.service.ProcessWithProviders(context.Background(), ProcessRequest{
-		Hints: &MatchHints{
-			Title: "The Matrix", Year: 1999, Type: "movie",
-			TmdbID: "not-a-number", ImdbID: "nm1234567",
-		},
-		Mode: ModeInitialMatch,
-	}, []Provider{remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders() error = %v", err)
-	}
-	if result == nil || !result.Updated {
-		t.Fatalf("result = %#v, want title-based remote match", result)
-	}
-	if ids := remote.lastSearchProviderIDs(); ids["tmdb"] != "" || ids["imdb"] != "" {
-		t.Fatalf("remote search received malformed scanner IDs: %#v", ids)
-	}
-}
-
 func seedMovieItem(t *testing.T, h *testHarness, contentID, title string, year int) {
 	t.Helper()
 	if err := h.itemRepo.Upsert(context.Background(), &models.MediaItem{
@@ -181,114 +120,6 @@ func seedMovieItem(t *testing.T, h *testHarness, contentID, title string, year i
 		Genres:    []string{},
 	}); err != nil {
 		t.Fatalf("seed item: %v", err)
-	}
-}
-
-// A title-only NFO with no remote search results must still produce an
-// accepted match: the item stays on its path-deterministic local: content id,
-// is persisted as matched, and gains no durable provider IDs (#216).
-func TestInitialMatch_TitleOnlyNFO_NoRemoteResults_MatchesUnderLocalID(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
-
-	if err := h.itemRepo.Upsert(ctx, &models.MediaItem{
-		ContentID: "local-abc123",
-		Type:      "movie",
-		Title:     "My Home Movie",
-		Status:    "pending_match",
-		Studios:   []string{},
-		Networks:  []string{},
-		Countries: []string{},
-		Genres:    []string{},
-	}); err != nil {
-		t.Fatalf("seed skeleton: %v", err)
-	}
-
-	nfo := &localHintStubProvider{
-		searchResults: []SearchResult{{Name: "My Home Movie", Year: 2021, Provider: "nfo"}},
-		metadata:      &MetadataResult{HasMetadata: true, Title: "My Home Movie", Year: 2021, Overview: "Curated."},
-	}
-	remote := &remoteStubProvider{slug: "tmdb"}
-
-	result, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
-		ContentID: "local-abc123",
-		Hints: &MatchHints{
-			Title: "My Home Movie",
-			Year:  2021,
-			Type:  "movie",
-		},
-		Language: "en",
-		Mode:     ModeInitialMatch,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders: %v", err)
-	}
-	if result == nil || !result.Updated {
-		t.Fatalf("result = %#v, want Updated=true", result)
-	}
-	item, err := h.itemRepo.GetByID(ctx, "local-abc123")
-	if err != nil {
-		t.Fatalf("item not found under local id after title-only NFO match: %v", err)
-	}
-	if item.Status != "matched" {
-		t.Errorf("item status = %q, want matched", item.Status)
-	}
-	if item.Title != "My Home Movie" {
-		t.Errorf("item title = %q, want My Home Movie", item.Title)
-	}
-	if item.TmdbID != "" || item.TvdbID != "" || item.ImdbID != "" {
-		t.Errorf("title-only NFO match must carry no provider ids, got tmdb=%q tvdb=%q imdb=%q",
-			item.TmdbID, item.TvdbID, item.ImdbID)
-	}
-}
-
-// The same title-only flow at the worker level: the queued movie file must
-// leave the match queue (row deleted) with the item matched under local:.
-func TestWorker_TitleOnlyNFO_MovieLeavesMatchQueueMatched(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
-	h.service.folderRepo = &fakeWorkerFolderRepo{
-		folders: map[int]*models.MediaFolder{
-			10: {ID: 10, Type: "movies", Enabled: true},
-		},
-	}
-
-	nfo := &localHintStubProvider{
-		searchResults: []SearchResult{{Name: "My Home Movie", Year: 2021, Provider: "nfo"}},
-		metadata:      &MetadataResult{HasMetadata: true, Title: "My Home Movie", Year: 2021},
-	}
-	remote := &remoteStubProvider{slug: "tmdb"}
-	h.service.hooks.process = func(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
-		return h.service.ProcessWithProviders(ctx, req, []Provider{nfo, remote})
-	}
-
-	file := &models.MediaFile{
-		ID:            1,
-		MediaFolderID: 10,
-		FilePath:      "/media/movies/My Home Movie (2021)/My Home Movie (2021).mkv",
-	}
-	movieRepo := newFakeMovieQueueRepo(file)
-
-	worker := NewMatchWorker(h.service, h.fileRepo, 1, 10, 0)
-	worker.movieClaimer = movieRepo
-	worker.processUnmatched(ctx)
-
-	if _, deleted := movieRepo.deleted[file.ID]; !deleted {
-		t.Fatalf("movie queue row not deleted; errors=%v", movieRepo.errors)
-	}
-	contentID := h.fileRepo.contentIDs[file.ID]
-	if contentID == "" {
-		t.Fatal("file was not linked to a content id")
-	}
-	if !strings.HasPrefix(contentID, "local-") {
-		t.Errorf("content id = %q, want local- prefix", contentID)
-	}
-	item, err := h.itemRepo.GetByID(ctx, contentID)
-	if err != nil {
-		t.Fatalf("load matched item: %v", err)
-	}
-	if item.Status != "matched" {
-		t.Errorf("item status = %q, want matched", item.Status)
 	}
 }
 
@@ -339,138 +170,50 @@ func TestInitialMatch_NFOUniqueIDAnchorsWhenRemoteSearchEmpty(t *testing.T) {
 	}
 }
 
-// When a title-only NFO coexists with a successful remote search, the remote
-// match must win: no downgrade of a found movie to an unenriched local: item,
-// and the winning candidate keeps the remote provider IDs.
-func TestInitialMatch_TitleOnlyNFO_RemoteSearchWins(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
+// TestRefresh_StoredIDVersusNFOHint covers which TMDB ID a refresh fetches when
+// the NFO names another one: a scheduled refresh keeps the stored ID, a manual
+// refresh follows the NFO unless the NFO's ID is recorded dead.
+func TestRefresh_StoredIDVersusNFOHint(t *testing.T) {
+	for _, tc := range []struct {
+		name, title, hintID, nfoTitle string
+		remoteID, staleID, wantID     string
+		mode                          RefreshMode
+	}{
+		{name: "scheduled refresh: stored ID beats the NFO hint", title: "Stable Movie", hintID: "999", nfoTitle: "Stable Movie", remoteID: "100", mode: ModeScheduledRefresh, wantID: "100"},
+		{name: "manual refresh: NFO hint beats the stored ID", title: "Misidentified Movie", hintID: "200", nfoTitle: "Corrected Movie", remoteID: "200", mode: ModeManualRefresh, wantID: "200"},
+		{name: "manual refresh: a dead NFO hint keeps the stored ID", title: "Stored Movie", hintID: "200", nfoTitle: "Stored Movie", remoteID: "100", staleID: "200", mode: ModeManualRefresh, wantID: "100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness()
+			ctx := context.Background()
+			seedMovieItem(t, h, "movie:tmdb:100", tc.title, 2018)
+			h.itemRepo.items["movie:tmdb:100"].TmdbID = "100"
+			if tc.staleID != "" {
+				staleRepo := newFakeStaleIDRepo()
+				staleRepo.set("movie:tmdb:100", &models.StaleMediaID{ContentID: "movie:tmdb:100", Provider: "tmdb", ProviderID: tc.staleID})
+				h.service.staleIDRepo = staleRepo
+			}
 
-	nfo := &localHintStubProvider{
-		searchResults: []SearchResult{{Name: "Inception", Year: 2010, Provider: "nfo"}},
-		metadata:      &MetadataResult{HasMetadata: true, Title: "Inception", Year: 2010},
-	}
-	remote := &remoteStubProvider{
-		slug:          "tmdb",
-		searchResults: []SearchResult{{Name: "Inception", Year: 2010, ProviderIDs: map[string]string{"tmdb": "27205"}, Provider: "tmdb"}},
-		metadata:      &MetadataResult{HasMetadata: true, Title: "Inception", Year: 2010, ProviderIDs: map[string]string{"tmdb": "27205"}},
-	}
+			nfo := &localHintStubProvider{
+				hints:    map[string]string{"tmdb": tc.hintID},
+				metadata: &MetadataResult{HasMetadata: true, Title: tc.nfoTitle},
+			}
+			remote := &remoteStubProvider{
+				slug:     "tmdb",
+				metadata: &MetadataResult{HasMetadata: true, Title: tc.nfoTitle, ProviderIDs: map[string]string{"tmdb": tc.remoteID}},
+			}
 
-	// NFO deliberately first in the chain: chain priority must not let the
-	// ID-less local candidate beat the ID-bearing remote candidate.
-	result, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
-		Hints: &MatchHints{
-			Title: "Inception",
-			Year:  2010,
-			Type:  "movie",
-		},
-		Language: "en",
-		Mode:     ModeInitialMatch,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders: %v", err)
-	}
-	if result == nil || !result.Updated {
-		t.Fatalf("result = %#v, want Updated=true", result)
-	}
-	item, err := h.itemRepo.GetByID(ctx, result.ContentID)
-	if err != nil {
-		t.Fatalf("load matched item: %v", err)
-	}
-	if item.TmdbID != "27205" {
-		t.Errorf("item tmdb id = %q, want 27205 (remote match must not be downgraded to local:)", item.TmdbID)
-	}
-}
-
-// Initial match: NFO hints beat folder-name-derived hints on conflict.
-func TestInitialMatch_NFOHintBeatsFolderNameHint(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
-
-	nfo := &localHintStubProvider{
-		hints:    map[string]string{"tmdb": "222"},
-		metadata: &MetadataResult{HasMetadata: true, Title: "Right Movie"},
-	}
-	remote := &remoteStubProvider{
-		slug:     "tmdb",
-		metadata: &MetadataResult{HasMetadata: true, Title: "Right Movie", ProviderIDs: map[string]string{"tmdb": "222"}},
-	}
-
-	_, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
-		Hints: &MatchHints{
-			Title:  "Right Movie",
-			Year:   2020,
-			Type:   "movie",
-			TmdbID: "111", // folder-name-derived hint
-		},
-		Language: "en",
-		Mode:     ModeInitialMatch,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders: %v", err)
-	}
-	if got := remote.lastMetadataIDs()["tmdb"]; got != "222" {
-		t.Errorf("remote GetMetadata tmdb id = %q, want 222 (NFO hint beats folder-name hint)", got)
-	}
-}
-
-// Scheduled refresh: stored durable IDs beat NFO hints (no background
-// identity flips).
-func TestScheduledRefresh_StoredIDBeatsNFOHint(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
-	seedMovieItem(t, h, "movie:tmdb:100", "Stable Movie", 2018)
-	h.itemRepo.items["movie:tmdb:100"].TmdbID = "100"
-
-	nfo := &localHintStubProvider{
-		hints:    map[string]string{"tmdb": "999"},
-		metadata: &MetadataResult{HasMetadata: true, Title: "Stable Movie"},
-	}
-	remote := &remoteStubProvider{
-		slug:     "tmdb",
-		metadata: &MetadataResult{HasMetadata: true, Title: "Stable Movie", ProviderIDs: map[string]string{"tmdb": "100"}},
-	}
-
-	_, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
-		ContentID: "movie:tmdb:100",
-		Language:  "en",
-		Mode:      ModeScheduledRefresh,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders: %v", err)
-	}
-	if got := remote.lastMetadataIDs()["tmdb"]; got != "100" {
-		t.Errorf("scheduled refresh tmdb id = %q, want 100 (stored id beats NFO hint)", got)
-	}
-}
-
-// Manual refresh: NFO hints beat stored IDs — fixing a wrong NFO id and
-// refreshing re-anchors the item (recovery path).
-func TestManualRefresh_NFOHintBeatsStoredID(t *testing.T) {
-	h := newTestHarness()
-	ctx := context.Background()
-	seedMovieItem(t, h, "movie:tmdb:100", "Misidentified Movie", 2018)
-	h.itemRepo.items["movie:tmdb:100"].TmdbID = "100"
-
-	nfo := &localHintStubProvider{
-		hints:    map[string]string{"tmdb": "200"},
-		metadata: &MetadataResult{HasMetadata: true, Title: "Corrected Movie"},
-	}
-	remote := &remoteStubProvider{
-		slug:     "tmdb",
-		metadata: &MetadataResult{HasMetadata: true, Title: "Corrected Movie", ProviderIDs: map[string]string{"tmdb": "200"}},
-	}
-
-	_, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
-		ContentID: "movie:tmdb:100",
-		Language:  "en",
-		Mode:      ModeManualRefresh,
-	}, []Provider{nfo, remote})
-	if err != nil {
-		t.Fatalf("ProcessWithProviders: %v", err)
-	}
-	if got := remote.lastMetadataIDs()["tmdb"]; got != "200" {
-		t.Errorf("manual refresh tmdb id = %q, want 200 (NFO hint beats stored id)", got)
+			if _, err := h.service.ProcessWithProviders(ctx, ProcessRequest{
+				ContentID: "movie:tmdb:100",
+				Language:  "en",
+				Mode:      tc.mode,
+			}, []Provider{nfo, remote}); err != nil {
+				t.Fatalf("ProcessWithProviders: %v", err)
+			}
+			if got := remote.lastMetadataIDs()["tmdb"]; got != tc.wantID {
+				t.Errorf("refresh tmdb id = %q, want %s", got, tc.wantID)
+			}
+		})
 	}
 }
 

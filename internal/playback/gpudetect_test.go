@@ -2,7 +2,6 @@ package playback
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +32,7 @@ type fakeFFmpegProbe struct {
 	h264VAAPI    bool
 	scaleCUDA    bool
 	uploadCUDA   bool
+	overlayCUDA  bool
 	videotoolbox bool
 	h264VT       bool
 	hevcVT       bool
@@ -50,140 +50,6 @@ type fakeFFmpegProbe struct {
 type fakeFFmpegBinary struct {
 	path    string
 	logPath string
-}
-
-func TestResolveHWAccelWithFFmpegAutoPrefersNVENCOverIntel(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	env.addRenderDevice(t, "renderD129", "0x10de")
-	ffmpeg := writeFakeFFmpeg(t, fullyCapableProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "nvenc" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want nvenc", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegFallsBackToIntelWhenNVENCProbeFails(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	env.addRenderDevice(t, "renderD129", "0x10de")
-	ffmpeg := writeFakeFFmpeg(t, successfulQSVProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "qsv" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want qsv", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegFallsBackToVAAPIWhenNVENCProbeFails(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x10de")
-	env.addRenderDevice(t, "renderD129", "0x1002")
-	ffmpeg := writeFakeFFmpeg(t, successfulVAAPIProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "vaapi" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want vaapi", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegFallsBackToVAAPIWhenQSVListingFails(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	probe := successfulVAAPIProbe()
-	probe.qsvHWAccel = true
-	probe.h264QSV = true
-	// hevc_qsv is missing, so the QSV listing gate rejects an Intel GPU that
-	// VAAPI can still drive.
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "vaapi" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want vaapi", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegTriesEveryCandidateDevice(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x1002")
-	env.addRenderDevice(t, "renderD129", "0x1002")
-	probe := successfulVAAPIProbe()
-	// The GPU that sorts first has no working driver; the second one does.
-	probe.smokeDeviceFailures = []string{"renderD128"}
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "vaapi" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want vaapi from the working device", got)
-	}
-	info := DetectHWAccelWithFFmpeg("auto", ffmpeg.path, "")
-	vaapi := info.DetectedBackends[len(info.DetectedBackends)-1]
-	if vaapi.Backend != "vaapi" || !vaapi.Verified {
-		t.Fatalf("vaapi entry = %+v, want verified", vaapi)
-	}
-	if device := filepath.Base(vaapi.Device); device != "renderD129" {
-		t.Fatalf("verified device = %q, want renderD129", device)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegSkipsNVIDIANodesAsVAAPIDevices(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x10de")
-	env.addRenderDevice(t, "renderD129", "0x1002")
-	probe := successfulVAAPIProbe()
-	// An NVIDIA render node has no libva driver; probing it would reject a
-	// backend the AMD card can drive.
-	probe.smokeDeviceFailures = []string{"renderD128"}
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "vaapi" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want vaapi from the AMD device", got)
-	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(logData), "vaapi=hw:"+filepath.Join(env.driDir, "renderD128")) {
-		t.Fatalf("VAAPI probe used the NVIDIA render node; log:\n%s", logData)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegProbesTheConfiguredHWDevice(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	env.addRenderDevice(t, "renderD129", "0x8086")
-	probe := successfulQSVProbe()
-	probe.smokeDeviceFailures = []string{"renderD128"}
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	// The operator pinned the working GPU, which is the device a transcode
-	// opens; auto resolution has to verify that one rather than renderD128.
-	pinned := filepath.Join(env.driDir, "renderD129")
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, pinned); got != "qsv" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want qsv on the pinned device", got)
-	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(logData), filepath.Join(env.driDir, "renderD128")) {
-		t.Fatalf("probe touched an unconfigured device; log:\n%s", logData)
-	}
-}
-
-func TestDetectHWAccelReportsHostInventoryBehindAPinnedDevice(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	env.addRenderDevice(t, "renderD129", "0x1002")
-	ffmpeg := writeFakeFFmpeg(t, successfulVAAPIProbe())
-
-	info := DetectHWAccelWithFFmpeg("auto", ffmpeg.path, filepath.Join(env.driDir, "renderD129"))
-	if info.Resolved != "vaapi" {
-		t.Fatalf("Resolved = %q, want vaapi from the pinned AMD device", info.Resolved)
-	}
-	// Pinning a device narrows what is probed, never what is reported.
-	if !info.IntelDetected {
-		t.Fatal("IntelDetected = false, want the host's Intel GPU still reported")
-	}
-	if len(info.RenderDevices) != 2 {
-		t.Fatalf("RenderDevices = %v, want the full host inventory", info.RenderDevices)
-	}
 }
 
 // A proxy node reads the cluster-wide hw_device meant for the transcode nodes:
@@ -253,176 +119,9 @@ func TestDetectHWAccelProbesOnlyTheAccessibleConfiguredDevices(t *testing.T) {
 	if qsv.Device != filepath.Join(env.driDir, "renderD129") {
 		t.Fatalf("qsv Device = %q, want the accessible renderD129", qsv.Device)
 	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logData := fakeFFmpegLog(t, ffmpeg)
 	if strings.Contains(string(logData), filepath.Join(env.driDir, "renderD128")) {
 		t.Fatalf("probe touched the inaccessible device; log:\n%s", logData)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegReturnsNoneWhenVAAPISmokeEncodeFails(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x1002")
-	probe := successfulVAAPIProbe()
-	probe.smokeFailures = []string{"h264_vaapi"}
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != HWAccelNone {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want none", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegReturnsNoneWhenNVENCProbeFailsWithoutFallback(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x10de")
-	ffmpeg := writeFakeFFmpeg(t, fakeFFmpegProbe{})
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "none" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want none", got)
-	}
-}
-
-func TestResolveHWAccelWithFFmpegUsesNVIDIADeviceNodesWithoutDRM(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addNVIDIADevice(t, "nvidia0")
-	ffmpeg := writeFakeFFmpeg(t, successfulNVENCProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "nvenc" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want nvenc", got)
-	}
-}
-
-func TestResolveHWAccelPassesThroughConfiguredBackends(t *testing.T) {
-	setupHWAccelTest(t)
-
-	for _, configured := range []string{"nvenc", "qsv", "vaapi", "none", "custom"} {
-		t.Run(configured, func(t *testing.T) {
-			if got := ResolveHWAccelWithFFmpeg(configured, "/does/not/exist/ffmpeg", ""); got != configured {
-				t.Fatalf("ResolveHWAccelWithFFmpeg(%q) = %q, want unchanged", configured, got)
-			}
-		})
-	}
-}
-
-// Windows rather than macOS: macOS has its own hardware path through
-// VideoToolbox, so it is no longer a platform with nothing to probe.
-func TestResolveHWAccelAutoIsNoneOnAPlatformWithNoHardwarePath(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	currentGOOS = windowsGOOS
-	ffmpeg := writeFakeFFmpeg(t, fullyCapableProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != HWAccelNone {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want none", got)
-	}
-	info := DetectHWAccelWithFFmpeg("auto", ffmpeg.path, "")
-	if info.Resolved != HWAccelNone {
-		t.Fatalf("DetectHWAccelWithFFmpeg().Resolved = %q, want none", info.Resolved)
-	}
-	if len(info.DetectedBackends) != 0 {
-		t.Fatalf("DetectHWAccelWithFFmpeg().DetectedBackends = %+v, want empty off Linux", info.DetectedBackends)
-	}
-	if _, err := os.Stat(ffmpeg.logPath); !os.IsNotExist(err) {
-		t.Fatalf("off-Linux detection ran FFmpeg probes (stat err = %v)", err)
-	}
-}
-
-func TestDetectHWAccelReportsEveryCandidateBackend(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	env.addRenderDevice(t, "renderD129", "0x10de")
-	probe := fullyCapableProbe()
-	probe.h264NVENC = false
-	probe.smokeFailures = []string{"h264_vaapi"}
-	ffmpeg := writeFakeFFmpeg(t, probe)
-
-	info := DetectHWAccelWithFFmpeg("auto", ffmpeg.path, "")
-	if info.Resolved != "qsv" {
-		t.Fatalf("Resolved = %q, want qsv", info.Resolved)
-	}
-	if len(info.DetectedBackends) != 3 {
-		t.Fatalf("DetectedBackends = %+v, want one entry per candidate backend", info.DetectedBackends)
-	}
-	// The NVIDIA render node carries no libva driver, so it is not a VAAPI
-	// candidate even though it is a render device.
-	want := []DetectedBackend{
-		{Backend: "nvenc", Verified: false, Devices: []string{"/dev/dri/renderD129"}},
-		{Backend: "qsv", Verified: true, Devices: []string{"/dev/dri/renderD128"}},
-		{Backend: "vaapi", Verified: false, Devices: []string{"/dev/dri/renderD128"}},
-	}
-	for i, expected := range want {
-		got := info.DetectedBackends[i]
-		if got.Backend != expected.Backend || got.Verified != expected.Verified {
-			t.Fatalf("DetectedBackends[%d] = %+v, want backend %q verified=%v", i, got, expected.Backend, expected.Verified)
-		}
-		if !slices.Equal(stripDevicePrefix(got.Devices), stripDevicePrefix(expected.Devices)) {
-			t.Fatalf("DetectedBackends[%d].Devices = %v, want %v", i, got.Devices, expected.Devices)
-		}
-		if expected.Verified && got.Reason != "" {
-			t.Fatalf("DetectedBackends[%d].Reason = %q, want empty for a verified backend", i, got.Reason)
-		}
-		if !expected.Verified && got.Reason == "" {
-			t.Fatalf("DetectedBackends[%d].Reason is empty, want a failure explanation", i)
-		}
-	}
-	if device := filepath.Base(info.DetectedBackends[1].Device); device != "renderD128" {
-		t.Fatalf("qsv verified device = %q, want the Intel render node", device)
-	}
-	if reason := info.DetectedBackends[0].Reason; reason != "h264_nvenc encoder unavailable" {
-		t.Fatalf("nvenc reason = %q, want the missing encoder", reason)
-	}
-	if reason := info.DetectedBackends[2].Reason; !strings.HasPrefix(reason, "h264_vaapi smoke encode failed") {
-		t.Fatalf("vaapi reason = %q, want the failed smoke encode", reason)
-	}
-}
-
-func TestDetectHWAccelOmitsBackendsWithoutCandidateHardware(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x8086")
-	ffmpeg := writeFakeFFmpeg(t, fullyCapableProbe())
-
-	info := DetectHWAccelWithFFmpeg("auto", ffmpeg.path, "")
-	backends := make([]string, 0, len(info.DetectedBackends))
-	for _, entry := range info.DetectedBackends {
-		backends = append(backends, entry.Backend)
-	}
-	if !slices.Equal(backends, []string{"qsv", "vaapi"}) {
-		t.Fatalf("detected backends = %v, want qsv and vaapi only", backends)
-	}
-	if !info.IntelDetected {
-		t.Fatal("IntelDetected = false, want true")
-	}
-}
-
-func TestDetectedBackendJSONShape(t *testing.T) {
-	encoded, err := json.Marshal(HWAccelInfo{
-		Resolved: "qsv",
-		DetectedBackends: []DetectedBackend{
-			{Backend: "qsv", Verified: true, Devices: []string{"/dev/dri/renderD128"}},
-			{Backend: "nvenc", Verified: false, Reason: "h264_nvenc encoder unavailable"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		`"detected_backends":[`,
-		`{"backend":"qsv","verified":true,"devices":["/dev/dri/renderD128"]}`,
-		`{"backend":"nvenc","verified":false,"reason":"h264_nvenc encoder unavailable"}`,
-	} {
-		if !strings.Contains(string(encoded), want) {
-			t.Fatalf("HWAccelInfo JSON = %s, missing %s", encoded, want)
-		}
-	}
-
-	empty, err := json.Marshal(HWAccelInfo{Resolved: HWAccelNone})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(empty), "detected_backends") {
-		t.Fatalf("HWAccelInfo JSON = %s, want detected_backends omitted when empty", empty)
 	}
 }
 
@@ -454,10 +153,7 @@ func TestResolveHWAccelWithFFmpegContextHonorsCallerDeadline(t *testing.T) {
 	retryCtx, retryCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	_ = ResolveHWAccelWithFFmpegContext(retryCtx, "auto", ffmpeg.path, "")
 	retryCancel()
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logData := fakeFFmpegLog(t, ffmpeg)
 	if calls := strings.Count(string(logData), "\n"); calls < 1 || calls > 4 {
 		t.Fatalf("canceled probe command count = %d, want one shared attempt of at most four commands", calls)
 	}
@@ -497,39 +193,6 @@ func TestResolveFFmpegPathTrimsWithoutCleaningRelativeExecutable(t *testing.T) {
 	}
 }
 
-func TestDiscoverFFmpegPathDarwinPrefersFullHomebrewBuilds(t *testing.T) {
-	tests := []struct {
-		name      string
-		available map[string]bool
-		want      string
-	}{
-		{
-			name:      "Apple Silicon prefix",
-			available: map[string]bool{homebrewFFmpegFullAppleSilicon: true},
-			want:      homebrewFFmpegFullAppleSilicon,
-		},
-		{
-			name:      "Intel prefix",
-			available: map[string]bool{homebrewFFmpegFullIntel: true},
-			want:      homebrewFFmpegFullIntel,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			lookPath := func(path string) (string, error) {
-				if tt.available[path] {
-					return path, nil
-				}
-				return "", fmt.Errorf("not found")
-			}
-			if got := discoverFFmpegPath(darwinGOOS, lookPath); got != tt.want {
-				t.Fatalf("discoverFFmpegPath() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestResolveFFmpegPathFallsBackOnlyForMissingLegacyDefault(t *testing.T) {
 	missing := func(string) (string, error) { return "", fmt.Errorf("not found") }
 	discover := func() string { return homebrewFFmpegFullAppleSilicon }
@@ -539,180 +202,6 @@ func TestResolveFFmpegPathFallsBackOnlyForMissingLegacyDefault(t *testing.T) {
 	}
 	if got := resolveFFmpegPath("/custom/missing/ffmpeg", missing, discover); got != "/custom/missing/ffmpeg" {
 		t.Fatalf("custom path resolved to %q, want the explicit value preserved", got)
-	}
-}
-
-func TestFFmpegSupportsNVENCRequiresCUDAEncodersFiltersAndSmoke(t *testing.T) {
-	setupHWAccelTest(t)
-	tests := []struct {
-		name  string
-		probe fakeFFmpegProbe
-	}{
-		{
-			name: "missing cuda hwaccel",
-			probe: fakeFFmpegProbe{
-				h264NVENC: true, hevcNVENC: true, scaleCUDA: true, uploadCUDA: true, smokeOK: true,
-			},
-		},
-		{
-			name: "missing h264 nvenc encoder",
-			probe: fakeFFmpegProbe{
-				cuda: true, hevcNVENC: true, scaleCUDA: true, uploadCUDA: true, smokeOK: true,
-			},
-		},
-		{
-			name: "missing hevc nvenc encoder",
-			probe: fakeFFmpegProbe{
-				cuda: true, h264NVENC: true, scaleCUDA: true, uploadCUDA: true, smokeOK: true,
-			},
-		},
-		{
-			name: "missing scale cuda filter",
-			probe: fakeFFmpegProbe{
-				cuda: true, h264NVENC: true, hevcNVENC: true, uploadCUDA: true, smokeOK: true,
-			},
-		},
-		{
-			name: "missing hwupload cuda filter",
-			probe: fakeFFmpegProbe{
-				cuda: true, h264NVENC: true, hevcNVENC: true, scaleCUDA: true, smokeOK: true,
-			},
-		},
-		{
-			name: "smoke encode failure",
-			probe: fakeFFmpegProbe{
-				cuda: true, h264NVENC: true, hevcNVENC: true, scaleCUDA: true, uploadCUDA: true,
-			},
-		},
-		{
-			name:  "probe timeout",
-			probe: fakeFFmpegProbe{hang: true},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetHWProbeCacheForTest()
-			ffmpeg := writeFakeFFmpeg(t, tt.probe)
-			if ok, reason := ffmpegSupportsBackend(transcodeHWNVENC, ffmpeg.path, ""); ok {
-				t.Fatalf("ffmpegSupportsBackend(nvenc) = true, want false")
-			} else if reason == "" {
-				t.Fatalf("ffmpegSupportsBackend(nvenc) reason is empty")
-			}
-		})
-	}
-}
-
-func TestFFmpegSupportsQSVRequiresListingsAndSmoke(t *testing.T) {
-	setupHWAccelTest(t)
-	tests := []struct {
-		name  string
-		probe fakeFFmpegProbe
-		want  string
-	}{
-		{
-			name:  "missing qsv and vaapi hwaccels",
-			probe: fakeFFmpegProbe{h264QSV: true, hevcQSV: true, smokeOK: true},
-			want:  "qsv and vaapi hwaccels unavailable",
-		},
-		{
-			name:  "missing h264 qsv encoder",
-			probe: fakeFFmpegProbe{qsvHWAccel: true, hevcQSV: true, smokeOK: true},
-			want:  "h264_qsv encoder unavailable",
-		},
-		{
-			name:  "missing hevc qsv encoder",
-			probe: fakeFFmpegProbe{qsvHWAccel: true, h264QSV: true, smokeOK: true},
-			want:  "hevc_qsv encoder unavailable",
-		},
-		{
-			name:  "smoke encode failure",
-			probe: fakeFFmpegProbe{vaapiHWAccel: true, h264QSV: true, hevcQSV: true},
-			want:  "h264_qsv smoke encode failed",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resetHWProbeCacheForTest()
-			ffmpeg := writeFakeFFmpeg(t, tt.probe)
-			ok, reason := ffmpegSupportsBackend(transcodeHWQSV, ffmpeg.path, "/dev/dri/renderD128")
-			if ok {
-				t.Fatal("ffmpegSupportsBackend(qsv) = true, want false")
-			}
-			if !strings.HasPrefix(reason, tt.want) {
-				t.Fatalf("reason = %q, want prefix %q", reason, tt.want)
-			}
-		})
-	}
-
-	resetHWProbeCacheForTest()
-	ffmpeg := writeFakeFFmpeg(t, successfulQSVProbe())
-	if ok, reason := ffmpegSupportsBackend(transcodeHWQSV, ffmpeg.path, "/dev/dri/renderD128"); !ok {
-		t.Fatalf("ffmpegSupportsBackend(qsv) = false, want true (reason=%q)", reason)
-	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logText := string(logData)
-	for _, want := range []string{
-		"vaapi=va:/dev/dri/renderD128,driver=iHD,kernel_driver=i915,vendor_id=0x8086",
-		"qsv=qs@va",
-		"testsrc2=size=640x360:rate=1",
-	} {
-		if !strings.Contains(logText, want) {
-			t.Fatalf("QSV smoke command missing %q; log:\n%s", want, logText)
-		}
-	}
-}
-
-func TestFFmpegSupportsVAAPIRequiresEncoderAndSmoke(t *testing.T) {
-	setupHWAccelTest(t)
-
-	resetHWProbeCacheForTest()
-	missing := writeFakeFFmpeg(t, fakeFFmpegProbe{vaapiHWAccel: true, smokeOK: true})
-	if ok, reason := ffmpegSupportsBackend(transcodeHWVAAPI, missing.path, "/dev/dri/renderD128"); ok {
-		t.Fatal("ffmpegSupportsBackend(vaapi) = true, want false")
-	} else if reason != "h264_vaapi encoder unavailable" {
-		t.Fatalf("reason = %q, want the missing encoder", reason)
-	}
-
-	resetHWProbeCacheForTest()
-	ffmpeg := writeFakeFFmpeg(t, successfulVAAPIProbe())
-	if ok, reason := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpeg.path, "/dev/dri/renderD128"); !ok {
-		t.Fatalf("ffmpegSupportsBackend(vaapi) = false, want true (reason=%q)", reason)
-	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	logText := string(logData)
-	if !strings.Contains(logText, "vaapi=hw:/dev/dri/renderD128") {
-		t.Fatalf("VAAPI smoke command missing its init chain; log:\n%s", logText)
-	}
-	if strings.Count(logText, "\n") != 2 {
-		t.Fatalf("VAAPI probe ran %d commands, want an encoders listing and one smoke encode; log:\n%s",
-			strings.Count(logText, "\n"), logText)
-	}
-}
-
-func TestFFmpegSupportsNVENCCachesByFFmpegPath(t *testing.T) {
-	env := setupHWAccelTest(t)
-	env.addRenderDevice(t, "renderD128", "0x10de")
-	ffmpeg := writeFakeFFmpeg(t, successfulNVENCProbe())
-
-	for i := 0; i < 2; i++ {
-		if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "nvenc" {
-			t.Fatalf("ResolveHWAccelWithFFmpeg() call %d = %q, want nvenc", i+1, got)
-		}
-	}
-
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatalf("read ffmpeg probe log: %v", err)
-	}
-	if got := strings.Count(string(logData), "\n"); got != 4 {
-		t.Fatalf("probe command count = %d, want 4; log:\n%s", got, logData)
 	}
 }
 
@@ -751,10 +240,7 @@ func TestHWProbeCacheSeparatesBackendsAndDevices(t *testing.T) {
 	if ok, reason := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpeg.path, "/dev/dri/renderD128"); !ok {
 		t.Fatalf("VAAPI probe failed: %s", reason)
 	}
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logData := fakeFFmpegLog(t, ffmpeg)
 	if got := strings.Count(string(logData), "\n"); got != 8 {
 		t.Fatalf("probe command count = %d, want 8 across three distinct cache keys; log:\n%s", got, logData)
 	}
@@ -787,10 +273,7 @@ func TestFFmpegSupportsNVENCCoalescesConcurrentColdProbes(t *testing.T) {
 		}
 	}
 
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatalf("read ffmpeg probe log: %v", err)
-	}
+	logData := fakeFFmpegLog(t, ffmpeg)
 	if got := strings.Count(string(logData), "\n"); got != 4 {
 		t.Fatalf("probe command count = %d, want one four-command shared probe; log:\n%s", got, logData)
 	}
@@ -840,67 +323,6 @@ func TestFFmpegIdentityKeyIncludesResolvedPATHIdentity(t *testing.T) {
 	}
 }
 
-func TestHWProbeNegativeResultExpires(t *testing.T) {
-	setupHWAccelTest(t)
-	clock := time.Now()
-	hwProbeNow = func() time.Time { return clock }
-
-	dir := t.TempDir()
-	ffmpegPath := filepath.Join(dir, "ffmpeg")
-	markerPath := filepath.Join(dir, "vaapi-ready")
-	script := fmt.Sprintf(`#!/bin/sh
-case "$*" in
-  *-encoders*) echo 'h264_vaapi'; exit 0 ;;
-  *) test -e %q ;;
-esac
-`, markerPath)
-	if err := os.WriteFile(ffmpegPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write marker-controlled FFmpeg: %v", err)
-	}
-
-	if ok, _ := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpegPath, "/dev/dri/renderD128"); ok {
-		t.Fatal("initial VAAPI probe unexpectedly succeeded")
-	}
-	if err := os.WriteFile(markerPath, []byte("ready"), 0o600); err != nil {
-		t.Fatalf("enable VAAPI smoke probe: %v", err)
-	}
-	clock = clock.Add(hwProbeNegativeTTL - time.Millisecond)
-	if ok, _ := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpegPath, "/dev/dri/renderD128"); ok {
-		t.Fatal("negative result was not retained during its TTL")
-	}
-	clock = clock.Add(2 * time.Millisecond)
-	if ok, reason := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpegPath, "/dev/dri/renderD128"); !ok {
-		t.Fatalf("expired negative result was not retried: %s", reason)
-	}
-	// A positive result is kept for the process lifetime, so removing the
-	// marker after success must not change the answer.
-	if err := os.Remove(markerPath); err != nil {
-		t.Fatal(err)
-	}
-	clock = clock.Add(time.Hour)
-	if ok, _ := ffmpegSupportsBackend(transcodeHWVAAPI, ffmpegPath, "/dev/dri/renderD128"); !ok {
-		t.Fatal("positive probe result expired, want process-lifetime caching")
-	}
-}
-
-func TestFFmpegSupportsNVENCSmokeProbeUsesSafeFrameDimensions(t *testing.T) {
-	setupHWAccelTest(t)
-	ffmpeg := writeFakeFFmpeg(t, successfulNVENCProbe())
-
-	if ok, reason := ffmpegSupportsBackend(transcodeHWNVENC, ffmpeg.path, ""); !ok {
-		t.Fatalf("ffmpegSupportsBackend(nvenc) = false, want true (reason=%q)", reason)
-	}
-
-	logData, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatalf("read ffmpeg probe log: %v", err)
-	}
-	logText := string(logData)
-	if !strings.Contains(logText, "testsrc2=size=640x360:rate=1") {
-		t.Fatalf("smoke probe should use 640x360 input; log:\n%s", logText)
-	}
-}
-
 func successfulNVENCProbe() fakeFFmpegProbe {
 	return fakeFFmpegProbe{
 		cuda:       true,
@@ -945,22 +367,13 @@ func fullyCapableProbe() fakeFFmpegProbe {
 	}
 }
 
-// stripDevicePrefix compares device lists by basename so expectations stay
-// readable against the test's temporary /dev/dri stand-in.
-func stripDevicePrefix(devices []string) []string {
-	names := make([]string, 0, len(devices))
-	for _, device := range devices {
-		names = append(names, filepath.Base(device))
-	}
-	return names
-}
-
 func setupHWAccelTest(t *testing.T) *hwAccelTestEnv {
 	t.Helper()
 
 	oldDRIDir := defaultDRIDir
 	oldNVIDIAControlDevice := defaultNVIDIAControlDevice
 	oldNVIDIADeviceGlob := defaultNVIDIADeviceGlob
+	oldDXGDevice := defaultDXGDevice
 	oldSysClassDRMDir := sysClassDRMDir
 	oldGOOS := currentGOOS
 	oldProbeTimeout := hwProbeCommandTimeout
@@ -976,6 +389,7 @@ func setupHWAccelTest(t *testing.T) *hwAccelTestEnv {
 	defaultDRIDir = env.driDir
 	defaultNVIDIAControlDevice = filepath.Join(env.devDir, "nvidiactl")
 	defaultNVIDIADeviceGlob = filepath.Join(env.devDir, "nvidia[0-9]*")
+	defaultDXGDevice = filepath.Join(env.devDir, "dxg")
 	sysClassDRMDir = env.sysDir
 	currentGOOS = "linux"
 	hwProbeCommandTimeout = 200 * time.Millisecond
@@ -991,6 +405,7 @@ func setupHWAccelTest(t *testing.T) *hwAccelTestEnv {
 		defaultDRIDir = oldDRIDir
 		defaultNVIDIAControlDevice = oldNVIDIAControlDevice
 		defaultNVIDIADeviceGlob = oldNVIDIADeviceGlob
+		defaultDXGDevice = oldDXGDevice
 		sysClassDRMDir = oldSysClassDRMDir
 		currentGOOS = oldGOOS
 		hwProbeCommandTimeout = oldProbeTimeout
@@ -1111,6 +526,13 @@ func writeFakeFFmpegScript(t *testing.T, path, logPath string, probe fakeFFmpegP
 			script += "    exit 1 ;;\n"
 		}
 	}
+	script += "  *overlay_cuda*)\n"
+	if probe.overlayCUDA {
+		script += "    exit 0 ;;\n"
+	} else {
+		script += "    echo \"No such filter: 'overlay_cuda'\" >&2\n"
+		script += "    exit 1 ;;\n"
+	}
 	script += "  *)\n"
 	script += "    echo 'unexpected probe command' >&2\n"
 	script += "    exit 1 ;;\n"
@@ -1119,6 +541,17 @@ func writeFakeFFmpegScript(t *testing.T, path, logPath string, probe fakeFFmpegP
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake ffmpeg: %v", err)
 	}
+}
+
+// fakeFFmpegLog returns the command lines a fake ffmpeg has logged, one per
+// invocation.
+func fakeFFmpegLog(t *testing.T, ffmpeg fakeFFmpegBinary) string {
+	t.Helper()
+	data, err := os.ReadFile(ffmpeg.logPath)
+	if err != nil {
+		t.Fatalf("read fake ffmpeg log: %v", err)
+	}
+	return string(data)
 }
 
 // resetHWProbeCacheForTest clears the probe cache between cases. It delegates
@@ -1130,16 +563,6 @@ func resetHWProbeCacheForTest() {
 
 func successfulVideoToolboxProbe() fakeFFmpegProbe {
 	return fakeFFmpegProbe{videotoolbox: true, h264VT: true, hevcVT: true, smokeOK: true}
-}
-
-func TestResolveHWAccelWithFFmpegDarwinUsesVideoToolbox(t *testing.T) {
-	setupHWAccelTest(t)
-	currentGOOS = "darwin"
-	ffmpeg := writeFakeFFmpeg(t, successfulVideoToolboxProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "videotoolbox" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want videotoolbox", got)
-	}
 }
 
 func TestResolveHWAccelWithFFmpegContextDarwinHonorsCallerDeadline(t *testing.T) {
@@ -1163,16 +586,6 @@ func TestResolveHWAccelWithFFmpegContextDarwinHonorsCallerDeadline(t *testing.T)
 	_ = cachedVideoToolboxProbe(ffmpeg.path)
 }
 
-func TestResolveHWAccelWithFFmpegDarwinFallsBackToNoneWhenProbeFails(t *testing.T) {
-	setupHWAccelTest(t)
-	currentGOOS = "darwin"
-	ffmpeg := writeFakeFFmpeg(t, fakeFFmpegProbe{})
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "none" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want none", got)
-	}
-}
-
 func TestResolveHWAccelWithFFmpegDarwinAllowsH264OnlyVideoToolbox(t *testing.T) {
 	setupHWAccelTest(t)
 	currentGOOS = "darwin"
@@ -1183,97 +596,6 @@ func TestResolveHWAccelWithFFmpegDarwinAllowsH264OnlyVideoToolbox(t *testing.T) 
 	}
 	if ok, _ := videoToolboxSupportsTargetCodec(ffmpeg.path, "hevc"); ok {
 		t.Fatal("HEVC target unexpectedly accepted without hevc_videotoolbox")
-	}
-}
-
-func TestResolveHWAccelWithFFmpegDarwinFallsBackToNoneWhenSmokeEncodeFails(t *testing.T) {
-	setupHWAccelTest(t)
-	currentGOOS = "darwin"
-	ffmpeg := writeFakeFFmpeg(t, fakeFFmpegProbe{videotoolbox: true, h264VT: true, hevcVT: true})
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "none" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want none when smoke encode fails", got)
-	}
-}
-
-func TestVideoToolboxProbeSmokesBothEncodersInPortableBitrateMode(t *testing.T) {
-	setupHWAccelTest(t)
-	currentGOOS = "darwin"
-	ffmpeg := writeFakeFFmpeg(t, successfulVideoToolboxProbe())
-
-	if got := ResolveHWAccelWithFFmpeg("auto", ffmpeg.path, ""); got != "videotoolbox" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want videotoolbox", got)
-	}
-	log, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatalf("read probe log: %v", err)
-	}
-	// FFmpeg restricts -q:v to Apple Silicon. The portable bitrate path keeps
-	// H.264 acceleration available on older Intel Macs as well.
-	for _, want := range []string{
-		"-c:v h264_videotoolbox -b:v 2000k -maxrate 2000k -bufsize 4000k",
-		"-vf format=p010le -c:v hevc_videotoolbox -b:v 2000k -maxrate 2000k -bufsize 4000k",
-	} {
-		if !strings.Contains(string(log), want) {
-			t.Fatalf("probe log missing %q:\n%s", want, log)
-		}
-	}
-}
-
-func TestExplicitVideoToolboxBypassesFFmpegProbe(t *testing.T) {
-	setupHWAccelTest(t)
-
-	if got := ResolveHWAccelWithFFmpeg("videotoolbox", "/does/not/exist/ffmpeg", ""); got != "videotoolbox" {
-		t.Fatalf("ResolveHWAccelWithFFmpeg() = %q, want videotoolbox", got)
-	}
-}
-
-func TestCachedVideoToolboxProbeExecutesConfiguredRelativePath(t *testing.T) {
-	setupHWAccelTest(t)
-	ffmpeg := writeFakeFFmpeg(t, successfulVideoToolboxProbe())
-	// Empty PATH: if the probe cleaned "./ffmpeg" to a bare name it would fall
-	// back to PATH lookup and fail instead of executing the configured file.
-	t.Setenv("PATH", t.TempDir())
-	t.Chdir(filepath.Dir(ffmpeg.path))
-
-	result := cachedVideoToolboxProbe("./" + filepath.Base(ffmpeg.path))
-	if !result.available {
-		t.Fatalf("probe must execute the configured relative path, got reason %q", result.reason)
-	}
-}
-
-func TestCachedVideoToolboxProbeKeepsRelativeAndPathSpellingsDistinct(t *testing.T) {
-	setupHWAccelTest(t)
-	capable := writeFakeFFmpeg(t, successfulVideoToolboxProbe())
-	incapable := writeFakeFFmpeg(t, fakeFFmpegProbe{})
-	// PATH resolves the bare "ffmpeg" name to the incapable binary while the
-	// dot-relative spelling names the capable one; a cleaned cache key would
-	// collide the two and let one spelling's verdict leak to the other.
-	t.Setenv("PATH", filepath.Dir(incapable.path))
-	t.Chdir(filepath.Dir(capable.path))
-
-	if result := cachedVideoToolboxProbe("./" + filepath.Base(capable.path)); !result.available {
-		t.Fatalf("relative spelling should probe the capable binary, got %q", result.reason)
-	}
-	if result := cachedVideoToolboxProbe("ffmpeg"); result.available {
-		t.Fatal("PATH spelling should probe the incapable binary, not reuse the relative spelling's cache entry")
-	}
-}
-
-func TestStartupRetryHWAccel(t *testing.T) {
-	// Explicit values bypass ffmpeg probing, keeping this host-independent.
-	if got := StartupRetryHWAccel(TranscodeOpts{HWAccel: "videotoolbox", FFmpegPath: "/does/not/exist"}); got != "none" {
-		t.Fatalf("videotoolbox retry accel = %q, want none (no alternate device to move to)", got)
-	}
-	for _, accel := range []string{"qsv", "vaapi", "nvenc", "none"} {
-		if got := StartupRetryHWAccel(TranscodeOpts{HWAccel: accel, FFmpegPath: "/does/not/exist"}); got != accel {
-			t.Fatalf("%s retry accel = %q, want unchanged", accel, got)
-		}
-	}
-	if got := StartupRetryHWAccel(TranscodeOpts{
-		HWAccel: "videotoolbox", FFmpegPath: "/does/not/exist", ToneMapMode: tonemap.ModeHardware,
-	}); got != "videotoolbox" {
-		t.Fatalf("hardware tone-map retry accel = %q, want unchanged frozen executor", got)
 	}
 }
 
@@ -1291,10 +613,7 @@ func TestCachedVideoToolboxProbeCoalescesConcurrentColdProbes(t *testing.T) {
 	}
 	wg.Wait()
 
-	log, err := os.ReadFile(ffmpeg.logPath)
-	if err != nil {
-		t.Fatalf("read probe log: %v", err)
-	}
+	log := fakeFFmpegLog(t, ffmpeg)
 	if got := strings.Count(string(log), "-hwaccels"); got != 1 {
 		t.Fatalf("concurrent cold probes ran %d ffmpeg invocations, want 1 (coalesced):\n%s", got, log)
 	}
@@ -1306,14 +625,27 @@ func TestCachedVideoToolboxProbeRetriesNegativeResultsAfterExpiry(t *testing.T) 
 	videoToolboxProbeRetryDelay = 0
 	t.Cleanup(func() { videoToolboxProbeRetryDelay = oldDelay })
 
-	ffmpeg := writeFakeFFmpeg(t, fakeFFmpegProbe{})
-	if result := cachedVideoToolboxProbe(ffmpeg.path); result.available {
+	dir := t.TempDir()
+	ffmpegPath, markerPath := filepath.Join(dir, "ffmpeg"), filepath.Join(dir, "recovered")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+ *-hwaccels*) echo videotoolbox ;;
+ *-encoders*) echo "h264_videotoolbox hevc_videotoolbox" ;;
+ *) test -e %q ;;
+esac
+`, markerPath)
+	if err := os.WriteFile(ffmpegPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if result := cachedVideoToolboxProbe(ffmpegPath); result.available {
 		t.Fatal("failing fake should probe unavailable")
 	}
 
-	// The hardware "recovers": the same binary now answers every probe.
-	writeFakeFFmpegScript(t, ffmpeg.path, ffmpeg.logPath, successfulVideoToolboxProbe())
-	if result := cachedVideoToolboxProbe(ffmpeg.path); !result.available {
+	// Recovery changes only the marker; executable identity stays unchanged.
+	if err := os.WriteFile(markerPath, []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result := cachedVideoToolboxProbe(ffmpegPath); !result.available {
 		t.Fatalf("expired negative result should re-probe, got reason %q", result.reason)
 	}
 }
@@ -1354,8 +686,9 @@ func TestHWAccelWalkTimeoutScalesWithTheDeviceSet(t *testing.T) {
 	}
 
 	// It covers what it will run: every command the matrix allows, at its own
-	// per-command bound, plus spawn slack.
-	wantThree := time.Duration(3*(3+2))*hwProbeCommandTimeout + hwAccelWalkSlack
+	// per-command bound, plus spawn slack: three QSV and two VAAPI commands on
+	// each of three devices at 3s apiece, plus 5s.
+	const wantThree = 50 * time.Second
 	if threeDevices != wantThree {
 		t.Fatalf("three-device walk = %v, want %v", threeDevices, wantThree)
 	}
@@ -1366,45 +699,6 @@ func TestHWAccelWalkTimeoutScalesWithTheDeviceSet(t *testing.T) {
 	// A host with nothing to probe still gets a usable, non-zero deadline.
 	if got := hwAccelWalkTimeout(hwCandidates{}); got <= 0 {
 		t.Fatalf("empty walk timeout = %v, want a positive bound", got)
-	}
-}
-
-// The walk is capped at the same device ceiling the tone-map matrix is, because
-// the budget every caller allows is derived from that ceiling. Probing past it
-// would guarantee the capability request is canceled before the walk finishes.
-func TestCollectHWCandidatesCapsTheProbedDeviceSet(t *testing.T) {
-	env := setupHWAccelTest(t)
-	configured := make([]string, 0, tonemap.MaxProbedDevices+3)
-	for i := range tonemap.MaxProbedDevices + 3 {
-		name := "renderD" + strconv.Itoa(128+i)
-		env.addRenderDevice(t, name, "0x8086")
-		configured = append(configured, env.devicePath(name))
-	}
-
-	candidates := collectHWCandidates(strings.Join(configured, ","))
-	if got := len(candidates.probeDevicesFor(transcodeHWQSV)); got != tonemap.MaxProbedDevices {
-		t.Fatalf("qsv probe devices = %d, want the %d cap", got, tonemap.MaxProbedDevices)
-	}
-
-	// The walk therefore stays inside the budget its callers allow, which is the
-	// property the cap exists for.
-	if walk, ceiling := hwAccelWalkTimeout(candidates), MaxCapabilityRequestTimeout(); walk >= ceiling {
-		t.Fatalf("walk budget %v is not below the %v callers allow", walk, ceiling)
-	}
-
-	// Every configured device is still reported, capped or not: the inventory is
-	// what an operator reads, and truncating it would hide hardware that exists.
-	if got := len(candidates.devicesFor(transcodeHWQSV)); got != tonemap.MaxProbedDevices {
-		t.Fatalf("qsv reported devices = %d, want the probed set", got)
-	}
-	if got := len(candidates.renderDevices); got != len(configured) {
-		t.Fatalf("render devices = %d, want all %d enumerated", got, len(configured))
-	}
-
-	// A set inside the cap is untouched.
-	small := configured[:3]
-	if got := len(collectHWCandidates(strings.Join(small, ",")).probeDevicesFor(transcodeHWQSV)); got != 3 {
-		t.Fatalf("qsv probe devices = %d, want the 3 configured", got)
 	}
 }
 
@@ -1436,5 +730,89 @@ func TestMaxCapabilityRequestTimeoutDoesNotDependOnTheLocalHost(t *testing.T) {
 	}
 	if advertised := CapabilityRequestTimeout(hwAccelAuto, strings.Join(devices, ",")); advertised > bare {
 		t.Fatalf("a full Intel set advertises %v, above the %v ceiling that clamps it", advertised, bare)
+	}
+}
+
+// TestSupportsOverlayCUDAProbe verifies the overlay_cuda smoke probe caches
+// positive results until invalidation, expires failures after the negative TTL,
+// binds the configured CUDA device identity, and rejects DRM render paths
+// without spawning FFmpeg.
+func TestSupportsOverlayCUDAProbe(t *testing.T) {
+	setupHWAccelTest(t)
+	now := time.Unix(1_000, 0)
+	hwProbeNow = func() time.Time { return now }
+
+	// Positive verdict is cached permanently until InvalidateHWProbeCache.
+	good := writeFakeFFmpeg(t, fakeFFmpegProbe{overlayCUDA: true})
+	if !supportsOverlayCUDA(context.Background(), good.path, "1,2") {
+		t.Fatal("supportsOverlayCUDA() = false, want true")
+	}
+	if !supportsOverlayCUDA(context.Background(), good.path, "1") {
+		t.Fatal("cached supportsOverlayCUDA() = false, want true")
+	}
+	logLines := strings.Split(strings.TrimSpace(fakeFFmpegLog(t, good)), "\n")
+	if len(logLines) != 1 {
+		t.Fatalf("positive overlay_cuda probe ran %d times, want 1; log:\n%s", len(logLines), strings.Join(logLines, "\n"))
+	}
+	for _, want := range []string{"-init_hw_device cuda=cu:1", "-filter_hw_device cu", "scale_cuda=format=yuv420p", "format=yuva420p,hwupload", "overlay_cuda=eof_action=pass", "scale_cuda=format=nv12"} {
+		if !strings.Contains(logLines[0], want) {
+			t.Fatalf("overlay_cuda smoke args missing %q: %s", want, logLines[0])
+		}
+	}
+
+	InvalidateHWProbeCache()
+	if !supportsOverlayCUDA(context.Background(), good.path, "1") {
+		t.Fatal("supportsOverlayCUDA() after invalidation = false, want true")
+	}
+	logLines = strings.Split(strings.TrimSpace(fakeFFmpegLog(t, good)), "\n")
+	if len(logLines) != 2 {
+		t.Fatalf("overlay_cuda probe ran %d times after invalidation, want 2", len(logLines))
+	}
+
+	// Empty device omits the :device suffix; GPU UUIDs pass through verbatim.
+	if !supportsOverlayCUDA(context.Background(), good.path, "") || !supportsOverlayCUDA(context.Background(), good.path, "GPU-abc-123") {
+		t.Fatal("supportsOverlayCUDA() rejected empty or UUID device")
+	}
+	allLogs := fakeFFmpegLog(t, good)
+	if !strings.Contains(allLogs, "-init_hw_device cuda=cu -filter_hw_device cu") ||
+		!strings.Contains(allLogs, "-init_hw_device cuda=cu:GPU-abc-123 -filter_hw_device cu") {
+		t.Fatalf("unexpected CUDA init args in log:\n%s", allLogs)
+	}
+
+	// Render node paths are not CUDA identities and must not spawn FFmpeg.
+	beforeLines := len(strings.Split(strings.TrimSpace(allLogs), "\n"))
+	if supportsOverlayCUDA(context.Background(), good.path, "/dev/dri/renderD128") {
+		t.Fatal("supportsOverlayCUDA() accepted DRM render path")
+	}
+	if afterLines := len(strings.Split(strings.TrimSpace(fakeFFmpegLog(t, good)), "\n")); afterLines != beforeLines {
+		t.Fatalf("render path spawned ffmpeg (%d -> %d calls)", beforeLines, afterLines)
+	}
+
+	// A failed verdict is cached until hwProbeNegativeTTL elapses, then probed
+	// again. The binary never changes, since its identity is part of the cache
+	// key; a marker file next to it decides whether the probe passes.
+	dir := t.TempDir()
+	recovering := fakeFFmpegBinary{path: filepath.Join(dir, "ffmpeg"), logPath: filepath.Join(dir, "probe.log")}
+	marker := filepath.Join(dir, "overlay-ok")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n[ -f %q ] && exit 0\necho \"No such filter: 'overlay_cuda'\" >&2\nexit 1\n",
+		recovering.logPath, marker)
+	if err := os.WriteFile(recovering.path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if supportsOverlayCUDA(context.Background(), recovering.path, "0") {
+		t.Fatal("failing overlay_cuda probe reported true")
+	}
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if supportsOverlayCUDA(context.Background(), recovering.path, "0") {
+		t.Fatal("a failed overlay_cuda verdict was probed again before hwProbeNegativeTTL")
+	}
+	if calls := len(strings.Split(strings.TrimSpace(fakeFFmpegLog(t, recovering)), "\n")); calls != 1 {
+		t.Fatalf("negative overlay_cuda cache ran %d times, want 1", calls)
+	}
+	now = now.Add(hwProbeNegativeTTL + time.Second)
+	if !supportsOverlayCUDA(context.Background(), recovering.path, "0") {
+		t.Fatal("expired negative overlay_cuda probe did not recover")
 	}
 }

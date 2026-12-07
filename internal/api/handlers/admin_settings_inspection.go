@@ -33,6 +33,9 @@ func (h *AdminHandler) InspectAdminSettings(ctx context.Context, effective bool)
 type AdminSensitiveSettingsStatus struct {
 	Configured   []string
 	ManagedByEnv []string
+	// ManagedByEnvVars names the environment variable that sets each key in
+	// ManagedByEnv.
+	ManagedByEnvVars map[string]string
 }
 
 func (h *AdminHandler) InspectAdminSensitiveSettings(ctx context.Context) (AdminSensitiveSettingsStatus, error) {
@@ -49,17 +52,23 @@ func (h *AdminHandler) InspectAdminSensitiveSettings(ctx context.Context) (Admin
 func (h *AdminHandler) adminSensitiveSettingsStatus(all map[string]string) AdminSensitiveSettingsStatus {
 	configured := map[string]struct{}{}
 	for key := range sensitiveSettingKeys {
+		if machineManagedSettingKeys[key] {
+			continue
+		}
 		if all[key] != "" || h.BootstrapSensitiveConfigured[key] || h.BootstrapSensitiveValues[key] != "" {
 			configured[key] = struct{}{}
 		}
 	}
-	out := AdminSensitiveSettingsStatus{Configured: slices.Sorted(maps.Keys(configured)), ManagedByEnv: []string{}}
+	out := AdminSensitiveSettingsStatus{Configured: slices.Sorted(maps.Keys(configured)), ManagedByEnv: []string{}, ManagedByEnvVars: map[string]string{}}
 	if out.Configured == nil {
 		out.Configured = []string{}
 	}
 	for key, present := range h.BootstrapSensitiveConfigured {
 		if present {
 			out.ManagedByEnv = append(out.ManagedByEnv, key)
+			if name := h.BootstrapEnvVars[key]; name != "" {
+				out.ManagedByEnvVars[key] = name
+			}
 		}
 	}
 	slices.Sort(out.ManagedByEnv)
@@ -73,6 +82,17 @@ type AdminSettingsSnapshot struct {
 	Effective        map[string]string
 	VisibleStored    map[string]string
 	VisibleEffective map[string]string
+}
+
+// ValidatorValues keeps secret settings in the guarded settings revision while
+// excluding internal task state that administrators cannot read or edit.
+func (s AdminSettingsSnapshot) ValidatorValues() (stored, effective map[string]string) {
+	stored = maps.Clone(s.Stored)
+	effective = maps.Clone(s.Effective)
+	isMachineManaged := func(key, _ string) bool { return machineManagedSettingKeys[key] }
+	maps.DeleteFunc(stored, isMachineManaged)
+	maps.DeleteFunc(effective, isMachineManaged)
+	return stored, effective
 }
 
 func (h *AdminHandler) adminSettingsSnapshot(stored map[string]string) AdminSettingsSnapshot {
@@ -93,4 +113,10 @@ func (h *AdminHandler) InspectAdminSettingsSnapshot(ctx context.Context) (AdminS
 		return AdminSettingsSnapshot{}, err
 	}
 	return h.adminSettingsSnapshot(stored), nil
+}
+
+// SnapshotAdminSettings projects a transaction-owned snapshot using the same
+// bootstrap values and redaction rules as settings inspection and writes.
+func (h *AdminHandler) SnapshotAdminSettings(stored map[string]string) AdminSettingsSnapshot {
+	return h.adminSettingsSnapshot(stored)
 }

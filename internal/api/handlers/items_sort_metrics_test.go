@@ -85,6 +85,7 @@ func TestListSortMetricsIncludesEbookReaderProgress(t *testing.T) {
 	items := []*models.MediaItem{
 		{ContentID: "ebook-progress", Type: "ebook", Title: "Progress"},
 		{ContentID: "ebook-complete", Type: "ebook", Title: "Complete"},
+		{ContentID: "ebook-unseen", Type: "ebook", Title: "Unread"},
 	}
 
 	progressMetrics := handler.listSortMetrics(ctx, items, "progress", catalog.AccessFilter{}, nil, store, 42, "profile-1")
@@ -103,64 +104,53 @@ func TestListSortMetricsIncludesEbookReaderProgress(t *testing.T) {
 	if plays == nil || plays.PlayCount == nil || *plays.PlayCount != 1 {
 		t.Fatalf("plays metrics = %#v", plays)
 	}
+	if viewedMetrics["ebook-unseen"] != nil || playsMetrics["ebook-unseen"] != nil {
+		t.Fatal("missing reader progress produced viewed or play-count metrics")
+	}
 }
 
-func TestListSortMetricsExcludesHiddenEbookReaderProgress(t *testing.T) {
+// TestListSortMetricsDatesSeriesByEpisodeViews checks that a series card in a
+// date viewed sort shows its store rollup's latest episode play, since plays
+// are recorded against episodes (#4638).
+func TestListSortMetricsDatesSeriesByEpisodeViews(t *testing.T) {
 	ctx := context.Background()
-	store := newProfileTestStore(t)
-	updatedAt := time.Date(2026, 6, 3, 9, 15, 0, 0, time.UTC)
-	handler := &ItemsHandler{
-		ebookProgressStore: &fakeEbookReaderProgressLister{
-			progress: map[string]EbookReaderProgress{
-				"ebook-hidden": {
-					UserID:    42,
-					ProfileID: "profile-1",
-					ContentID: "ebook-hidden",
-					Progress:  0.95,
-					UpdatedAt: updatedAt,
-				},
-				"ebook-reread": {
-					UserID:    42,
-					ProfileID: "profile-1",
-					ContentID: "ebook-reread",
-					Progress:  0.95,
-					UpdatedAt: updatedAt.Add(2 * time.Hour),
-				},
-			},
-			hiddenBefore: map[string]time.Time{
-				"ebook-hidden": updatedAt.Add(time.Hour),
-				"ebook-reread": updatedAt.Add(time.Hour),
-			},
-		},
-	}
+	store := seriesViewedAtStore{UserStore: newProfileTestStore(t), viewedAt: map[string]string{
+		"series-watched": "2026-05-28T10:00:00Z",
+	}}
 	items := []*models.MediaItem{
-		{ContentID: "ebook-hidden", Type: "ebook", Title: "Hidden"},
-		{ContentID: "ebook-reread", Type: "ebook", Title: "Reread"},
+		{ContentID: "series-watched", Type: "series", Title: "Watched"},
+		{ContentID: "series-unseen", Type: "series", Title: "Unseen"},
 	}
 
-	viewedMetrics := handler.listSortMetrics(ctx, items, "date_viewed", catalog.AccessFilter{}, nil, store, 42, "profile-1")
-	if got := viewedMetrics["ebook-hidden"]; got != nil {
-		t.Fatalf("hidden ebook must have no viewed metrics, got %#v", got)
+	metrics := (&ItemsHandler{}).listSortMetrics(ctx, items, "date_viewed", catalog.AccessFilter{}, nil, store, 0, "profile-1")
+	if got := metrics["series-watched"]; got == nil || got.ViewedAt != "2026-05-28T10:00:00Z" {
+		t.Fatalf("series-watched viewed metrics = %#v", got)
 	}
-	if got := viewedMetrics["ebook-reread"]; got == nil || got.ViewedAt != "2026-06-03T11:15:00Z" {
-		t.Fatalf("progress updated after hidden_before must count again, got %#v", got)
+	if got := metrics["series-unseen"]; got != nil {
+		t.Fatalf("unwatched series was dated: %#v", got)
 	}
+}
 
-	playsMetrics := handler.listSortMetrics(ctx, items, "plays", catalog.AccessFilter{}, nil, store, 42, "profile-1")
-	if got := playsMetrics["ebook-hidden"]; got != nil {
-		t.Fatalf("hidden ebook must have no play count, got %#v", got)
+// seriesViewedAtStore adds a fixed series rollup to a user store; only
+// SeriesLatestViewedAt answers.
+type seriesViewedAtStore struct {
+	userstore.UserStore
+	userstore.SeriesEpisodeRollupStore
+	viewedAt map[string]string
+}
+
+func (s seriesViewedAtStore) SeriesLatestViewedAt(_ context.Context, _ string, seriesIDs []string) (map[string]string, error) {
+	result := make(map[string]string, len(seriesIDs))
+	for _, id := range seriesIDs {
+		if at, ok := s.viewedAt[id]; ok {
+			result[id] = at
+		}
 	}
-	if got := playsMetrics["ebook-reread"]; got == nil || got.PlayCount == nil || *got.PlayCount != 1 {
-		t.Fatalf("progress updated after hidden_before must count again, got %#v", got)
-	}
+	return result, nil
 }
 
 type fakeEbookReaderProgressLister struct {
 	progress map[string]EbookReaderProgress
-	// hiddenBefore models user_history_hidden_items: like the PG store, a
-	// row is excluded while progress.UpdatedAt <= hidden_before and counts
-	// again once the progress row is updated after the hide.
-	hiddenBefore map[string]time.Time
 }
 
 func (f *fakeEbookReaderProgressLister) ListByContentIDs(
@@ -173,9 +163,6 @@ func (f *fakeEbookReaderProgressLister) ListByContentIDs(
 	for _, contentID := range contentIDs {
 		progress, ok := f.progress[contentID]
 		if !ok {
-			continue
-		}
-		if hiddenBefore, hidden := f.hiddenBefore[contentID]; hidden && !progress.UpdatedAt.After(hiddenBefore) {
 			continue
 		}
 		result[contentID] = progress

@@ -159,6 +159,9 @@ func requestLine(row DeliveryRow) string {
 		if title != "" {
 			return title + " is now available"
 		}
+		if flags.Follower {
+			return followedTitleAvailable
+		}
 		return "Your media request is now available"
 	}
 }
@@ -176,8 +179,25 @@ func requestsAllFulfilled(items emailItems) bool {
 
 // otherLine renders operational and unknown delivery types generically.
 func otherLine(row DeliveryRow) string {
-	if row.Type == DeliveryTypeWebhookAutoDisabled {
+	switch row.Type {
+	case DeliveryTypeWebhookAutoDisabled:
 		return "A webhook stopped working — open notification settings to fix it"
+	case DeliveryTypeWatchlistAvailable:
+		if row.SeriesTitle != "" {
+			return row.SeriesTitle + " is now available"
+		}
+		return watchlistTitleAvailable
+	}
+	if row.Type == DeliveryTypePluginDestinationAutoDisabled {
+		return "A notification destination stopped working — open notification settings to fix it"
+	}
+	switch row.Type {
+	case DeliveryTypeIssueResolved, DeliveryTypeIssueDismissed, DeliveryTypeIssueReply:
+		display := issueDisplay(row, NotificationDisplay{})
+		if flags := parseIssueFlags(row.ReasonFlags); flags.Note != "" {
+			return display.Title + " — " + flags.Note
+		}
+		return display.Title
 	}
 	return genericNotificationTitle
 }
@@ -238,6 +258,8 @@ func itemURL(baseURL, itemID string) string {
 
 // emailComposeOptions carries the per-send rendering context.
 type emailComposeOptions struct {
+	// Brand styles the shell; the zero value is Silo's default branding.
+	Brand mail.Brand
 	// BaseURL is the admin-configured external URL; empty renders without
 	// links.
 	BaseURL string
@@ -389,6 +411,7 @@ func composeNotificationEmail(mode string, rows []DeliveryRow, opts emailCompose
 	}
 
 	htmlBody := mail.RenderLayout(mail.LayoutOptions{
+		Brand:      opts.Brand,
 		Preheader:  emailPreheader(items),
 		Title:      strings.TrimSuffix(intro, ":"),
 		BodyHTML:   body.String(),

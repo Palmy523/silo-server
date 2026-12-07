@@ -9,14 +9,24 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Silo-Server/silo-server/internal/activitylog"
 	"github.com/Silo-Server/silo-server/internal/auth"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
+	"github.com/Silo-Server/silo-server/internal/cache"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/clientip"
 	"github.com/Silo-Server/silo-server/internal/config"
+	"github.com/Silo-Server/silo-server/internal/netaccess"
+	"github.com/Silo-Server/silo-server/internal/nodeauth"
 	"github.com/Silo-Server/silo-server/internal/nodepool"
+	"github.com/Silo-Server/silo-server/internal/nodesource"
+	"github.com/Silo-Server/silo-server/internal/playback"
+	"github.com/Silo-Server/silo-server/internal/ratelimit"
+	"github.com/Silo-Server/silo-server/internal/ratingsources"
 	"github.com/Silo-Server/silo-server/internal/recommendations"
 	"github.com/Silo-Server/silo-server/internal/scantrigger"
 	"github.com/Silo-Server/silo-server/internal/secret"
+	"github.com/Silo-Server/silo-server/internal/settingsresolve"
 	"github.com/Silo-Server/silo-server/internal/streamtelemetry"
 	"github.com/Silo-Server/silo-server/internal/subtitles"
 	"github.com/Silo-Server/silo-server/internal/userstore"
@@ -42,6 +52,14 @@ type Dependencies struct {
 	DB               *pgxpool.Pool
 	SecretCipher     *secret.Cipher // at-rest credential cipher (required when DB is set)
 	ClientIPResolver *clientip.Resolver
+	// IngressTokens validates the X-Silo-Ingress-Token network access
+	// provider plugins stamp on proxied requests. Nil accepts no tokens.
+	IngressTokens *netaccess.Registry
+	// ActivityLogWriter records compat requests in the same activity log as the
+	// native API, attributed to the compat session's account. Nil disables it.
+	ActivityLogWriter activitylog.Writer
+	// NodeID stamps activity log entries with the serving node.
+	NodeID string
 	// StreamTelemetry is the local observation-only registry shared with the
 	// native API process. May be nil, which makes every media route unobserved.
 	StreamTelemetry *streamtelemetry.Registry
@@ -56,23 +74,57 @@ type Dependencies struct {
 	// control-plane recipe store (Redis) so a restarted transcode node can rebuild
 	// a jellycompat session. Optional; nil disables the handoff.
 	RecipeNodeStore recipeNodePutter
-	LoginResolver   loginResolver
-	Authenticator   *Authenticator
-	WebFS           fs.FS
+	// StreamDeny is the shared playback deny marker store the relays to
+	// transcode nodes check. Nil denies nothing.
+	StreamDeny *playback.StreamDeny
+	// EventBus carries cluster events. The playback handler subscribes to
+	// proxies' requests to move a transcode off a node they cannot reach. Nil
+	// leaves proxy-egress transcodes without that failover.
+	EventBus      cache.EventBus
+	LoginResolver loginResolver
+	// ProfilePINAttempts is the native API's profile PIN limiter, shared so
+	// password#pin guesses count against the same per-profile budget. Nil
+	// gets a process-local limiter.
+	ProfilePINAttempts *ratelimit.AttemptLimiter
+	// RateLimit is the native API's request rate limiter, shared (not copied)
+	// so admin budget changes reload in place for both listeners and a client
+	// IP spends one set of counters across them. Nil disables rate limiting on
+	// this listener, as on the native API when rate limiting is off.
+	RateLimit     *ratelimit.Middleware
+	Authenticator *Authenticator
+	WebFS         fs.FS
 	// FrontendFS is the embedded Silo frontend asset filesystem (web/dist),
 	// used to serve app-relative artwork such as bundled collection-template
 	// posters that have no remote origin. Optional.
 	FrontendFS fs.FS
+	// HTTPClient fetches images the compat image routes proxy. The default
+	// uses a netguard transport; see ArtworkStore.
 	HTTPClient *http.Client
+	// ArtworkStore is the artwork blob store. A proxied image URL may reach
+	// the server's local network only when it is a direct URL to this store
+	// (artworkurl.FetchContext); every other URL reaches public addresses only.
+	ArtworkStore blobstore.Store
+	// AvatarStore holds uploaded profile avatars (the native API's
+	// ProfileHandler.AvatarStore). Nil serves no user avatars.
+	AvatarStore blobstore.Store
 
 	// Direct service dependencies (replaces Client)
 	ContentService  ContentService
 	UserDataService UserDataService
 	AuthService     *auth.Service
+	// DeviceLogin serves Jellyfin Quick Connect on Silo's device sign-in
+	// (auth.DeviceLoginService). Nil turns Quick Connect off:
+	// /QuickConnect/Enabled answers false.
+	DeviceLogin QuickConnectService
 
 	// WatchCompletionObserver is notified when a Jellyfin-compat mark-played
 	// completes a watch, so fully-watched items leave the watchlist. Optional.
 	WatchCompletionObserver watchstate.CompletionObserver
+
+	// UserStateEvents, when set, carries watched-state changes between the
+	// compatibility layer, first-party clients and API replicas, and feeds the
+	// socket's UserDataChanged notifications.
+	UserStateEvents UserStateEvents
 
 	// Autoscan / admin compatibility support.
 	APIKeyValidator  apiKeyValidator
@@ -102,24 +154,68 @@ type Dependencies struct {
 	// admin live-session table right after compat playback starts/stops, so
 	// the activity dashboard doesn't wait for the periodic reconciler tick.
 	// Optional.
-	SessionSyncer          PlaybackSessionSyncer
-	FileResolver           FilePathResolver
-	UserStoreProvider      userstore.UserStoreProvider
+	SessionSyncer PlaybackSessionSyncer
+
+	// RestoreReconstructedWatch returns the watch-time measurement saved for
+	// a native session, so one this server rebuilds after a restart keeps
+	// measuring the same play. Optional.
+	RestoreReconstructedWatch func(ctx context.Context, sessionID string) (playback.WatchTime, bool)
+	// StreamEnds stores where a transcode found a file's media ends; nil
+	// stores nothing.
+	StreamEnds *playback.StreamEndRecorder
+
+	MarkerPopulation  MarkerPopulationService
+	FileResolver      FilePathResolver
+	MediaSourceOwners MediaSourceOwnerLookup // optional; resolves media-source ids sent as item ids
+	Downloads         DownloadServer         // serves /Items/{id}/Download; nil refuses every download
+	UserStoreProvider userstore.UserStoreProvider
+	// AdminDefaults supplies the administrator's defaults for settings that
+	// declare admin_default, such as Next Up ordering (the node's shared
+	// *config.AdminDefaults). Nil uses the contract defaults.
+	AdminDefaults          settingsresolve.ServerSettings
 	WatchScrobbler         PlaybackWatchScrobbler
 	StableIdentityResolver watchsync.ScrobbleIdentityResolver
 	AccessFilterFn         AccessFilterResolver
+	PlaybackScopeResolver  ScopeResolver
 	NodePlanner            nodepool.SessionPlanner
 	JWTSecret              string
-	Recommender            recommendations.Recommender
-	RecWorker              *recommendations.Worker
+	// NodeKeys signs calls to transcode nodes; see nodeauth.Keyring.
+	NodeKeys nodeauth.Keyring
+	// SourceGrants grants transcode nodes the sources they start on.
+	SourceGrants *nodesource.Grants
+	Recommender  recommendations.Recommender
+	RecWorker    *recommendations.Worker
+	// RecommendationReader serves /Movies/Recommendations from the cached
+	// rows the native API reads; nil answers an empty list.
+	RecommendationReader RecommendationRowReader
+
+	// CollectionPosters picks each viewer's BoxSet poster; without it BoxSets
+	// show only uploaded and template posters.
+	CollectionPosters CollectionPosterResolver
 
 	// Settings (optional; reads server_settings for watched threshold, etc.)
 	SettingsRepo SettingsReader
 
+	// RatingSources is the administrator's choice of external ratings, the
+	// native API's. Items carry CriticRating only when it shows the Rotten
+	// Tomatoes critic score. Nil shows only IMDb and TMDB.
+	RatingSources *ratingsources.Policy
+
 	// Subtitle support (optional)
-	SubtitleRepo subtitles.Repository // optional; downloaded subtitle support
-	S3Client     subtitles.S3Client   // optional
-	S3Bucket     string               // optional
+	SubtitleRepo  subtitles.Repository // optional; downloaded subtitle support
+	SubtitleBlobs subtitles.BlobStore  // optional; backs downloaded subtitle reads
+	// KeptSubtitles reads embedded tracks from kept copies or through the
+	// file's index before the subtitle cache demuxes a source; nil demuxes.
+	KeptSubtitles playback.EmbeddedSubtitleSource
+	// AudioPreferences and SubtitlePreferences save the tracks Jellyfin
+	// clients play as the series' remembered tracks (optional).
+	AudioPreferences    AudioPreferenceWriter
+	SubtitlePreferences SubtitlePreferenceWriter
+	// SubtitlePlaySync aligns a subtitle the first time a client is served
+	// it, when it was never synced; nil leaves that to a request.
+	SubtitlePlaySync subtitles.PlaySyncer
+	// Trickplay serves seek-bar preview sheets; nil answers 404.
+	Trickplay TrickplaySheets
 }
 
 // CurrentConfig returns the live config when hot reload is wired, falling
@@ -131,6 +227,16 @@ func (d *Dependencies) CurrentConfig() *config.Config {
 		}
 	}
 	return d.Config
+}
+
+// RealtimeMonitoringEnabled reads the hot-reloaded server-wide
+// scanner.realtime_monitoring switch. Without any config it reports the
+// setting's default, on.
+func (d *Dependencies) RealtimeMonitoringEnabled() bool {
+	if cfg := d.CurrentConfig(); cfg != nil {
+		return cfg.Scanner.RealtimeMonitoring
+	}
+	return true
 }
 
 // Server wraps the compat HTTP handler.
@@ -186,7 +292,7 @@ func (s *Server) SessionStore() *SessionStore {
 func (s *Server) StartBackgroundTasks(ctx context.Context) <-chan struct{} {
 	if s.deps.DB != nil {
 		repo := NewSessionRepository(s.deps.DB, s.deps.SecretCipher)
-		StartSessionCleanupWithPlaybackStore(ctx, repo, s.deps.PlaybackStore, 1*time.Hour)
+		StartSessionCleanupWithPlaybackStore(ctx, repo, s.deps.PlaybackStore, s.deps.DeviceProfiles, 1*time.Hour)
 	}
 	return StartTerminalScrobbleRecovery(ctx, s.deps.PlaybackStore, s.deps.WatchScrobbler, 30*time.Second)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
 	"github.com/Silo-Server/silo-server/internal/access"
@@ -47,7 +49,7 @@ func newControlSocketFixture(t *testing.T) *controlSocketFixture {
 	hub := playback.NewRealtimeHub()
 	tracker := playback.NewCommandTracker()
 	t.Cleanup(tracker.Close)
-	pb := NewPlaybackHandler(manager)
+	pb := newKeyedPlaybackHandler(manager)
 	pb.RealtimeHub = hub
 	pb.CommandTracker = tracker
 	pb.CommandDispatcher = playback.NewCommandDispatcher(manager, hub, tracker)
@@ -66,7 +68,6 @@ func newControlSocketFixture(t *testing.T) *controlSocketFixture {
 	router.Get("/api/v2/playback/sessions/{session_id}/control/ws", h.ServeHTTP)
 	f.server = httptest.NewServer(router)
 	t.Cleanup(f.server.Close)
-	h.PublicOrigin = f.server.URL
 	return f
 }
 
@@ -109,6 +110,13 @@ func (f *controlSocketFixture) hello(t *testing.T, conn *websocket.Conn) {
 		s, err := f.manager.GetSession(f.session.ID)
 		return err == nil && s.HasRealtimeConnection
 	}, "session did not become control-ready after hello")
+}
+
+// lane returns the control lane currently registered for the fixture session.
+func (f *controlSocketFixture) lane() *playbackControlLane {
+	f.handler.laneMu.Lock()
+	defer f.handler.laneMu.Unlock()
+	return f.handler.lanes[f.session.ID]
 }
 
 func waitForCondition(t *testing.T, cond func() bool, message string) {
@@ -167,14 +175,9 @@ func TestControlSocketHandshakeProofOriginReplayAndStaleBinding(t *testing.T) {
 	f := newControlSocketFixture(t)
 	ticket := f.mint(t, controlInstallation)
 
-	// Foreign origin is refused before the credential is consumed.
-	conn, resp, err := f.dial(t, ticket, http.Header{"Origin": []string{"https://other.example.test"}}) //nolint:bodyclose // dial registers t.Cleanup to close the response body
-	if err == nil || conn != nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatal("foreign origin accepted")
-	}
 	// Proof in the URL is refused before the credential is consumed.
 	bad := websocket.Dialer{Subprotocols: []string{PlaybackControlSocketProtocol, eventsTicketProtocolPrefix + ticket}}
-	_, resp, err = bad.DialContext(t.Context(), "ws"+strings.TrimPrefix(f.server.URL, "http")+"/api/v2/playback/sessions/"+f.session.ID+"/control/ws?token=x", nil)
+	_, resp, err := bad.DialContext(t.Context(), "ws"+strings.TrimPrefix(f.server.URL, "http")+"/api/v2/playback/sessions/"+f.session.ID+"/control/ws?token=x", nil)
 	if err == nil || resp.StatusCode != http.StatusBadRequest {
 		t.Fatal("token in URL accepted")
 	}
@@ -183,7 +186,7 @@ func TestControlSocketHandshakeProofOriginReplayAndStaleBinding(t *testing.T) {
 	// The installation changed between mint and upgrade: stale, and the
 	// credential is spent.
 	f.pb.InstallationID = controlOtherInstallation
-	conn, resp, err = f.dial(t, ticket, nil) //nolint:bodyclose // dial registers t.Cleanup to close the response body
+	conn, resp, err := f.dial(t, ticket, nil) //nolint:bodyclose // dial registers t.Cleanup to close the response body
 	if err == nil || conn != nil || resp.StatusCode != http.StatusConflict {
 		t.Fatalf("stale installation accepted: %v %v", err, resp)
 	}
@@ -257,11 +260,20 @@ func TestControlSocketReconnectResumesOnlySameOwnerAndInstallation(t *testing.T)
 
 	// The same owner and installation reconnects and takes over the lane; the
 	// old connection's frames are no longer routed and it is closed.
+	firstLane := f.lane()
 	second, _, err := f.dial(t, f.mint(t, controlInstallation), nil) //nolint:bodyclose // dial registers t.Cleanup to close the response body
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.hello(t, second)
+	// The client's dial returns once the upgrade response arrives, before the
+	// server registers the new connection, and hello cannot tell: the session
+	// is already control-ready through the first connection. Wait for the
+	// takeover so the command below is routed to the second connection.
+	waitForCondition(t, func() bool {
+		current := f.lane()
+		return current != nil && current != firstLane
+	}, "second connection did not take over the lane")
 	command, err := playback.NewCommandEnvelope(f.session.ID, "11111111-1111-4111-8111-111111111111", playback.CommandPause, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -339,26 +351,40 @@ func TestControlSocketAckAndResultRouteToRegistrationOwner(t *testing.T) {
 }
 
 func TestControlSocketClosesOnAuthorityOrSessionLoss(t *testing.T) {
-	for _, loss := range []string{"login", "session"} {
+	for _, loss := range []string{"login", "session", "deadline"} {
 		t.Run(loss, func(t *testing.T) {
 			f := newControlSocketFixture(t)
-			conn, _, err := f.dial(t, f.mint(t, controlInstallation), nil) //nolint:bodyclose // dial registers t.Cleanup to close the response body
+			identity := f.identity(7, "profile-7")
+			if loss == "deadline" {
+				// Authority stays valid; only the access expiry ends the socket.
+				identity.AccessExpiresAt = time.Now().Add(time.Second)
+			}
+			ticket, _, err := f.handler.Mint(t.Context(), identity, f.session.ID, controlInstallation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, _, err := f.dial(t, ticket, nil) //nolint:bodyclose // dial registers t.Cleanup to close the response body
 			if err != nil {
 				t.Fatal(err)
 			}
 			f.hello(t, conn)
-			if loss == "login" {
+			switch loss {
+			case "login":
 				f.invalid.Store(true)
-			} else if err := f.manager.StopSession(f.session.ID); err != nil {
-				t.Fatal(err)
+			case "session":
+				if err := f.manager.StopSession(f.session.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := conn.ReadMessage(); err == nil {
-				t.Fatal("connection survived authority loss")
+			// A read timeout means the server never closed the socket.
+			var netErr net.Error
+			if _, _, err := conn.ReadMessage(); err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+				t.Fatalf("connection survived authority loss: %v", err)
 			}
-			if loss == "login" {
+			if loss != "session" {
 				waitForCondition(t, func() bool {
 					s, err := f.manager.GetSession(f.session.ID)
 					return err == nil && !s.HasRealtimeConnection
@@ -401,5 +427,87 @@ func TestControlSocketTicketStoreBoundsAndValidation(t *testing.T) {
 	}
 	if _, err := store.Consume(ctx, value); !errors.Is(err, evt.ErrSocketTicket) {
 		t.Fatal("credential consumed twice")
+	}
+}
+
+// failingAttemptStore reads no attempt: the durable store is unreachable.
+type failingAttemptStore struct{ playback.PlanStoreV3 }
+
+func (failingAttemptStore) GetAttemptIdentity(context.Context, string) (*playback.AttemptIdentityV3, error) {
+	return nil, errors.New("store unreachable")
+}
+
+func (failingAttemptStore) GetAttemptPlanIdentity(context.Context, string, string) (*playback.AttemptPlanIdentityV3, error) {
+	return nil, errors.New("store unreachable")
+}
+
+func (failingAttemptStore) GetAttemptPlanIdentityByPlaybackAttemptID(context.Context, string, string) (*playback.AttemptPlanIdentityV3, error) {
+	return nil, errors.New("store unreachable")
+}
+
+// A restart empties the in-memory session map. A mint that misses there reads
+// the durable attempt, so the client can tell a session that will be rebuilt
+// from one that ended for good, and only the owner is told which.
+func TestControlSocketMintReadsTheDurableAttemptOnAMemoryMiss(t *testing.T) {
+	f := newControlSocketFixture(t)
+	ctx := t.Context()
+	store := playback.NewMemoryPlanStoreV3()
+	f.pb.PlanStoreV3 = store
+	save := func(sessionID, stopID string, features ...string) {
+		t.Helper()
+		record := playback.AttemptRecordV3{PlaybackAttemptID: "attempt-" + sessionID, SessionID: sessionID, UserID: 7, ProfileID: "profile-7", ExpiresAt: time.Now().Add(time.Hour),
+			NormalizedRequest: playback.StartRequestV3{ClientFeatures: features}}
+		if err := store.SaveAttempt(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+		if stopID != "" {
+			if _, _, err := store.StopAttempt(ctx, sessionID, stopID, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	liveID, endedID, absentID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	pausedID, legacyPausedID := uuid.NewString(), uuid.NewString()
+	save(liveID, "")
+	save(endedID, uuid.NewString(), playback.FeaturePausedTimeoutV3)
+	save(pausedID, pausedTimeoutStopID(pausedID), playback.FeaturePausedTimeoutV3)
+	save(legacyPausedID, pausedTimeoutStopID(legacyPausedID))
+
+	for name, tc := range map[string]struct {
+		identity evt.SocketIdentity
+		session  string
+		want     error
+	}{
+		"ended attempt is gone for good":       {f.identity(7, "profile-7"), endedID, ErrPlaybackControlSocketSessionEnded},
+		"paused timeout says why":              {f.identity(7, "profile-7"), pausedID, ErrPlaybackControlSocketPausedTimeout},
+		"paused timeout without the feature":   {f.identity(7, "profile-7"), legacyPausedID, ErrPlaybackControlSocketSessionEnded},
+		"live attempt is not rebuilt here yet": {f.identity(7, "profile-7"), liveID, ErrPlaybackControlSocketSessionResuming},
+		"no attempt stays not found":           {f.identity(7, "profile-7"), absentID, playback.ErrSessionNotFound},
+		"other account sees not found":         {f.identity(8, "profile-7"), endedID, playback.ErrSessionNotFound},
+		"other profile sees not found":         {f.identity(7, "profile-8"), liveID, playback.ErrSessionNotFound},
+	} {
+		if _, _, err := f.handler.Mint(ctx, tc.identity, tc.session, controlInstallation); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+		}
+	}
+
+	// An unreadable store is a retryable outage, not a verdict on the session.
+	// An id that is not a UUID never reaches the store: a durable one would
+	// fail the query instead of missing.
+	f.pb.PlanStoreV3 = failingAttemptStore{store}
+	if _, _, err := f.handler.Mint(ctx, f.identity(7, "profile-7"), liveID, ""); !errors.Is(err, ErrPlaybackControlSocketUnavailable) {
+		t.Fatalf("store failure err = %v", err)
+	}
+	for _, malformed := range []string{
+		"not-a-uuid",
+		"x" + liveID + "x",
+		"{" + liveID + "}",
+		"urn:uuid:" + liveID,
+		strings.ReplaceAll(liveID, "-", ""),
+		strings.ToUpper(liveID),
+	} {
+		if _, _, err := f.handler.Mint(ctx, f.identity(7, "profile-7"), malformed, ""); !errors.Is(err, playback.ErrSessionNotFound) {
+			t.Fatalf("malformed id %q err = %v", malformed, err)
+		}
 	}
 }

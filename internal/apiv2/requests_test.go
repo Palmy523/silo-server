@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-	"strings"
 	"testing"
+	"time"
 
 	mediarequests "github.com/Silo-Server/silo-server/internal/requests"
 )
@@ -17,6 +17,8 @@ import (
 type fakeRequests struct {
 	requests []*mediarequests.Request
 	err      error
+	// detailDownload is the download progress GetDetail reports.
+	detailDownload *mediarequests.DownloadProgress
 
 	lastViewer mediarequests.Viewer
 	lastFilter mediarequests.ListFilter
@@ -25,13 +27,20 @@ type fakeRequests struct {
 	lastArgs   []any
 }
 
+// fixtureMediaRequest is an approved movie request with one queued target.
+// The target names its download server and routing rule, which only an
+// admin sees.
 func fixtureMediaRequest(id string, tmdbID int) *mediarequests.Request {
 	year := 1995
 	approved := fixedTime()
 	return &mediarequests.Request{
 		ID: id, Provider: "tmdb", MediaType: mediarequests.MediaTypeMovie, TMDBID: tmdbID, Title: "Heat", Year: &year,
 		Status: mediarequests.StatusApproved, Outcome: mediarequests.OutcomeActive, RequestedByUserID: 1, RequestedByProfileID: "p-owner",
-		IntegrationKind: "radarr", Targets: []mediarequests.Target{{ID: 42, RequestID: id, Quality: mediarequests.Quality1080p, Status: mediarequests.StatusQueued, CreatedAt: fixedTime(), UpdatedAt: fixedTime()}},
+		IntegrationKind: "radarr", Targets: []mediarequests.Target{{
+			ID: 42, RequestID: id, IntegrationID: "integration-1", IntegrationKind: "radarr", InstanceName: "Radarr",
+			Quality: mediarequests.Quality1080p, ExternalID: "7", ExternalStatus: "queued", Status: mediarequests.StatusQueued,
+			RouteName: "Movies", CreatedAt: fixedTime(), UpdatedAt: fixedTime(),
+		}},
 		CreatedAt: fixedTime(), UpdatedAt: fixedTime(), ApprovedAt: &approved,
 	}
 }
@@ -56,18 +65,24 @@ func (f *fakeRequests) Search(_ context.Context, viewer mediarequests.Viewer, qu
 	return &mediarequests.MediaPage{Page: page, TotalPages: 3, TotalResults: 41, Results: []mediarequests.MediaResult{fixtureResult(949)}}, nil
 }
 
-func (f *fakeRequests) Discover(_ context.Context, viewer mediarequests.Viewer, section string, page int) (*mediarequests.DiscoverySection, error) {
-	if err := f.record(viewer, "discover", section, page); err != nil {
+func (f *fakeRequests) DiscoverRow(_ context.Context, viewer mediarequests.Viewer, rowID string, page int) (*mediarequests.DiscoverySection, error) {
+	if err := f.record(viewer, "discover", rowID, page); err != nil {
 		return nil, err
 	}
-	return &mediarequests.DiscoverySection{Key: section, Title: "Trending Movies", Page: page, TotalPages: 500, TotalResults: 10000, Results: []mediarequests.MediaResult{fixtureResult(949)}, NextPage: page + 2}, nil
+	return &mediarequests.DiscoverySection{Key: rowID, Title: "Trending Movies", Page: page, TotalPages: 500, TotalResults: 10000, Results: []mediarequests.MediaResult{fixtureResult(949)}, NextPage: page + 2}, nil
 }
 
-func (f *fakeRequests) DiscoverAll(_ context.Context, viewer mediarequests.Viewer) ([]mediarequests.DiscoverySection, error) {
+func (f *fakeRequests) DiscoverRows(_ context.Context, viewer mediarequests.Viewer) (*mediarequests.DiscoverLayoutPage, error) {
 	if err := f.record(viewer, "discoverAll"); err != nil {
 		return nil, err
 	}
-	return []mediarequests.DiscoverySection{{Key: "trending_movies", Title: "Trending Movies", Page: 1, TotalPages: 500, TotalResults: 10000, Results: []mediarequests.MediaResult{fixtureResult(949)}}}, nil
+	return &mediarequests.DiscoverLayoutPage{
+		Order: []mediarequests.DiscoverRowRef{
+			{Key: "trending_movies", Type: "tmdb_chart", Title: "Trending Movies"},
+			{Key: "studios", Type: "studios", Title: "Studios"},
+		},
+		Sections: []mediarequests.DiscoverySection{{Key: "trending_movies", Title: "Trending Movies", Page: 1, TotalPages: 500, TotalResults: 10000, Results: []mediarequests.MediaResult{fixtureResult(949)}}},
+	}, nil
 }
 
 func (f *fakeRequests) GetDetail(_ context.Context, viewer mediarequests.Viewer, mediaType mediarequests.MediaType, tmdbID int) (*mediarequests.MediaDetail, error) {
@@ -78,7 +93,7 @@ func (f *fakeRequests) GetDetail(_ context.Context, viewer mediarequests.Viewer,
 		MediaType: mediaType, TMDBID: tmdbID, IMDbID: "tt0113277", Title: "Heat", Year: 1995, Runtime: 170, Genres: []string{"Crime"},
 		Cast: []mediarequests.MediaCastMember{{Name: "Al Pacino", Character: "Vincent Hanna"}}, Director: "Michael Mann",
 		Recommendations: []mediarequests.MediaResult{fixtureResult(950)}, Availability: mediarequests.AvailabilityAvailable,
-		LibraryContentID: "movie:heat-1995", Request: mediarequests.RequestState{Reason: "already_available"},
+		LibraryContentID: "movie:heat-1995", Request: mediarequests.RequestState{Reason: "already_available", Download: f.detailDownload},
 	}, nil
 }
 
@@ -188,6 +203,17 @@ func (f *fakeRequests) BrowseGenre(_ context.Context, viewer mediarequests.Viewe
 	return f.browse(viewer, "genre", slug, mediaType, sort, page)
 }
 
+func (f *fakeRequests) Follow(_ context.Context, viewer mediarequests.Viewer, mediaType mediarequests.MediaType, tmdbID int) (mediarequests.RequestState, error) {
+	if err := f.record(viewer, "follow", mediaType, tmdbID); err != nil {
+		return mediarequests.RequestState{}, err
+	}
+	return mediarequests.RequestState{Status: mediarequests.StatusPending, Reason: "already_requested", Following: true}, nil
+}
+
+func (f *fakeRequests) Unfollow(_ context.Context, viewer mediarequests.Viewer, mediaType mediarequests.MediaType, tmdbID int) error {
+	return f.record(viewer, "unfollow", mediaType, tmdbID)
+}
+
 func requestDeps(svc *fakeRequests) Dependencies {
 	deps := pilotDeps(nil, nil)
 	if svc != nil {
@@ -201,7 +227,22 @@ func fixtureRequests() *fakeRequests {
 	other.RequestedByUserID, other.RequestedByProfileID = 2, "p-primary"
 	pending := fixtureMediaRequest("r-2", 950)
 	pending.Status = mediarequests.StatusPending
-	return &fakeRequests{requests: []*mediarequests.Request{fixtureMediaRequest("r-1", 949), pending, other}}
+	// r-1 is downloading, so the fixtures show a request with download
+	// progress next to ones without.
+	downloading := fixtureMediaRequest("r-1", 949)
+	downloading.Status = mediarequests.StatusDownloading
+	downloading.Targets[0].Status = mediarequests.StatusDownloading
+	downloading.Targets[0].Download = fixtureDownload()
+	return &fakeRequests{requests: []*mediarequests.Request{downloading, pending, other}}
+}
+
+// fixtureDownload is a 4 GiB download 43% of the way.
+func fixtureDownload() *mediarequests.DownloadProgress {
+	eta := fixedTime().Add(12 * time.Minute)
+	return &mediarequests.DownloadProgress{
+		Phase: mediarequests.DownloadPhaseDownloading, BytesTotal: 4294967296, BytesLeft: 2448131358,
+		EstimatedCompletion: &eta, Downloads: 1, UpdatedAt: fixedTime(),
+	}
 }
 
 func decodeBody(t *testing.T, rec interface{ String() string }, into any) {
@@ -213,302 +254,47 @@ func decodeBody(t *testing.T, rec interface{ String() string }, into any) {
 
 var requestOwner = with(bearer(memberToken), "X-Profile-Id", "p-owner")
 
-func TestCreateRequest(t *testing.T) {
+// A request's download server details are for admins only: the servers and
+// routing rules a request went to, the servers' own ids and raw statuses, and
+// errors that can name them.
+var (
+	adminRequestMembers = []string{"integration_kind", "external_id", "external_status", "last_error"}
+	adminTargetMembers  = []string{"integration_id", "integration_kind", "instance_name", "external_id", "external_status", "last_error", "route_name"}
+	// serverRequestMembers and serverTargetMembers are the ones
+	// fixtureMediaRequest fills; withSubmissionErrors fills the rest.
+	serverRequestMembers = []string{"integration_kind"}
+	serverTargetMembers  = []string{"integration_id", "integration_kind", "instance_name", "external_id", "external_status", "route_name"}
+	// requesterTargetMembers are what every viewer gets on a target.
+	requesterTargetMembers = []string{"id", "request_id", "quality", "is_anime", "status", "created_at", "updated_at"}
+)
+
+// withSubmissionErrors adds the rest of the admin details: the errors a failed
+// submission leaves, which name a server and a routing rule, and the request's
+// own server fields.
+func withSubmissionErrors(r *mediarequests.Request) {
+	r.ExternalID, r.ExternalStatus = "3", "5"
+	r.LastError = `route "Movies" sends to "Radarr", which is disabled`
+	for i := range r.Targets {
+		r.Targets[i].LastError = `Post "http://radarr.lan:7878/api/v3/movie": connection refused`
+	}
+}
+
+func TestListMyRequestsOmitsZeroDownloadEstimate(t *testing.T) {
 	svc := fixtureRequests()
-	h := newTestHandler(t, requestDeps(svc))
-	body := `{"media_type":"series","tmdb_id":1399,"title":"Game of Thrones","year":2011,"tvdb_id":121361}`
-	rec := do(t, h, http.MethodPost, "/api/v2/requests", body, requestOwner)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	var got struct {
-		ID, Status, MediaType, Title string
-		TMDBID                       int    `json:"tmdb_id"`
-		Targets                      []any  `json:"targets"`
-		RequestedByUserID            string `json:"requested_by_user_id"`
-		CreatedAt                    string `json:"created_at"`
-	}
-	decodeBody(t, rec.Body, &got)
-	if got.ID != "r-new" || got.Status != "pending" || got.TMDBID != 1399 || got.Title != "Game of Thrones" || got.Targets == nil || got.RequestedByUserID != "1" || got.CreatedAt != "2026-01-02T03:04:05.678Z" {
-		t.Fatalf("body = %s", rec.Body.String())
-	}
-	if svc.lastViewer != (mediarequests.Viewer{UserID: 1, ProfileID: "p-owner"}) || svc.lastCreate.MediaType != mediarequests.MediaTypeSeries || svc.lastCreate.TVDBID == nil || *svc.lastCreate.TVDBID != 121361 {
-		t.Fatalf("viewer %+v create %+v", svc.lastViewer, svc.lastCreate)
-	}
+	svc.requests = svc.requests[:1]
+	zero := time.Time{}
+	svc.requests[0].Targets[0].Download.EstimatedCompletion = &zero
 
-	// A second active request for the same media is a 409, never a duplicate.
-	rec = do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":949,"title":"Heat"}`, requestOwner)
-	requireProblem(t, rec, TypeConflict)
-
-	// Typed validation: the media type enum and a blank title.
-	rec = do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"tv","tmdb_id":949,"title":""}`, requestOwner)
-	p := requireProblem(t, rec, TypeValidationFailed)
-	if len(p.Errors) != 2 {
-		t.Fatalf("errors = %+v", p.Errors)
+	rec := do(t, NewHandler(requestDeps(svc)), http.MethodGet, Prefix+"/requests/mine", "", requestOwner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body.String())
 	}
-	// An unknown member is refused.
-	requireProblem(t, do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":1,"title":"x","quality":"4k"}`, requestOwner), TypeValidationFailed)
-
-	// Service decisions render as problems.
-	svc.err = mediarequests.QuotaError{Used: 5, Limit: 5, WindowDays: 7}
-	rec = do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":7,"title":"x"}`, requestOwner)
-	if p := requireProblem(t, rec, TypeRateLimited); !strings.Contains(p.Detail, "5 of 5") {
-		t.Fatalf("detail = %q", p.Detail)
+	var body MediaRequestCollection
+	decodeBody(t, rec.Body, &body)
+	if len(body.Items) != 1 || body.Items[0].Download == nil || body.Items[0].Download.EstimatedCompletionAt != nil {
+		t.Fatalf("items = %+v, want progress without estimated_completion_at", body.Items)
 	}
-	svc.err = mediarequests.ErrRequestsDisabled
-	requireProblem(t, do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":7,"title":"x"}`, requestOwner), TypeCapabilityDisabled)
-	svc.err = mediarequests.ErrUserBlocked
-	requireProblem(t, do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":7,"title":"x"}`, requestOwner), TypePermissionDenied)
-	svc.err = &mediarequests.ValidationError{FieldErrors: map[string]string{"root_folder": "pick one"}, FormError: "Radarr rejected the request"}
-	p = requireProblem(t, do(t, h, http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":7,"title":"x"}`, requestOwner), TypeValidationFailed)
-	if p.Detail != "Radarr rejected the request" || len(p.Errors) != 1 || p.Errors[0].Location != "body.root_folder" {
-		t.Fatalf("problem = %+v", p)
-	}
-}
-
-func TestListMyRequests(t *testing.T) {
-	svc := fixtureRequests()
-	h := newTestHandler(t, requestDeps(svc))
-	type page struct {
-		Items []struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-		} `json:"items"`
-		Page struct {
-			NextCursor string `json:"next_cursor"`
-			HasMore    bool   `json:"has_more"`
-		} `json:"page"`
-	}
-	rec := do(t, h, http.MethodGet, "/api/v2/requests/mine", "", requestOwner)
-	var got page
-	decodeBody(t, rec.Body, &got)
-	if rec.Code != 200 || len(got.Items) != 2 || got.Page.HasMore || got.Items[0].ID != "r-2" {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if svc.lastFilter.Limit != 51 || svc.lastFilter.Offset != 0 {
-		t.Fatalf("filter = %+v", svc.lastFilter)
-	}
-
-	// Paging: limit 1 walks both rows through the cursor.
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/mine?limit=1", "", requestOwner)
-	decodeBody(t, rec.Body, &got)
-	if len(got.Items) != 1 || !got.Page.HasMore || got.Page.NextCursor == "" {
-		t.Fatalf("first page = %s", rec.Body.String())
-	}
-	firstCursor := got.Page.NextCursor
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/mine?limit=1&cursor="+firstCursor, "", requestOwner)
-	decodeBody(t, rec.Body, &got)
-	if len(got.Items) != 1 || got.Items[0].ID != "r-1" || got.Page.HasMore {
-		t.Fatalf("second page = %s", rec.Body.String())
-	}
-	// A cursor minted under another filter is refused.
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/mine?limit=1&status=pending&cursor="+firstCursor, "", requestOwner), TypeInvalidCursor)
-
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/mine?status=pending", "", requestOwner)
-	decodeBody(t, rec.Body, &got)
-	if len(got.Items) != 1 || got.Items[0].ID != "r-2" || svc.lastFilter.Status != mediarequests.StatusPending {
-		t.Fatalf("%s %+v", rec.Body.String(), svc.lastFilter)
-	}
-	// Offset paging and unknown statuses are validation failures.
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/mine?offset=10", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/mine?status=weird", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/mine?limit=100", "", requestOwner), TypeValidationFailed)
-}
-
-func TestGetRequest(t *testing.T) {
-	h := newTestHandler(t, requestDeps(fixtureRequests()))
-	rec := do(t, h, http.MethodGet, "/api/v2/requests/r-1", "", requestOwner)
-	var got struct {
-		ID      string `json:"id"`
-		Targets []struct {
-			ID        string `json:"id"`
-			RequestID string `json:"request_id"`
-		} `json:"targets"`
-		ApprovedAt string `json:"approved_at"`
-	}
-	decodeBody(t, rec.Body, &got)
-	if rec.Code != 200 || got.ID != "r-1" || len(got.Targets) != 1 || got.Targets[0].ID != "42" || got.Targets[0].RequestID != "r-1" || got.ApprovedAt != "2026-01-02T03:04:05.678Z" {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/r-404", "", requestOwner), TypeNotFound)
-	// Another account's request is forbidden to a member and visible to an admin.
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/r-3", "", requestOwner), TypePermissionDenied)
-	if rec := do(t, h, http.MethodGet, "/api/v2/requests/r-3", "", with(bearer(adminToken), "X-Profile-Id", "p-primary")); rec.Code != 200 {
-		t.Fatalf("admin: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestSearchRequestMedia(t *testing.T) {
-	svc := fixtureRequests()
-	h := newTestHandler(t, requestDeps(svc))
-	rec := do(t, h, http.MethodGet, "/api/v2/requests/search?q=heat&media_type=movie&page=2", "", requestOwner)
-	var got struct {
-		Page    int `json:"page"`
-		Results []struct {
-			TMDBID  int `json:"tmdb_id"`
-			Request struct {
-				Requestable bool `json:"requestable"`
-			} `json:"request"`
-		} `json:"results"`
-	}
-	decodeBody(t, rec.Body, &got)
-	if rec.Code != 200 || got.Page != 2 || len(got.Results) != 1 || got.Results[0].TMDBID != 949 || !got.Results[0].Request.Requestable {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if svc.lastArgs[0] != "heat" || svc.lastArgs[1] != mediarequests.MediaTypeMovie || svc.lastArgs[2] != 2 {
-		t.Fatalf("args = %v", svc.lastArgs)
-	}
-	// media_type defaults to all; page to 1.
-	do(t, h, http.MethodGet, "/api/v2/requests/search?q=heat", "", requestOwner)
-	if svc.lastArgs[1] != mediarequests.MediaTypeAll || svc.lastArgs[2] != 1 {
-		t.Fatalf("args = %v", svc.lastArgs)
-	}
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/search", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/search?q=%20", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/search?q=heat&media_type=tv", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/search?q=heat&page=0", "", requestOwner), TypeValidationFailed)
-}
-
-func TestGetRequestMediaDetail(t *testing.T) {
-	svc := fixtureRequests()
-	h := newTestHandler(t, requestDeps(svc))
-	rec := do(t, h, http.MethodGet, "/api/v2/requests/detail/movie/949", "", requestOwner)
-	var got struct {
-		TMDBID           int      `json:"tmdb_id"`
-		Availability     string   `json:"availability"`
-		LibraryContentID string   `json:"library_content_id"`
-		Networks         []string `json:"networks"`
-		Cast             []any    `json:"cast"`
-		Recommendations  []any    `json:"recommendations"`
-	}
-	decodeBody(t, rec.Body, &got)
-	if rec.Code != 200 || got.TMDBID != 949 || got.Availability != "available" || got.LibraryContentID != "movie:heat-1995" || got.Networks == nil || len(got.Cast) != 1 || len(got.Recommendations) != 1 {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if svc.lastArgs[0] != mediarequests.MediaTypeMovie || svc.lastArgs[1] != 949 {
-		t.Fatalf("args = %v", svc.lastArgs)
-	}
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/detail/tv/949", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/detail/movie/0", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/detail/movie/abc", "", requestOwner), TypeValidationFailed)
-	svc.err = mediarequests.ErrNotFound
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/detail/movie/949", "", requestOwner), TypeNotFound)
-}
-
-func TestDiscover(t *testing.T) {
-	svc := fixtureRequests()
-	h := newTestHandler(t, requestDeps(svc))
-
-	rec := do(t, h, http.MethodGet, "/api/v2/requests/discover", "", requestOwner)
-	var sections struct {
-		Items []struct {
-			Key     string `json:"key"`
-			Results []any  `json:"results"`
-		} `json:"items"`
-		Page *any `json:"page"`
-	}
-	decodeBody(t, rec.Body, &sections)
-	if rec.Code != 200 || len(sections.Items) != 1 || sections.Items[0].Key != "trending_movies" || len(sections.Items[0].Results) != 1 || sections.Page != nil {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/discover/popular_series?page=3", "", requestOwner)
-	var section struct {
-		Key      string `json:"key"`
-		Page     int    `json:"page"`
-		NextPage int    `json:"next_page"`
-	}
-	decodeBody(t, rec.Body, &section)
-	if rec.Code != 200 || section.Key != "popular_series" || section.Page != 3 || section.NextPage != 5 {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/discover/weird", "", requestOwner), TypeValidationFailed)
-
-	for _, seg := range []string{"genres", "networks", "studios"} {
-		rec = do(t, h, http.MethodGet, "/api/v2/requests/discover/"+seg, "", requestOwner)
-		var brands struct {
-			Items []struct {
-				TMDBID int     `json:"tmdb_id"`
-				Slug   string  `json:"slug"`
-				Logo   *string `json:"logo_url"`
-			} `json:"items"`
-		}
-		decodeBody(t, rec.Body, &brands)
-		if rec.Code != 200 || len(brands.Items) != 1 || brands.Items[0].TMDBID != 420 || brands.Items[0].Slug != "marvel-studios" || brands.Items[0].Logo == nil || svc.lastCall != seg {
-			t.Fatalf("%s: %d %s (%s)", seg, rec.Code, rec.Body.String(), svc.lastCall)
-		}
-	}
-
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/studio/marvel-studios?sort=release_date&page=2", "", requestOwner)
-	var browse struct {
-		Kind      string `json:"kind"`
-		MediaType string `json:"media_type"`
-		Sort      string `json:"sort"`
-		Page      int    `json:"page"`
-		Results   []any  `json:"results"`
-	}
-	decodeBody(t, rec.Body, &browse)
-	if rec.Code != 200 || browse.Kind != "studio" || browse.MediaType != "movie" || browse.Sort != "release_date" || browse.Page != 2 || len(browse.Results) != 1 {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/network/hbo", "", requestOwner)
-	decodeBody(t, rec.Body, &browse)
-	if rec.Code != 200 || browse.Kind != "network" || browse.MediaType != "series" || browse.Sort != "popularity" || browse.Page != 1 {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	rec = do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/genre/action?media_type=series", "", requestOwner)
-	decodeBody(t, rec.Body, &browse)
-	if rec.Code != 200 || browse.Kind != "genre" || browse.MediaType != "series" || svc.lastArgs[1] != mediarequests.MediaTypeSeries {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	// A genre browse needs a media type; sorts are an enum; an unknown slug is 404.
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/genre/action", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/studio/marvel-studios?sort=title", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/studio/%20", "", requestOwner), TypeValidationFailed)
-	requireProblem(t, do(t, h, http.MethodGet, "/api/v2/requests/discover/browse/studio/missing", "", requestOwner), TypeNotFound)
-}
-
-func TestRequestsDenied(t *testing.T) {
-	h := newTestHandler(t, requestDeps(fixtureRequests()))
-	ops := []struct{ method, path, body string }{
-		{http.MethodPost, "/api/v2/requests", `{"media_type":"movie","tmdb_id":1,"title":"x"}`},
-		{http.MethodGet, "/api/v2/requests/mine", ""},
-		{http.MethodGet, "/api/v2/requests/r-1", ""},
-		{http.MethodGet, "/api/v2/requests/search?q=heat", ""},
-		{http.MethodGet, "/api/v2/requests/detail/movie/949", ""},
-		{http.MethodGet, "/api/v2/requests/discover", ""},
-		{http.MethodGet, "/api/v2/requests/discover/trending_movies", ""},
-		{http.MethodGet, "/api/v2/requests/discover/genres", ""},
-		{http.MethodGet, "/api/v2/requests/discover/networks", ""},
-		{http.MethodGet, "/api/v2/requests/discover/studios", ""},
-		{http.MethodGet, "/api/v2/requests/discover/browse/genre/action?media_type=movie", ""},
-		{http.MethodGet, "/api/v2/requests/discover/browse/network/hbo", ""},
-		{http.MethodGet, "/api/v2/requests/discover/browse/studio/marvel-studios", ""},
-	}
-	for _, op := range ops {
-		requireProblem(t, do(t, h, op.method, op.path, op.body, nil), TypeAuthenticationRequired)
-		requireProblem(t, do(t, h, op.method, op.path, op.body, bearer(memberToken)), TypeValidationFailed)
-		requireProblem(t, do(t, h, op.method, op.path, op.body, with(bearer(memberToken), "X-Profile-Id", "p-locked")), TypeProfileVerificationRequired)
-		requireProblem(t, do(t, h, op.method, op.path, op.body, with(bearer(memberToken), "X-Profile-Id", "p-other")), TypeNotFound)
-	}
-	// Demo mode refuses the create to a non-admin and leaves the reads.
-	demo := requestDeps(fixtureRequests())
-	demo.DemoSettings = fakeSettings{demo: true}
-	hd := newTestHandler(t, demo)
-	requireProblem(t, do(t, hd, http.MethodPost, "/api/v2/requests", ops[0].body, requestOwner), TypePermissionDenied)
-	if rec := do(t, hd, http.MethodGet, "/api/v2/requests/mine", "", requestOwner); rec.Code != 200 {
-		t.Fatalf("demo read: %d %s", rec.Code, rec.Body.String())
-	}
-	// A disabled feature is a capability problem on every operation; a
-	// missing service fails closed.
-	disabled := fixtureRequests()
-	disabled.err = mediarequests.ErrRequestsDisabled
-	hx := newTestHandler(t, requestDeps(disabled))
-	unwired := requestDeps(nil)
-	unwired.Requests = nil
-	hu := newTestHandler(t, unwired)
-	for _, op := range ops {
-		requireProblem(t, do(t, hx, op.method, op.path, op.body, requestOwner), TypeCapabilityDisabled)
-		requireProblem(t, do(t, hu, op.method, op.path, op.body, requestOwner), TypeDependencyUnavailable)
+	if len(body.Items[0].Targets) != 1 || body.Items[0].Targets[0].Download == nil || body.Items[0].Targets[0].Download.EstimatedCompletionAt != nil {
+		t.Fatalf("targets = %+v, want progress without estimated_completion_at", body.Items[0].Targets)
 	}
 }

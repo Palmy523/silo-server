@@ -14,33 +14,58 @@ type AdminDashboardInsightsService interface {
 	ReadAdminDownloadsStats(context.Context, int, bool) (*handlers.AdminDownloadsStats, error)
 }
 type AdminDashboardWindowInput struct {
-	Hours   int  `query:"hours" minimum:"1" maximum:"744" default:"24"`
-	Refresh bool `query:"refresh" default:"false" doc:"Invalidate the cached aggregate before reading."`
+	Hours   int  `query:"hours" minimum:"1" maximum:"744" default:"24" doc:"Window length in hours (1 to 744, up to 31 days)."`
+	Refresh bool `query:"refresh" default:"false" doc:"Invalidate the cached aggregate before reading; ignored for scoped API keys."`
 }
 type AdminDashboardTopInput struct {
 	Days    int  `query:"days" minimum:"1" maximum:"30" default:"7"`
 	Limit   int  `query:"limit" minimum:"1" maximum:"25" default:"10"`
-	Refresh bool `query:"refresh" default:"false"`
+	Refresh bool `query:"refresh" default:"false" doc:"Invalidate the cached aggregate before reading; ignored for scoped API keys."`
 }
 type AdminDashboardDownloadsInput struct {
 	Limit   int  `query:"limit" minimum:"1" maximum:"25" default:"10"`
-	Refresh bool `query:"refresh" default:"false"`
+	Refresh bool `query:"refresh" default:"false" doc:"Invalidate the cached aggregate before reading; ignored for scoped API keys."`
 }
+
+// cacheRefresh honors a refresh request from administrators only. A scoped API
+// key reads the shared cached aggregate, so a monitoring tool polling these
+// reads cannot force the aggregate queries on every call.
+func cacheRefresh(ctx context.Context, requested bool) bool {
+	return requested && !scopedAPIKey(ctx)
+}
+
 type AdminDashboardTimeseriesPoint struct {
-	T                  Instant `json:"t"`
-	Streams            int64   `json:"streams"`
-	Direct             int64   `json:"direct"`
-	Remux              int64   `json:"remux"`
-	Transcode          int64   `json:"transcode"`
-	EgressKbps         int64   `json:"egress_kbps"`
-	DownloadEgressKbps int64   `json:"download_egress_kbps"`
+	T                  Instant                       `json:"t" doc:"Start of the bucket in UTC."`
+	Streams            int64                         `json:"streams" doc:"Peak concurrent playback sessions in the bucket."`
+	Direct             int64                         `json:"direct" doc:"Peak direct-play sessions in the bucket; taken independently of streams and may come from a different minute. Use streams_by_method to stack methods."`
+	Remux              int64                         `json:"remux" doc:"Peak remux sessions in the bucket; taken independently of streams. Use streams_by_method to stack methods."`
+	Transcode          int64                         `json:"transcode" doc:"Peak transcode sessions in the bucket; taken independently of streams. Use streams_by_method to stack methods."`
+	EgressKbps         int64                         `json:"egress_kbps" doc:"Peak viewer-facing Silo egress in kbps for the bucket, summing API stream telemetry and enabled healthy stream nodes with internal relay hops excluded."`
+	DownloadEgressKbps int64                         `json:"download_egress_kbps" doc:"Peak API file-transfer egress subset in kbps (offline and direct downloads, ebook/audiobook fetches, theme audio, bandwidth probes). Proxy nodes do not split downloads out. Past a 2-hour window this peak can come from a different minute than egress_kbps, so do not subtract them to derive playback rate."`
+	EgressBySource     map[string]int64              `json:"egress_by_source" doc:"egress_kbps split by egress_sources key, from the bucket's peak-egress minute. Egress no listed source accounts for, such as minutes sampled before per-source rows existed, is egress_kbps minus the sum of these values."`
+	StreamsByMethod    AdminDashboardStreamsByMethod `json:"streams_by_method" doc:"streams split by play method, from the bucket's peak-streams minute, so the parts add up to no more than streams and can be stacked. direct, remux and transcode on the point are each their own peak and may come from different minutes. Sessions with any other play method are streams minus the sum of these values."`
+}
+type AdminDashboardStreamsByMethod struct {
+	Direct    int64 `json:"direct" doc:"Direct-play sessions during the bucket's peak-streams minute."`
+	Remux     int64 `json:"remux" doc:"Remux sessions during the bucket's peak-streams minute."`
+	Transcode int64 `json:"transcode" doc:"Transcode sessions during the bucket's peak-streams minute."`
+}
+type AdminDashboardEgressSource struct {
+	Key         string `json:"key" doc:"The key used in a point's egress_by_source: \"api\" or \"node:<node_id>\"."`
+	Kind        string `json:"kind" enum:"api,node" doc:"api is every API server process together; node is one stream node."`
+	NodeID      *ID    `json:"node_id,omitempty" doc:"The stream node, for kind node."`
+	Name        string `json:"name" doc:"Display name. A node deleted since it was sampled is named \"Removed node <id>\"."`
+	EgressBytes int64  `json:"egress_bytes" doc:"Data this source served over the whole window, integrated from every sampled minute like the window's egress_bytes. Rank sources by this rather than by the per-point split, which shows only each bucket's peak minute."`
 }
 type AdminDashboardTimeseries struct {
-	ResolutionSeconds int                             `json:"resolution_seconds"`
-	From              Instant                         `json:"from"`
-	To                Instant                         `json:"to"`
-	OldestSampleAt    NullableInstant                 `json:"oldest_sample_at"`
-	Points            []AdminDashboardTimeseriesPoint `json:"points"`
+	ResolutionSeconds   int                             `json:"resolution_seconds" doc:"Bucket width in seconds chosen for the requested window (60 for <=2h, 300 for <=48h, 1800 for <=336h, 7200 wider)."`
+	From                Instant                         `json:"from" doc:"Start of the requested window in UTC."`
+	To                  Instant                         `json:"to" doc:"End of the requested window in UTC."`
+	OldestSampleAt      NullableInstant                 `json:"oldest_sample_at" doc:"Timestamp of the oldest retained minute sample, or null until the first sample is written."`
+	EgressBytes         int64                           `json:"egress_bytes" doc:"Total viewer-facing egress served over the window in bytes, integrated from every sampled minute rather than from peak-per-bucket points."`
+	DownloadEgressBytes int64                           `json:"download_egress_bytes" doc:"Total API file-transfer egress over the window in bytes, integrated from every sampled minute; subset of egress_bytes."`
+	EgressSources       []AdminDashboardEgressSource    `json:"egress_sources" doc:"Every source with samples in the window, which covers every key a point's egress_by_source uses; the API source first, then nodes by name."`
+	Points              []AdminDashboardTimeseriesPoint `json:"points" doc:"Sampled buckets in ascending time order; buckets with no sample are omitted rather than zero-filled. Wider buckets report per-column peak minutes."`
 }
 type AdminDashboardTimeseriesOutput struct{ Body AdminDashboardTimeseries }
 type AdminDashboardPlaybackBucket struct {
@@ -107,16 +132,23 @@ func registerAdminDashboardInsights(reg *Registry) {
 		if reg.deps.AdminDashboardInsights == nil {
 			return nil, unavailable("dashboard statistics")
 		}
-		s, err := reg.deps.AdminDashboardInsights.ReadAdminTimeseries(ctx, in.Hours, in.Refresh)
+		s, err := reg.deps.AdminDashboardInsights.ReadAdminTimeseries(ctx, in.Hours, cacheRefresh(ctx, in.Refresh))
 		if err != nil || s == nil {
 			return nil, adminDashboardInsightProblem(err)
 		}
-		body := AdminDashboardTimeseries{ResolutionSeconds: s.ResolutionSeconds, From: NewInstant(s.From), To: NewInstant(s.To), Points: make([]AdminDashboardTimeseriesPoint, 0, len(s.Points))}
+		body := AdminDashboardTimeseries{ResolutionSeconds: s.ResolutionSeconds, From: NewInstant(s.From), To: NewInstant(s.To), EgressBytes: s.EgressBytes, DownloadEgressBytes: s.DownloadEgressBytes, EgressSources: make([]AdminDashboardEgressSource, 0, len(s.EgressSources)), Points: make([]AdminDashboardTimeseriesPoint, 0, len(s.Points))}
+		for _, source := range s.EgressSources {
+			wire := AdminDashboardEgressSource{Key: source.Key, Kind: source.Kind, Name: source.Name, EgressBytes: source.EgressBytes}
+			if source.Kind == handlers.EgressSourceKindNode {
+				wire.NodeID = new(IDFromInt(int64(source.NodeID)))
+			}
+			body.EgressSources = append(body.EgressSources, wire)
+		}
 		if s.OldestSampleAt != nil {
 			body.OldestSampleAt = NullableInstant{Valid: true, Time: NewInstant(*s.OldestSampleAt)}
 		}
 		for _, p := range s.Points {
-			body.Points = append(body.Points, AdminDashboardTimeseriesPoint{T: NewInstant(p.T), Streams: p.Streams, Direct: p.Direct, Remux: p.Remux, Transcode: p.Transcode, EgressKbps: p.EgressKbps, DownloadEgressKbps: p.DownloadEgressKbps})
+			body.Points = append(body.Points, AdminDashboardTimeseriesPoint{T: NewInstant(p.T), Streams: p.Streams, Direct: p.Direct, Remux: p.Remux, Transcode: p.Transcode, EgressKbps: p.EgressKbps, DownloadEgressKbps: p.DownloadEgressKbps, EgressBySource: egressBySourceOf(p.EgressBySource), StreamsByMethod: AdminDashboardStreamsByMethod{Direct: p.StreamsByMethod.Direct, Remux: p.StreamsByMethod.Remux, Transcode: p.StreamsByMethod.Transcode}})
 		}
 		return &AdminDashboardTimeseriesOutput{Body: body}, nil
 	})
@@ -124,7 +156,7 @@ func registerAdminDashboardInsights(reg *Registry) {
 		if reg.deps.AdminDashboardInsights == nil {
 			return nil, unavailable("dashboard statistics")
 		}
-		s, err := reg.deps.AdminDashboardInsights.ReadAdminPlaybackActivity(ctx, in.Hours, in.Refresh)
+		s, err := reg.deps.AdminDashboardInsights.ReadAdminPlaybackActivity(ctx, in.Hours, cacheRefresh(ctx, in.Refresh))
 		if err != nil || s == nil {
 			return nil, adminDashboardInsightProblem(err)
 		}
@@ -138,7 +170,7 @@ func registerAdminDashboardInsights(reg *Registry) {
 		if reg.deps.AdminDashboardInsights == nil {
 			return nil, unavailable("dashboard statistics")
 		}
-		s, err := reg.deps.AdminDashboardInsights.ReadAdminTopActivity(ctx, in.Days, in.Limit, in.Refresh)
+		s, err := reg.deps.AdminDashboardInsights.ReadAdminTopActivity(ctx, in.Days, in.Limit, cacheRefresh(ctx, in.Refresh))
 		if err != nil || s == nil {
 			return nil, adminDashboardInsightProblem(err)
 		}
@@ -155,7 +187,7 @@ func registerAdminDashboardInsights(reg *Registry) {
 		if reg.deps.AdminDashboardInsights == nil {
 			return nil, unavailable("dashboard statistics")
 		}
-		s, err := reg.deps.AdminDashboardInsights.ReadAdminDownloadsStats(ctx, in.Limit, in.Refresh)
+		s, err := reg.deps.AdminDashboardInsights.ReadAdminDownloadsStats(ctx, in.Limit, cacheRefresh(ctx, in.Refresh))
 		if err != nil || s == nil {
 			return nil, adminDashboardInsightProblem(err)
 		}
@@ -184,7 +216,16 @@ type AdminTopTitle struct {
 	MediaType   string `json:"media_type"`
 	Plays       int64  `json:"plays"`
 	// TotalSeconds is watched time summed from finalized playback sessions, not
-	// the runtime of the titles played. A title that was only ever marked
-	// watched has no sessions and reports 0.
+	// the runtime of the titles played. A title with no finalized session in
+	// the window reports 0.
 	TotalSeconds int64 `json:"total_seconds"`
+}
+
+// egressBySourceOf keeps egress_by_source an object on the wire even for a
+// point the provider left without a breakdown.
+func egressBySourceOf(bySource map[string]int64) map[string]int64 {
+	if bySource == nil {
+		return map[string]int64{}
+	}
+	return bySource
 }

@@ -3,16 +3,15 @@ package handlers
 import (
 	"context"
 	"log/slog"
-	"net/http"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/catalog"
+	"github.com/Silo-Server/silo-server/internal/imagesize"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/recommendations"
 	"github.com/Silo-Server/silo-server/internal/sections"
@@ -20,9 +19,16 @@ import (
 )
 
 type recommendationsEngine interface {
-	SimilarItems(ctx context.Context, itemID string, limit int) ([]recommendations.ScoredItem, error)
-	BecauseYouWatched(ctx context.Context, userID int, profileID string, sourceItemID string, limit int) ([]recommendations.ScoredItem, error)
+	SimilarItems(ctx context.Context, userID int, profileID, itemID string, limit int, filter catalog.AccessFilter) ([]recommendations.ScoredItem, error)
+	SimilarItemsWithReasons(ctx context.Context, userID int, profileID, itemID string, limit int, filter catalog.AccessFilter) ([]recommendations.ScoredItem, error)
+	BecauseYouWatched(ctx context.Context, userID int, profileID string, sourceItemID string, limit int, filter catalog.AccessFilter) ([]recommendations.ScoredItem, error)
 	GetTasteProfileSummary(ctx context.Context, userID int, profileID string) (*recommendations.TasteProfileSummary, error)
+}
+
+// accessibleItemIDFilter keeps the item IDs an access filter admits.
+// *recommendations.Repo implements it.
+type accessibleItemIDFilter interface {
+	FilterAccessibleItemIDs(ctx context.Context, itemIDs []string, filter catalog.AccessFilter) (map[string]struct{}, error)
 }
 
 type recommendationsReader interface {
@@ -36,11 +42,17 @@ type recommendationsReader interface {
 
 // RecommendationsHandler handles recommendation API endpoints.
 type RecommendationsHandler struct {
-	engine              recommendationsEngine
-	reader              recommendationsReader
-	storeProvider       userstore.UserStoreProvider
-	ratingsRepo         *catalog.RatingsRepo
-	recsRepo            *recommendations.Repo
+	engine        recommendationsEngine
+	reader        recommendationsReader
+	storeProvider userstore.UserStoreProvider
+	ratingsRepo   *catalog.RatingsRepo
+	recsRepo      *recommendations.Repo
+	signals       *recommendations.SignalReader // watched set as the reader computes it; nil without recsRepo
+	// exclusionSet returns the canonical titles the profile's built rows
+	// leave out (SignalReader.BuildExclusionSet); nil without recsRepo.
+	exclusionSet        func(ctx context.Context, userID int, profileID string) (map[string]struct{}, error)
+	accessibleIDs       accessibleItemIDFilter
+	cardsRepo           discoverCardsRepo // nil without recsRepo
 	enabled             bool
 	Fetcher             discoverFetcher
 	DetailSvc           discoverPresigner
@@ -49,10 +61,17 @@ type RecommendationsHandler struct {
 	WatchTonightFetcher watchTonightSectionFetcher
 	CastFetcher         cardsCastFetcher
 	EbookProgress       EbookReaderProgressLister
-	// RecWorker enqueues asynchronous taste-profile refreshes after writes
-	// (taste seeding). Optional — when nil, refresh is simply skipped.
-	RecWorker ProfileRefreshRequester
+	// RecWorker refreshes the profile when taste seeding adds favorites.
+	// Optional: when nil, nothing is rebuilt until the next scheduled job.
+	RecWorker TasteSeedRefresher
 	nowFn     func() time.Time
+}
+
+// TasteSeedRefresher rebuilds a profile's taste profile and cached rows right
+// after its taste-seed picks are stored, waiting a few seconds for the result
+// so the client's next read shows it. *recommendations.Worker implements it.
+type TasteSeedRefresher interface {
+	RefreshProfileNow(ctx context.Context, userID int, profileID string) bool
 }
 
 type discoverFetcher interface {
@@ -63,11 +82,27 @@ type discoverFetcher interface {
 
 type discoverPresigner interface {
 	PresignURL(ctx context.Context, path string, variant string) string
+	PresignURLsWithExpiry(ctx context.Context, paths []string, variant string) map[string]catalog.ResolvedImageURL
+}
+
+// featuredCardArtwork resolves recommendation cards' artwork in one batch,
+// keyed by content ID, through the resolver home sections use.
+func (h *RecommendationsHandler) featuredCardArtwork(ctx context.Context, items map[string]*models.MediaItem, art imagesize.Request) map[string]sectionItemImageURLs {
+	if h.DetailSvc == nil || len(items) == 0 {
+		return nil
+	}
+	cards := make([]featuredArtworkCard[string], 0, len(items))
+	for _, id := range slices.Sorted(maps.Keys(items)) {
+		if mi := items[id]; mi != nil {
+			cards = append(cards, featuredArtworkCard[string]{key: mi.ContentID, item: mi})
+		}
+	}
+	return resolveFeaturedArtwork(ctx, h.DetailSvc, cards, art)
 }
 
 // NewRecommendationsHandler creates a new RecommendationsHandler.
 func NewRecommendationsHandler(engine recommendationsEngine, reader recommendationsReader, storeProvider userstore.UserStoreProvider, ratingsRepo *catalog.RatingsRepo, recsRepo *recommendations.Repo, enabled bool) *RecommendationsHandler {
-	return &RecommendationsHandler{
+	h := &RecommendationsHandler{
 		engine:        engine,
 		reader:        reader,
 		storeProvider: storeProvider,
@@ -76,17 +111,33 @@ func NewRecommendationsHandler(engine recommendationsEngine, reader recommendati
 		enabled:       enabled,
 		nowFn:         time.Now,
 	}
+	if recsRepo != nil {
+		h.signals = recommendations.NewSignalReader(recsRepo, storeProvider)
+		h.exclusionSet = func(ctx context.Context, userID int, profileID string) (map[string]struct{}, error) {
+			// A nil *RatingsRepo in the interface would be called; pass none.
+			if ratingsRepo == nil {
+				return h.signals.BuildExclusionSet(ctx, nil, userID, profileID, h.nowFn())
+			}
+			return h.signals.BuildExclusionSet(ctx, ratingsRepo, userID, profileID, h.nowFn())
+		}
+		h.accessibleIDs = recsRepo
+		h.cardsRepo = recsRepo
+	}
+	return h
+}
+
+// WithUserStoreOutsidePostgres records whether the user store keeps watch
+// progress, favorites and watchlist outside Postgres (the SQLite backend), and
+// returns the handler. Its signal reads then ask the store instead of the
+// Postgres tables.
+func (h *RecommendationsHandler) WithUserStoreOutsidePostgres(outside bool) *RecommendationsHandler {
+	if h != nil {
+		h.signals.WithUserStoreOutsidePostgres(outside)
+	}
+	return h
 }
 
 // --- Response types ---
-
-type scoredItemsResponse struct {
-	Items []recommendations.ScoredItem `json:"items"`
-}
-
-type forYouMainResponse struct {
-	Row *recommendations.ForYouRow `json:"row"`
-}
 
 func (h *RecommendationsHandler) engineUnavailable() bool {
 	return !h.enabled || h.engine == nil
@@ -100,154 +151,23 @@ func emptyTasteProfileSummary() recommendations.TasteProfileSummary {
 	}
 }
 
-// HandleSimilar handles GET /recommendations/similar/{item_id}.
-func (h *RecommendationsHandler) HandleSimilar(w http.ResponseWriter, r *http.Request) {
-	if h.engineUnavailable() {
-		writeJSON(w, http.StatusOK, scoredItemsResponse{Items: []recommendations.ScoredItem{}})
-		return
-	}
-
-	itemID := chi.URLParam(r, "item_id")
-	if itemID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Item ID is required")
-		return
-	}
-
-	limit, _ := parsePagination(r)
-	if limit > 50 {
-		limit = 50
-	}
-
-	items, err := h.SimilarItems(r.Context(), itemID, limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, scoredItemsResponse{Items: items})
-}
-
-// HandleForYouMain handles GET /recommendations/for-you/main.
-func (h *RecommendationsHandler) HandleForYouMain(w http.ResponseWriter, r *http.Request) {
-	limit, _ := parsePagination(r)
-	row, err := h.ForYouMain(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), limit, requestAccessFilter(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, forYouMainResponse{Row: row})
-}
-
-// HandleForYouRows handles GET /recommendations/for-you/rows.
-func (h *RecommendationsHandler) HandleForYouRows(w http.ResponseWriter, r *http.Request) {
-	limit, _ := parsePagination(r)
-	rows, err := h.ForYouRows(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), limit, requestAccessFilter(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, recommendations.ForYouResponse{Rows: rows})
-}
-
-// HandleBecauseWatched handles GET /recommendations/because-watched/{item_id}.
-func (h *RecommendationsHandler) HandleBecauseWatched(w http.ResponseWriter, r *http.Request) {
-	if h.engineUnavailable() {
-		writeJSON(w, http.StatusOK, scoredItemsResponse{Items: []recommendations.ScoredItem{}})
-		return
-	}
-
-	itemID := chi.URLParam(r, "item_id")
-	if itemID == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Item ID is required")
-		return
-	}
-
-	limit, _ := parsePagination(r)
-	items, err := h.BecauseWatched(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), itemID, limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, scoredItemsResponse{Items: items})
-}
-
-// HandleSimilarUsers handles GET /recommendations/similar-users.
-func (h *RecommendationsHandler) HandleSimilarUsers(w http.ResponseWriter, r *http.Request) {
-	limit, _ := parsePagination(r)
-	items, err := h.SimilarUsersLiked(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), limit, requestAccessFilter(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, scoredItemsResponse{Items: items})
-}
-
-// HandleTasteProfile handles GET /recommendations/taste-profile.
-func (h *RecommendationsHandler) HandleTasteProfile(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, h.TasteProfile(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context())))
-}
-
-// HandlePopular handles GET /recommendations/popular?days=30&limit=20.
-func (h *RecommendationsHandler) HandlePopular(w http.ResponseWriter, r *http.Request) {
-	days := 30
-	if d := r.URL.Query().Get("days"); d != "" {
-		if parsed, err := strconv.Atoi(d); err == nil && parsed > 0 {
-			days = parsed
-		}
-	}
-
-	limit := 20
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 && parsed <= 50 {
-			limit = parsed
-		}
-	}
-
-	items, err := h.PopularItems(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), days, limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, scoredItemsResponse{Items: items})
-}
-
-// HandleRecentlyAdded handles GET /recommendations/recently-added?days=14&limit=20.
-func (h *RecommendationsHandler) HandleRecentlyAdded(w http.ResponseWriter, r *http.Request) {
-	days := 14
-	if d := r.URL.Query().Get("days"); d != "" {
-		if parsed, err := strconv.Atoi(d); err == nil && parsed > 0 {
-			days = parsed
-		}
-	}
-
-	limit := 20
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 && parsed <= 50 {
-			limit = parsed
-		}
-	}
-
-	items, err := h.RecentlyAddedItems(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), days, limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, scoredItemsResponse{Items: items})
-}
-
-// filterRecommendations removes watched items and low-rated items from the list.
+// filterRecommendations removes watched, marked Not interested and rated items
+// from the list.
 func (h *RecommendationsHandler) filterRecommendations(ctx context.Context, userID int, profileID string, items []recommendations.ScoredItem) []recommendations.ScoredItem {
 	items = h.excludeWatchedRecommendations(ctx, userID, profileID, items)
-	return h.excludeLowRatedRecommendations(ctx, userID, profileID, items)
+	return h.excludeRatedRecommendations(ctx, userID, profileID, items)
 }
 
 func (h *RecommendationsHandler) excludeWatchedRecommendations(ctx context.Context, userID int, profileID string, items []recommendations.ScoredItem) []recommendations.ScoredItem {
 	if len(items) == 0 {
 		return items
 	}
-	watchedSet, err := h.watchedItemIDSet(ctx, userID, profileID)
-	if err != nil || len(watchedSet) == 0 {
+	watchedSet, err := h.skippedItemIDSet(ctx, userID, profileID)
+	if err != nil {
+		slog.WarnContext(ctx, "loading the watched set failed; recommendations are not filtered for it", "component", "api", "user_id", userID, "profile_id", profileID, "error", err)
+		return items
+	}
+	if len(watchedSet) == 0 {
 		return items
 	}
 
@@ -261,25 +181,43 @@ func (h *RecommendationsHandler) excludeWatchedRecommendations(ctx context.Conte
 	return filtered
 }
 
+// watchedItemIDSet is SignalReader.WatchedItemIDSet, or an empty set when the
+// handler has no recommendations repo.
 func (h *RecommendationsHandler) watchedItemIDSet(ctx context.Context, userID int, profileID string) (map[string]struct{}, error) {
-	if h.recsRepo == nil {
+	if h.signals == nil {
 		return map[string]struct{}{}, nil
 	}
-
-	if h.storeProvider != nil {
-		store, err := h.storeProvider.ForUser(ctx, userID)
-		if err == nil && store != nil {
-			set, err := h.recsRepo.GetWatchedItemIDSetFromStore(ctx, store, profileID)
-			if err == nil {
-				return set, nil
-			}
-		}
-	}
-
-	return h.recsRepo.GetWatchedItemIDSet(ctx, userID, profileID)
+	return h.signals.WatchedItemIDSet(ctx, userID, profileID)
 }
 
-func (h *RecommendationsHandler) excludeLowRatedRecommendations(ctx context.Context, userID int, profileID string, items []recommendations.ScoredItem) []recommendations.ScoredItem {
+// skippedItemIDSet is the titles a live recommendation list leaves out for the
+// profile: its watched set and the titles it marked Not interested. The
+// watched set may be shared (see recommendations.WithWatchedSetMemo), so a
+// profile with marks gets a copy. Marks that cannot be read are logged and
+// left out, so a failed read never also undoes the watched filter.
+func (h *RecommendationsHandler) skippedItemIDSet(ctx context.Context, userID int, profileID string) (map[string]struct{}, error) {
+	watched, err := h.watchedItemIDSet(ctx, userID, profileID)
+	if err != nil || h.signals == nil {
+		return watched, err
+	}
+	marks, err := h.signals.NotInterestedMarks(ctx, userID, profileID)
+	if err != nil {
+		slog.WarnContext(ctx, "loading Not interested marks failed; live recommendations are not filtered for them", "component", "api", "user_id", userID, "profile_id", profileID, "error", err)
+		return watched, nil
+	}
+	if len(marks) == 0 {
+		return watched, nil
+	}
+	skipped := maps.Clone(watched)
+	for _, m := range marks {
+		skipped[m.MediaItemID] = struct{}{}
+	}
+	return skipped, nil
+}
+
+// excludeRatedRecommendations drops every title the profile rated, as the
+// recommendation rows do.
+func (h *RecommendationsHandler) excludeRatedRecommendations(ctx context.Context, userID int, profileID string, items []recommendations.ScoredItem) []recommendations.ScoredItem {
 	if len(items) == 0 || h.ratingsRepo == nil {
 		return items
 	}
@@ -296,7 +234,7 @@ func (h *RecommendationsHandler) excludeLowRatedRecommendations(ctx context.Cont
 
 	filtered := make([]recommendations.ScoredItem, 0, len(items))
 	for _, item := range items {
-		if rating, ok := ratings[item.MediaItemID]; ok && rating <= 2 {
+		if _, rated := ratings[item.MediaItemID]; rated {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -329,7 +267,7 @@ type sectionDetailResponse struct {
 const (
 	discoverForYouMaxItems     = 28
 	discoverUpcomingWindowDays = 14
-	discoverForYouLabel        = "For You"
+	discoverForYouLabel        = recommendations.ForYouLabel
 	sectionDetailDefaultLimit  = recommendations.CacheCandidateLimit
 )
 
@@ -358,48 +296,6 @@ type combinedForYouItem struct {
 	HasUpcoming    bool
 	UpcomingEvent  *upcomingEventResponse
 	AirDateTime    time.Time
-}
-
-// HandleDiscover handles GET /recommendations/discover.
-// Returns all recommendation rows with fully enriched item metadata for the
-// carousel-based discover page.
-func (h *RecommendationsHandler) HandleDiscover(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.Discover(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), requestAccessFilter(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// HandleSection handles GET /recommendations/section/{kind} and
-// /recommendations/section/{kind}/{key}. It returns the full contents of a
-// single recommendation row so the UI can render a dedicated "see all" page.
-func (h *RecommendationsHandler) HandleSection(w http.ResponseWriter, r *http.Request) {
-	if h.reader == nil || h.Fetcher == nil {
-		writeError(w, http.StatusNotFound, "not_found", "Section not found")
-		return
-	}
-
-	kind := chi.URLParam(r, "kind")
-	key := chi.URLParam(r, "key")
-	if kind == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "Section kind is required")
-		return
-	}
-
-	limit := sectionDetailDefaultLimit
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
-			limit = parsed
-		}
-	}
-	resp, err := h.Section(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), kind, key, limit, requestAccessFilter(r))
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // itemEnrichment caches the data needed to convert ScoredItem records into
@@ -461,6 +357,7 @@ func (h *RecommendationsHandler) buildSectionItems(
 	scoredItems []recommendations.ScoredItem,
 	enrichment *itemEnrichment,
 	upcomingEvents map[string]upcomingEventResponse,
+	artwork map[string]sectionItemImageURLs,
 ) []sectionItemResponse {
 	out := make([]sectionItemResponse, 0, len(scoredItems))
 	for _, scored := range scoredItems {
@@ -468,34 +365,10 @@ func (h *RecommendationsHandler) buildSectionItems(
 		if !ok || mi == nil {
 			continue
 		}
-		item := sectionItemResponse{
-			ContentID:         mi.ContentID,
-			Type:              mi.Type,
-			Title:             mi.Title,
-			Year:              mi.Year,
-			Genres:            mi.Genres,
-			Keywords:          mi.Keywords,
-			Status:            mi.Status,
-			RatingIMDB:        mi.RatingIMDB,
-			RatingTMDB:        mi.RatingTMDB,
-			RatingRTCritic:    mi.RatingRTCritic,
-			RatingRTAudience:  mi.RatingRTAudience,
-			OriginalLanguage:  mi.OriginalLanguage,
-			Overview:          mi.Overview,
-			PosterThumbhash:   mi.PosterThumbhash,
-			BackdropThumbhash: mi.BackdropThumbhash,
-		}
-		if item.Genres == nil {
-			item.Genres = []string{}
-		}
-		if item.Keywords == nil {
-			item.Keywords = []string{}
-		}
-		if h.DetailSvc != nil {
-			item.PosterURL = h.DetailSvc.PresignURL(ctx, featuredPosterPath(mi.PosterPath), "featured")
-			item.BackdropURL = h.DetailSvc.PresignURL(ctx, featuredBackdropPath(mi.BackdropPath), "featured")
-			item.LogoURL = h.DetailSvc.PresignURL(ctx, mi.LogoPath, "featured")
-		}
+		item := sectionItemFromMediaItem(mi)
+		urls := artwork[mi.ContentID]
+		item.PosterURL, item.BackdropURL, item.LogoURL = urls.posterURL, urls.backdropURL, urls.logoURL
+		item.ParentArtwork = episodeParentArtworkView(mi.ParentArtwork, urls.parents)
 		if enrichment.overlays != nil {
 			item.OverlaySummary = enrichment.overlays[mi.ContentID]
 		}
@@ -553,12 +426,9 @@ func discoverRowSectionKey(rowType, label string, clusterIndex int) (string, str
 	case recommendations.RecTypeTopRated:
 		return recommendations.SectionKindTopRated, ""
 	case "genre_sampler":
-		// Cold-start labels rows "Top X"; the warm-discover path labels them
-		// "Popular in X". The genre name is always the label suffix.
-		for _, prefix := range []string{"Popular in ", "Top "} {
-			if name, ok := strings.CutPrefix(label, prefix); ok && name != "" {
-				return recommendations.SectionKindGenre, name
-			}
+		// Genre rows are titled "Top <genre>".
+		if name, ok := strings.CutPrefix(label, "Top "); ok && name != "" {
+			return recommendations.SectionKindGenre, name
 		}
 	}
 	return "", ""
@@ -594,7 +464,7 @@ func (h *RecommendationsHandler) blendUpcomingIntoDiscoverRows(
 		End:                end,
 		AllowedLibraryIDs:  filter.AllowedLibraryIDs,
 		DisabledLibraryIDs: filter.DisabledLibraryIDs,
-		MaxContentRating:   filter.MaxContentRating,
+		MaturityLimits:     filter.MaturityLimits,
 	})
 	if err != nil {
 		return discoverRows, err
@@ -630,7 +500,7 @@ func (h *RecommendationsHandler) blendUpcomingIntoDiscoverRows(
 		}
 	}
 
-	watchedSet, err := h.watchedItemIDSet(ctx, userID, profileID)
+	watchedSet, err := h.skippedItemIDSet(ctx, userID, profileID)
 	if err != nil {
 		return discoverRows, err
 	}
@@ -825,7 +695,7 @@ func rankUpcomingCandidates(
 		if _, watched := watchedSet[candidate.DisplayID]; watched {
 			continue
 		}
-		if rating, rated := lowRatings[candidate.DisplayID]; rated && rating <= 2 {
+		if rating, rated := lowRatings[candidate.DisplayID]; rated && rating <= recommendations.DislikedScoreMax {
 			continue
 		}
 

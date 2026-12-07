@@ -2,117 +2,170 @@ package naming
 
 import "testing"
 
-func TestParseVariantHints_PlexFolderEditionTag(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/Movie (1982) {edition-Final Cut}/Movie (1982) - 2160p.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if got, want := hints.EditionKey, "final_cut"; got != want {
-		t.Fatalf("EditionKey = %q, want %q", got, want)
-	}
-	if got, want := hints.EditionSource, "plex_tag_folder"; got != want {
-		t.Fatalf("EditionSource = %q, want %q", got, want)
-	}
+type editionHintCase struct {
+	name        string
+	filePath    string
+	libraryType string
+	roots       []string
+	wantKey     string
+	wantSource  string
 }
 
-func TestParseVariantHints_HeuristicExtendedDirectorsCutFanEdit(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/Movie (1982)/Movie (1982) Extended Directors Cut Fan Edit 1080p.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if got, want := hints.EditionKey, "extended_director_cut_fan_edit"; got != want {
-		t.Fatalf("EditionKey = %q, want %q", got, want)
-	}
-	if got, want := hints.EditionSource, "heuristic_file"; got != want {
-		t.Fatalf("EditionSource = %q, want %q", got, want)
-	}
+func TestParseVariantHintsEditionScopingAndPrecedence(t *testing.T) {
+	runEditionHintCases(t, []editionHintCase{
+		{
+			name:        "ignores heuristic edition token above library root",
+			filePath:    "/mnt/Remastered/Movies/Alien (1979)/Alien (1979).mkv",
+			libraryType: "movies",
+			roots:       []string{"/mnt/Remastered/Movies"},
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "ignores plex edition tag above library root",
+			filePath:    "/mnt/{edition-Extended}/Movies/Alien (1979)/Alien (1979).mkv",
+			libraryType: "movies",
+			roots:       []string{"/mnt/{edition-Extended}/Movies"},
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "ignores library root name itself for flat files",
+			filePath:    "/mnt/Remastered/Alien (1979).mkv",
+			libraryType: "movies",
+			roots:       []string{"/mnt/Remastered"},
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "ignores grouping folder heuristic inside library root",
+			filePath:    "/movies/Film Noir/Alien (1979)/Alien (1979).mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "unrooted path ignores ancestor mount directory",
+			filePath:    "/mnt/Uncut/Movies/Alien (1979)/Alien (1979).mkv",
+			libraryType: "movies",
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "empty filename plex tag does not hide the next one",
+			filePath:    "/movies/Alien (1979) {edition-Final Cut}/Alien (1979) {edition- } {edition-Theatrical}.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "theatrical",
+			wantSource:  "plex_tag_file",
+		},
+		{
+			name:        "filename plex tag overrides folder plex tag",
+			filePath:    "/movies/Blade Runner (1982) {edition-Final Cut}/Blade Runner (1982) {edition-Theatrical}.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "theatrical",
+			wantSource:  "plex_tag_file",
+		},
+		{
+			name:        "folder plex tag applies across nested disc folder inside root",
+			filePath:    "/movies/Blade Runner (1982) {edition-Final Cut}/Disc 1/Blade Runner (1982).mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "final_cut",
+			wantSource:  "plex_tag_folder",
+		},
+		{
+			name:        "explicit folder plex tag still beats filename heuristic",
+			filePath:    "/movies/Blade Runner (1982) {edition-Final Cut}/Blade Runner (1982) Extended.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "final_cut",
+			wantSource:  "plex_tag_folder",
+		},
+		{
+			name:        "filename heuristic overrides immediate folder heuristic",
+			filePath:    "/movies/Blade Runner (1982) Director's Cut/Blade Runner (1982) Theatrical.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "theatrical",
+			wantSource:  "heuristic_file",
+		},
+		{
+			name:        "immediate item folder heuristic applies when filename has none",
+			filePath:    "/movies/Blade Runner (1982) Director's Cut/Blade Runner (1982).mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "director_cut",
+			wantSource:  "heuristic_folder",
+		},
+	})
 }
 
-func TestParseVariantHints_ComposesUnratedDirectorCutFromReleaseStem(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/alt-cuts/1080p/Borderland (2007)/Borderland.2007.Unrated.Directors.Cut.BluRay.1080p.DTS-HD.MA.5.1.AVC.REMUX-FraMeSToR.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if got, want := hints.EditionKey, "unrated_director_cut"; got != want {
-		t.Fatalf("EditionKey = %q, want %q", got, want)
-	}
-	if got, want := hints.EditionSource, "heuristic_file"; got != want {
-		t.Fatalf("EditionSource = %q, want %q", got, want)
-	}
+// The item folder is the movie or show folder, above any disc or season folder.
+func TestParseVariantHintsEditionItemFolder(t *testing.T) {
+	runEditionHintCases(t, []editionHintCase{
+		{
+			name:        "movie folder heuristic applies across disc folder",
+			filePath:    "/movies/Blade Runner (1982) Director's Cut/Disc 1/Blade Runner (1982).mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "director_cut",
+			wantSource:  "heuristic_folder",
+		},
+		{
+			name:        "movie folder heuristic applies across disc image folders",
+			filePath:    "/movies/Blade Runner (1982) Director's Cut/BDMV/STREAM/00001.m2ts",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "director_cut",
+			wantSource:  "heuristic_folder",
+		},
+		{
+			name:        "show folder heuristic applies across season folder",
+			filePath:    "/tv/Show (2000) Extended/Season 01/Show S01E01.mkv",
+			libraryType: "series",
+			roots:       []string{"/tv"},
+			wantKey:     "extended",
+			wantSource:  "heuristic_folder",
+		},
+		{
+			name:        "season folder heuristic applies before show folder",
+			filePath:    "/tv/Friends/Season 01 Extended/Friends S01E01.mkv",
+			libraryType: "series",
+			roots:       []string{"/tv"},
+			wantKey:     "extended",
+			wantSource:  "heuristic_folder",
+		},
+		{
+			name:        "movie folder named like a disc-image folder is the item folder",
+			filePath:    "/movies/Remastered/Backup/Backup.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "",
+			wantSource:  "",
+		},
+		{
+			name:        "yearless filename title words are not its edition",
+			filePath:    "/movies/Uncut Gems (2019) Remastered/Uncut Gems.mkv",
+			libraryType: "movies",
+			roots:       []string{"/movies"},
+			wantKey:     "remastered",
+			wantSource:  "heuristic_folder",
+		},
+	})
 }
 
-func TestParseVariantHints_DoesNotParseChristmasEditionTitleAsEdition(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/The Christmas Edition (1941)/The Christmas Edition (1941) 720p HDTV x264.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if hints.EditionKey != "" {
-		t.Fatalf("EditionKey = %q, want empty", hints.EditionKey)
-	}
-}
-
-func TestParseVariantHints_DoesNotParseFinalCutTitleWordsAsEdition(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/Urban Legends Final Cut (2000)/Urban Legends Final Cut (2000) 1080p BluRay x264.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if hints.EditionKey != "" {
-		t.Fatalf("EditionKey = %q, want empty", hints.EditionKey)
-	}
-}
-
-func TestParseVariantHints_JusticeIsGrayEdition(t *testing.T) {
-	hints := ParseVariantHints(
-		"/movies/Zack Snyders Justice League Justice Is Gray (2021)/Zack.Snyders.Justice.League.Justice.Is.Gray.2021.2160p.HMAX.WEB-DL.DDP5.1.Atmos.HDR.HEVC-TOMMY.mkv",
-		"movies",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if got, want := hints.EditionKey, "justice_is_gray"; got != want {
-		t.Fatalf("EditionKey = %q, want %q", got, want)
-	}
-	if got, want := hints.EditionSource, "heuristic_file"; got != want {
-		t.Fatalf("EditionSource = %q, want %q", got, want)
-	}
-}
-
-func TestStripComparisonSafeEditionSuffix_DoesNotAlterDistinctGreyTitle(t *testing.T) {
-	if got, want := StripComparisonSafeEditionSuffix("Fifty Shades of Grey"), "Fifty Shades of Grey"; got != want {
-		t.Fatalf("StripComparisonSafeEditionSuffix() = %q, want %q", got, want)
-	}
-}
-
-func TestParseVariantHints_FourDigitMultiEpisodeRange(t *testing.T) {
-	hints := ParseVariantHints(
-		"/tv/One Piece/Season 23/One Piece S23E1162-E1163 - Wano Country.mkv",
-		"series",
-	)
-	if hints == nil {
-		t.Fatal("expected hints")
-	}
-	if got, want := hints.PresentationKind, "multi_episode"; got != want {
-		t.Fatalf("PresentationKind = %q, want %q", got, want)
-	}
-	if got, want := hints.MultiEpisodeStart, 1162; got != want {
-		t.Fatalf("MultiEpisodeStart = %d, want %d", got, want)
-	}
-	if got, want := hints.MultiEpisodeEnd, 1163; got != want {
-		t.Fatalf("MultiEpisodeEnd = %d, want %d", got, want)
+func runEditionHintCases(t *testing.T, tests []editionHintCase) {
+	t.Helper()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseVariantHints(tc.filePath, tc.libraryType, tc.roots...)
+			if got.EditionKey != tc.wantKey || got.EditionSource != tc.wantSource {
+				t.Fatalf("ParseVariantHints(%q) = (key=%q, source=%q), want (key=%q, source=%q)",
+					tc.filePath, got.EditionKey, got.EditionSource, tc.wantKey, tc.wantSource)
+			}
+		})
 	}
 }

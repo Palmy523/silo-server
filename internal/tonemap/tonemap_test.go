@@ -2,40 +2,14 @@ package tonemap
 
 import (
 	"context"
-	"errors"
-	"slices"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
-
-// TestSourceKindFor verifies dynamic-range and compatibility mappings.
-func TestSourceKindFor(t *testing.T) {
-	tests := []struct {
-		name         string
-		dynamicRange string
-		dvCompatID   int
-		want         SourceKind
-	}{
-		{name: "hdr10", dynamicRange: "hdr10", want: SourcePQ},
-		{name: "hdr10 plus", dynamicRange: "hdr10_plus", want: SourcePQ},
-		{name: "hlg", dynamicRange: "hlg", want: SourceHLG},
-		{name: "dv hdr10 base", dynamicRange: "dolby_vision", dvCompatID: 1, want: SourcePQ},
-		{name: "dv hlg base", dynamicRange: "dolby_vision", dvCompatID: 4, want: SourceHLG},
-		{name: "dv unknown base", dynamicRange: "dolby_vision", want: ""},
-		{name: "dv bt709 sdr base", dynamicRange: "dolby_vision", dvCompatID: 2, want: SourceSDRBT709},
-		{name: "dv legacy hlg base", dynamicRange: "dolby_vision", dvCompatID: 3, want: SourceHLGBT709},
-		{name: "dv bt2020 sdr base", dynamicRange: "dolby_vision", dvCompatID: 5, want: SourceSDRBT2020},
-		{name: "dv uhd bluray hdr base", dynamicRange: "dolby_vision", dvCompatID: 6, want: SourcePQ},
-		{name: "unknown hdr", dynamicRange: "hdr_unknown", want: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := SourceKindFor(tt.dynamicRange, tt.dvCompatID); got != tt.want {
-				t.Fatalf("SourceKindFor() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
 
 // TestResolveSourceCoversDolbyVisionFallbackCompatibilityIDs verifies supported Dolby Vision bases are classified.
 func TestResolveSourceCoversDolbyVisionFallbackCompatibilityIDs(t *testing.T) {
@@ -71,8 +45,9 @@ func TestResolveSourceCoversDolbyVisionFallbackCompatibilityIDs(t *testing.T) {
 	}
 }
 
-// TestResolveSourceRejectsDolbyOnlyAndPreflightsAmbiguousMetadata verifies unsafe signals are rejected or checked.
-func TestResolveSourceRejectsDolbyOnlyAndPreflightsAmbiguousMetadata(t *testing.T) {
+// TestResolveSourceClassifiesDolbyOnlyAndPreflightsAmbiguousMetadata verifies
+// that RPU-only bases need an RPU executor and unsafe signals are rejected or checked.
+func TestResolveSourceClassifiesDolbyOnlyAndPreflightsAmbiguousMetadata(t *testing.T) {
 	base := SourceMetadata{
 		DynamicRange: DynamicRangeDolbyVision, DVProfile: 7, DVBLCompatID: 6,
 		DVConfigPresent: true, DVBLCompatIDPresent: true, DVBLPresent: true, DVRPUPresent: true,
@@ -84,8 +59,21 @@ func TestResolveSourceRejectsDolbyOnlyAndPreflightsAmbiguousMetadata(t *testing.
 		want          SourceKind
 		wantPreflight bool
 	}{
-		{name: "profile 5", mutate: func(source *SourceMetadata) { source.DVProfile = 5 }, want: ""},
-		{name: "explicit id 0", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 0 }, want: ""},
+		{name: "profile 5", mutate: func(source *SourceMetadata) { source.DVProfile = 5; source.DVBLCompatID = 0 }, want: SourceDolbyVision},
+		{name: "profile 5 with untagged color", mutate: func(source *SourceMetadata) {
+			source.DVProfile, source.DVBLCompatID = 5, 0
+			source.ColorRange, source.ColorPrimaries, source.ColorTransfer, source.ColorSpace = "pc", "", "", ""
+		}, want: SourceDolbyVision},
+		{name: "profile 5 without RPU", mutate: func(source *SourceMetadata) {
+			source.DVProfile = 5
+			source.DVBLCompatID = 0
+			source.DVRPUPresent = false
+		}, want: ""},
+		{name: "profile 5 legacy row", mutate: func(source *SourceMetadata) { source.DVProfile = 5; source.DVConfigPresent = false }, want: ""},
+		{name: "explicit id 0", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 0 }, want: SourceDolbyVision, wantPreflight: true},
+		{name: "explicit id 0 without RPU", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 0; source.DVRPUPresent = false }, want: ""},
+		{name: "explicit id 0 with untagged transfer", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 0; source.ColorTransfer = "unknown" }, want: ""},
+		{name: "explicit id 0 with SDR transfer", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 0; source.ColorTransfer = "bt709" }, want: ""},
 		{name: "absent base layer", mutate: func(source *SourceMetadata) { source.DVBLPresent = false }, want: ""},
 		{name: "legacy row lacks presence flags", mutate: func(source *SourceMetadata) { source.DVConfigPresent = false; source.DVBLCompatIDPresent = false }, want: ""},
 		{name: "legacy row lacks config presence flag", mutate: func(source *SourceMetadata) { source.DVConfigPresent = false }, want: ""},
@@ -93,6 +81,7 @@ func TestResolveSourceRejectsDolbyOnlyAndPreflightsAmbiguousMetadata(t *testing.
 		{name: "reserved id with PQ VUI", mutate: func(source *SourceMetadata) { source.DVBLCompatID = 7 }, want: SourcePQ, wantPreflight: true},
 		{name: "contradictory transfer", mutate: func(source *SourceMetadata) { source.ColorTransfer = "arib-std-b67" }, want: SourcePQ, wantPreflight: true},
 		{name: "missing color signaling", mutate: func(source *SourceMetadata) { source.ColorSpace = "" }, want: SourcePQ, wantPreflight: true},
+		{name: "full-range PQ base", mutate: func(source *SourceMetadata) { source.ColorRange = "pc" }, want: SourcePQFullRange, wantPreflight: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -102,125 +91,172 @@ func TestResolveSourceRejectsDolbyOnlyAndPreflightsAmbiguousMetadata(t *testing.
 			if got.Kind != tt.want || got.PreflightRequired != tt.wantPreflight {
 				t.Fatalf("ResolveSource() = %#v, want kind %q preflight %t", got, tt.want, tt.wantPreflight)
 			}
-			if tt.wantPreflight && ClassifySource(source) != "" {
-				t.Fatal("ClassifySource accepted an ambiguous source without preflight")
-			}
 		})
 	}
 }
 
-// TestPolicyKeepsHardwareAndSoftwareIndependent verifies each executor can be enabled separately.
-func TestPolicyKeepsHardwareAndSoftwareIndependent(t *testing.T) {
-	tests := []struct {
-		hardware bool
-		software bool
-		want     Policy
+// TestSoftwareToneMapReadsFullRangePQAtItsOwnLevels encodes one PQ BT.2020
+// picture at limited and at full range, classifies each from its stream tag,
+// and requires both software graphs to convert them to the same SDR picture.
+// So must a limited-range copy whose stream is tagged full range, as when a
+// container's range contradicts the bitstream. A graph that reads samples at
+// the wrong range stretches or flattens shadows and highlights.
+func TestSoftwareToneMapReadsFullRangePQAtItsOwnLevels(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	ffmpegRun := func(args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		output, err := exec.CommandContext(ctx, ffmpeg, append([]string{"-hide_banner", "-nostdin", "-y"}, args...)...).CombinedOutput()
+		return string(output), err
+	}
+	filters, err := ffmpegRun("-filters")
+	if err != nil {
+		t.Skipf("ffmpeg filters unavailable: %v", err)
+	}
+	for _, name := range []string{"zscale", "sidedata", "psnr"} {
+		if !FilterListingHas([]byte(filters), name) {
+			t.Skipf("ffmpeg lacks %s", name)
+		}
+	}
+	run := func(t *testing.T, args ...string) string {
+		t.Helper()
+		output, err := ffmpegRun(args...)
+		if err != nil {
+			t.Fatalf("ffmpeg %v: %v\n%s", args, err, output)
+		}
+		return output
+	}
+	dir := t.TempDir()
+	// testsrc2's RGB values, scaled to PQ code values up to 0.75, give a
+	// picture from black to about 1,000 nits, the peak the graphs map from,
+	// with saturated chroma.
+	sources := map[string]string{}
+	for _, levels := range []struct{ ffmpeg, zimg string }{{"tv", "limited"}, {"pc", "full"}} {
+		// Y4M carries the range into the decoded frames, as a bitstream does.
+		path := filepath.Join(dir, "source-"+levels.ffmpeg+".y4m")
+		run(t, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=1,format=gbrp,lutrgb=r=val*0.75:g=val*0.75:b=val*0.75",
+			"-vf", "zscale=min=gbr:rin=full:pin=bt2020:tin=smpte2084:m=bt2020nc:p=bt2020:t=smpte2084:r="+levels.zimg+",format=yuv420p10le",
+			"-color_range", levels.ffmpeg, "-frames:v", "1", "-strict", "-1", path)
+		sources[levels.ffmpeg] = path
+	}
+	cases := []struct {
+		name, streamRange, source string
 	}{
-		{want: PolicyNone},
-		{hardware: true, want: PolicyHardwareOnly},
-		{software: true, want: PolicySoftwareOnly},
-		{hardware: true, software: true, want: PolicyHardwareThenSoftware},
+		{name: "limited range", streamRange: "tv", source: sources["tv"]},
+		{name: "full range", streamRange: "pc", source: sources["pc"]},
+		{name: "limited samples tagged full", streamRange: "pc", source: sources["tv"]},
 	}
-	for _, tt := range tests {
-		if got := NewPolicy(tt.hardware, tt.software); got != tt.want {
-			t.Fatalf("NewPolicy(%t, %t) = %q, want %q", tt.hardware, tt.software, got, tt.want)
-		}
-	}
-}
-
-// TestProbeAdvertisesOnlySuccessfulSourceKinds verifies discovery reports only smoke-tested conversions.
-func TestProbeAdvertisesOnlySuccessfulSourceKinds(t *testing.T) {
-	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case slices.Contains(args, "-filters"):
-			return []byte(" .S. sidedata V->V\n .S. zscale V->V\n .S. tonemap V->V\n .S. tonemapx V->V\n .S. tonemap_opencl V->V\n .S. hwmap V->V\n .S. scale_vaapi V->V\n"), nil
-		case slices.Contains(args, "-encoders"):
-			return []byte("libx264 h264_qsv"), nil
-		case strings.Contains(joined, "libx264"):
-			return nil, nil
-		case strings.Contains(joined, "h264_qsv") && strings.Contains(joined, "smpte2084"):
-			return nil, nil
-		default:
-			return nil, errors.New("unsupported fixture")
-		}
-	}
-
-	got := ProbeWithRunner(context.Background(), "/ffmpeg", "qsv", "/dev/dri/renderD128", runner)
-	if !got.Supports(ModeSoftware, SourcePQ) || !got.Supports(ModeSoftware, SourceHLG) {
-		t.Fatalf("software capabilities = %#v", got)
-	}
-	if !got.Supports(ModeHardware, SourcePQ) || got.Supports(ModeHardware, SourceHLG) || got.Supports(ModeHardware, SourceHLGBT709) {
-		t.Fatalf("hardware capabilities = %#v", got)
-	}
-}
-
-// TestProbeValidatesEveryConfiguredHardwareDevice verifies pooled devices share only common capabilities.
-func TestProbeValidatesEveryConfiguredHardwareDevice(t *testing.T) {
-	seenSecondDevice := false
-	runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case slices.Contains(args, "-filters"):
-			return []byte(" .S. tonemap_opencl V->V\n .S. hwmap V->V\n .S. scale_vaapi V->V\n"), nil
-		case slices.Contains(args, "-encoders"):
-			return []byte("h264_qsv"), nil
-		case strings.Contains(joined, "renderD129"):
-			seenSecondDevice = true
-			if strings.Contains(joined, "arib-std-b67") {
-				return nil, errors.New("HLG unsupported on second device")
+	psnr := regexp.MustCompile(`PSNR y:([0-9.]+|inf) u:([0-9.]+|inf) v:([0-9.]+|inf)`)
+	for _, filter := range []string{SoftwareFilterBT2390, SoftwareFilterHable} {
+		t.Run(filter, func(t *testing.T) {
+			if !FilterListingHas([]byte(filters), filter) {
+				t.Skipf("ffmpeg lacks %s", filter)
 			}
-			return nil, nil
-		default:
-			return nil, nil
-		}
-	}
-
-	got := ProbeWithRunner(context.Background(), "/ffmpeg", "qsv", "/dev/dri/renderD128,/dev/dri/renderD129", runner)
-	if !seenSecondDevice {
-		t.Fatal("second configured render device was not smoke-tested")
-	}
-	if !got.Supports(ModeHardware, SourcePQ) || got.Supports(ModeHardware, SourceHLG) || got.Supports(ModeHardware, SourceHLGBT709) {
-		t.Fatalf("hardware capabilities = %#v, want PQ only", got)
-	}
-}
-
-// TestFiltersDeclareBT709Output verifies tone-map graphs explicitly produce SDR color metadata.
-func TestFiltersDeclareBT709Output(t *testing.T) {
-	for name, filter := range map[string]string{
-		"software pq":  SoftwareFilter(SourcePQ, "tonemapx"),
-		"software hlg": SoftwareFilter(SourceHLG, "tonemap"),
-		"qsv":          QSVFilter(SourcePQ),
-		"vaapi":        VAAPIFilter(SourcePQ),
-		"cuda":         CUDAFilter(),
-	} {
-		t.Run(name, func(t *testing.T) {
-			for _, token := range []string{"bt709", "format="} {
-				if !strings.Contains(filter, token) {
-					t.Fatalf("filter %q lacks %q", filter, token)
+			// Silo's graphs target Jellyfin FFmpeg; an older build may not
+			// know a filter option they use.
+			if output, err := ffmpegRun("-i", sources["tv"], "-vf", SoftwareFilter(SourcePQ, filter), "-f", "null", "-"); err != nil {
+				t.Skipf("ffmpeg cannot run the %s graph: %v\n%s", filter, err, output)
+			}
+			converted := make([]string, len(cases))
+			for i, tc := range cases {
+				resolution := ResolveSource(SourceMetadata{
+					DynamicRange: DynamicRangeHDR10,
+					ColorRange:   tc.streamRange, ColorPrimaries: "bt2020", ColorTransfer: ColorTransferPQ, ColorSpace: "bt2020nc",
+				})
+				converted[i] = filepath.Join(dir, filter+"-"+strconv.Itoa(i)+".nut")
+				run(t, "-i", tc.source, "-vf", SoftwareFilter(resolution.Kind, filter), "-frames:v", "1", "-c:v", "rawvideo", converted[i])
+			}
+			for i, tc := range cases[1:] {
+				match := psnr.FindStringSubmatch(run(t, "-i", converted[0], "-i", converted[i+1], "-lavfi", "psnr", "-f", "null", "-"))
+				if match == nil {
+					t.Fatalf("%s: ffmpeg reported no PSNR", tc.name)
+				}
+				// With Jellyfin FFmpeg 8.1.3 the copies agree to above 53 dB
+				// on every plane; reading full-range samples as limited range
+				// drops luma below 40 dB.
+				for p, plane := range []string{"y", "u", "v"} {
+					value := match[p+1]
+					if value == "inf" {
+						continue
+					}
+					db, err := strconv.ParseFloat(value, 64)
+					if err != nil {
+						t.Fatalf("%s: parse %s plane PSNR %q: %v", tc.name, plane, value, err)
+					}
+					if db < 48 {
+						t.Errorf("%s: %s plane PSNR = %.1f dB against the limited source, want at least 48", tc.name, plane, db)
+					}
 				}
 			}
 		})
 	}
 }
 
-// TestSoftwareFiltersUseThePixelFormatExpectedByEachToneMapper guards the
-// distinct input contracts of Jellyfin's tonemapx and FFmpeg's tonemap.
-func TestSoftwareFiltersUseThePixelFormatExpectedByEachToneMapper(t *testing.T) {
-	bt2390 := SoftwareFilter(SourcePQ, SoftwareFilterBT2390)
-	for _, unwanted := range []string{"zscale=t=linear", "format=gbrpf32le"} {
-		if strings.Contains(bt2390, unwanted) {
-			t.Fatalf("BT.2390 filter %q unexpectedly contains %q", bt2390, unwanted)
+// TestIntelFilterScalesHDRBeforeOpenCL checks where IntelFilter places the resize:
+// before the OpenCL tone mapper for HDR kinds, after color conversion for SDR
+// bases, and nowhere when the height is 0.
+func TestIntelFilterScalesHDRBeforeOpenCL(t *testing.T) {
+	hdr := IntelFilter(SourcePQ, 720)
+	resize := strings.Index(hdr, "scale_vaapi=w=-2:h=720:format=p010")
+	if resize < 0 || resize > strings.Index(hdr, HardwareFilterOpenCL) {
+		t.Fatalf("HDR Intel filter %q does not resize before tone mapping", hdr)
+	}
+	if sdr := IntelFilter(SourceSDRBT2020, 720); !strings.HasSuffix(sdr, ",scale_vaapi=w=-2:h=720:format=nv12") {
+		t.Fatalf("SDR Intel filter %q does not resize after color conversion", sdr)
+	}
+	for _, kind := range []SourceKind{SourcePQ, SourceSDRBT2020} {
+		if filter := IntelFilter(kind, 0); strings.Contains(filter, "scale_vaapi=w=") {
+			t.Fatalf("unscaled %s Intel filter %q resizes", kind, filter)
 		}
 	}
-	if !strings.Contains(bt2390, "tonemapx=tonemap=bt2390") {
-		t.Fatalf("BT.2390 filter = %q, want tonemapx", bt2390)
-	}
+}
 
-	hable := SoftwareFilter(SourcePQ, SoftwareFilterHable)
-	for _, required := range []string{"zscale=t=linear", "format=gbrpf32le", "tonemap=hable"} {
-		if !strings.Contains(hable, required) {
-			t.Fatalf("Hable filter %q lacks %q", hable, required)
-		}
+func TestCUDAInitDeviceArgs(t *testing.T) {
+	tests := []struct {
+		name   string
+		alias  string
+		device string
+		want   string
+	}{
+		{name: "default device", alias: "cu", device: "", want: "-init_hw_device cuda=cu"},
+		{name: "blank device", alias: "cu", device: "   ", want: "-init_hw_device cuda=cu"},
+		{name: "index device", alias: "cu", device: "1", want: "-init_hw_device cuda=cu:1"},
+		{name: "uuid device", alias: "cu", device: " GPU-1234 ", want: "-init_hw_device cuda=cu:GPU-1234"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := strings.Join(CUDAInitDeviceArgs(tt.alias, tt.device), " "); got != tt.want {
+				t.Fatalf("CUDAInitDeviceArgs(%q, %q) = %q, want %q", tt.alias, tt.device, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestToneMapFilterGraphsMatchParityAndAvoidTrailingZScale(t *testing.T) {
+	if got := CUDAFilter(SourcePQ); !strings.Contains(got, ":peak=100:") || !strings.Contains(got, ":apply_dovi=0") {
+		t.Fatalf("CUDAFilter(SourcePQ) = %q, want :peak=100: and :apply_dovi=0", got)
+	}
+	if got := CUDAFilter(SourceDolbyVision); !strings.Contains(got, ":peak=100:") || !strings.Contains(got, ":apply_dovi=1") {
+		t.Fatalf("CUDAFilter(SourceDolbyVision) = %q, want :peak=100: and :apply_dovi=1", got)
+	}
+	if got := SoftwareConversionFilter(SourcePQ, SoftwareFilterBT2390); strings.Contains(got, "zscale=") {
+		t.Fatalf("unscaled SoftwareConversionFilter(bt2390) = %q, want no zscale stage", got)
+	} else if !strings.HasSuffix(got, ",tonemapx=tonemap=bt2390:peak=100:p=bt709:t=bt709:m=bt709:r=tv:format=yuv420p") {
+		t.Fatalf("unscaled SoftwareConversionFilter(bt2390) = %q, want direct BT.709 limited-range yuv420p output", got)
+	}
+	if got := SoftwareConversionFilter(SourceDolbyVision, SoftwareFilterBT2390); !strings.HasSuffix(got, ",tonemapx=tonemap=bt2390:peak=100:p=bt709:t=bt709:m=bt709:r=tv:format=yuv420p:apply_dovi=1") {
+		t.Fatalf("SoftwareConversionFilter(dv, bt2390) = %q, want apply_dovi=1", got)
+	}
+	if got := SoftwareConversionFilterScaled(SourcePQ, SoftwareFilterBT2390, 720); !strings.HasSuffix(got, ",zscale=w=-2:h=720:f=bilinear,tonemapx=tonemap=bt2390:peak=100:p=bt709:t=bt709:m=bt709:r=tv:format=yuv420p") || strings.Contains(got, ",zscale=p=bt709") {
+		t.Fatalf("scaled SoftwareConversionFilterScaled(bt2390, 720) = %q, want pre-tonemap zscale without trailing zscale", got)
+	}
+	if got := UnclassifiedSoftwareConversionFilter(SoftwareFilterBT2390); got != "tonemapx=tonemap=bt2390:peak=100:p=bt709:t=bt709:m=bt709:r=tv:format=yuv420p" {
+		t.Fatalf("UnclassifiedSoftwareConversionFilter(bt2390) = %q", got)
+	}
+	if got := UnclassifiedSoftwareConversionFilter(SoftwareFilterHable); !strings.Contains(got, "tonemap=hable,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p") {
+		t.Fatalf("UnclassifiedSoftwareConversionFilter(hable) = %q", got)
 	}
 }

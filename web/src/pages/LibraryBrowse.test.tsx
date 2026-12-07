@@ -1,256 +1,190 @@
-import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { CatalogSearchState } from "@/pages/catalogSearchParams";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  useCatalogWindow: vi.fn(),
-}));
-
-vi.mock("@/hooks/queries/catalog", () => ({
-  useCatalogWindow: (...args: unknown[]) => mocks.useCatalogWindow(...args),
-}));
-
-vi.mock("@/components/ItemGrid", () => ({
-  default: () => <div>Grid</div>,
-}));
-
-vi.mock("@/components/ScrollToTopButton", () => ({
-  default: () => <div>Scroll</div>,
-}));
-
-vi.mock("@/components/catalog/CatalogFiltersPanel", () => ({
-  default: ({
-    resultCountLabel,
-    resultCountLoading,
-  }: {
-    resultCountLabel?: string;
-    resultCountLoading?: boolean;
-  }) => (
-    <div>
-      Filters
-      {resultCountLoading ? <span>Loading item count</span> : null}
-      {!resultCountLoading && resultCountLabel ? <span>{resultCountLabel}</span> : null}
-    </div>
-  ),
-}));
-
+import { setProfileId } from "@/api/client";
+import { createEmptyQueryDefinition } from "@/api/types";
+import { catalogKeys } from "@/hooks/queries/keys";
+import { installPolicyStorageMocks } from "@/pages/admin-policy/policyTestUtils";
 import LibraryBrowse from "./LibraryBrowse";
 
-describe("LibraryBrowse", () => {
+// The filters panel reads its own options; this page test is about the grid.
+vi.mock("@/components/catalog/CatalogFiltersPanel", () => ({ default: () => null }));
+
+function showLibrary(
+  props: Pick<ComponentProps<typeof LibraryBrowse>, "libraryType" | "browseType"> = {
+    libraryType: "series",
+    browseType: "series",
+  },
+) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <LibraryBrowse
+          libraryId={7}
+          libraryType={props.libraryType}
+          browseType={props.browseType}
+          queryDefinition={createEmptyQueryDefinition()}
+          onBrowseTypeChange={vi.fn()}
+          onQueryDefinitionChange={vi.fn()}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  return client;
+}
+
+describe("library browse while offline", () => {
   beforeEach(() => {
-    mocks.useCatalogWindow.mockReset();
-    mocks.useCatalogWindow.mockReturnValue({
-      data: {
-        totalItems: 1,
-        pages: new Map([[0, [{ content_id: "movie-1", title: "Heat", type: "movie" }]]]),
+    installPolicyStorageMocks();
+    setProfileId("p-owner");
+  });
+  afterEach(() => {
+    cleanup();
+    onlineManager.setOnline(true);
+    vi.unstubAllGlobals();
+  });
+
+  // Offline, the first page is paused rather than failed. It must read as a
+  // load that can be retried, never as a library with nothing in it.
+  it("shows the load error with Try again, not an empty library", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    onlineManager.setOnline(false);
+
+    const client = showLibrary();
+
+    expect(await screen.findByText("Couldn't load this library")).toBeTruthy();
+    expect(screen.queryByText("No items found.")).toBeNull();
+    // The retry pauses too and settles only on reconnect; the button must
+    // not lock up until then.
+    const tryAgain = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(tryAgain);
+    expect((tryAgain as HTMLButtonElement).disabled).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("shows the load error on an audiobook library's Authors tab, not an empty one", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    onlineManager.setOnline(false);
+
+    const client = showLibrary({ libraryType: "audiobook", browseType: "authors" });
+
+    expect(await screen.findByText("Couldn't load these authors")).toBeTruthy();
+    expect(screen.queryByText("No authors found in this library.")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    client.clear();
+  });
+});
+
+function authorsPage({ hasMore }: { hasMore: boolean }) {
+  return {
+    pages: [
+      {
+        groups: [
+          {
+            name: "Ursula K. Le Guin",
+            item_count: 3,
+            total_duration_seconds: 36000,
+            in_progress_count: 0,
+            finished_count: 0,
+            poster_urls: [],
+          },
+        ],
+        total: hasMore ? 2 : 1,
+        total_exact: true,
+        has_more: hasMore,
+        next_cursor: hasMore ? "next" : undefined,
       },
-      isLoading: false,
-    });
+    ],
+    pageParams: [""],
+  };
+}
+
+function requestedCursors(fetchMock: ReturnType<typeof vi.fn<typeof fetch>>) {
+  return fetchMock.mock.calls.map(([input]) => {
+    const url = input instanceof Request ? input.url : String(input);
+    return new URL(url, "http://localhost").searchParams.get("cursor") ?? "";
+  });
+}
+
+describe("audiobook group tabs after a failed refresh", () => {
+  beforeEach(() => {
+    installPolicyStorageMocks();
+    setProfileId("p-owner");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
   });
 
-  it("loads library browse data through the catalog query hook", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={7}
-        libraryType="mixed"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          media_scope: "movie",
-          match: "all",
-          groups: [],
-          sort: { field: "title", order: "asc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
+  // Loaded groups stay on screen when a later read fails, but the tab must
+  // say they may be out of date and offer Try again, as the Library tab does.
+  it("keeps the loaded authors and shows the refresh notice", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError("offline")));
+    const client = showLibrary({ libraryType: "audiobook", browseType: "authors" });
+    await screen.findByText("Couldn't load these authors");
 
-    expect(mocks.useCatalogWindow).toHaveBeenCalled();
+    const key = catalogKeys.audiobookGroups(7, "author", "count", "");
+    client.setQueryData(key, authorsPage({ hasMore: false }));
+    await client.invalidateQueries({ queryKey: key });
+
+    expect(await screen.findByText("Couldn't refresh this library.")).toBeTruthy();
+    expect(screen.getByText("Ursula K. Le Guin")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    client.clear();
   });
 
-  it("does not show the estimated item count as an exact result count", () => {
-    mocks.useCatalogWindow.mockReturnValue({
-      data: {
-        totalItems: 1234,
-        pages: new Map(),
+  // The sentinel stays in view after a later page fails. It must not fetch
+  // that page again by itself, or Try again stays disabled behind an endless
+  // retry.
+  it("waits for Try again after a later page fails", async () => {
+    // Report the sentinel in view as soon as it is observed.
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(private readonly callback: IntersectionObserverCallback) {}
+        observe() {
+          this.callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          );
+        }
+        disconnect() {}
       },
-      isLoading: false,
-    });
-
-    const markup = renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={7}
-        libraryType="mixed"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          media_scope: "movie",
-          match: "all",
-          groups: [],
-          sort: { field: "title", order: "asc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
     );
+    const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("offline"));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = showLibrary({ libraryType: "audiobook", browseType: "authors" });
+    await screen.findByText("Couldn't load these authors");
+    fetchMock.mockClear();
 
-    expect(markup).toContain("Filters");
-    expect(markup).not.toContain("1,234 items");
-  });
+    const key = catalogKeys.audiobookGroups(7, "author", "count", "");
+    client.setQueryData(key, authorsPage({ hasMore: true }));
 
-  it("does not show an item count loading state when exact totals are skipped", () => {
-    mocks.useCatalogWindow.mockReturnValue({
-      data: {
-        totalItems: 0,
-        pages: new Map(),
-      },
-      isLoading: true,
-    });
+    expect(await screen.findByText("Some items couldn't be loaded.")).toBeTruthy();
+    const tryAgain = screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement;
+    await waitFor(() => expect(tryAgain.disabled).toBe(false));
+    expect(requestedCursors(fetchMock)).toEqual(["next"]);
 
-    const markup = renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={7}
-        libraryType="mixed"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          media_scope: "movie",
-          match: "all",
-          groups: [],
-          sort: { field: "title", order: "asc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
+    // Try again asks for the failed page, not a refresh of the loaded ones.
+    fireEvent.click(tryAgain);
+    await waitFor(() => expect(requestedCursors(fetchMock)).toEqual(["next", "next"]));
+    await waitFor(() => expect(tryAgain.disabled).toBe(false));
 
-    expect(markup).toContain("Filters");
-    expect(markup).not.toContain("Loading item count");
-    expect(markup).not.toContain("0 items");
-  });
-
-  it("maps last_air_date into the catalog query definition", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={7}
-        libraryType="series"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          match: "all",
-          groups: [],
-          sort: { field: "last_air_date", order: "desc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
-
-    expect(mocks.useCatalogWindow).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query_definition: expect.objectContaining({
-          sort: { field: "last_air_date", order: "desc" },
-        }),
-      }),
-      expect.objectContaining({
-        includeTotal: false,
-      }),
-    );
-  });
-
-  it("requests episode browse mode through a type override and normalizes series-only sorts", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={7}
-        libraryType="series"
-        browseType="episode"
-        queryDefinition={{
-          library_ids: [],
-          match: "all",
-          groups: [],
-          sort: { field: "last_air_date", order: "desc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
-
-    const [state] = mocks.useCatalogWindow.mock.calls[
-      mocks.useCatalogWindow.mock.calls.length - 1
-    ] as [CatalogSearchState, Record<string, unknown>];
-    expect(state.type_override).toBe("episode");
-    expect(state.query_definition.sort).toEqual({ field: "title", order: "asc" });
-  });
-
-  it("uses audiobook media scope for audiobook libraries", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={10}
-        libraryType="audiobooks"
-        browseType="books"
-        queryDefinition={{
-          library_ids: [],
-          match: "all",
-          groups: [],
-          sort: { field: "title", order: "asc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
-
-    const [state] = mocks.useCatalogWindow.mock.calls[
-      mocks.useCatalogWindow.mock.calls.length - 1
-    ] as [CatalogSearchState, Record<string, unknown>];
-    expect(state.library_id).toBe(10);
-    expect(state.query_definition.media_scope).toBe("audiobook");
-  });
-
-  it("uses ebook media scope for ebook libraries", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={11}
-        libraryType="ebooks"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          match: "all",
-          groups: [],
-          sort: { field: "title", order: "asc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
-
-    const [state] = mocks.useCatalogWindow.mock.calls[
-      mocks.useCatalogWindow.mock.calls.length - 1
-    ] as [CatalogSearchState, Record<string, unknown>];
-    expect(state.library_id).toBe(11);
-    expect(state.query_definition.media_scope).toBe("ebook");
-  });
-
-  it("normalizes video-only sorts away through the shared ebook relevance scope", () => {
-    renderToStaticMarkup(
-      <LibraryBrowse
-        libraryId={11}
-        libraryType="ebooks"
-        browseType="series"
-        queryDefinition={{
-          library_ids: [],
-          match: "all",
-          groups: [],
-          sort: { field: "last_air_date", order: "desc" },
-        }}
-        onBrowseTypeChange={() => {}}
-        onQueryDefinitionChange={() => {}}
-      />,
-    );
-
-    const [state] = mocks.useCatalogWindow.mock.calls[
-      mocks.useCatalogWindow.mock.calls.length - 1
-    ] as [CatalogSearchState, Record<string, unknown>];
-    expect(state.query_definition.sort).toEqual({ field: "title", order: "asc" });
+    // A background refresh clears the failed page's flag while it runs. The
+    // sentinel must not load the page then: that would cancel the refresh.
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(() => new Promise<Response>(() => {}));
+    void client.refetchQueries({ queryKey: key });
+    await waitFor(() => expect(tryAgain.disabled).toBe(true));
+    await act(async () => {});
+    expect(requestedCursors(fetchMock)).toEqual([""]);
+    client.clear();
   });
 });

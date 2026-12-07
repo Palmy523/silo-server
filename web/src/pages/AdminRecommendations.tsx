@@ -1,13 +1,16 @@
 import { useState, useEffect } from "react";
+import { PageHeader } from "@/components/page/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { AlertTriangle, ChevronDown, ChevronRight, Play, Loader2 } from "lucide-react";
+import { toast } from "sonner";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { AdminSettingsConnectionCheckRequest, ConnectionCheckResponse } from "@/api/types";
+import type { components } from "@/api/v2/schema";
 import { ConnectionCheckAction } from "@/components/admin/ConnectionCheckAction";
+import { formatRelativeTime } from "@/lib/date";
 import {
   useAdminServerSettings,
   useCheckAdminSettingsConnection,
@@ -20,6 +23,7 @@ import {
   useTriggerTasteProfiles,
   useTriggerRecommendations,
   useTriggerCowatch,
+  useResetEmbeddings,
 } from "@/hooks/queries/admin/recommendations";
 import {
   buildRecommendationSections,
@@ -27,18 +31,21 @@ import {
   parseRecommendationEmbeddingLock,
   type RecFieldDef,
 } from "@/pages/admin-settings/recommendationsSettings";
-import {
-  RECOMMENDATION_PROVIDER_PRESETS,
-  matchRecommendationProviderPreset,
-  type RecommendationProviderPreset,
-} from "@/lib/recommendation-provider-presets";
+import { useRefreshAIProviders } from "@/hooks/queries/admin/aiProviders";
+import { EmbeddingProviderField } from "@/pages/admin-settings/AIProviders";
+import { ModelField } from "@/pages/admin-settings/AIModelField";
+import { formatLocale } from "@/lib/appLocale";
+import { useT } from "@/i18n";
+import { RecEmbeddingLockCard, RecEmbeddingResetCard } from "./AdminRecommendationsEmbedding";
+
+type RecJobRun = components["schemas"]["AdminRecommendationJobRun"];
 
 interface RecLocalValues {
   [key: string]: string;
 }
 
 interface RecCollapsedState {
-  [title: string]: boolean;
+  [sectionId: string]: boolean;
 }
 
 interface RecSettingFieldProps {
@@ -47,35 +54,48 @@ interface RecSettingFieldProps {
   localValues: RecLocalValues;
   sensitiveConfigured: string[];
   isPending: boolean;
+  /** The variable that sets this field on the server; locks the control. */
+  managedByEnv?: string;
   onLocalChange: (key: string, value: string) => void;
   onCommit: (key: string, value: string) => void;
   onToggle: (key: string, checked: boolean) => void;
 }
 
-const EMBEDDING_SECTION_TITLE = "Embedding Configuration";
-const EMBEDDING_BASE_URL_KEY = "recommendations.embedding_base_url";
+const EMBEDDING_PROVIDER_KEY = "recommendations.embedding_provider_id";
 const EMBEDDING_MODEL_KEY = "recommendations.embedding_model";
-const EMBEDDING_AUTH_TOKEN_KEY = "recommendations.embedding_auth_token";
 const EMBEDDING_CHECK_KEYS = [
   "recommendations.enabled",
-  EMBEDDING_BASE_URL_KEY,
+  EMBEDDING_PROVIDER_KEY,
   EMBEDDING_MODEL_KEY,
-  EMBEDDING_AUTH_TOKEN_KEY,
 ] as const;
+// Model names; not translated.
+const EMBEDDING_MODEL_EXAMPLES = "text-embedding-3-large, qwen3-embedding:0.6b";
+
+/** Which run a job card line describes: the last full run, or work between full runs. */
+type RecRunKind = "run" | "catchUp" | "staleSweep" | "startupBuild";
 
 function RecSettingField({
   field,
   serverValue,
   localValues,
   sensitiveConfigured,
-  isPending,
+  isPending: isPendingProp,
+  managedByEnv,
   onLocalChange,
   onCommit,
   onToggle,
 }: RecSettingFieldProps) {
+  const t = useT();
   const { key, label, type, hint, defaultValue } = field;
   const effectiveServerValue = serverValue || defaultValue || "";
   const [confirmClear, setConfirmClear] = useState(false);
+  // The server refuses a save of an env-set key, so its control stays disabled.
+  const isPending = isPendingProp || managedByEnv != null;
+  const envNote = managedByEnv ? (
+    <p className="text-muted-foreground text-xs">
+      {t("web.admin.settings.fields.managedByEnv", { env: managedByEnv })}
+    </p>
+  ) : null;
 
   if (type === "toggle") {
     const checked = serverValue === "true";
@@ -86,6 +106,7 @@ function RecSettingField({
             {label}
           </Label>
           {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+          {envNote}
         </div>
         <Switch
           id={key}
@@ -100,7 +121,9 @@ function RecSettingField({
   if (type === "password") {
     const isConfigured = sensitiveConfigured.includes(key);
     const localVal = localValues[key] ?? "";
-    const placeholder = isConfigured ? "configured" : (hint ?? "Not configured");
+    const placeholder = isConfigured
+      ? t("web.admin.recommendations.settings.configured")
+      : (hint ?? t("web.admin.recommendations.settings.notConfigured"));
     return (
       <div className="space-y-1 py-2">
         <Label htmlFor={key} className="text-sm font-medium">
@@ -128,13 +151,13 @@ function RecSettingField({
             onClick={() => setConfirmClear(true)}
             disabled={isPending}
           >
-            Clear credential
+            {t("web.admin.recommendations.settings.clearCredential")}
           </Button>
         )}
         {confirmClear && (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-muted-foreground text-xs">
-              Remove this credential from the server?
+              {t("web.admin.recommendations.settings.clearQuestion")}
             </span>
             <Button
               type="button"
@@ -147,7 +170,7 @@ function RecSettingField({
               }}
               disabled={isPending}
             >
-              Confirm clear
+              {t("web.admin.recommendations.settings.confirmClear")}
             </Button>
             <Button
               type="button"
@@ -156,7 +179,7 @@ function RecSettingField({
               onClick={() => setConfirmClear(false)}
               disabled={isPending}
             >
-              Cancel
+              {t("common.cancel")}
             </Button>
           </div>
         )}
@@ -215,11 +238,44 @@ function RecSettingField({
   );
 }
 
+function RecJobLastRun({ run, kind = "run" }: { run?: RecJobRun; kind?: RecRunKind }) {
+  const t = useT();
+  if (!run) {
+    return (
+      <p className="text-muted-foreground text-xs">{t("web.admin.recommendations.jobs.noRun")}</p>
+    );
+  }
+  const when = formatRelativeTime(run.completed_at) ?? run.completed_at;
+  if (run.status === "failed") {
+    return (
+      <div className="space-y-0.5">
+        <p className="text-destructive text-xs font-medium">
+          {t("web.admin.recommendations.jobs.runFailed", { kind, when })}
+        </p>
+        {run.error && (
+          <p className="text-muted-foreground line-clamp-3 text-xs break-words" title={run.error}>
+            {run.error}
+          </p>
+        )}
+      </div>
+    );
+  }
+  return (
+    <p className="text-muted-foreground text-xs">
+      {t("web.admin.recommendations.jobs.runCompleted", { kind, when })}
+    </p>
+  );
+}
+
 function RecJobStatusCard({
   title,
   count,
   total,
   running,
+  lastRun,
+  secondaryRun,
+  secondaryRunKind,
+  note,
   onTrigger,
   triggerPending,
 }: {
@@ -227,9 +283,15 @@ function RecJobStatusCard({
   count: number;
   total?: number;
   running: boolean;
+  lastRun?: RecJobRun;
+  /** Work that runs between full runs (a catch-up pass, the stale sweep), shown beside the last full run. */
+  secondaryRun?: RecJobRun;
+  secondaryRunKind?: RecRunKind;
+  note?: string;
   onTrigger: () => void;
   triggerPending: boolean;
 }) {
+  const t = useT();
   const hasProgress = total !== undefined && total > 0;
   const pct = hasProgress ? Math.round((count / total) * 100) : 0;
   const isDisabled = running || triggerPending;
@@ -241,9 +303,19 @@ function RecJobStatusCard({
           <span className="text-sm font-semibold">{title}</span>
           <p className="text-muted-foreground text-xs">
             {hasProgress
-              ? `${count.toLocaleString()} / ${total.toLocaleString()} items`
-              : `${count.toLocaleString()} ${count === 1 ? "entry" : "entries"}`}
+              ? t("web.admin.recommendations.jobs.itemsProgress", {
+                  count: total,
+                  done_text: count.toLocaleString(formatLocale()),
+                  count_text: total.toLocaleString(formatLocale()),
+                })
+              : t("web.admin.recommendations.jobs.entries", {
+                  count,
+                  count_text: count.toLocaleString(formatLocale()),
+                })}
           </p>
+          {note && <p className="text-muted-foreground text-xs">{note}</p>}
+          <RecJobLastRun run={lastRun} />
+          {secondaryRun && <RecJobLastRun run={secondaryRun} kind={secondaryRunKind} />}
         </div>
         <Button
           size="sm"
@@ -255,12 +327,12 @@ function RecJobStatusCard({
           {running ? (
             <>
               <Loader2 className="size-3.5 animate-spin" />
-              Running...
+              {t("web.admin.recommendations.jobs.running")}
             </>
           ) : (
             <>
               <Play className="size-3.5" />
-              Run
+              {t("web.admin.recommendations.jobs.run")}
             </>
           )}
         </Button>
@@ -274,64 +346,19 @@ function RecJobStatusCard({
               style={{ width: `${pct}%` }}
             />
           </div>
-          <p className="text-muted-foreground mt-1 text-right text-xs">{pct}%</p>
+          <p className="text-muted-foreground mt-1 text-end text-xs">
+            {t("web.admin.recommendations.jobs.percent", { percent: pct })}
+          </p>
         </div>
       )}
     </div>
   );
 }
 
-function RecEmbeddingLockCard({
-  lock,
-}: {
-  lock: ReturnType<typeof parseRecommendationEmbeddingLock>;
-}) {
-  if (!lock) {
-    return null;
-  }
-
-  return (
-    <div className="surface-panel max-w-3xl rounded-2xl border-0 px-5 py-4">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-sm font-semibold">Embedding Lock</h2>
-          <p className="text-muted-foreground text-sm">
-            This installation is locked to a specific embedding space after the first successful
-            embed.
-          </p>
-        </div>
-        <Badge variant="outline" className="shrink-0">
-          Locked
-        </Badge>
-      </div>
-
-      <dl className="mt-4 grid gap-4 sm:grid-cols-3">
-        <div className="space-y-1">
-          <dt className="text-muted-foreground text-xs tracking-wide uppercase">Model</dt>
-          <dd className="text-sm font-medium">{lock.model}</dd>
-        </div>
-        <div className="space-y-1">
-          <dt className="text-muted-foreground text-xs tracking-wide uppercase">
-            Source dimensions
-          </dt>
-          <dd className="text-sm font-medium">{lock.sourceDimensions}</dd>
-        </div>
-        <div className="space-y-1">
-          <dt className="text-muted-foreground text-xs tracking-wide uppercase">
-            Storage dimensions
-          </dt>
-          <dd className="text-sm font-medium">{lock.storageDimensions}</dd>
-        </div>
-      </dl>
-
-      <p className="text-muted-foreground mt-4 text-xs">{lock.note}</p>
-    </div>
-  );
-}
-
 export default function AdminRecommendations() {
+  const t = useT();
   const { data: settings, isLoading } = useAdminServerSettings();
-  const { data: sensitiveData } = useAdminSensitiveStatus();
+  const { data: sensitiveData, isLoading: sensitiveLoading } = useAdminSensitiveStatus();
   const updateSettings = useUpdateServerSettings();
   const checkConnection = useCheckAdminSettingsConnection();
   const { data: status } = useRecommendationsStatus();
@@ -340,6 +367,8 @@ export default function AdminRecommendations() {
   const triggerTasteProfiles = useTriggerTasteProfiles();
   const triggerCowatch = useTriggerCowatch();
   const triggerRecommendations = useTriggerRecommendations();
+  const resetEmbeddings = useResetEmbeddings();
+  const refreshProviders = useRefreshAIProviders();
 
   const [localValues, setLocalValues] = useState<RecLocalValues>({});
   const [dirtyKeys, setDirtyKeys] = useState<Set<string>>(new Set());
@@ -349,24 +378,33 @@ export default function AdminRecommendations() {
 
   useEffect(() => {
     if (!settings) return;
+    // A key the environment sets takes the server's value over any draft, so
+    // a draft from before the takeover can't come back, and be saved on
+    // blur, once the variable is removed.
+    const managed = sensitiveData?.managed_by_env_vars ?? {};
     const next: RecLocalValues = {};
     for (const field of getAllRecommendationFields()) {
       if (field.type === "password" || field.type === "toggle") continue;
       const serverVal = settings[field.key] || field.defaultValue || "";
-      if (!(field.key in localValues)) {
+      if (!(field.key in localValues) || managed[field.key]) {
         next[field.key] = serverVal;
       }
     }
     setLocalValues((prev) => {
       const merged: RecLocalValues = { ...prev };
       for (const [key, value] of Object.entries(next)) {
-        if (!(key in merged)) {
+        if (!(key in merged) || managed[key]) {
           merged[key] = value;
         }
       }
       return merged;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setDirtyKeys((prev) =>
+      [...prev].some((key) => managed[key])
+        ? new Set([...prev].filter((key) => !managed[key]))
+        : prev,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- seeds only keys missing from localValues; depending on it would rerun on every edit
   }, [settings, sensitiveData]);
 
   function handleLocalChange(key: string, value: string) {
@@ -375,7 +413,8 @@ export default function AdminRecommendations() {
     setLocalValues((prev) => ({ ...prev, [key]: value }));
   }
 
-  async function handleCommit(key: string, value: string) {
+  /** Saves one setting and reports whether the server accepted it. */
+  async function handleCommit(key: string, value: string): Promise<boolean> {
     setLocalValues((prev) => ({ ...prev, [key]: value }));
     try {
       const result = await updateSettings.mutateAsync({ [key]: value });
@@ -390,8 +429,10 @@ export default function AdminRecommendations() {
         return next;
       });
       setRestartRequired((current) => current || result.restart_required);
+      return true;
     } catch {
       // useUpdateServerSettings already reports failures.
+      return false;
     }
   }
 
@@ -408,33 +449,37 @@ export default function AdminRecommendations() {
     );
   }
 
-  async function applyEmbeddingPreset(preset: RecommendationProviderPreset) {
+  async function handleResetEmbeddings() {
     try {
-      const result = await updateSettings.mutateAsync({
-        [EMBEDDING_BASE_URL_KEY]: preset.baseUrl,
-        [EMBEDDING_MODEL_KEY]: preset.model,
-      });
-      setLocalValues((prev) => ({
-        ...prev,
-        [EMBEDDING_BASE_URL_KEY]: result.values[EMBEDDING_BASE_URL_KEY] ?? preset.baseUrl,
-        [EMBEDDING_MODEL_KEY]: result.values[EMBEDDING_MODEL_KEY] ?? preset.model,
-      }));
-      setDirtyKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(EMBEDDING_BASE_URL_KEY);
-        next.delete(EMBEDDING_MODEL_KEY);
-        return next;
-      });
-
-      setRestartRequired((current) => current || result.restart_required);
-      setConnectionResult(null);
-    } catch {
-      // useUpdateServerSettings already reports failures.
+      const deleted = await resetEmbeddings.mutateAsync();
+      toast.success(
+        t("web.admin.recommendations.reset.done", {
+          embeddings: t("web.admin.recommendations.reset.embeddingCount", {
+            count: deleted.embeddings,
+            count_text: deleted.embeddings.toLocaleString(formatLocale()),
+          }),
+          profiles: t("web.admin.recommendations.reset.tasteProfileCount", {
+            count: deleted.taste_profiles,
+            count_text: deleted.taste_profiles.toLocaleString(formatLocale()),
+          }),
+        }),
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : t("web.admin.recommendations.reset.failed"),
+      );
     }
   }
 
-  function toggleSection(title: string) {
-    setCollapsed((prev) => ({ ...prev, [title]: !prev[title] }));
+  function toggleSection(id: string) {
+    setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  // A draft for a key the environment took over since it was typed is
+  // ignored wherever the page reads it, so the page and the connection check
+  // use the environment's value.
+  function draftFor(key: string): string | undefined {
+    return sensitiveData?.managed_by_env_vars?.[key] ? undefined : localValues[key];
   }
 
   function buildEmbeddingCheckRequest(
@@ -442,9 +487,11 @@ export default function AdminRecommendations() {
   ): AdminSettingsConnectionCheckRequest {
     return {
       values: Object.fromEntries(
-        EMBEDDING_CHECK_KEYS.map((key) => [key, localValues[key] ?? serverSettings[key] ?? ""]),
+        EMBEDDING_CHECK_KEYS.map((key) => [key, draftFor(key) ?? serverSettings[key] ?? ""]),
       ),
-      dirty_keys: EMBEDDING_CHECK_KEYS.filter((key) => dirtyKeys.has(key)),
+      dirty_keys: EMBEDDING_CHECK_KEYS.filter(
+        (key) => dirtyKeys.has(key) && draftFor(key) !== undefined,
+      ),
     };
   }
 
@@ -459,14 +506,19 @@ export default function AdminRecommendations() {
     } catch (error) {
       setConnectionResult({
         success: false,
-        message: error instanceof Error ? error.message : "Connection check failed.",
+        message:
+          error instanceof Error
+            ? error.message
+            : t("web.admin.recommendations.embedding.checkFailed"),
       });
     }
   }
 
-  if (isLoading)
+  // Until the server says which settings its environment sets, a field could
+  // offer an edit the server would refuse.
+  if (isLoading || sensitiveLoading)
     return (
-      <div className="page-shell space-y-6 py-4 sm:py-6">
+      <div className="space-y-6 pb-4 sm:pb-6">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
             <Skeleton key={i} className="h-28 rounded-2xl" />
@@ -479,67 +531,89 @@ export default function AdminRecommendations() {
     );
 
   const sensitiveConfigured = sensitiveData?.configured ?? [];
+  const envVars = sensitiveData?.managed_by_env_vars ?? {};
   const serverSettings: Record<string, string> = settings ?? {};
   const embeddingLock = parseRecommendationEmbeddingLock(
     serverSettings["recommendations.embedding_lock"],
   );
-  const selectedEmbeddingPreset = matchRecommendationProviderPreset(
-    localValues[EMBEDDING_BASE_URL_KEY] ?? serverSettings[EMBEDDING_BASE_URL_KEY],
-    localValues[EMBEDDING_MODEL_KEY] ?? serverSettings[EMBEDDING_MODEL_KEY],
-  );
+  const embeddingProviderID =
+    draftFor(EMBEDDING_PROVIDER_KEY) ?? serverSettings[EMBEDDING_PROVIDER_KEY] ?? "";
+  const embeddingModel = draftFor(EMBEDDING_MODEL_KEY) ?? serverSettings[EMBEDDING_MODEL_KEY] ?? "";
 
   return (
-    <div className="page-shell space-y-6 py-4 sm:py-6">
-      <div className="page-header gap-5">
-        <div className="space-y-3">
-          <h1 className="page-title text-[clamp(2rem,4vw,3rem)]">Recommendations</h1>
-          <p className="page-subtitle text-sm sm:text-base">
-            Configure the AI-powered recommendation engine. Requires pgvector and an
-            OpenAI-compatible embedding endpoint.
-          </p>
-        </div>
-      </div>
+    <div className="space-y-6 pb-4 sm:pb-6">
+      <PageHeader
+        title={t("web.admin.recommendations.page.title")}
+        subtitle={t("web.admin.recommendations.page.subtitle")}
+      />
 
       {restartRequired && (
         <div className="border-warning/30 bg-warning/10 text-warning flex max-w-3xl items-center gap-3 rounded-xl border px-4 py-3 text-sm">
           <AlertTriangle className="h-4 w-4 flex-shrink-0" />
-          <span>
-            One or more settings were changed. A server restart is required for changes to take
-            effect.
-          </span>
+          <span>{t("web.admin.recommendations.page.restartRequired")}</span>
         </div>
       )}
 
       {status && (
         <div className="space-y-3">
-          <h2 className="text-lg font-medium tracking-tight">Job status</h2>
+          <h2 className="text-lg font-medium tracking-tight">
+            {t("web.admin.recommendations.jobs.title")}
+          </h2>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <RecJobStatusCard
-              title="Embeddings"
+              title={t("web.admin.recommendations.jobs.embeddings")}
               count={status.embeddings.count}
               total={status.embeddings.total}
               running={status.embeddings.running}
+              lastRun={status.embeddings.last_run}
+              secondaryRun={status.embeddings.last_partial_run}
+              secondaryRunKind="catchUp"
               onTrigger={() => triggerEmbeddings.mutate()}
               triggerPending={triggerEmbeddings.isPending}
             />
             <RecJobStatusCard
-              title="Taste Profiles"
+              title={t("web.admin.recommendations.jobs.tasteProfiles")}
               count={status.taste_profiles.count}
               running={status.taste_profiles.running}
+              lastRun={status.taste_profiles.last_run}
+              secondaryRun={status.stale_sweep.last_run}
+              secondaryRunKind="staleSweep"
+              note={
+                status.stale_sweep.pending > 0
+                  ? t("web.admin.recommendations.jobs.profilesWaiting", {
+                      count: status.stale_sweep.pending,
+                      count_text: status.stale_sweep.pending.toLocaleString(formatLocale()),
+                    })
+                  : undefined
+              }
               onTrigger={() => triggerTasteProfiles.mutate()}
               triggerPending={triggerTasteProfiles.isPending}
             />
             <RecJobStatusCard
-              title="Co-Watch Matrix"
+              title={t("web.admin.recommendations.jobs.cowatch")}
               count={status.cowatch.count}
               running={status.cowatch.running}
+              lastRun={status.cowatch.last_run}
               onTrigger={() => triggerCowatch.mutate()}
               triggerPending={triggerCowatch.isPending}
             />
             <RecJobStatusCard
-              title="Recommendations"
+              title={t("web.admin.recommendations.jobs.recommendations")}
               count={status.recommendations.count}
               running={status.recommendations.running}
+              lastRun={status.recommendations.last_run}
+              secondaryRun={status.recommendations.last_partial_run}
+              secondaryRunKind="startupBuild"
+              // Profile refreshes also write rows, so this is not job health;
+              // the last run above is.
+              note={
+                status.cache_refreshed_at
+                  ? t("web.admin.recommendations.jobs.cacheRefreshed", {
+                      when:
+                        formatRelativeTime(status.cache_refreshed_at) ?? status.cache_refreshed_at,
+                    })
+                  : undefined
+              }
               onTrigger={() => triggerRecommendations.mutate()}
               triggerPending={triggerRecommendations.isPending}
             />
@@ -549,15 +623,33 @@ export default function AdminRecommendations() {
 
       <div className="space-y-3">
         <RecEmbeddingLockCard lock={embeddingLock} />
+        {status && (
+          <RecEmbeddingResetCard
+            lockConflict={status.lock_conflict}
+            lockConflictKey={status.lock_conflict_key}
+            lockConflictArgs={status.lock_conflict_args}
+            disabled={
+              status.embeddings.running ||
+              status.taste_profiles.running ||
+              status.recommendations.running
+            }
+            isPending={resetEmbeddings.isPending}
+            onReset={() => void handleResetEmbeddings()}
+          />
+        )}
 
         {buildRecommendationSections().map((section) => {
-          const isOpen = !collapsed[section.title];
+          const isOpen = !collapsed[section.id];
+          // The embedding section holds the model; its provider and check render with it.
+          const isEmbeddingSection = section.fields.some(
+            (field) => field.key === EMBEDDING_MODEL_KEY,
+          );
           return (
-            <div key={section.title} className="surface-panel max-w-3xl rounded-2xl border-0">
+            <div key={section.id} className="surface-panel max-w-3xl rounded-2xl border-0">
               <button
                 type="button"
-                onClick={() => toggleSection(section.title)}
-                className="hover:bg-accent/40 flex w-full items-center justify-between rounded-2xl px-5 py-4 text-left transition-colors"
+                onClick={() => toggleSection(section.id)}
+                className="hover:bg-accent/40 flex w-full items-center justify-between rounded-2xl px-5 py-4 text-start transition-colors"
               >
                 <span className="text-sm font-semibold">{section.title}</span>
                 {isOpen ? (
@@ -569,61 +661,63 @@ export default function AdminRecommendations() {
 
               {isOpen && (
                 <div className="border-border divide-border divide-y border-t px-5 pb-4">
-                  {section.title === EMBEDDING_SECTION_TITLE && (
-                    <div className="space-y-3 py-3">
-                      <div className="space-y-0.5">
-                        <Label className="text-sm font-medium">Provider Presets</Label>
-                        <p className="text-muted-foreground text-xs">
-                          Choose a provider to fill the base URL and model.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {RECOMMENDATION_PROVIDER_PRESETS.map((preset) => {
-                          const selected = selectedEmbeddingPreset?.id === preset.id;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              aria-pressed={selected}
-                              onClick={() => void applyEmbeddingPreset(preset)}
-                              disabled={updateSettings.isPending}
-                              className={`min-w-[8.5rem] rounded-md border px-3 py-2 text-left transition-colors ${
-                                selected
-                                  ? "border-foreground/20 bg-foreground/10 text-foreground"
-                                  : "border-border bg-background hover:bg-accent/30 text-foreground"
-                              }`}
-                            >
-                              <div className="text-sm font-medium">{preset.label}</div>
-                              {preset.tag && (
-                                <div className="text-muted-foreground mt-0.5 text-xs">
-                                  {preset.tag}
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {selectedEmbeddingPreset && (
-                        <p className="text-muted-foreground text-xs">
-                          {selectedEmbeddingPreset.description}
-                        </p>
-                      )}
+                  {isEmbeddingSection && (
+                    <div>
+                      <EmbeddingProviderField
+                        value={embeddingProviderID}
+                        disabled={updateSettings.isPending}
+                        managedByEnv={envVars[EMBEDDING_PROVIDER_KEY]}
+                        onChange={(id) => {
+                          setConnectionResult(null);
+                          void handleCommit(EMBEDDING_PROVIDER_KEY, id).then((saved) => {
+                            // A refused choice must not stay on screen as if saved.
+                            if (!saved) {
+                              setLocalValues((prev) => ({
+                                ...prev,
+                                [EMBEDDING_PROVIDER_KEY]:
+                                  serverSettings[EMBEDDING_PROVIDER_KEY] ?? "",
+                              }));
+                              return;
+                            }
+                            // It changes which provider AI Services reports in use.
+                            void refreshProviders();
+                          });
+                        }}
+                      />
+                      <ModelField
+                        label={t("web.admin.recommendations.embedding.model")}
+                        providerID={embeddingProviderID}
+                        kind="embeddings"
+                        value={embeddingModel}
+                        placeholder={EMBEDDING_MODEL_EXAMPLES}
+                        managedByEnv={envVars[EMBEDDING_MODEL_KEY]}
+                        onChange={(next) => handleLocalChange(EMBEDDING_MODEL_KEY, next)}
+                        onCommit={(next) => {
+                          if (next !== (serverSettings[EMBEDDING_MODEL_KEY] ?? "")) {
+                            void handleCommit(EMBEDDING_MODEL_KEY, next);
+                          }
+                        }}
+                      />
                     </div>
                   )}
-                  {section.fields.map((field) => (
-                    <RecSettingField
-                      key={field.key}
-                      field={field}
-                      serverValue={serverSettings[field.key] ?? ""}
-                      localValues={localValues}
-                      sensitiveConfigured={sensitiveConfigured}
-                      isPending={updateSettings.isPending}
-                      onLocalChange={handleLocalChange}
-                      onCommit={(key, value) => void handleCommit(key, value)}
-                      onToggle={handleToggle}
-                    />
-                  ))}
-                  {section.title === EMBEDDING_SECTION_TITLE ? (
+                  {section.fields.map((field) =>
+                    // The embedding model renders above, with the provider's suggestions.
+                    field.key === EMBEDDING_MODEL_KEY ? null : (
+                      <RecSettingField
+                        key={field.key}
+                        field={field}
+                        serverValue={serverSettings[field.key] ?? ""}
+                        localValues={localValues}
+                        sensitiveConfigured={sensitiveConfigured}
+                        isPending={updateSettings.isPending}
+                        managedByEnv={envVars[field.key]}
+                        onLocalChange={handleLocalChange}
+                        onCommit={(key, value) => void handleCommit(key, value)}
+                        onToggle={handleToggle}
+                      />
+                    ),
+                  )}
+                  {isEmbeddingSection ? (
                     // ConnectionCheckAction brings its own row padding.
                     <div>
                       <ConnectionCheckAction

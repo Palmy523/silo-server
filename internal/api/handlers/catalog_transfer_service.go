@@ -3,13 +3,16 @@ package handlers
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/adminjob"
+	"github.com/Silo-Server/silo-server/internal/blobstore"
 	"github.com/Silo-Server/silo-server/internal/catalogseed"
 	"github.com/Silo-Server/silo-server/internal/models"
 )
@@ -53,22 +56,29 @@ func (h *CatalogSeedHandler) ImportCatalog(ctx context.Context, source CatalogIm
 	if err := validateCatalogImportSelection(source); err != nil {
 		return nil, err
 	}
-	var data []byte
+	var data io.ReadCloser
 	var err error
 	switch {
 	case source.LocalPath != "":
-		data, err = readLocalImportFile(source.LocalPath)
+		data, err = openLocalImportFile(source.LocalPath)
 	case source.RemoteURL != "":
-		data, err = readImportDataFromRemoteURL(ctx, source.RemoteURL)
+		data, err = catalogseed.DownloadRemoteBundle(ctx, source.RemoteURL)
 	case source.ArtifactKey != "":
-		data, err = h.readImportDataFromArtifactKey(ctx, source.ArtifactKey)
+		data, err = h.openImportDataFromArtifactKey(ctx, source.ArtifactKey)
 	default:
-		data, err = h.readImportDataFromExportJob(ctx, source.ExportJobID)
+		data, err = h.openImportDataFromExportJob(ctx, source.ExportJobID)
 	}
 	if err != nil {
 		return nil, catalogImportSourceProblem(err)
 	}
-	return h.service.Import(ctx, data, opts)
+	defer func() { _ = data.Close() }()
+	result, err := h.service.ImportReader(ctx, data, opts, nil)
+	if errors.Is(err, catalogseed.ErrReadingSource) {
+		// The source is read while the bundle decodes, so a source that
+		// fails partway is reported here rather than when it was opened.
+		return nil, catalogImportSourceProblem(err)
+	}
+	return result, err
 }
 
 func (h *CatalogSeedHandler) CreateCatalogImportJob(ctx context.Context, userID int, source CatalogImportSourceSelection, opts catalogseed.ImportOptions) (*models.AdminJob, error) {
@@ -91,9 +101,11 @@ func (h *CatalogSeedHandler) CreateCatalogImportJob(ctx context.Context, userID 
 		}
 		req.LocalPath, req.SourceLabel = path, filepath.Base(path)
 	case source.RemoteURL != "":
-		if _, err := readImportDataFromRemoteURL(ctx, source.RemoteURL); err != nil {
+		download, err := catalogseed.DownloadRemoteBundle(ctx, source.RemoteURL)
+		if err != nil {
 			return nil, catalogImportSourceProblem(err)
 		}
+		_ = download.Close()
 		req.RemoteURL, req.SourceLabel = source.RemoteURL, source.RemoteURL
 	case source.ArtifactKey != "":
 		if h.store == nil {
@@ -106,6 +118,7 @@ func (h *CatalogSeedHandler) CreateCatalogImportJob(ctx context.Context, userID 
 			return nil, catalogImportSourceProblem(err)
 		}
 		req.SourceBucket, req.SourceKey, req.SourceLabel = bucket, key, "Export job "+source.ExportJobID
+		req.SourceExportJobID = source.ExportJobID
 	}
 	job, err := h.jobRepo.Create(ctx, adminjob.CreateJobInput{JobType: adminjob.JobTypeCatalogImport, CreatedByUserID: userID, RequestPayload: req, Message: "Queued catalog import"})
 	if err == nil && h.RealtimeHub != nil {
@@ -117,6 +130,9 @@ func (h *CatalogSeedHandler) CreateCatalogImportJob(ctx context.Context, userID 
 func catalogImportSourceProblem(err error) error {
 	if errors.Is(err, errCatalogSeedImportSourceUnavailable) {
 		return apiError(http.StatusServiceUnavailable, "service_unavailable", "Catalog import storage is unavailable")
+	}
+	if errors.Is(err, catalogseed.ErrRemoteBundleTooLarge) {
+		return apiError(http.StatusBadRequest, "bad_request", "The remote catalog seed is larger than the "+strconv.FormatInt(catalogseed.MaxRemoteBundleBytes>>30, 10)+" GiB download limit")
 	}
 	return apiError(http.StatusBadRequest, "bad_request", "Cannot load the selected catalog import source")
 }
@@ -138,6 +154,14 @@ func (h *CatalogSeedHandler) PublishCatalogExportJob(ctx context.Context, id str
 		return job, nil
 	}
 	url, err := h.store.PresignGetURL(ctx, job.ArtifactBucket, job.ArtifactKey, catalogSeedPublishExpiry)
+	if errors.Is(err, blobstore.ErrNoPresign) {
+		// A seven-day link is a URL handed to someone outside this server, which
+		// only storage-side presigning can provide. The short-lived signed
+		// download route is not a substitute: it is a capability for the
+		// administrator who is already here.
+		return nil, apiError(http.StatusConflict, "presign_unsupported",
+			"Public links require object storage that can presign URLs. This server stores exports locally; download the artifact instead.")
+	}
 	if err != nil {
 		return nil, err
 	}

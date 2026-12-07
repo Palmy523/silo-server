@@ -34,7 +34,8 @@ func (am *AuthMiddleware) RevalidateCurrent(ctx context.Context, bearer string, 
 		if key == nil || key.ID != expected.APIKeyID || key.UserID != expected.UserID {
 			return ErrCurrentCredentialInvalid
 		}
-		if !apiKeyScopesAllow(key.Scopes, &http.Request{Method: method, URL: &url.URL{Path: path}}) {
+		if !apiKeyScopesAllow(key.Scopes, &http.Request{Method: method, URL: &url.URL{Path: path}}) ||
+			key.ProfileID != expected.APIKeyProfileID {
 			return ErrCurrentCredentialForbidden
 		}
 	} else {
@@ -45,12 +46,19 @@ func (am *AuthMiddleware) RevalidateCurrent(ctx context.Context, bearer string, 
 		if err != nil || current == nil || current.TokenType != auth.TokenTypeAccess || current.UserID != expected.UserID || current.SessionID != expected.SessionID {
 			return ErrCurrentCredentialInvalid
 		}
-		valid, err := am.sessionValidator.IsValid(ctx, current.SessionID)
+		// The bounded operations that recheck here do not depend on the
+		// account role, so only the session itself must still be active,
+		// and a remote-playback session must still admit the operation.
+		authority, active, err := am.sessionValidator.ActiveSession(ctx, current.SessionID, current.UserID)
 		if err != nil {
 			return err
 		}
-		if !valid {
+		if !active {
 			return ErrCurrentCredentialInvalid
+		}
+		if authority.IsRemotePlayback() && (expected.ProfileID != authority.BoundProfileID ||
+			!remotePlaybackAllowsRoute(method, path)) {
+			return ErrCurrentCredentialForbidden
 		}
 	}
 	if am.apiKeyUserLoader == nil {

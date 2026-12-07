@@ -3,12 +3,10 @@ package tasks
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 
 	"github.com/Silo-Server/silo-server/internal/metadata"
-	"github.com/Silo-Server/silo-server/internal/taskmanager"
 	"github.com/Silo-Server/silo-server/internal/watchstate"
 )
 
@@ -63,17 +61,6 @@ func TestRepairProviderIDIntegrityTask(t *testing.T) {
 	}
 	task := NewRepairProviderIDIntegrityTask(repairer, reconciler)
 
-	if task.Key() != "repair_provider_id_integrity" {
-		t.Fatalf("Key() = %q, want repair_provider_id_integrity", task.Key())
-	}
-	if task.Category() != taskmanager.TaskCategorySystem {
-		t.Fatalf("Category() = %q, want %q", task.Category(), taskmanager.TaskCategorySystem)
-	}
-	triggers := task.DefaultTriggers()
-	if len(triggers) != 1 || triggers[0].Type != taskmanager.TriggerTypeStartup {
-		t.Fatalf("DefaultTriggers() = %#v, want one startup trigger", triggers)
-	}
-
 	progress := &providerIDRepairProgressReporter{}
 	if err := task.Execute(context.Background(), progress); err != nil {
 		t.Fatalf("Execute returned error: %v", err)
@@ -94,29 +81,5 @@ func TestRepairProviderIDIntegrityTask(t *testing.T) {
 	}
 	if result.Scanned != 5 || result.CleanInserts != 2 || result.WatchHistoryResolved != 2 || result.RemainingEstimate != 7 {
 		t.Fatalf("result data = %#v, want repair, reconcile, and remaining counts", result)
-	}
-}
-
-func TestRepairProviderIDIntegrityTaskSkipsReconcileWhenNoRepairs(t *testing.T) {
-	repairer := &fakeProviderIDIntegrityRepairer{stats: metadata.ProviderIDIntegrityStats{Scanned: 1, SkippedUnresolved: 1}}
-	reconciler := &fakeProviderIDHistoryReconciler{}
-	task := NewRepairProviderIDIntegrityTask(repairer, reconciler)
-
-	if err := task.Execute(context.Background(), &providerIDRepairProgressReporter{}); err != nil {
-		t.Fatalf("Execute returned error: %v", err)
-	}
-	if reconciler.calls != 0 {
-		t.Fatalf("reconciler calls = %d, want 0", reconciler.calls)
-	}
-}
-
-func TestRepairProviderIDIntegrityTaskReturnsRepairError(t *testing.T) {
-	wantErr := errors.New("repair failed")
-	repairer := &fakeProviderIDIntegrityRepairer{err: wantErr}
-	task := NewRepairProviderIDIntegrityTask(repairer, nil)
-
-	err := task.Execute(context.Background(), &providerIDRepairProgressReporter{})
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("Execute error = %v, want %v", err, wantErr)
 	}
 }

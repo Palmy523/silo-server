@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Silo-Server/silo-server/internal/activitylog"
 	"github.com/Silo-Server/silo-server/internal/auth"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/ratelimit"
 	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
@@ -138,9 +140,13 @@ func (a *AdminAPIKeyAuthenticator) authenticate(r *http.Request) adminAPIKeyAuth
 	if !res.ok {
 		return res
 	}
+	if lc := activitylog.GetLogContext(r.Context()); lc != nil {
+		uid := apiKey.UserID
+		lc.UserID = &uid
+	}
 	a.apiKeyLastUsed.Touch(apiKey.ID)
 	return adminAPIKeyAuthResult{
-		ctx:    context.WithValue(r.Context(), adminAPIKeyKey, true),
+		ctx:    ratelimit.WithAccount(context.WithValue(r.Context(), adminAPIKeyKey, true), apiKey.UserID),
 		status: http.StatusOK,
 		ok:     true,
 	}
@@ -174,8 +180,10 @@ func (a *AdminAPIKeyAuthenticator) validate(ctx context.Context, token string) (
 	}
 	// Scoped keys are allowlist credentials for the versioned API only; no
 	// compat route is in any scope's allowlist, so they are refused here
-	// outright rather than inheriting the owning admin's compat access.
-	if len(apiKey.Scopes) > 0 {
+	// outright rather than inheriting the owning admin's compat access. A
+	// profile-bound key is always scoped, and is refused by name in case one
+	// is not.
+	if len(apiKey.Scopes) > 0 || apiKey.ProfileID != "" {
 		return nil, nil, adminAPIKeyAuthResult{
 			status:  http.StatusForbidden,
 			code:    "Forbidden",

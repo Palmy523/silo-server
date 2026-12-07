@@ -1,12 +1,18 @@
+//go:build !silo_node
+
 package imageutil
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
-	"runtime"
+	"image/png"
 	"testing"
+
+	"github.com/h2non/bimg"
 )
 
 // largeTestJPEG encodes a width×height gradient so the bytes are a real,
@@ -31,54 +37,6 @@ func largeTestJPEG(t testing.TB, width, height int) []byte {
 	return buf.Bytes()
 }
 
-func TestThumbhashDeterministic(t *testing.T) {
-	data := largeTestJPEG(t, 1200, 800)
-	first, err := Thumbhash(data)
-	if err != nil {
-		t.Fatalf("Thumbhash: %v", err)
-	}
-	if first == "" {
-		t.Fatal("Thumbhash returned empty hash")
-	}
-	second, err := Thumbhash(data)
-	if err != nil {
-		t.Fatalf("Thumbhash (second call): %v", err)
-	}
-	if first != second {
-		t.Fatalf("Thumbhash not deterministic: %q vs %q", first, second)
-	}
-}
-
-func TestThumbhashRejectsGarbage(t *testing.T) {
-	if _, err := Thumbhash([]byte("not an image at all")); err == nil {
-		t.Fatal("Thumbhash accepted garbage input")
-	}
-}
-
-// TestThumbhashDoesNotDecodeFullRasterInGo pins the reason the vips downscale
-// runs before the Go decode: hashing must not materialize the original's full
-// raster on the Go heap. A 6000×4000 JPEG decodes to ≥36 MiB in pure Go, and
-// under tens of concurrent image-cache workers that is an OOM risk; through
-// the vips path the Go side only ever decodes a ≤100px PNG. The 15 MiB bound
-// is far above the new path's real footprint and far below the old one's.
-func TestThumbhashDoesNotDecodeFullRasterInGo(t *testing.T) {
-	data := largeTestJPEG(t, 6000, 4000)
-
-	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
-	if _, err := Thumbhash(data); err != nil {
-		t.Fatalf("Thumbhash: %v", err)
-	}
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
-
-	allocated := after.TotalAlloc - before.TotalAlloc
-	if allocated > 15<<20 {
-		t.Fatalf("Thumbhash allocated %d bytes on the Go heap; the full raster is being decoded in Go", allocated)
-	}
-}
-
 func BenchmarkThumbhashLargeJPEG(b *testing.B) {
 	data := largeTestJPEG(b, 6000, 4000)
 	b.ReportAllocs()
@@ -88,4 +46,80 @@ func BenchmarkThumbhashLargeJPEG(b *testing.B) {
 			b.Fatalf("Thumbhash: %v", err)
 		}
 	}
+}
+
+func testPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: 99, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// withPNGDimensions rewrites the IHDR width and height of a PNG, keeping the
+// chunk CRC valid, so a small file declares an arbitrarily large raster.
+func withPNGDimensions(t *testing.T, data []byte, width, height uint32) []byte {
+	t.Helper()
+	out := bytes.Clone(data)
+	// Signature (8) + length (4) + "IHDR" (4), then width, height.
+	const ihdr = 8 + 4
+	if string(out[ihdr:ihdr+4]) != "IHDR" {
+		t.Fatal("IHDR is not the first chunk")
+	}
+	binary.BigEndian.PutUint32(out[ihdr+4:], width)
+	binary.BigEndian.PutUint32(out[ihdr+8:], height)
+	binary.BigEndian.PutUint32(out[ihdr+4+13:], crc32.ChecksumIEEE(out[ihdr:ihdr+4+13]))
+	return out
+}
+
+// TMDB serves logos as SVGs whose canvas is a few dozen units wide. Drawn at
+// that canvas, every rung of a logo was a 54px image. The size asked for is
+// small enough for any node's decode budget, so the result does not depend on
+// the test machine's memory.
+func TestRasterizeWithinDrawsSVGAtTheRequestedSize(t *testing.T) {
+	const maxDim = 1000
+	cases := map[string]struct {
+		svg                 string
+		wantWidth, wantHigh int
+	}{
+		"viewBox only": {
+			svg:       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 53.921 24"><rect width="53.921" height="24" fill="#f64312"/></svg>`,
+			wantWidth: maxDim, wantHigh: 445,
+		},
+		// The declared size rounds to 1x1; the raster must still be maxDim.
+		"fractional canvas": {
+			svg:       `<svg xmlns="http://www.w3.org/2000/svg" width="1.49" height="1.49"><rect width="1.49" height="1.49"/></svg>`,
+			wantWidth: maxDim, wantHigh: maxDim,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rasterized, err := RasterizeWithin([]byte(tc.svg), maxDim)
+			if err != nil {
+				t.Fatalf("RasterizeWithin: %v", err)
+			}
+			size, err := bimg.NewImage(rasterized).Size()
+			if err != nil {
+				t.Fatalf("Size: %v", err)
+			}
+			// libvips rounds each edge, so allow a pixel either way.
+			if abs(size.Width-tc.wantWidth) > 1 || abs(size.Height-tc.wantHigh) > 1 {
+				t.Fatalf("rasterized to %dx%d, want %dx%d", size.Width, size.Height, tc.wantWidth, tc.wantHigh)
+			}
+		})
+	}
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }

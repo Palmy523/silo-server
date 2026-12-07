@@ -6,7 +6,13 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/Silo-Server/silo-server/internal/logredact"
 	"github.com/Silo-Server/silo-server/internal/workmetrics"
+)
+
+const (
+	historyImportQueueBasePoll    = time.Second
+	historyImportQueueMaxIdlePoll = 15 * time.Second
 )
 
 func (s *Service) wakeImportQueue() {
@@ -18,18 +24,38 @@ func (s *Service) wakeImportQueue() {
 
 func (s *Service) startImportQueue() {
 	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
+		interval := historyImportQueueBasePoll
+		woken := true
+		timer := time.NewTimer(interval)
+		timer.Stop()
+		defer timer.Stop()
+
 		for {
+			if s.bgContext.Err() != nil {
+				return
+			}
 			if err := s.repo.reconcileUndispatchedRuns(s.bgContext); err != nil {
+				if s.bgContext.Err() != nil {
+					return
+				}
 				slog.WarnContext(s.bgContext, "history import: queued reconciliation failed", "error", err)
 			}
-			s.dispatchQueuedRuns()
+			claimed := s.dispatchQueuedRuns()
+			if claimed || woken {
+				interval = historyImportQueueBasePoll
+			} else {
+				interval = min(interval*2, historyImportQueueMaxIdlePoll)
+			}
+			woken = false
+			timer.Reset(interval)
 			select {
 			case <-s.bgContext.Done():
 				return
 			case <-s.queueWake:
-			case <-ticker.C:
+				timer.Stop()
+				interval = historyImportQueueBasePoll
+				woken = true
+			case <-timer.C:
 			}
 		}
 	}()
@@ -37,15 +63,16 @@ func (s *Service) startImportQueue() {
 
 // Capacity is held before touching a queued row, so another node can claim it
 // while this node is busy. Queued work has no process-local goroutine/provider.
-func (s *Service) dispatchQueuedRuns() {
+func (s *Service) dispatchQueuedRuns() bool {
+	claimedAny := false
 	for {
 		if s.bgContext.Err() != nil {
-			return
+			return claimedAny
 		}
 		select {
 		case s.runSemaphore <- struct{}{}:
 		default:
-			return
+			return claimedAny
 		}
 		run, claim, err := s.repo.claimQueuedRun(s.bgContext)
 		if err != nil || run == nil {
@@ -53,8 +80,9 @@ func (s *Service) dispatchQueuedRuns() {
 			if err != nil {
 				slog.WarnContext(s.bgContext, "history import: queue claim failed", "error", err)
 			}
-			return
+			return claimedAny
 		}
+		claimedAny = true
 		if run.Status != RunStatusRunning {
 			// The claimer can quarantine structurally invalid credentials without
 			// starting work; continue so one damaged row cannot starve the queue.
@@ -108,12 +136,39 @@ func (s *Service) failClaim(ctx context.Context, claim RunClaim, summary Executi
 	}
 	if err := s.repo.failRun(finishCtx, claim, summary, message); err != nil {
 		if !errors.Is(err, ErrRunNotFound) {
-			slog.WarnContext(finishCtx, "history import: terminal write failed", "run_id", claim.RunID, "error", err)
+			slog.WarnContext(finishCtx, "history import: terminal write failed", "run_id", claim.RunID, "error", err, "cause", runFailureCause(cause))
 		}
 		return
 	}
+	logRunFailure(finishCtx, slog.Default(), claim, cause)
 	workmetrics.FinishContext(ctx, "error")
 	s.notifyRunByID(finishCtx, claim.RunID)
+}
+
+// logRunFailure records why this worker marked a run failed. The run stores
+// only fixed text for its monitor, so this log line is the only place an
+// operator can see the underlying error, such as an upstream timeout or HTTP
+// status.
+func logRunFailure(ctx context.Context, logger *slog.Logger, claim RunClaim, cause error) {
+	if cause == nil {
+		return
+	}
+	logger.WarnContext(ctx, "history import: run failed",
+		"component", "historyimport",
+		"run_id", claim.RunID,
+		"dispatch_kind", claim.DispatchKind,
+		"error", runFailureCause(cause),
+		"limit", exceededLimit(cause),
+	)
+}
+
+// runFailureCause returns the error text with request URL queries removed and
+// credential assignments masked.
+func runFailureCause(cause error) string {
+	if cause == nil {
+		return ""
+	}
+	return logredact.SanitizeText(logredact.SanitizeURLError(cause).Error())
 }
 
 func (s *Service) ListAdminRunsPage(ctx context.Context, sourceID *int, after *RunKey, limit int) ([]Run, bool, error) {
@@ -131,16 +186,24 @@ func (s *Service) providerForClaim(ctx context.Context, run *Run, claim RunClaim
 		if err != nil {
 			return nil, err
 		}
+		var provider Provider
 		switch run.SourceType {
 		case SourceTypeEmby:
-			return NewEmbyProvider(s.emby, embyLocalAuth{BaseURL: credential.BaseURL, UserID: credential.ExternalUserID, AccessToken: credential.ServerToken}), nil
+			provider = NewEmbyProvider(s.emby, embyLocalAuth{BaseURL: credential.BaseURL, UserID: credential.ExternalUserID, AccessToken: credential.ServerToken})
 		case SourceTypeJellyfin:
-			return NewJellyfinProvider(s.jellyfin, jellyfinLocalAuth{BaseURL: credential.BaseURL, UserID: credential.ExternalUserID, AccessToken: credential.ServerToken}), nil
+			provider = NewJellyfinProvider(s.jellyfin, jellyfinLocalAuth{BaseURL: credential.BaseURL, UserID: credential.ExternalUserID, AccessToken: credential.ServerToken})
 		case SourceTypePlex:
-			return NewPlexServerProvider(s.plex, credential.BaseURL, credential.ServerToken).WithAccountToken(credential.AccountToken), nil
+			provider = NewPlexServerProvider(s.plex, credential.candidates(), credential.ServerToken).WithAccountToken(credential.AccountToken)
 		default:
 			return nil, ErrPersonalCredentialsUnavailable
 		}
+		// A predefined server was configured by an admin. Any other address
+		// came from the user, so the policy is read again now: turning the
+		// setting off or demoting the account also stops queued runs.
+		if run.ConnectionMode == ConnectionModePredefined || s.localNetwork.Allowed(ctx, run.UserID) {
+			return privateNetworkProvider{provider}, nil
+		}
+		return provider, nil
 	}
 	source, token, err := s.repo.GetSourceWithAdminToken(ctx, claim.SourceID)
 	if err != nil {
@@ -149,5 +212,9 @@ func (s *Service) providerForClaim(ctx context.Context, run *Run, claim RunClaim
 	if source.Revision != claim.SourceRevision {
 		return nil, ErrRunConfigurationChanged
 	}
-	return s.buildAdminProvider(source, token, claim.ExternalUserID)
+	provider, err := s.buildAdminProvider(source, token, claim.ExternalUserID, run.PlayedSince)
+	if err != nil {
+		return nil, err
+	}
+	return privateNetworkProvider{provider}, nil
 }

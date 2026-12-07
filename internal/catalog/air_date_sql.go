@@ -3,7 +3,8 @@ package catalog
 import "fmt"
 
 // effectiveLastAirDateExpr returns a SQL expression yielding the most recent
-// aired-episode date for a series. For non-series rows it returns the
+// aired regular-episode date for a series (specials do not count; see
+// refreshSeriesAirDatesSQL). For non-series rows it returns the
 // stored release/first-air date trimmed.
 //
 // As of migration 103, this reads the denormalized media_items.last_air_date_at
@@ -24,5 +25,19 @@ func effectiveLastAirDateExpr(alias string) string {
 			"THEN COALESCE(%s.last_air_date_at::text, NULLIF(BTRIM(%s.first_air_date), '')) "+
 			"ELSE NULLIF(BTRIM(%s.first_air_date), '') END)",
 		alias, alias, alias, alias,
+	)
+}
+
+// latestAvailableAirDateSortExpr returns the library browse sort key for
+// last_air_date: for a series, the newest aired episode with a file in a
+// library (media_items.latest_available_episode_air_date_at, issue #2741).
+// A series without one has no value and sorts last, as in catalog queries,
+// rather than by its premiere date. Other types fall back to first_air_date.
+// The series' last_air_date field keeps reading effectiveLastAirDateExpr.
+func latestAvailableAirDateSortExpr(alias string) string {
+	return fmt.Sprintf(
+		"(CASE WHEN %s.type = 'series' THEN %s.%s::text "+
+			"ELSE NULLIF(BTRIM(%s.first_air_date), '') END)",
+		alias, alias, latestAvailableAirDateColumn, alias,
 	)
 }

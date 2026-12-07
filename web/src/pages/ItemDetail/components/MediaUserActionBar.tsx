@@ -1,20 +1,36 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
+import { joinList } from "@/lib/appLocale";
 import type { ItemDetail } from "@/api/types";
 import { useToggleFavorite } from "@/hooks/queries/favorites";
-import { useWatchedStateMutation } from "@/hooks/queries/items";
 import { useDeleteRating, useSetRating } from "@/hooks/queries/ratings";
 import { useToggleWatchlist } from "@/hooks/queries/watchlist";
-import { getWatchedActionLabel } from "../watchedState";
+import { canMarkNotInterested, useToggleNotInterested } from "@/hooks/queries/notInterested";
+import AllowTitleDialog from "@/components/profiles/AllowTitleDialog";
+import {
+  hasAllowableProfile,
+  useCanManageTitleAllowances,
+  useTitleAllowanceProfiles,
+} from "@/hooks/queries/titleAllowances";
+import { useT } from "@/i18n";
+
 import ActionBar, { type ActionBarProps } from "./ActionBar";
+import { issueTargetOfItem } from "@/lib/issueText";
+import { useDetailWatchedActions } from "./useDetailWatchedActions";
 
 type UserActionProps =
+  | "isWatched"
   | "watchedLabel"
   | "onToggleWatched"
   | "isUpdatingWatched"
+  | "onMarkUnwatched"
   | "onToggleFavorite"
   | "isFavorite"
   | "onToggleWatchlist"
   | "inWatchlist"
+  | "onToggleNotInterested"
+  | "notInterested"
+  | "onAllowForProfiles"
+  | "allowForLabel"
   | "rating"
   | "onRatingChange";
 
@@ -28,18 +44,16 @@ interface MediaUserActionBarProps extends Omit<ActionBarProps, UserActionProps> 
  * pending/settled notifications from re-rendering the hero and below-fold page.
  */
 export default function MediaUserActionBar({ item, ...props }: MediaUserActionBarProps) {
+  const t = useT();
   const isFavorite = item.user_state?.is_favorite ?? false;
   const inWatchlist = item.user_state?.in_watchlist ?? false;
-  const { mutate: toggleWatched, isPending: isUpdatingWatched } = useWatchedStateMutation(item);
+  const notInterested = item.user_state?.not_interested ?? false;
+  const watchedActions = useDetailWatchedActions(item);
   const { mutate: toggleFavorite } = useToggleFavorite(item.content_id);
   const { mutate: toggleWatchlist } = useToggleWatchlist(item.content_id);
+  const { mutate: toggleNotInterested } = useToggleNotInterested(item.content_id);
   const { mutate: setRating } = useSetRating(item.content_id);
   const { mutate: deleteRating } = useDeleteRating(item.content_id);
-
-  const handleToggleWatched = useCallback(
-    () => toggleWatched(!(item.user_data?.played ?? false)),
-    [item.user_data?.played, toggleWatched],
-  );
   const handleToggleFavorite = useCallback(
     () => toggleFavorite(isFavorite),
     [isFavorite, toggleFavorite],
@@ -48,6 +62,20 @@ export default function MediaUserActionBar({ item, ...props }: MediaUserActionBa
     () => toggleWatchlist(inWatchlist),
     [inWatchlist, toggleWatchlist],
   );
+  const handleToggleNotInterested = useCallback(
+    () => toggleNotInterested(notInterested),
+    [notInterested, toggleNotInterested],
+  );
+  const canManageAllowances = useCanManageTitleAllowances() && canMarkNotInterested(item.type);
+  const { data: allowanceProfiles } = useTitleAllowanceProfiles(
+    item.content_id,
+    canManageAllowances,
+  );
+  const [allowDialogOpen, setAllowDialogOpen] = useState(false);
+  const showAllowFor = canManageAllowances && hasAllowableProfile(allowanceProfiles);
+  const allowedNames = (allowanceProfiles ?? [])
+    .filter((p) => p.state === "allowed" || p.state === "allowed_by_collection")
+    .map((p) => p.name);
   const handleRatingChange = useCallback(
     (rating: number | null) => {
       if (rating === null) {
@@ -60,17 +88,38 @@ export default function MediaUserActionBar({ item, ...props }: MediaUserActionBa
   );
 
   return (
-    <ActionBar
-      {...props}
-      watchedLabel={getWatchedActionLabel(item)}
-      onToggleWatched={handleToggleWatched}
-      isUpdatingWatched={isUpdatingWatched}
-      onToggleFavorite={handleToggleFavorite}
-      isFavorite={isFavorite}
-      onToggleWatchlist={handleToggleWatchlist}
-      inWatchlist={inWatchlist}
-      rating={item.user_rating ?? null}
-      onRatingChange={handleRatingChange}
-    />
+    <>
+      <ActionBar
+        {...props}
+        {...watchedActions}
+        itemTitle={item.title}
+        reportSubject={props.reportKind ? issueTargetOfItem(item, props.reportKind) : undefined}
+        onToggleFavorite={handleToggleFavorite}
+        isFavorite={isFavorite}
+        onToggleWatchlist={handleToggleWatchlist}
+        inWatchlist={inWatchlist}
+        onToggleNotInterested={
+          canMarkNotInterested(item.type) && item.user_state ? handleToggleNotInterested : undefined
+        }
+        notInterested={notInterested}
+        onAllowForProfiles={showAllowFor ? () => setAllowDialogOpen(true) : undefined}
+        allowForLabel={
+          allowedNames.length > 0
+            ? t("web.detail.actions.allowedFor", { profiles: joinList(allowedNames) })
+            : t("web.detail.actions.allowFor")
+        }
+        rating={item.user_rating ?? null}
+        onRatingChange={handleRatingChange}
+      />
+      {showAllowFor && (
+        <AllowTitleDialog
+          open={allowDialogOpen}
+          onOpenChange={setAllowDialogOpen}
+          itemId={item.content_id}
+          itemTitle={item.title}
+          profiles={allowanceProfiles ?? []}
+        />
+      )}
+    </>
   );
 }

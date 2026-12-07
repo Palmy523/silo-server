@@ -21,89 +21,105 @@ func baseItem() *models.MediaItem {
 	}
 }
 
-// An AI-created localization row carries only overview/tagline; everything
-// else must fall back to the base item rather than be blanked.
-func TestApplyItemLocalizationPartialRowFallsBackToBase(t *testing.T) {
-	loc := &models.MediaItemLocalization{
-		ContentID: "c1",
-		Language:  "fr",
-		Overview:  "Résumé traduit.",
-		Tagline:   "Slogan traduit.",
-	}
-	got := applyItemLocalization(baseItem(), loc)
-
-	if got.Overview != "Résumé traduit." || got.Tagline != "Slogan traduit." {
-		t.Errorf("translated fields not applied: %q / %q", got.Overview, got.Tagline)
-	}
-	if got.Title != "Base Title" || got.SortTitle != "Base Title, The" {
-		t.Errorf("empty localized titles blanked the base: %q / %q", got.Title, got.SortTitle)
-	}
-	if got.PosterPath != "posters/base.jpg" || got.PosterThumbhash != "hash-poster" {
-		t.Errorf("empty localized poster blanked the base: %q / %q", got.PosterPath, got.PosterThumbhash)
-	}
-	if got.BackdropPath != "backdrops/base.jpg" || got.LogoPath != "logos/base.png" {
-		t.Errorf("empty localized artwork blanked the base: %q / %q", got.BackdropPath, got.LogoPath)
-	}
-}
-
-func TestApplyItemLocalizationFullRowOverridesEverything(t *testing.T) {
-	loc := &models.MediaItemLocalization{
-		ContentID:         "c1",
-		Language:          "fr",
-		Title:             "Titre",
-		SortTitle:         "Titre, Le",
-		Overview:          "Résumé.",
-		Tagline:           "Slogan.",
-		PosterPath:        "posters/fr.jpg",
-		PosterThumbhash:   "hash-fr",
-		BackdropPath:      "backdrops/fr.jpg",
-		BackdropThumbhash: "hash-fr-bd",
-		LogoPath:          "logos/fr.png",
-	}
-	got := applyItemLocalization(baseItem(), loc)
-	if got.Title != "Titre" || got.Overview != "Résumé." || got.PosterPath != "posters/fr.jpg" ||
-		got.PosterThumbhash != "hash-fr" || got.LogoPath != "logos/fr.png" {
-		t.Errorf("full localization not applied: %+v", got)
-	}
-}
-
-func TestApplyItemLocalizationDoesNotMutateBase(t *testing.T) {
-	item := baseItem()
-	_ = applyItemLocalization(item, &models.MediaItemLocalization{Title: "Titre"})
-	if item.Title != "Base Title" {
-		t.Errorf("base item mutated: %q", item.Title)
+// A locked slot shows the admin's image in every language; the images lock
+// covers every slot, a slot lock its own slot only.
+func TestApplyItemLocalizationKeepsManuallySelectedArtwork(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		locks                              []int
+		keepPoster, keepBackdrop, keepLogo bool
+	}{
+		{"images lock", []int{fieldImagesLocked}, true, true, true},
+		{"poster lock", []int{fieldPosterLocked}, true, false, false},
+		{"backdrop and logo locks", []int{fieldBackdropLocked, fieldLogoLocked}, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := baseItem()
+			item.LockedFields = tc.locks
+			loc := &models.MediaItemLocalization{
+				Title:              "Titre",
+				PosterPath:         "posters/fr.jpg",
+				BackdropPath:       "backdrops/fr.jpg",
+				LogoPath:           "logos/fr.png",
+				PosterSourcePath:   "poster-provider",
+				BackdropSourcePath: "backdrop-provider",
+				LogoSourcePath:     "logo-provider",
+			}
+			got := applyItemLocalization(item, loc)
+			if got.Title != "Titre" {
+				t.Errorf("localized title lost: %q", got.Title)
+			}
+			for _, slot := range []struct {
+				name                 string
+				keep                 bool
+				got, gotSource, base string
+			}{
+				{"poster", tc.keepPoster, got.PosterPath, got.PosterSourcePath, item.PosterPath},
+				{"backdrop", tc.keepBackdrop, got.BackdropPath, got.BackdropSourcePath, item.BackdropPath},
+				{"logo", tc.keepLogo, got.LogoPath, got.LogoSourcePath, item.LogoPath},
+			} {
+				if kept := slot.got == slot.base && slot.gotSource == ""; kept != slot.keep {
+					t.Errorf("%s = %q from %q, kept %v, want kept %v", slot.name, slot.got, slot.gotSource, kept, slot.keep)
+				}
+			}
+		})
 	}
 }
 
-func TestApplyItemLocalizationNilLocalizationClones(t *testing.T) {
-	item := baseItem()
-	got := applyItemLocalization(item, nil)
-	if got == item {
-		t.Fatal("expected a clone, got the same pointer")
-	}
-	if got.Title != item.Title {
-		t.Errorf("clone differs: %q", got.Title)
+func TestApplySeasonLocalizationKeepsManuallySelectedPoster(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		seriesLocked bool
+		locks        []int
+	}{
+		{"series images lock", true, nil},
+		{"season poster lock", false, []int{fieldPosterLocked}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			season := &models.Season{ContentID: "s1", Title: "Season 1", PosterPath: "manual.jpg", PosterSourcePath: "manual-source", PosterThumbhash: "manual-hash", LockedFields: tc.locks}
+			loc := &models.SeasonLocalization{Title: "Saison 1", PosterPath: "provider.jpg", PosterSourcePath: "provider-source", PosterThumbhash: "provider-hash"}
+			got := applySeasonLocalization(season, loc, tc.seriesLocked)
+			if got.Title != "Saison 1" {
+				t.Errorf("localized title lost: %q", got.Title)
+			}
+			if got.PosterPath != season.PosterPath || got.PosterSourcePath != season.PosterSourcePath || got.PosterThumbhash != season.PosterThumbhash {
+				t.Errorf("localized poster replaced a manual selection: %+v", got)
+			}
+		})
 	}
 }
 
-func TestApplySeasonLocalizationPartialRow(t *testing.T) {
-	season := &models.Season{ContentID: "s1", Title: "Season 1", Overview: "Base.", PosterPath: "p.jpg", PosterThumbhash: "h"}
-	got := applySeasonLocalization(season, &models.SeasonLocalization{Overview: "Saison résumé."})
-	if got.Overview != "Saison résumé." {
-		t.Errorf("overview not applied: %q", got.Overview)
-	}
-	if got.Title != "Season 1" || got.PosterPath != "p.jpg" || got.PosterThumbhash != "h" {
-		t.Errorf("empty fields blanked the base: %+v", got)
-	}
-}
-
-func TestApplyEpisodeLocalizationPartialRow(t *testing.T) {
-	ep := &models.Episode{ContentID: "e1", Title: "Pilot", Overview: "Base."}
-	got := applyEpisodeLocalization(ep, &models.EpisodeLocalization{Overview: "Épisode résumé."})
-	if got.Overview != "Épisode résumé." {
-		t.Errorf("overview not applied: %q", got.Overview)
-	}
-	if got.Title != "Pilot" {
-		t.Errorf("empty localized title blanked the base: %q", got.Title)
+// A locked title or overview is what every viewer sees: a provider's localized
+// text doesn't cover it, but a translation of the edit by hand or by AI does.
+func TestSeasonEpisodeLocalizationRespectsLocks(t *testing.T) {
+	locked := []int{fieldNameLocked, fieldOverviewLocked}
+	for _, tc := range []struct {
+		name         string
+		locks        []int
+		source       string
+		wantTitle    string
+		wantOverview string
+	}{
+		{"unlocked takes the localization", nil, models.LocalizationSourceProvider, "Titre", "Résumé"},
+		{"locked ignores provider text", locked, models.LocalizationSourceProvider, "Edited", "Edited overview"},
+		{"locked keeps a manual translation", locked, models.LocalizationSourceManual, "Edited", "Résumé"},
+		{"locked keeps an AI translation", locked, models.LocalizationSourceAI, "Edited", "Résumé"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			episode := applyEpisodeLocalization(
+				&models.Episode{Title: "Edited", Overview: "Edited overview", LockedFields: tc.locks},
+				&models.EpisodeLocalization{Title: "Titre", Overview: "Résumé", OverviewSource: tc.source},
+			)
+			if episode.Title != tc.wantTitle || episode.Overview != tc.wantOverview {
+				t.Errorf("episode = %q, %q, want %q, %q", episode.Title, episode.Overview, tc.wantTitle, tc.wantOverview)
+			}
+			season := applySeasonLocalization(
+				&models.Season{Title: "Edited", Overview: "Edited overview", LockedFields: tc.locks},
+				&models.SeasonLocalization{Title: "Titre", Overview: "Résumé", OverviewSource: tc.source}, false,
+			)
+			if season.Title != tc.wantTitle || season.Overview != tc.wantOverview {
+				t.Errorf("season = %q, %q, want %q, %q", season.Title, season.Overview, tc.wantTitle, tc.wantOverview)
+			}
+		})
 	}
 }

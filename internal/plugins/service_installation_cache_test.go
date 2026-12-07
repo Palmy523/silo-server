@@ -33,85 +33,33 @@ func newCachedInstallationService(installations ...*Installation) (*Service, *co
 		fakeServiceInstallationStore: newFakeServiceInstallationStore(installations...),
 	}
 	svc := &Service{installations: store}
-	svc.AddLifecycleHook(func(context.Context) { svc.invalidateInstallationCache() })
+	svc.AddLifecycleHook(func(context.Context) { svc.InvalidateInstallationCache() })
 	return svc, store
 }
 
-func TestLoadInstallationCachesAndInvalidatesOnLifecycleChange(t *testing.T) {
-	ctx := context.Background()
-	svc, store := newCachedInstallationService(&Installation{ID: 7, PluginID: "silo.metadb", Enabled: true})
-
-	// First read hits the store.
-	if _, err := svc.loadInstallation(ctx, 7, false); err != nil {
-		t.Fatalf("first loadInstallation err = %v", err)
+func TestRefreshMarkerRuntimeInvalidatesReplicaState(t *testing.T) {
+	svc, store := newCachedInstallationService(&Installation{ID: 7, PluginID: "silo.theintrodb", Version: "1.0.0", Enabled: true})
+	host := &fakeServiceHost{}
+	svc.host = host
+	if _, err := svc.loadInstallation(t.Context(), 7, true); err != nil {
+		t.Fatal(err)
 	}
-	if store.getByIDCalls != 1 {
-		t.Fatalf("after first read GetByID calls = %d, want 1", store.getByIDCalls)
+	version := "1.1.0"
+	if err := store.Update(t.Context(), 7, UpdateInstallationInput{Version: &version}); err != nil {
+		t.Fatal(err)
 	}
-
-	// Subsequent reads are served from the cache.
-	for i := 0; i < 5; i++ {
-		if _, err := svc.loadInstallation(ctx, 7, false); err != nil {
-			t.Fatalf("cached loadInstallation err = %v", err)
-		}
+	if err := svc.RefreshMarkerRuntime(7); err != nil {
+		t.Fatal(err)
 	}
-	if store.getByIDCalls != 1 {
-		t.Fatalf("after cached reads GetByID calls = %d, want still 1", store.getByIDCalls)
-	}
-
-	// A lifecycle change wipes the cache and forces a re-read.
-	svc.OnLifecycleChange(ctx)
-	if _, err := svc.loadInstallation(ctx, 7, false); err != nil {
-		t.Fatalf("post-invalidate loadInstallation err = %v", err)
-	}
-	if store.getByIDCalls != 2 {
-		t.Fatalf("after lifecycle change GetByID calls = %d, want 2", store.getByIDCalls)
-	}
-}
-
-func TestIsInstallationEnabledReflectsCacheAndInvalidation(t *testing.T) {
-	ctx := context.Background()
-	svc, store := newCachedInstallationService(&Installation{ID: 7, PluginID: "silo.metadb", Enabled: true})
-
-	enabled, err := svc.IsInstallationEnabled(ctx, 7)
+	current, err := svc.loadInstallation(t.Context(), 7, true)
 	if err != nil {
-		t.Fatalf("IsInstallationEnabled err = %v", err)
+		t.Fatal(err)
 	}
-	if !enabled {
-		t.Fatal("IsInstallationEnabled = false, want true")
+	if current.Version != version || store.getByIDCalls != 2 {
+		t.Fatalf("replica retained cached installation: version=%s reads=%d", current.Version, store.getByIDCalls)
 	}
-	if store.getByIDCalls != 1 {
-		t.Fatalf("GetByID calls = %d, want 1", store.getByIDCalls)
-	}
-
-	// Disable the underlying row. Until a lifecycle change, the cache still
-	// reports the stale (enabled) value and issues no further reads.
-	falseVal := false
-	if err := store.Update(ctx, 7, UpdateInstallationInput{Enabled: &falseVal}); err != nil {
-		t.Fatalf("store.Update err = %v", err)
-	}
-	enabled, err = svc.IsInstallationEnabled(ctx, 7)
-	if err != nil {
-		t.Fatalf("cached IsInstallationEnabled err = %v", err)
-	}
-	if !enabled {
-		t.Fatal("cached IsInstallationEnabled = false, want stale true before invalidation")
-	}
-	if store.getByIDCalls != 1 {
-		t.Fatalf("GetByID calls = %d, want still 1 (served from cache)", store.getByIDCalls)
-	}
-
-	// After a lifecycle change the cache is wiped and the new value is read.
-	svc.OnLifecycleChange(ctx)
-	enabled, err = svc.IsInstallationEnabled(ctx, 7)
-	if err != nil {
-		t.Fatalf("post-invalidate IsInstallationEnabled err = %v", err)
-	}
-	if enabled {
-		t.Fatal("post-invalidate IsInstallationEnabled = true, want false")
-	}
-	if store.getByIDCalls != 2 {
-		t.Fatalf("GetByID calls = %d, want 2 after invalidation", store.getByIDCalls)
+	if len(host.stopped) != 1 || host.stopped[0] != 7 {
+		t.Fatalf("runtime was not discarded: stops=%v", host.stopped)
 	}
 }
 
@@ -126,7 +74,7 @@ func TestCachedInstallationSkipsWriteOnRacingInvalidation(t *testing.T) {
 
 	// Simulate the race by invalidating the cache from inside the store read,
 	// i.e. between the generation capture and the write-back.
-	store.onGetByID = func() { svc.invalidateInstallationCache() }
+	store.onGetByID = func() { svc.InvalidateInstallationCache() }
 
 	if _, err := svc.loadInstallation(ctx, 7, false); err != nil {
 		t.Fatalf("racing loadInstallation err = %v", err)
@@ -168,5 +116,44 @@ func TestLoadInstallationRequireEnabledGateAppliesAfterCache(t *testing.T) {
 	}
 	if store.getByIDCalls != 1 {
 		t.Fatalf("GetByID calls = %d, want 1 (gate applied after cache)", store.getByIDCalls)
+	}
+}
+
+func TestLifecyclePollRecoversMissedEnablementCycleDB(t *testing.T) {
+	ctx := t.Context()
+	pool := builtinGuardTestPool(t)
+	id := seedResidentQueryInstallation(t, pool, true)
+	store := NewInstallationStore(pool)
+	service := &Service{installations: store}
+	service.reconcileLifecycle(ctx, false)
+
+	if err := store.Update(ctx, id, UpdateInstallationInput{Enabled: new(false)}); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := service.loadInstallation(ctx, id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabled.Enabled {
+		t.Fatal("peer did not cache the disabled row between polls")
+	}
+
+	if err := store.Update(ctx, id, UpdateInstallationInput{Enabled: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	service.reconcileLifecycle(ctx, false)
+	enabled, err := service.loadInstallation(ctx, id, true)
+	if err != nil {
+		t.Fatalf("peer kept the disabled row after re-enable: %v", err)
+	}
+
+	if err := store.Update(ctx, id, UpdateInstallationInput{Enabled: new(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if service.reconcileInstallations(ctx) {
+		t.Fatal("saving the already enabled value advanced the runtime")
+	}
+	if enabled.RuntimeGeneration != disabled.RuntimeGeneration+1 {
+		t.Fatalf("runtime generation on re-enable = %d, want %d", enabled.RuntimeGeneration, disabled.RuntimeGeneration+1)
 	}
 }

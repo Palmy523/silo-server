@@ -2,14 +2,16 @@ package historyimport
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-	"net/http"
+	"hash/fnv"
 )
 
 // PlexAdminProvider fetches watch history for a specific Plex account using an admin token.
 // It uses the PMS session history API (GET /status/sessions/history/all?accountID=X)
 // rather than the per-user library endpoints used by PlexServerProvider.
+//
+// Session history only records playback that reached the watched threshold. Titles
+// marked watched without playing and resume positions are per-user library state
+// the admin token cannot read, so this provider never sees them.
 type PlexAdminProvider struct {
 	client    *PlexClient
 	baseURL   string
@@ -28,150 +30,180 @@ func NewPlexAdminProvider(client *PlexClient, baseURL, token, accountID string) 
 	}
 }
 
-// Fetch satisfies the Provider interface. It fetches all history entries for the
-// configured account, enriches episodes with series metadata, and returns normalized Records.
-func (p *PlexAdminProvider) Fetch(ctx context.Context) ([]Record, []string, error) {
-	items, err := p.client.FetchUserHistory(ctx, p.baseURL, p.token, p.accountID)
-	if err != nil {
-		return nil, nil, err
-	}
+const plexStageHistory = "history"
 
+// Stream reads the account's history, requested newest play first. An item
+// appears once per play; only its newest play is imported, which the seen set
+// preserves across pages. It keeps each item's newest time rather than trusting
+// the sort, so a server that ignores it still imports the newest play.
+func (p *PlexAdminProvider) Stream(ctx context.Context, from *StreamPosition, sink RecordSink) error {
+	series := newPlexSeriesLookup(p.client, p.baseURL, p.token)
+	var ids plexItemIDLookup
+	seen := make(map[uint64]int64)
+	// A resume reads the pages before its checkpoint again, without applying
+	// them, because they say which items already imported their newest play.
+	resumeAt := stageOffset(from, plexStageHistory)
+	err := p.client.forEachUserHistoryPage(ctx, p.baseURL, p.token, p.accountID, 0, func(page []PlexHistoryItem, start int) error {
+		if start < resumeAt {
+			markSeenHistory(page, seen)
+			return nil
+		}
+		records, err := p.normalizePage(ctx, page, series, &ids, seen)
+		if err != nil {
+			return err
+		}
+		return sink(RecordBatch{Records: records, Resume: StreamPosition{Stage: plexStageHistory, Offset: start}})
+	})
+	if err != nil {
+		return err
+	}
 	var warnings []string
+	if warning := series.warning(); warning != "" {
+		warnings = append(warnings, warning)
+	}
+	if ids.unresolved > 0 {
+		warnings = append(warnings, plexUnresolvedIDsWarning(plexAdminHistoryIDScope, "unique items", ids.unresolved, ids.asked, ids.firstErr, ids.aborted))
+	}
+	if len(warnings) == 0 {
+		return nil
+	}
+	return sink(RecordBatch{Warnings: warnings})
+}
+
+// historySeenKey hashes a rating key, so the seen set costs the same for any
+// key length.
+func historySeenKey(ratingKey string) uint64 {
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(ratingKey))
+	return hash.Sum64()
+}
+
+// keepNewestPlay records item as seen and reports whether it is newer than any
+// play of the same item seen so far.
+func keepNewestPlay(item PlexHistoryItem, seen map[uint64]int64) bool {
+	key := historySeenKey(item.RatingKey)
+	newest, ok := seen[key]
+	if ok && item.ViewedAt <= newest {
+		return false
+	}
+	if ok || len(seen) < maxSeenHistoryItems {
+		seen[key] = item.ViewedAt
+	}
+	return true
+}
+
+func markSeenHistory(page []PlexHistoryItem, seen map[uint64]int64) {
+	for _, item := range page {
+		if item.RatingKey != "" {
+			keepNewestPlay(item, seen)
+		}
+	}
+}
+
+func (p *PlexAdminProvider) normalizePage(ctx context.Context, rows []PlexHistoryItem, series *plexSeriesLookup, ids *plexItemIDLookup, seen map[uint64]int64) ([]Record, error) {
+	// Plex is inconsistent about including Guid on history rows for one item,
+	// so a row borrows ids from another row of the item on the page.
+	guids := make(map[string]PlexGuids, len(rows))
+	for _, item := range rows {
+		if hasMatchablePlexGuid(item.Guid) {
+			guids[item.RatingKey] = item.Guid
+		}
+	}
+	page := make([]PlexHistoryItem, 0, len(rows))
+	for _, item := range rows {
+		if item.RatingKey == "" || !keepNewestPlay(item, seen) {
+			continue
+		}
+		if borrowed, found := guids[item.RatingKey]; found && !hasMatchablePlexGuid(item.Guid) {
+			item.Guid = borrowed
+		}
+		page = append(page, item)
+	}
+
 	// Enrich episodes with series-level metadata (for external IDs on the series).
-	seriesMeta := p.fetchSeriesMetadata(ctx, items, &warnings)
-	itemMeta, err := p.fetchItemMetadata(ctx, items, seriesMeta, &warnings)
+	seriesKeys := make([]string, 0, len(page))
+	for _, item := range page {
+		if item.Type == KindEpisode {
+			seriesKeys = append(seriesKeys, item.GrandparentRatingKey)
+		}
+	}
+	seriesMeta, err := series.resolve(ctx, seriesKeys)
 	if err != nil {
-		return nil, warnings, err
+		return nil, err
 	}
-
-	// Normalize history items to Records, then deduplicate by rating key.
-	merged := make(map[string]Record, len(items))
-	for _, item := range items {
+	itemMeta, err := p.fetchItemMetadata(ctx, page, seriesMeta, ids)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]Record, 0, len(page))
+	for _, item := range page {
 		item = enrichPlexHistoryItem(item, itemMeta[item.RatingKey])
-		record := NormalizePlexHistoryItem(item, seriesMeta[item.GrandparentRatingKey])
-		if record.ExternalID == "" {
-			continue
-		}
-		existing, ok := merged[record.ExternalID]
-		if !ok {
-			merged[record.ExternalID] = record
-			continue
-		}
-		merged[record.ExternalID] = mergeRecords(existing, record)
+		records = append(records, NormalizePlexHistoryItem(item, seriesMeta[item.GrandparentRatingKey]))
 	}
+	return records, nil
+}
 
-	records := make([]Record, 0, len(merged))
-	for _, record := range merged {
-		records = append(records, record)
-	}
-	return records, warnings, nil
+// plexItemIDLookup totals a run's per-item id lookups for one warning.
+type plexItemIDLookup struct {
+	asked, unresolved int
+	firstErr          error
+	aborted           bool
+	failureStreak     int
 }
 
 // fetchItemMetadata resolves external provider IDs omitted by Plex's session-history
 // endpoint. Only movies and episodes are looked up: the matcher rejects every other
 // kind, so fetching metadata for music tracks or clips would be wasted requests.
-// Rating keys are fetched once each, in batches, because one item can appear many
-// times in the raw history. Individual failures stay best-effort so other records
-// can still import; only context cancellation aborts the sweep.
+// Episodes whose series already carries ids match on series ids plus season/episode
+// numbers and are skipped. After a sweep gives up, later pages stop asking.
 func (p *PlexAdminProvider) fetchItemMetadata(
 	ctx context.Context,
 	items []PlexHistoryItem,
 	seriesMeta map[string]*PlexItem,
-	warnings *[]string,
+	ids *plexItemIDLookup,
 ) (map[string]*PlexItem, error) {
-	// A rating key is resolved when any of its history entries already carries usable
-	// ids (Plex is inconsistent about including Guid on history rows for one item).
-	eligible := make(map[string]struct{})
-	resolved := make(map[string]struct{})
-	for _, item := range items {
-		if item.RatingKey == "" || (item.Type != KindMovie && item.Type != KindEpisode) {
-			continue
-		}
-		eligible[item.RatingKey] = struct{}{}
-		if hasMatchablePlexGuid(item.Guid) || hasMatchableSeriesFallback(item, seriesMeta) {
-			resolved[item.RatingKey] = struct{}{}
-		}
-	}
-	seen := make(map[string]struct{}, len(eligible))
 	var pending []string
 	for _, item := range items {
-		if _, ok := eligible[item.RatingKey]; !ok {
+		if item.Type != KindMovie && item.Type != KindEpisode {
 			continue
 		}
-		if _, ok := resolved[item.RatingKey]; ok {
-			continue
-		}
-		if _, ok := seen[item.RatingKey]; ok {
-			continue
-		}
-		seen[item.RatingKey] = struct{}{}
-		pending = append(pending, item.RatingKey)
-	}
-
-	result := make(map[string]*PlexItem, len(pending))
-	var firstErr error
-	noteErr := func(err error, keys []string) {
-		slog.WarnContext(ctx, "plex admin history import: failed to fetch item metadata",
-			"component", "historyimport", "rating_keys", keys, "error", err)
-		if firstErr == nil {
-			firstErr = err
+		if !hasMatchablePlexGuid(item.Guid) && !hasMatchableSeriesFallback(item, seriesMeta) {
+			pending = append(pending, item.RatingKey)
 		}
 	}
-
-	for start := 0; start < len(pending); start += plexMetadataBatchSize {
-		batch := pending[start:min(start+plexMetadataBatchSize, len(pending))]
-		metas, err := p.client.FetchMetadataBatch(ctx, p.baseURL, p.token, batch)
-		if err == nil {
-			for i := range metas {
-				result[metas[i].RatingKey] = &metas[i]
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if len(batch) == 1 {
-			noteErr(err, batch)
-			continue
-		}
-		// Plex can return 404 for a whole batch when only one key was deleted.
-		// Retry that case per key, but do not multiply systematic failures such as
-		// authentication errors, outages, or timeouts into one request per item.
-		noteErr(err, batch)
-		if !isPlexHTTPStatus(err, http.StatusNotFound) {
-			continue
-		}
-		for _, key := range batch {
-			meta, err := p.client.FetchMetadata(ctx, p.baseURL, p.token, key)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				noteErr(err, []string{key})
-				continue
-			}
-			if meta != nil {
-				result[key] = meta
-			}
-		}
+	pending = uniqueNonEmpty(pending)
+	if len(pending) == 0 {
+		return nil, nil
 	}
-
-	unresolved := 0
+	ids.asked += len(pending)
+	if ids.aborted {
+		ids.unresolved += len(pending)
+		return nil, nil
+	}
+	sweep, err := p.client.fetchMetadataByKey(ctx, p.baseURL, p.token, pending, &ids.failureStreak)
+	if err != nil {
+		return nil, err
+	}
 	for _, key := range pending {
-		meta, ok := result[key]
+		meta, ok := sweep.items[key]
 		if !ok || !hasMatchablePlexGuid(meta.Guid) {
-			unresolved++
+			ids.unresolved++
 		}
 	}
-	if unresolved > 0 {
-		*warnings = append(*warnings, plexUnresolvedIDsWarning(
-			"plex admin history", "unique items", unresolved, len(pending), firstErr))
+	if ids.firstErr == nil {
+		ids.firstErr = sweep.firstErr
 	}
-	return result, nil
+	ids.aborted = ids.aborted || sweep.aborted || ids.failureStreak >= plexMetadataFailureStreakLimit
+	return sweep.items, nil
 }
 
+// enrichPlexHistoryItem fills what a sparse history row omits from the item's full
+// metadata, when that was fetched.
 func enrichPlexHistoryItem(item PlexHistoryItem, meta *PlexItem) PlexHistoryItem {
 	item.Guid, item.Year = applyPlexMetadataFallback(item.Guid, item.Year, meta)
+	if meta != nil && item.Duration == 0 {
+		item.Duration = meta.Duration
+	}
 	return item
 }
 
@@ -181,34 +213,4 @@ func hasMatchableSeriesFallback(item PlexHistoryItem, seriesMeta map[string]*Ple
 	}
 	series := seriesMeta[item.GrandparentRatingKey]
 	return series != nil && hasMatchablePlexGuid(series.Guid)
-}
-
-// fetchSeriesMetadata fetches metadata for all unique series referenced by episode items.
-func (p *PlexAdminProvider) fetchSeriesMetadata(ctx context.Context, items []PlexHistoryItem, warnings *[]string) map[string]*PlexItem {
-	seen := make(map[string]struct{})
-	var seriesKeys []string
-	for _, item := range items {
-		if item.Type != "episode" || item.GrandparentRatingKey == "" {
-			continue
-		}
-		if _, ok := seen[item.GrandparentRatingKey]; ok {
-			continue
-		}
-		seen[item.GrandparentRatingKey] = struct{}{}
-		seriesKeys = append(seriesKeys, item.GrandparentRatingKey)
-	}
-
-	result := make(map[string]*PlexItem, len(seriesKeys))
-	for _, key := range seriesKeys {
-		meta, err := p.client.FetchMetadata(ctx, p.baseURL, p.token, key)
-		if err != nil {
-			slog.WarnContext(ctx, "plex admin history import: failed to fetch series metadata", "component", "historyimport", "rating_key", key, "error", err)
-			*warnings = append(*warnings, fmt.Sprintf("failed to fetch series metadata for %s: %v", key, err))
-			continue
-		}
-		if meta != nil {
-			result[key] = meta
-		}
-	}
-	return result
 }

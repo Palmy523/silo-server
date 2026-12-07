@@ -1,24 +1,27 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"log/slog"
-	"net/http"
-	"sort"
-	"strconv"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
-	apimw "github.com/Silo-Server/silo-server/internal/api/middleware"
 	"github.com/Silo-Server/silo-server/internal/catalog"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/recommendations"
 	"github.com/Silo-Server/silo-server/internal/sections"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 // watchTonightSectionFetcher provides access to live Continue Watching
 // and Next Up data for the Watch Tonight handler.
 type watchTonightSectionFetcher interface {
 	FetchNextUpItems(ctx context.Context, userID int, profileID string, libraryID *int, libraryIDs []int, filter catalog.AccessFilter, limit int) ([]*models.MediaItem, map[string]sections.SectionItemMeta, error)
+	FilterDroppedProgress(ctx context.Context, userID int, profileID string, entries []userstore.WatchProgress) ([]userstore.WatchProgress, error)
 }
 
 type watchTonightItemResponse struct {
@@ -47,27 +50,21 @@ const (
 	watchTonightLimit = 5
 )
 
-// HandleWatchTonight handles GET /recommendations/watch-tonight.
-// It merges live Continue Watching / Next Up items with recommendation-engine
-// candidates, applies taste-profile boosts, enriches, and returns a unified list.
-func (h *RecommendationsHandler) HandleWatchTonight(w http.ResponseWriter, r *http.Request) {
-	limit := watchTonightLimit
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 20 {
-			limit = n
-		}
-	}
-	resp, err := h.WatchTonight(r.Context(), apimw.GetUserID(r.Context()), apimw.GetProfileID(r.Context()), requestAccessFilter(r), limit)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
 // WatchTonight is the Watch Tonight seam: the merged, boosted and enriched
 // list the v1 and v2 handlers both answer. limit must already be validated.
 func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, profileID string, filter catalog.AccessFilter, limit int) (WatchTonightView, error) {
+	return h.watchTonight(ctx, userID, profileID, filter, limit, false)
+}
+
+// watchTonight is WatchTonight. With emptyOnFetchError, a failed item lookup
+// answers the list without items instead of an error, as the frozen v1 route
+// always has.
+func (h *RecommendationsHandler) watchTonight(ctx context.Context, userID int, profileID string, filter catalog.AccessFilter, limit int, emptyOnFetchError bool) (WatchTonightView, error) {
+	// The reader and the filter below each leave out what the profile
+	// watched; read that once. Each Continue Watching page and Next Up leave
+	// out the series the profile dropped; read those once too.
+	ctx = recommendations.WithWatchedSetMemo(catalog.WithDroppedSeriesMemo(ctx))
+
 	// Fan out: recommendation candidates + live CW/Next-Up in parallel.
 	var (
 		recResult recommendations.WatchTonightResult
@@ -115,11 +112,12 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 	// Merge everything into a single scored list.
 	byID := make(map[string]mergedItem, len(recResult.Items)+len(cwItems)+len(nextUpItems))
 
-	// Insert recommendation items first.
-	for _, item := range recResult.Items {
+	// Insert recommendation items first, keeping the reader's order.
+	for i, item := range recResult.Items {
 		byID[item.MediaItemID] = mergedItem{
-			scored: item,
-			source: "recommendation",
+			scored:  item,
+			source:  "recommendation",
+			recRank: i,
 		}
 	}
 
@@ -141,8 +139,9 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 					Score:       baseCWScore,
 					Reason:      "continue_watching",
 				},
-				source: "continue_watching",
-				meta:   &cw.meta,
+				source:  "continue_watching",
+				meta:    &cw.meta,
+				recRank: len(recResult.Items),
 			}
 		}
 	}
@@ -167,8 +166,9 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 					Score:       baseNextUpScore,
 					Reason:      "next_up",
 				},
-				source: "next_up",
-				meta:   &nu.meta,
+				source:  "next_up",
+				meta:    &nu.meta,
+				recRank: len(recResult.Items),
 			}
 		}
 	}
@@ -178,9 +178,7 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 	for _, m := range byID {
 		merged = append(merged, m)
 	}
-	sort.Slice(merged, func(i, j int) bool {
-		return merged[i].scored.Score > merged[j].scored.Score
-	})
+	slices.SortStableFunc(merged, compareWatchTonight)
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}
@@ -201,15 +199,23 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 		return resp, nil
 	}
 
-	itemMap, overlayMap, stateMap, enrichedEpMeta := h.enrichItems(ctx, userID, profileID, filter, contentIDs)
+	enriched, err := h.enrichItems(ctx, userID, profileID, filter, contentIDs)
+	if err != nil {
+		slog.WarnContext(ctx, "WatchTonight: item details failed", "component", "api", "user_id", userID, "profile_id", profileID, "error", err)
+		if emptyOnFetchError {
+			return resp, nil
+		}
+		return WatchTonightView{}, recommendationsUnavailable("Failed to fetch item details")
+	}
 
+	artwork := h.featuredCardArtwork(ctx, enriched.items, filter.Artwork())
 	for _, m := range merged {
-		mi, ok := itemMap[m.scored.MediaItemID]
+		mi, ok := enriched.items[m.scored.MediaItemID]
 		if !ok || mi == nil {
 			continue
 		}
 
-		item := h.buildSectionItem(ctx, mi, overlayMap, stateMap)
+		item := h.buildSectionItem(mi, enriched.overlays, enriched.states, artwork[mi.ContentID])
 		item.ItemSource = m.source
 
 		// Apply CW/Next-Up metadata (position, duration, progress).
@@ -233,7 +239,7 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 
 		// Fill in episode metadata from the enrichment step for items that came
 		// through the episodes table (CW/Next-Up episodes).
-		if epMeta, ok := enrichedEpMeta[m.scored.MediaItemID]; ok {
+		if epMeta, ok := enriched.episodeMeta[m.scored.MediaItemID]; ok {
 			if epMeta.SeriesID != nil && item.SeriesID == "" {
 				item.SeriesID = *epMeta.SeriesID
 			}
@@ -246,6 +252,7 @@ func (h *RecommendationsHandler) WatchTonight(ctx context.Context, userID int, p
 			if epMeta.EpisodeNumber != nil && item.EpisodeNumber == nil {
 				item.EpisodeNumber = epMeta.EpisodeNumber
 			}
+			item.applyEpisodeCardMeta(&epMeta)
 		}
 
 		resp.Items = append(resp.Items, watchTonightItemResponse{
@@ -261,11 +268,96 @@ type mergedItem struct {
 	scored recommendations.ScoredItem
 	source string // "continue_watching", "next_up", "recommendation"
 	meta   *sections.SectionItemMeta
+	// recRank is the item's place in the reader's list; items not in it
+	// share the rank after the last.
+	recRank int
+}
+
+// compareWatchTonight orders Watch Tonight's merged items: highest score
+// first. Equal scores, such as every Continue Watching or Next Up item the
+// recommendations do not hold, go most recent activity first (progress for
+// Continue Watching; for Next Up the time its row ranks by, the last watch
+// or, with new releases first, a later release), then in the reader's
+// order, then by content ID, so every read answers the same list.
+func compareWatchTonight(a, b mergedItem) int {
+	if c := cmp.Compare(b.scored.Score, a.scored.Score); c != 0 {
+		return c
+	}
+	if c := b.activityAt().Compare(a.activityAt()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.recRank, b.recRank); c != 0 {
+		return c
+	}
+	return strings.Compare(a.scored.MediaItemID, b.scored.MediaItemID)
+}
+
+// activityAt is when the profile last acted on the item's Continue Watching
+// or Next Up entry; zero for a recommendation only.
+func (m mergedItem) activityAt() time.Time {
+	if m.meta == nil {
+		return time.Time{}
+	}
+	return m.meta.SortTimestamp
 }
 
 type scoredCWItem struct {
 	contentID string
 	meta      sections.SectionItemMeta
+}
+
+// watchTonightProgressMaxPages bounds how many in-progress pages Watch Tonight
+// reads to fill its Continue Watching half after dropped series are removed.
+const watchTonightProgressMaxPages = 5
+
+// progressPageLister pages a profile's watch progress. userstore.UserStore
+// satisfies it.
+type progressPageLister interface {
+	ListProgress(ctx context.Context, profileID, status string, limit, offset int) ([]userstore.WatchProgress, error)
+}
+
+// liveContinueWatchingProgress returns up to limit in-progress entries that do
+// not belong to a dropped series. Dropped entries are removed after the page
+// is read, so it reads further pages until limit entries remain, the source
+// runs out, or watchTonightProgressMaxPages pages were read. A failed
+// dropped-series lookup leaves the entries unfiltered.
+func (h *RecommendationsHandler) liveContinueWatchingProgress(ctx context.Context, store progressPageLister, userID int, profileID string, limit int) ([]userstore.WatchProgress, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var kept []userstore.WatchProgress
+	// Offset pages over a live, updated_at-ordered source can repeat a row
+	// that a concurrent write or a timestamp tie moved across a boundary.
+	seen := make(map[string]struct{}, limit)
+	for page := 0; page < watchTonightProgressMaxPages && len(kept) < limit; page++ {
+		entries, err := store.ListProgress(ctx, profileID, "in_progress", limit, page*limit)
+		if err != nil {
+			return nil, err
+		}
+		raw := len(entries)
+		if h.WatchTonightFetcher != nil && raw > 0 {
+			filtered, dropErr := h.WatchTonightFetcher.FilterDroppedProgress(ctx, userID, profileID, entries)
+			if dropErr != nil {
+				slog.WarnContext(ctx, "WatchTonight: dropped-series filter failed", "component", "api", "user_id", userID, "error", dropErr)
+			} else {
+				entries = filtered
+			}
+		}
+		for _, entry := range entries {
+			if _, dup := seen[entry.MediaItemID]; dup {
+				continue
+			}
+			seen[entry.MediaItemID] = struct{}{}
+			kept = append(kept, entry)
+		}
+		if raw < limit {
+			break
+		}
+	}
+	if len(kept) > limit {
+		kept = kept[:limit]
+	}
+	return kept, nil
 }
 
 // fetchLiveCWAndNextUp fetches live Continue Watching and Next Up items from the user store.
@@ -280,7 +372,7 @@ func (h *RecommendationsHandler) fetchLiveCWAndNextUp(ctx context.Context, userI
 		return nil, nil, err
 	}
 
-	progressEntries, err := store.ListProgress(ctx, profileID, "in_progress", limit, 0)
+	progressEntries, err := h.liveContinueWatchingProgress(ctx, store, userID, profileID, limit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -289,6 +381,12 @@ func (h *RecommendationsHandler) fetchLiveCWAndNextUp(ctx context.Context, userI
 		position := entry.PositionSeconds
 		duration := entry.DurationSeconds
 		updatedAt := entry.UpdatedAt
+		// Stores that keep only the whole-second string leave
+		// UpdatedAtTime zero.
+		progressAt := entry.UpdatedAtTime
+		if progressAt.IsZero() {
+			progressAt, _ = time.Parse(time.RFC3339, entry.UpdatedAt)
+		}
 		cwItems = append(cwItems, scoredCWItem{
 			contentID: entry.MediaItemID,
 			meta: sections.SectionItemMeta{
@@ -296,6 +394,7 @@ func (h *RecommendationsHandler) fetchLiveCWAndNextUp(ctx context.Context, userI
 				DurationSeconds:   &duration,
 				ProgressUpdatedAt: &updatedAt,
 				ItemSource:        "in_progress",
+				SortTimestamp:     progressAt,
 			},
 		})
 	}
@@ -322,48 +421,55 @@ func (h *RecommendationsHandler) fetchLiveCWAndNextUp(ctx context.Context, userI
 	return cwItems, nextUpItems, nil
 }
 
+// watchTonightEnrichment is what enrichItems loads for a set of content IDs.
+// An ID missing from items is one the viewer cannot see or that no longer
+// exists.
+type watchTonightEnrichment struct {
+	items       map[string]*models.MediaItem
+	overlays    map[string]*models.OverlaySummary
+	states      map[string]*itemUserStateResponse
+	episodeMeta map[string]sections.SectionItemMeta
+}
+
 // enrichItems fetches full MediaItem objects, overlay summaries, and user states
 // for the given content IDs. Handles both movies/series (from media_items) and
 // episodes (from episodes table) since CW/Next-Up items are episode content IDs.
-func (h *RecommendationsHandler) enrichItems(ctx context.Context, userID int, profileID string, filter catalog.AccessFilter, contentIDs []string) (
-	itemMap map[string]*models.MediaItem,
-	overlayMap map[string]*models.OverlaySummary,
-	stateMap map[string]*itemUserStateResponse,
-	episodeMeta map[string]sections.SectionItemMeta,
-) {
+// A failed item or episode lookup is an error: answering without the items
+// would look like an empty list. Overlays and user states are decorations and
+// degrade to absent.
+func (h *RecommendationsHandler) enrichItems(ctx context.Context, userID int, profileID string, filter catalog.AccessFilter, contentIDs []string) (watchTonightEnrichment, error) {
+	var out watchTonightEnrichment
 	if h.Fetcher == nil || len(contentIDs) == 0 {
-		return nil, nil, nil, nil
+		return out, nil
 	}
 
 	// Fetch movies/series from media_items table.
 	mediaItems, err := h.Fetcher.FetchItemsByContentIDs(ctx, contentIDs, filter)
 	if err != nil {
-		slog.ErrorContext(ctx, "WatchTonight: fetch items failed", "component", "api", "error", err)
-		return nil, nil, nil, nil
+		return out, fmt.Errorf("fetch items: %w", err)
 	}
 
-	itemMap = make(map[string]*models.MediaItem, len(mediaItems)*2)
+	out.items = make(map[string]*models.MediaItem, len(mediaItems)*2)
 	for _, mi := range mediaItems {
-		itemMap[mi.ContentID] = mi
+		out.items[mi.ContentID] = mi
 	}
 
 	// Also fetch episodes — CW/Next-Up content IDs are typically episode IDs.
-	episodeItems, epMeta, epErr := h.Fetcher.FetchEpisodesByContentIDs(ctx, contentIDs, filter)
-	if epErr != nil {
-		slog.ErrorContext(ctx, "WatchTonight: fetch episodes failed", "component", "api", "error", epErr)
-	} else {
-		for _, item := range episodeItems {
-			itemMap[item.ContentID] = item
-		}
-		episodeMeta = epMeta
-		mediaItems = append(mediaItems, episodeItems...)
+	episodeItems, epMeta, err := h.Fetcher.FetchEpisodesByContentIDs(ctx, contentIDs, filter)
+	if err != nil {
+		return out, fmt.Errorf("fetch episodes: %w", err)
 	}
+	for _, item := range episodeItems {
+		out.items[item.ContentID] = item
+	}
+	out.episodeMeta = epMeta
+	mediaItems = append(mediaItems, episodeItems...)
 
 	overlays, err := h.Fetcher.ListOverlaySummaries(ctx, contentIDs, filter)
 	if err != nil {
-		slog.ErrorContext(ctx, "WatchTonight: overlay summaries failed", "component", "api", "error", err)
+		slog.WarnContext(ctx, "WatchTonight: overlay summaries failed", "component", "api", "error", err)
 	} else {
-		overlayMap = overlays
+		out.overlays = overlays
 	}
 
 	if h.storeProvider != nil {
@@ -374,41 +480,20 @@ func (h *RecommendationsHandler) enrichItems(ctx context.Context, userID int, pr
 				EbookProgressStore: h.EbookProgress,
 			})
 			if stateErr == nil {
-				stateMap = states
+				out.states = states
 			}
 		}
 	}
 
-	return itemMap, overlayMap, stateMap, episodeMeta
+	return out, nil
 }
 
-// buildSectionItem constructs a sectionItemResponse from a MediaItem,
-// applying presigning and overlay/state lookups.
-func (h *RecommendationsHandler) buildSectionItem(ctx context.Context, mi *models.MediaItem, overlayMap map[string]*models.OverlaySummary, stateMap map[string]*itemUserStateResponse) sectionItemResponse {
-	item := sectionItemResponse{
-		ContentID:         mi.ContentID,
-		Type:              mi.Type,
-		Title:             mi.Title,
-		Year:              mi.Year,
-		Genres:            mi.Genres,
-		Status:            mi.Status,
-		RatingIMDB:        mi.RatingIMDB,
-		RatingTMDB:        mi.RatingTMDB,
-		RatingRTCritic:    mi.RatingRTCritic,
-		RatingRTAudience:  mi.RatingRTAudience,
-		OriginalLanguage:  mi.OriginalLanguage,
-		Overview:          mi.Overview,
-		PosterThumbhash:   mi.PosterThumbhash,
-		BackdropThumbhash: mi.BackdropThumbhash,
-	}
-	if item.Genres == nil {
-		item.Genres = []string{}
-	}
-	if h.DetailSvc != nil {
-		item.PosterURL = h.DetailSvc.PresignURL(ctx, featuredPosterPath(mi.PosterPath), "featured")
-		item.BackdropURL = h.DetailSvc.PresignURL(ctx, featuredBackdropPath(mi.BackdropPath), "featured")
-		item.LogoURL = h.DetailSvc.PresignURL(ctx, mi.LogoPath, "featured")
-	}
+// buildSectionItem constructs a sectionItemResponse from a MediaItem with its
+// resolved artwork (see featuredCardArtwork) and overlay/state lookups.
+func (h *RecommendationsHandler) buildSectionItem(mi *models.MediaItem, overlayMap map[string]*models.OverlaySummary, stateMap map[string]*itemUserStateResponse, urls sectionItemImageURLs) sectionItemResponse {
+	item := sectionItemFromMediaItem(mi)
+	item.PosterURL, item.BackdropURL, item.LogoURL = urls.posterURL, urls.backdropURL, urls.logoURL
+	item.ParentArtwork = episodeParentArtworkView(mi.ParentArtwork, urls.parents)
 	if overlayMap != nil {
 		item.OverlaySummary = overlayMap[mi.ContentID]
 	}

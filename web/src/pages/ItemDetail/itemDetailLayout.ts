@@ -1,21 +1,15 @@
-import type { ItemDetail, Season } from "@/api/types";
-
-export interface SeriesContinueWatchingItem {
-  contentId: string;
-  seriesId?: string;
-  title?: string;
-}
+import type { EpisodeListItem, ItemDetail, Season } from "@/api/types";
+import { t } from "@/i18n";
 
 export interface SeriesPrimaryAction {
   label: string;
-  context?: string;
-  directHref?: string;
-  targetSeasonId?: string;
-  targetEpisodeNumber?: number;
+  href?: string;
 }
 
 export interface LeafPrimaryAction {
   label: string;
+  /** True when the action continues a live resume point rather than starting. */
+  resuming: boolean;
   progress?: number;
 }
 
@@ -24,10 +18,17 @@ export interface EpisodeNavigationState {
   parentSeasonLabel?: string;
 }
 
-interface ResolveSeriesPrimaryActionInput {
-  seriesId: string;
-  seasons: Season[];
-  continueWatching: SeriesContinueWatchingItem[];
+/**
+ * The library an episode card links to the episode with. An episode with no
+ * file in the list keeps none: with catalog.scope_versions_to_library on, the
+ * list holds only the opened library's files, and that episode then opens
+ * with every version instead of nothing to play.
+ */
+export function episodeLinkLibraryId(
+  episode: Pick<EpisodeListItem, "files">,
+  libraryId: number | undefined,
+): number | undefined {
+  return (episode.files?.length ?? 0) > 0 ? libraryId : undefined;
 }
 
 function clampProgress(progress: number): number {
@@ -36,12 +37,13 @@ function clampProgress(progress: number): number {
 
 export function resolveLeafPrimaryAction(
   item: Pick<ItemDetail, "user_data">,
-  defaultLabel = "Play",
+  defaultLabel?: string,
 ): LeafPrimaryAction {
   const userData = item.user_data;
 
+  const playLabel = defaultLabel ?? t("web.detail.actions.play");
   if (!userData || !("position_seconds" in userData)) {
-    return { label: defaultLabel };
+    return { label: playLabel, resuming: false };
   }
 
   const positionSeconds = userData.position_seconds ?? 0;
@@ -56,31 +58,56 @@ export function resolveLeafPrimaryAction(
 
   if (isInProgress) {
     return {
-      label: "Resume",
+      label: t("web.detail.actions.resume"),
+      resuming: true,
       progress,
     };
   }
 
   return {
-    label: defaultLabel,
+    label: playLabel,
+    resuming: false,
     progress,
   };
 }
 
 export function getSeasonDisplayTitle(season: Season): string {
   if (season.is_specials || season.season_number === 0) {
-    return "Specials";
+    return t("web.detail.seasons.specials");
   }
+  return seasonDisplayName(season.season_number, season.title);
+}
 
-  if (season.title && season.title !== `Season ${season.season_number}`) {
-    return season.title;
+/**
+ * A season's name in the interface language: its own title, or the translated
+ * default when it has none or only the English default the server stores
+ * ("Season N", or "Specials" for season 0).
+ */
+export function seasonDisplayName(seasonNumber: number, title?: string): string {
+  const storedDefault = seasonNumber === 0 ? "Specials" : `Season ${seasonNumber}`;
+  if (title && title !== storedDefault) {
+    return title;
   }
+  return seasonNumber === 0
+    ? t("web.detail.seasons.specials")
+    : t("web.detail.seasons.numbered", { season: seasonNumber });
+}
 
-  return `Season ${season.season_number}`;
+export function formatEpisodeCount(count: number): string {
+  return t("web.detail.seasons.episodeCount", { count, count_text: count });
 }
 
 export function formatSeasonMeta(season: Season): string {
-  return `${season.episode_count} episodes`;
+  return formatEpisodeCount(season.episode_count);
+}
+
+/** Watched progress for a season card, e.g. "1 of 2 episodes". */
+export function formatSeasonProgress(season: Season, watchedCount: number): string {
+  return t("web.detail.seasons.watchedProgress", {
+    count: season.episode_count,
+    watched: watchedCount,
+    count_text: season.episode_count,
+  });
 }
 
 export function resolveEpisodeSiblingSeason(
@@ -96,69 +123,28 @@ export function resolveEpisodeSiblingSeason(
   };
 }
 
-export function resolveSeriesPrimaryAction({
-  seriesId,
-  seasons,
-  continueWatching,
-}: ResolveSeriesPrimaryActionInput): SeriesPrimaryAction {
-  const resumeItem = continueWatching.find((entry) => entry.seriesId === seriesId);
-  if (resumeItem) {
-    return {
-      label: "Resume",
-      directHref: `/watch/${resumeItem.contentId}`,
-      context: resumeItem.title ? `Continue ${resumeItem.title}` : undefined,
-    };
+/**
+ * The series play button. The server resolves `play_content_id` for the
+ * acting profile with the rule every series card uses: the newest in-progress
+ * episode, else the first unwatched one, else the first available one. The
+ * label reads the series watch rollup from the same detail response, so the
+ * button is final as soon as the detail arrives.
+ */
+export function resolveSeriesPrimaryAction(
+  item: Pick<ItemDetail, "play_content_id" | "user_data">,
+): SeriesPrimaryAction {
+  if (!item.play_content_id) {
+    return { label: t("web.detail.actions.browseSeries") };
   }
 
-  const sortedSeasons = seasons.slice().sort((a, b) => a.season_number - b.season_number);
-
-  const latestStartedSeason = sortedSeasons
-    .slice()
-    .reverse()
-    .find((season) => {
-      if (!season.user_data) {
-        return false;
-      }
-
-      return (
-        season.user_data.in_progress_count > 0 ||
-        season.user_data.watched_count > 0 ||
-        season.user_data.unplayed_count < season.episode_count
-      );
-    });
-
-  if (latestStartedSeason) {
-    const nextSeason = sortedSeasons.find(
-      (season) => season.season_number > latestStartedSeason.season_number,
-    );
-    const latestSeasonIsComplete = latestStartedSeason.user_data?.played === true;
-    const targetSeason = latestSeasonIsComplete && nextSeason ? nextSeason : latestStartedSeason;
-    const watchedCount = targetSeason.user_data?.watched_count ?? 0;
-    const targetEpisodeNumber =
-      targetSeason.content_id === latestStartedSeason.content_id
-        ? Math.min(watchedCount + 1, targetSeason.episode_count)
-        : 1;
-
-    return {
-      label: "Play Latest",
-      targetSeasonId: targetSeason.content_id,
-      targetEpisodeNumber,
-      context: `Jump back into ${getSeasonDisplayTitle(targetSeason)}`,
-    };
+  const href = `/watch/${item.play_content_id}`;
+  const rollup = item.user_data && "in_progress_count" in item.user_data ? item.user_data : null;
+  if (rollup && rollup.in_progress_count > 0) {
+    return { label: t("web.detail.actions.resume"), href };
   }
-
-  const firstSeason = sortedSeasons[0];
-  if (firstSeason) {
-    return {
-      label: "Start From Episode 1",
-      targetSeasonId: firstSeason.content_id,
-      targetEpisodeNumber: 1,
-      context: `Begin with ${getSeasonDisplayTitle(firstSeason)}`,
-    };
+  if (rollup && rollup.watched_count > 0 && !rollup.played) {
+    return { label: t("web.detail.actions.playNext"), href };
   }
-
-  return {
-    label: "Browse Series",
-    context: "Episodes are not available yet",
-  };
+  // Unstarted and fully watched series both resolve to the first episode.
+  return { label: t("web.detail.actions.startFromFirstEpisode", { episode: 1 }), href };
 }

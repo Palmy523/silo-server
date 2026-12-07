@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,9 +13,8 @@ import (
 
 // --- Favorites ---
 
-func (s *PostgresUserStore) AddFavorite(ctx context.Context, profileID, mediaItemID string) error {
-	_, err := s.AddFavoriteAt(ctx, profileID, mediaItemID, time.Now().UTC())
-	return err
+func (s *PostgresUserStore) AddFavorite(ctx context.Context, profileID, mediaItemID string) (bool, error) {
+	return s.AddFavoriteAt(ctx, profileID, mediaItemID, time.Now().UTC())
 }
 
 func (s *PostgresUserStore) AddFavoriteAt(ctx context.Context, profileID, mediaItemID string, addedAt time.Time) (bool, error) {
@@ -32,12 +30,15 @@ func (s *PostgresUserStore) AddFavoriteAt(ctx context.Context, profileID, mediaI
 	return tag.RowsAffected() > 0, nil
 }
 
-func (s *PostgresUserStore) RemoveFavorite(ctx context.Context, profileID, mediaItemID string) error {
-	_, err := s.pool.Exec(ctx,
+func (s *PostgresUserStore) RemoveFavorite(ctx context.Context, profileID, mediaItemID string) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
 		`DELETE FROM user_favorites WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`,
 		s.userID, profileID, mediaItemID,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (s *PostgresUserStore) ListFavorites(ctx context.Context, profileID string, limit, offset int) ([]userstore.Favorite, error) {
@@ -117,12 +118,16 @@ func (s *PostgresUserStore) listKeysetQuery(selectClause, profileID string, afte
 
 func (s *PostgresUserStore) IsFavorite(ctx context.Context, profileID, mediaItemID string) (bool, error) {
 	var count int
-	err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM user_favorites WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`,
-		s.userID, profileID, mediaItemID,
-	).Scan(&count)
+	err := s.pool.QueryRow(ctx, isFavoriteSQL, s.userID, profileID, mediaItemID).Scan(&count)
 	return count > 0, err
 }
+
+// isFavoriteSQL and inWatchlistSQL count one item's row: $1 user, $2
+// profile, $3 media item.
+const (
+	isFavoriteSQL  = `SELECT COUNT(*) FROM user_favorites WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`
+	inWatchlistSQL = `SELECT COUNT(*) FROM user_watchlist WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`
+)
 
 func (s *PostgresUserStore) GetFavorite(ctx context.Context, profileID, mediaItemID string) (*userstore.Favorite, error) {
 	var f userstore.Favorite
@@ -166,18 +171,11 @@ func (s *PostgresUserStore) ListFavoritesByMediaItems(ctx context.Context, profi
 		return result, nil
 	}
 
-	placeholders := make([]string, len(mediaItemIDs))
-	args := make([]any, 0, len(mediaItemIDs)+2)
-	args = append(args, s.userID, profileID)
-	for i, mediaItemID := range mediaItemIDs {
-		placeholders[i] = fmt.Sprintf("$%d", i+3)
-		args = append(args, mediaItemID)
-	}
-
+	// One statement shape for every batch size, as ListProgressByMediaItems.
 	rows, err := s.pool.Query(ctx,
 		`SELECT media_item_id FROM user_favorites
-		 WHERE user_id = $1 AND profile_id = $2 AND media_item_id IN (`+strings.Join(placeholders, ",")+`)`,
-		args...,
+		 WHERE user_id = $1 AND profile_id = $2 AND media_item_id = ANY($3::text[])`,
+		s.userID, profileID, mediaItemIDs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("listing favorites by media items: %w", err)
@@ -196,9 +194,8 @@ func (s *PostgresUserStore) ListFavoritesByMediaItems(ctx context.Context, profi
 
 // --- Watchlist ---
 
-func (s *PostgresUserStore) AddToWatchlist(ctx context.Context, profileID, mediaItemID string) error {
-	_, err := s.AddToWatchlistAt(ctx, profileID, mediaItemID, time.Now().UTC())
-	return err
+func (s *PostgresUserStore) AddToWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error) {
+	return s.AddToWatchlistAt(ctx, profileID, mediaItemID, time.Now().UTC())
 }
 
 func (s *PostgresUserStore) AddToWatchlistAt(ctx context.Context, profileID, mediaItemID string, addedAt time.Time) (bool, error) {
@@ -214,12 +211,15 @@ func (s *PostgresUserStore) AddToWatchlistAt(ctx context.Context, profileID, med
 	return tag.RowsAffected() > 0, nil
 }
 
-func (s *PostgresUserStore) RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) error {
-	_, err := s.pool.Exec(ctx,
+func (s *PostgresUserStore) RemoveFromWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
 		`DELETE FROM user_watchlist WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`,
 		s.userID, profileID, mediaItemID,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (s *PostgresUserStore) ListWatchlist(ctx context.Context, profileID string, limit, offset int) ([]userstore.WatchlistEntry, error) {
@@ -277,10 +277,7 @@ func (s *PostgresUserStore) ListWatchlistPage(ctx context.Context, profileID str
 
 func (s *PostgresUserStore) InWatchlist(ctx context.Context, profileID, mediaItemID string) (bool, error) {
 	var count int
-	err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM user_watchlist WHERE user_id = $1 AND profile_id = $2 AND media_item_id = $3`,
-		s.userID, profileID, mediaItemID,
-	).Scan(&count)
+	err := s.pool.QueryRow(ctx, inWatchlistSQL, s.userID, profileID, mediaItemID).Scan(&count)
 	return count > 0, err
 }
 
@@ -357,18 +354,11 @@ func (s *PostgresUserStore) ListWatchlistByMediaItems(ctx context.Context, profi
 		return result, nil
 	}
 
-	placeholders := make([]string, len(mediaItemIDs))
-	args := make([]any, 0, len(mediaItemIDs)+2)
-	args = append(args, s.userID, profileID)
-	for i, mediaItemID := range mediaItemIDs {
-		placeholders[i] = fmt.Sprintf("$%d", i+3)
-		args = append(args, mediaItemID)
-	}
-
+	// One statement shape for every batch size, as ListProgressByMediaItems.
 	rows, err := s.pool.Query(ctx,
 		`SELECT media_item_id FROM user_watchlist
-		 WHERE user_id = $1 AND profile_id = $2 AND media_item_id IN (`+strings.Join(placeholders, ",")+`)`,
-		args...,
+		 WHERE user_id = $1 AND profile_id = $2 AND media_item_id = ANY($3::text[])`,
+		s.userID, profileID, mediaItemIDs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("listing watchlist by media items: %w", err)

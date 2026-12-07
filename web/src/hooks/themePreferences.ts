@@ -1,10 +1,19 @@
-import { appearanceCache, storage } from "@/utils/storage";
 import { useOptionalAuth } from "@/hooks/useAuth";
-import type { ThemeId } from "@/lib/themes";
-import { DEFAULT_THEME, THEME_IDS } from "@/lib/themes";
 
 export type TextScale = "default" | "large" | "x-large";
 export type TextWeight = "default" | "strong";
+
+/**
+ * How much each text scale enlarges the root font size: the
+ * --ui-text-scale-factor html[data-text-scale] sets in app.css. A width media
+ * query's rem doesn't follow it, so a breakpoint meant for rem-sized content
+ * is multiplied by it.
+ */
+export const TEXT_SCALE_FACTOR: Record<TextScale, number> = {
+  default: 1,
+  large: 1.125,
+  "x-large": 1.25,
+};
 
 export interface AppearanceAuth {
   loading: boolean;
@@ -17,7 +26,7 @@ export interface AppearanceAuth {
  * auth is bootstrapping, nobody is signed in, or no profile has been selected
  * yet.
  *
- * Appearance settings are profile-scoped in the settings contract (`ui.theme`
+ * Appearance settings are profile-scoped in the settings contract (`ui.text_scale`
  * lives at `profile`, with an optional `profile_device` override), and several
  * profiles on one account share a user id — so the owner token is the user id
  * plus the active profile id. Every cache read and write in the app resolves
@@ -28,7 +37,7 @@ export interface AppearanceAuth {
  * last look" behavior as the login screen — and gates off the settings request,
  * which cannot resolve profile scope without an active profile anyway.
  */
-export function appearanceCacheOwner({ loading, user, profile }: AppearanceAuth): string | null {
+function appearanceCacheOwner({ loading, user, profile }: AppearanceAuth): string | null {
   return !loading && user && profile ? `${user.id}:${profile.id}` : null;
 }
 
@@ -50,10 +59,6 @@ export function useAppearanceCacheOwner(): string | null {
   });
 }
 
-export function isValidTheme(value: string | null | undefined): value is ThemeId {
-  return typeof value === "string" && (THEME_IDS as readonly string[]).includes(value);
-}
-
 export function parseTextScale(value: string | null | undefined): TextScale {
   return value === "large" || value === "x-large" ? value : "default";
 }
@@ -62,11 +67,21 @@ export function parseTextWeight(value: string | null | undefined): TextWeight {
   return value === "strong" ? "strong" : "default";
 }
 
+/**
+ * A stored "true" or "false" is the user's own choice and always wins. With
+ * nothing stored, high contrast follows the system's "increase contrast"
+ * setting (`prefers-contrast: more`). themeBoot.js repeats this rule.
+ */
 export function parseHighContrast(value: string | null | undefined): boolean {
-  return value === "true";
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return prefersMoreContrast();
 }
 
-export function getInitialTheme(owner: string | null): ThemeId {
-  const stored = appearanceCache.get(storage.KEYS.THEME, owner);
-  return isValidTheme(stored) ? stored : DEFAULT_THEME;
+function prefersMoreContrast(): boolean {
+  try {
+    return window.matchMedia("(prefers-contrast: more)").matches;
+  } catch {
+    return false;
+  }
 }

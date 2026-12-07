@@ -8,6 +8,10 @@ type Manifest struct {
 	FormatVersion int       `json:"format_version"`
 	ExportedAt    time.Time `json:"exported_at"`
 	SchemaVersion int       `json:"schema_version"`
+	// TMDBRatingSources marks a bundle whose items carry their TMDB rating
+	// source. Older exporters left it out, so an item without one in their
+	// bundles says nothing about the source the target already has.
+	TMDBRatingSources bool `json:"tmdb_rating_sources,omitempty"`
 }
 
 type Bundle struct {
@@ -36,14 +40,20 @@ type LibraryRecord struct {
 }
 
 type ItemRecord struct {
-	ContentID         string     `json:"content_id"`
-	Type              string     `json:"type"`
-	Title             string     `json:"title"`
-	SortTitle         string     `json:"sort_title"`
-	OriginalTitle     string     `json:"original_title"`
-	Year              int        `json:"year"`
-	Genres            []string   `json:"genres"`
-	ContentRating     string     `json:"content_rating"`
+	ContentID     string   `json:"content_id"`
+	Type          string   `json:"type"`
+	Title         string   `json:"title"`
+	SortTitle     string   `json:"sort_title"`
+	OriginalTitle string   `json:"original_title"`
+	Year          int      `json:"year"`
+	Genres        []string `json:"genres"`
+	ContentRating string   `json:"content_rating"`
+	// AdvisoryAge and AdvisorySource round-trip the item's advisory.
+	// Unlike content_rating_age they are not derivable from anything else in
+	// the bundle, and the providers that supply them are rate limited, so an
+	// import that dropped them would need a re-enrichment pass to recover.
+	AdvisoryAge       *int       `json:"advisory_age,omitempty"`
+	AdvisorySource    string     `json:"advisory_source,omitempty"`
 	Runtime           int        `json:"runtime"`
 	Overview          string     `json:"overview"`
 	Tagline           string     `json:"tagline"`
@@ -79,6 +89,10 @@ type ItemRecord struct {
 	Status            string     `json:"status"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+
+	// TMDBRating is the item's TMDB rating source; import writes it back so
+	// the server derives the TMDB vote pair discovery rows rank by.
+	TMDBRating *RatingSourceRecord `json:"tmdb_rating_source,omitempty"`
 }
 
 type PersonRecord struct {
@@ -116,6 +130,12 @@ type SeasonRecord struct {
 	MetadataEtag    string     `json:"metadata_etag"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	LockedFields    []int      `json:"locked_fields,omitempty"`
+	OriginalTitle   string     `json:"original_title,omitempty"`
+	Tagline         string     `json:"tagline,omitempty"`
+	ImdbID          string     `json:"imdb_id,omitempty"`
+	TmdbID          string     `json:"tmdb_id,omitempty"`
+	TvdbID          string     `json:"tvdb_id,omitempty"`
 }
 
 type EpisodeRecord struct {
@@ -136,6 +156,15 @@ type EpisodeRecord struct {
 	MetadataEtag   string     `json:"metadata_etag"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+	LockedFields   []int      `json:"locked_fields,omitempty"`
+	SortTitle      string     `json:"sort_title,omitempty"`
+	OriginalTitle  string     `json:"original_title,omitempty"`
+	Tagline        string     `json:"tagline,omitempty"`
+	// Provider IDs. An episode with none counts as unmatched and is refreshed
+	// when opened. Bundles from older exporters leave them out.
+	ImdbID string `json:"imdb_id,omitempty"`
+	TmdbID string `json:"tmdb_id,omitempty"`
+	TvdbID string `json:"tvdb_id,omitempty"`
 }
 
 type VideoTrackRecord struct {
@@ -304,6 +333,15 @@ type ImportResult struct {
 	LinksCreated       int      `json:"links_created"`
 	CreditsReplaced    int      `json:"credits_replaced"`
 	EmbeddingsImported int      `json:"embeddings_imported"`
+	EmbeddingsSkipped  int      `json:"embeddings_skipped"` // made by another embedding model
 	Skipped            int      `json:"skipped"`
 	UnmatchedRoots     []string `json:"unmatched_roots,omitempty"`
+}
+
+// RatingSourceRecord is an item's TMDB rating source (0-100 score, vote count,
+// providing plugin).
+type RatingSourceRecord struct {
+	Score    float64 `json:"score"`
+	Votes    *int64  `json:"votes,omitempty"`
+	Provider string  `json:"provider"`
 }

@@ -1,15 +1,59 @@
-import { memo, useState, useEffect, useCallback, useMemo, type MouseEvent } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  type MouseEvent,
+} from "react";
 import { Link } from "react-router";
 import { Info, ChevronLeft, ChevronRight, Play, Pause, BookOpen } from "lucide-react";
 import { decodeThumbhash } from "@/lib/thumbhash";
 import { HERO_BANNER_SIZE } from "@/lib/design-system";
 import { useAmbientColor } from "@/hooks/useAmbientColor";
+import { usePageActivity } from "@/hooks/usePageActivity";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { HeroOverviewText } from "./HeroOverviewText";
+import { LocalErrorBoundary } from "./LocalErrorBoundary";
+import { hasArabicScript } from "@/lib/direction";
 import { cn } from "@/lib/utils";
 import type { SectionItem } from "@/api/types";
 import { buildItemHref, buildMediaPlayHref } from "@/lib/mediaNavigation";
 import { useAudiobookPlaybackController } from "@/pages/audiobooks/player/audiobookPlaybackContext";
+import { parseWatchHref } from "@/pages/watchRouteHelpers";
+import { markPlaybackIntent } from "@/player/first-frame";
 import ViewTransitionLink from "@/components/ViewTransitionLink";
+import { useEpisodeSpoilerPrefs } from "@/hooks/useEpisodeSpoilerPrefs";
+import { useTitleLogo } from "@/hooks/useTitleArt";
+import { isEpisodeStill, isEpisodeUnwatched } from "@/lib/episodeSpoilers";
+import { RatingEntry } from "@/components/ratings/RatingEntry";
+import MachineTranslatedLabel from "@/pages/ItemDetail/components/MachineTranslatedLabel";
 import { formatHeroMetadata } from "./heroMetadata";
+import { numberText, useAppLanguage, useT, type Translate } from "@/i18n";
+
+// On-view translation for the visible slide loads after the hero itself, so
+// it stays out of the launch bundle; the plain overview shows meanwhile.
+const HeroOverview = lazy(() => import("./HeroOverview"));
+
+/** What holds the slideshow: the pointer over the hero, or focus inside it. */
+type HoldReason = "hover" | "focus";
+type Holds = Record<HoldReason, boolean>;
+
+/**
+ * Ends one hold. The pointer leaving also ends a focus hold whose focus is no
+ * longer inside. It never sets a hold, so holds Play cleared stay off, and it
+ * returns `holds` itself when nothing changes.
+ */
+function releaseHold(holds: Holds, reason: HoldReason, focusInside: boolean): Holds {
+  const next =
+    reason === "hover"
+      ? { hover: false, focus: holds.focus && focusInside }
+      : { ...holds, focus: false };
+  return next.hover === holds.hover && next.focus === holds.focus ? holds : next;
+}
 
 interface HeroBannerProps {
   items: SectionItem[];
@@ -35,43 +79,30 @@ interface HeroBannerProps {
    * param so the watch/item routes can scope back to the right library.
    */
   libraryId?: number;
-}
-
-/**
- * Alternating slow pan/zoom for consecutive hero slides.
- *
- * These must be written out literally. Tailwind only keeps a theme variable
- * whose name it can find in the scanned source, and assembling the name from a
- * template literal hid both from it — so the real values were tree-shaken out
- * of the bundle and `var(--animate-ken-burns-a)` resolved to nothing at
- * runtime. app.css still overrides both to `none` under
- * `prefers-reduced-motion`, which is what keeps this accessible.
- */
-const KEN_BURNS_ANIMATIONS = ["var(--animate-ken-burns-a)", "var(--animate-ken-burns-b)"] as const;
-const HERO_BACKDROP_FADE_MS = 1000;
-
-function shouldKeepOutgoingBackdropMotion(): boolean {
-  return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  /**
+   * Refetches the items while an on-view translation of the shown slide runs,
+   * so the translated description replaces the original in place.
+   */
+  onRefreshItems?: () => void;
 }
 
 const HeroBackdropSlide = memo(function HeroBackdropSlide({
   slide,
-  index,
   isActive,
-  keepsMotion,
   shouldLoad,
+  hideImage,
 }: {
   slide: SectionItem;
-  index: number;
   isActive: boolean;
-  keepsMotion: boolean;
   shouldLoad: boolean;
+  hideImage: boolean;
 }) {
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   // Keep the browser's loaded image visible while a refreshed URL is pending.
   // Distant slides retain their loaded source until they become a neighbor.
   const imageUrl = shouldLoad ? slide.backdrop_url : loadedUrl;
-  const thumbhash = slide.backdrop_thumbhash ? decodeThumbhash(slide.backdrop_thumbhash) : "";
+  const thumbhash =
+    !hideImage && slide.backdrop_thumbhash ? decodeThumbhash(slide.backdrop_thumbhash) : "";
 
   return (
     <div
@@ -94,15 +125,10 @@ const HeroBackdropSlide = memo(function HeroBackdropSlide({
           fetchPriority={isActive ? "high" : "low"}
           className={cn(
             "h-full w-full object-cover object-[center_20%] transition-opacity duration-(--duration-slow)",
-            isActive && "will-change-transform",
             loadedUrl ? "opacity-100" : "opacity-0",
           )}
           style={{
-            animation: keepsMotion
-              ? KEN_BURNS_ANIMATIONS[index % KEN_BURNS_ANIMATIONS.length]
-              : "none",
-            filter:
-              "brightness(var(--hero-backdrop-brightness, 0.78)) saturate(var(--hero-backdrop-saturate, 0.95))",
+            filter: `brightness(var(--hero-backdrop-brightness, 0.78)) saturate(var(--hero-backdrop-saturate, 0.95))${hideImage ? " blur(24px)" : ""}`,
           }}
           onLoad={() => setLoadedUrl(imageUrl)}
         />
@@ -111,28 +137,32 @@ const HeroBackdropSlide = memo(function HeroBackdropSlide({
   );
 });
 
-function heroPlayLabel(item: SectionItem, activeAudiobookPlaying?: boolean | null): string {
+function heroPlayLabel(
+  t: Translate,
+  item: SectionItem,
+  activeAudiobookPlaying?: boolean | null,
+): string {
   if (item.type === "ebook") {
-    return "Read";
+    return t("web.home.hero.read");
   }
   if (item.type !== "audiobook") {
-    return "Play";
+    return t("web.home.hero.play");
   }
   if (activeAudiobookPlaying === true) {
-    return "Pause";
+    return t("web.home.hero.pause");
   }
   if (activeAudiobookPlaying === false) {
-    return "Resume";
+    return t("web.home.hero.resume");
   }
   const position = item.position_seconds ?? 0;
   const duration = item.duration_seconds ?? 0;
   if (position > 0 && (duration <= 0 || position < duration)) {
-    return "Resume";
+    return t("web.home.hero.resume");
   }
   if (item.user_state?.played) {
-    return "Listen Again";
+    return t("web.home.hero.listenAgain");
   }
-  return "Listen";
+  return t("web.home.hero.listen");
 }
 
 export default function HeroBanner({
@@ -142,96 +172,215 @@ export default function HeroBanner({
   bleed = false,
   reserveHeaderSpace = false,
   libraryId,
+  onRefreshItems,
 }: HeroBannerProps) {
+  const t = useT();
+  // The details line comes from a plain helper; follow language changes.
+  useAppLanguage();
+  const spoilerPrefs = useEpisodeSpoilerPrefs();
+  // Logos that failed to load; their slides fall back to the text title.
+  const [failedLogos, setFailedLogos] = useState<ReadonlySet<string>>(() => new Set());
   const slides = useMemo(() => items.slice(0, maxSlides), [items, maxSlides]);
-  const [{ activeIndex, outgoingIndex }, setBackdropState] = useState({
-    activeIndex: 0,
-    outgoingIndex: null as number | null,
-  });
-  const [paused, setPaused] = useState(false);
+  const pendingSlideIds = useMemo(
+    () =>
+      new Set(
+        slides
+          .filter((slide) => slide.pending_translation_language)
+          .map((slide) => slide.content_id),
+      ),
+    [slides],
+  );
+  const [activeIndex, setActiveIndex] = useState(0);
+  const { isVisible: pageVisible } = usePageActivity();
+  const sectionRef = useRef<HTMLElement>(null);
+  // Unknown until the observer first reports, so a hero mounted below the
+  // fold preloads nothing; without IntersectionObserver it counts as shown.
+  const [onScreen, setOnScreen] = useState(() => typeof IntersectionObserver === "undefined");
+  // A hero scrolled out of view or in a background tab neither advances nor
+  // downloads the next slide's backdrop.
+  const shown = pageVisible && onScreen;
   const audiobookPlayback = useAudiobookPlaybackController();
   // Bumped whenever auto-advance restarts a fresh 8s cycle — after the slide
-  // changes, or after the user unpauses. Used as part of the progress-rail key
-  // so the CSS animation restarts in lockstep with the setInterval timer
-  // (otherwise, resuming via animation-play-state desyncs: rail finishes
-  // before the next slide advance, or vice-versa, depending on when the user
-  // paused).
+  // changes, after the user unpauses, or when the hero is shown again. Used as
+  // part of the progress-rail key so the CSS animation restarts in lockstep
+  // with the setInterval timer (otherwise, resuming via animation-play-state
+  // desyncs: rail finishes before the next slide advance, or vice-versa,
+  // depending on when the user paused).
   const [playCycle, setPlayCycle] = useState(0);
 
   const next = useCallback(() => {
-    setBackdropState(({ activeIndex: current }) => ({
-      activeIndex: (current + 1) % slides.length,
-      outgoingIndex: shouldKeepOutgoingBackdropMotion() ? current : null,
-    }));
+    setActiveIndex((current) => (current + 1) % slides.length);
   }, [slides.length]);
 
   const prev = useCallback(() => {
-    setBackdropState(({ activeIndex: current }) => ({
-      activeIndex: (current - 1 + slides.length) % slides.length,
-      outgoingIndex: shouldKeepOutgoingBackdropMotion() ? current : null,
-    }));
+    setActiveIndex((current) => (current - 1 + slides.length) % slides.length);
   }, [slides.length]);
 
-  useEffect(() => {
-    if (outgoingIndex === null) return;
-    const timer = window.setTimeout(() => {
-      setBackdropState((current) =>
-        current.outgoingIndex === outgoingIndex ? { ...current, outgoingIndex: null } : current,
-      );
-    }, HERO_BACKDROP_FADE_MS);
-    return () => window.clearTimeout(timer);
-  }, [outgoingIndex]);
-
-  // Pause/play helpers. Unpausing bumps playCycle so the rail animation
-  // restarts at scaleX(0) in sync with the fresh 8s interval started below.
-  const pause = useCallback(() => setPaused(true), []);
-  const resume = useCallback(() => {
-    setPaused((prev) => {
-      if (prev) setPlayCycle((c) => c + 1);
-      return false;
-    });
+  // Two separate reasons stop the slideshow. The pointer over the hero or
+  // focus inside it holds it, and the hold ends only once both have left.
+  // The Pause/Play button records the user's choice, which hover and focus
+  // never change. Under reduced motion the slideshow starts stopped and runs
+  // only after the user presses Play.
+  const reduceMotion = usePrefersReducedMotion();
+  const [holds, setHolds] = useState<Holds>({ hover: false, focus: false });
+  const held = holds.hover || holds.focus;
+  const [choice, setChoice] = useState<"play" | "pause" | null>(null);
+  const wantsPlay = choice === "play" || (choice === null && !reduceMotion);
+  // Whether the user and the holds let the slideshow run.
+  const autoplaying = wantsPlay && !held;
+  // What actually happens: drives the timer and the progress rail.
+  const advancing = autoplaying && shown;
+  // Each time the slideshow starts running again, playCycle bumps so the rail
+  // animation restarts at scaleX(0) in sync with the fresh 8s interval the
+  // effect below starts.
+  const [railRunning, setRailRunning] = useState(advancing);
+  if (railRunning !== advancing) {
+    setRailRunning(advancing);
+    if (advancing) setPlayCycle((c) => c + 1);
+  }
+  // A mouse press while the pointer is over the hero turns a focus hold into
+  // a hover hold, and the focus that press moves onto a button holds as hover
+  // too, so the slideshow stays held under the pointer and still resumes when
+  // the pointer leaves, as it did before hover and focus were split.
+  // `pressing` lasts from that press to the focus it causes, its release, its
+  // context menu, the end of a drag it starts, or the pointer leaving.
+  const pressing = useRef(false);
+  // Whether the pointer is over the hero. Unlike the hover hold, Play does
+  // not clear it.
+  const pointerInside = useRef(false);
+  const hold = useCallback((reason: HoldReason) => {
+    setHolds((h) => (h[reason] ? h : { ...h, [reason]: true }));
+  }, []);
+  const pressHold = useCallback(() => {
+    setHolds((h) => (h.focus ? { hover: true, focus: false } : h));
+  }, []);
+  const release = useCallback((reason: HoldReason) => {
+    // A focused control can go without a blur (see the effect below), so
+    // the pointer leaving rechecks where focus is.
+    const focusInside = !!sectionRef.current?.contains(document.activeElement);
+    setHolds((h) => releaseHold(h, reason, focusInside));
+  }, []);
+  const endPress = useCallback(() => {
+    pressing.current = false;
   }, []);
   const togglePause = useCallback(() => {
-    setPaused((prev) => {
-      if (prev) setPlayCycle((c) => c + 1);
-      return !prev;
-    });
-  }, []);
+    if (wantsPlay) {
+      setChoice("pause");
+      return;
+    }
+    // Pressing Play starts the slideshow now, even under the pointer.
+    setChoice("play");
+    setHolds({ hover: false, focus: false });
+  }, [wantsPlay]);
+
+  // A browser removes a focused control (Translate, once pressed) without a
+  // blur, leaving focus on the page body. While a focus hold is on, the next
+  // focus or press anywhere ends it once focus is no longer inside.
+  useEffect(() => {
+    if (!holds.focus) return;
+    const releaseIfOutside = () => {
+      if (!sectionRef.current?.contains(document.activeElement)) release("focus");
+    };
+    // Capture, so a control elsewhere that stops its press still counts.
+    document.addEventListener("focusin", releaseIfOutside, true);
+    document.addEventListener("pointerdown", releaseIfOutside, true);
+    return () => {
+      document.removeEventListener("focusin", releaseIfOutside, true);
+      document.removeEventListener("pointerdown", releaseIfOutside, true);
+    };
+  }, [holds.focus, release]);
 
   // `activeIndex` is in the dep list so that manual navigation (prev/next
   // chevrons) also resets the 8s countdown — otherwise after clicking next at
   // t=5s the auto-advance would still fire at t=8 instead of t=13, desyncing
   // with the progress rail that restarts on slide change.
   useEffect(() => {
-    if (slides.length <= 1 || paused) return;
-    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (prefersReducedMotion) return;
+    if (slides.length <= 1 || !advancing) return;
     const timer = setInterval(next, 8000);
     return () => clearInterval(timer);
-  }, [next, slides.length, paused, activeIndex]);
+  }, [next, slides.length, advancing, activeIndex]);
+
+  useEffect(() => {
+    const section = sectionRef.current;
+    if (!section || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry) setOnScreen(entry.isIntersecting);
+    });
+    observer.observe(section);
+    return () => observer.disconnect();
+  }, [slides.length]);
 
   const current = slides[activeIndex] ?? slides[0];
   useAmbientColor(current?.backdrop_thumbhash);
+  // A slide's logo, unless it already failed to load. An episode's logo_url
+  // is its series' logo, so an episode keeps its own title in text, as its
+  // item page does.
+  const usableLogo = (slide: SectionItem | undefined) =>
+    slide?.logo_url && slide.type !== "episode" && !failedLogos.has(slide.logo_url)
+      ? slide.logo_url
+      : undefined;
+  // The slide is named by its logo, as on the item page.
+  const { titleLogoUrl, holdTitle } = useTitleLogo(usableLogo(current));
+  // Fetch the next slide's logo along with its backdrop, so its title is
+  // ready when the slide changes.
+  const nextIndex = (activeIndex + 1) % Math.max(slides.length, 1);
+  const nextSlide = shown && slides.length > 1 ? slides[nextIndex] : undefined;
+  const nextLogoUrl = useTitleLogo(usableLogo(nextSlide)).titleLogoUrl;
+  useEffect(() => {
+    if (nextLogoUrl) new Image().src = nextLogoUrl;
+  }, [nextLogoUrl]);
   if (slides.length === 0) return null;
   if (!current) return null;
+  const overviewShown =
+    Boolean(current.overview) &&
+    !(
+      spoilerPrefs.hideOverviews &&
+      current.type === "episode" &&
+      isEpisodeUnwatched({
+        played: current.user_state?.played,
+        position_seconds: current.position_seconds,
+      })
+    );
+  const overviewFallback = overviewShown ? (
+    <div className="mb-7 max-w-2xl">
+      <HeroOverviewText overview={current.overview} />
+      {current.machine_translated_fields?.includes("overview") && (
+        <MachineTranslatedLabel className="mt-1.5" />
+      )}
+    </div>
+  ) : null;
 
   const metadata = formatHeroMetadata(current);
 
   const slideCount = slides.length;
-  const padded = (n: number) => String(n).padStart(2, "0");
+  const padded = (n: number) => numberText(String(n).padStart(2, "0"));
   const activeAudiobookPlaying =
     current.type === "audiobook" && audiobookPlayback?.active?.contentId === current.content_id
       ? audiobookPlayback.active.playing
       : null;
-  const playLabel = heroPlayLabel(current, activeAudiobookPlaying);
+  const playLabel = heroPlayLabel(t, current, activeAudiobookPlaying);
   const playHref = buildMediaPlayHref({
     contentId: current.content_id,
     type: current.type,
     libraryId,
   });
 
+  // Previous, play/pause and next share one dark pill, in the order media
+  // players use. Each button is 44px wide and its hit area 44px tall. Below
+  // lg, the scroll margin brings a focused button out from under the sticky
+  // header.
+  const slideButtonClass =
+    "relative flex h-8 w-11 scroll-mt-24 items-center justify-center rounded-full text-white/85 transition-colors after:absolute after:inset-x-0 after:-inset-y-1.5 after:content-[''] hover:text-white lg:scroll-mt-0";
+
   const handlePlayClick = (event: MouseEvent<HTMLAnchorElement>) => {
     if (activeAudiobookPlaying == null) {
+      // This Play link navigates without the playback controller, so it
+      // starts the first-frame clock itself. A modified or non-primary click
+      // opens another tab, which this tab's clock cannot time.
+      const opensHere =
+        event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+      const request = opensHere ? parseWatchHref(playHref) : null;
+      if (request) markPlaybackIntent(request.requestKey);
       return;
     }
     event.preventDefault();
@@ -240,34 +389,64 @@ export default function HeroBanner({
 
   return (
     <section
+      ref={sectionRef}
       className={cn(
-        "home-hero group relative w-full overflow-hidden",
+        "home-hero relative flex w-full flex-col overflow-hidden",
         heightClassName,
         bleed ? "-mt-[96px] mb-0 sm:-mt-[104px]" : "border-border/60 mb-10 border-b",
       )}
       aria-roledescription="carousel"
-      aria-label="Featured content"
-      onMouseEnter={pause}
-      onMouseLeave={resume}
-      onFocus={pause}
+      aria-label={t("web.home.hero.carouselLabel")}
+      // A touch has no hover, and its emulated mouse entry would hold the
+      // slideshow until the next tap elsewhere.
+      onPointerEnter={(e) => {
+        if (e.pointerType === "touch") return;
+        pointerInside.current = true;
+        hold("hover");
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType === "touch") return;
+        pointerInside.current = false;
+        pressing.current = false;
+        release("hover");
+      }}
+      onMouseDown={(e) => {
+        // A screen reader's simulated click has no pointer over the hero.
+        if (!pointerInside.current) return;
+        pressing.current = true;
+        // A right or middle click leaves a keyboard user's focus in place.
+        if (e.button === 0) pressHold();
+      }}
+      onMouseUp={endPress}
+      onContextMenu={endPress}
+      // A drag swallows the press's mouseup.
+      onDragEnd={endPress}
+      onFocus={() => {
+        hold(pressing.current ? "hover" : "focus");
+        pressing.current = false;
+      }}
       onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) resume();
+        if (!e.currentTarget.contains(e.relatedTarget)) release("focus");
       }}
     >
-      {/* Preload neighbors in both directions; retain loaded backdrops for crossfades. */}
+      {/* Preload the slide that comes next while the hero is shown; retain
+          loaded backdrops for crossfades. Going back fades in from the
+          thumbhash. */}
       {slides.map((slide, i) => (
         <HeroBackdropSlide
           key={slide.content_id ?? i}
           slide={slide}
-          index={i}
-          isActive={i === activeIndex}
-          keepsMotion={i === activeIndex || i === outgoingIndex}
-          shouldLoad={
-            i === activeIndex ||
-            i === outgoingIndex ||
-            i === (activeIndex + 1) % slideCount ||
-            i === (activeIndex - 1 + slideCount) % slideCount
+          hideImage={
+            spoilerPrefs.hideImages &&
+            slide.type === "episode" &&
+            isEpisodeStill(slide.backdrop_is_episode_still) &&
+            isEpisodeUnwatched({
+              played: slide.user_state?.played,
+              position_seconds: slide.position_seconds,
+            })
           }
+          isActive={i === activeIndex}
+          shouldLoad={i === activeIndex || (shown && i === nextIndex)}
         />
       ))}
 
@@ -281,36 +460,66 @@ export default function HeroBanner({
       {/* Content */}
       <div
         className={cn(
-          "relative z-10 flex h-full min-h-0 items-end px-4 pb-10 sm:px-6 sm:pb-12 lg:px-10 lg:pb-16 xl:px-12",
-          reserveHeaderSpace && "pt-24 sm:pt-28 lg:pt-32",
+          "relative z-10 flex flex-1 items-end px-4 pb-10 sm:px-6 sm:pb-12 lg:px-10 lg:pb-16 xl:px-12",
+          // A tall title block grows the hero rather than overflowing it;
+          // the top padding keeps the title off the top edge (and, below
+          // sm, clear of the slide controls) when that happens.
+          reserveHeaderSpace
+            ? cn(slides.length > 1 ? "pt-36" : "pt-24", "sm:pt-28 lg:pt-32")
+            : "pt-16",
         )}
       >
         <div className="w-full max-w-[1380px]">
           <div className="max-w-3xl">
-            <p className="hero-eyebrow mb-4 hidden sm:block">
-              <span className="hero-eyebrow-strong">Featured</span>
-              <span className="hero-eyebrow-divider">—</span>
-              <span>No. {padded(activeIndex + 1)}</span>
-            </p>
-            <h1
-              key={current.content_id}
-              className="font-display mb-4 max-w-4xl text-4xl font-extrabold tracking-[-0.04em] text-balance sm:text-5xl lg:text-6xl xl:text-7xl"
-              style={{ textShadow: "var(--hero-text-shadow, none)" }}
-            >
-              {current.title}
-            </h1>
+            {titleLogoUrl || holdTitle ? (
+              // A fixed box, so the details below do not move while the logo loads.
+              <div
+                key={current.content_id}
+                className="mb-5 h-20 w-full max-w-[420px] sm:h-24 lg:h-28 lg:max-w-[480px]"
+              >
+                <h1 className="sr-only">{current.title}</h1>
+                {titleLogoUrl && (
+                  <img
+                    src={titleLogoUrl}
+                    alt=""
+                    decoding="async"
+                    className="h-full w-full object-contain object-left rtl:object-right"
+                    onError={() => setFailedLogos((failed) => new Set(failed).add(titleLogoUrl))}
+                  />
+                )}
+              </div>
+            ) : (
+              <h1
+                key={current.content_id}
+                className="bidi-text font-display mb-4 max-w-4xl text-4xl font-extrabold tracking-[-0.04em] text-balance sm:text-5xl lg:text-6xl xl:text-7xl"
+                data-cursive={hasArabicScript(current.title) || undefined}
+                style={{ textShadow: "var(--hero-text-shadow, none)" }}
+              >
+                {current.title}
+              </h1>
+            )}
             {metadata.length > 0 && (
               <div className="hero-meta-track mb-5 text-white/85">
-                {metadata.map((entry) => (
-                  <span key={entry.key}>{entry.label}</span>
-                ))}
+                {metadata.map((entry) =>
+                  entry.rating ? (
+                    <RatingEntry key={entry.key} rating={entry.rating} size="sm" />
+                  ) : (
+                    <span key={entry.key}>{entry.label}</span>
+                  ),
+                )}
               </div>
             )}
-            {current.overview && (
-              <p className="text-foreground/72 mb-7 line-clamp-2 max-w-2xl text-sm leading-7 sm:line-clamp-none sm:text-base">
-                {current.overview}
-              </p>
-            )}
+            {/* The plain overview stands in while the chunk loads, and for good
+              if it fails to load. */}
+            <LocalErrorBoundary fallback={overviewFallback}>
+              <Suspense fallback={overviewFallback}>
+                <HeroOverview
+                  item={overviewShown ? current : undefined}
+                  pendingContentIds={pendingSlideIds}
+                  onRefreshItems={onRefreshItems}
+                />
+              </Suspense>
+            </LocalErrorBoundary>
             <div className="flex flex-wrap items-center gap-3">
               <Link
                 to={playHref}
@@ -331,7 +540,7 @@ export default function HeroBanner({
                 className="pill pill-glass transition-colors duration-(--duration-fast)"
               >
                 <Info className="h-4 w-4" />
-                More Info
+                {t("web.home.hero.moreInfo")}
               </ViewTransitionLink>
             </div>
           </div>
@@ -343,84 +552,77 @@ export default function HeroBanner({
         {slides[activeIndex]?.title}
       </div>
 
-      {/* Navigation arrows. Visible on every breakpoint so users can always
-          advance slides manually — important when `prefers-reduced-motion`
-          disables autoplay, and for accessibility generally. On mobile they
-          render smaller and slightly more transparent so they don't crowd
-          narrow viewports. On lg+ they fade in on hover. */}
+      {/* Slide controls. They sit in a band the content's padding keeps
+          empty, so the title, details and buttons never run under them:
+          below sm in the top corner, inside the top padding (lower when
+          `reserveHeaderSpace` leaves room for the marquee header); on sm+
+          in the bottom corner, inside the bottom padding. One set of
+          buttons serves every width, so focus survives a resize. */}
       {slides.length > 1 && (
-        <>
-          <button
-            type="button"
-            onClick={prev}
-            className="glass-subtle absolute top-1/2 left-3 z-20 -translate-y-1/2 rounded-full p-1.5 opacity-60 transition-opacity duration-(--duration-fast) hover:opacity-100 sm:left-5 sm:p-2 sm:opacity-80 lg:opacity-0 lg:group-hover:opacity-90"
-            aria-label="Previous slide"
-          >
-            <ChevronLeft className="size-4 sm:size-5" />
-          </button>
-          <button
-            type="button"
-            onClick={next}
-            className="glass-subtle absolute top-1/2 right-3 z-20 -translate-y-1/2 rounded-full p-1.5 opacity-60 transition-opacity duration-(--duration-fast) hover:opacity-100 sm:right-5 sm:p-2 sm:opacity-80 lg:opacity-0 lg:group-hover:opacity-90"
-            aria-label="Next slide"
-          >
-            <ChevronRight className="size-4 sm:size-5" />
-          </button>
-
-          {/* Editorial slide counter. On mobile we render a compact counter +
-              pause toggle in the top-right corner so it never fights the CTA
-              buttons at the bottom, while still letting users pause autoplay.
-              On sm+ the full rail + pause control sits bottom-right.
-              When `reserveHeaderSpace` is set, the hero bleeds under a sticky
-              marquee header on top, so the counter matches the same `pt-24`
-              offset the content uses to clear that header. */}
+        <div
+          className={cn(
+            "absolute end-4 z-20 flex items-center gap-3 sm:end-6 sm:top-auto sm:bottom-2 lg:end-10 lg:bottom-6 xl:end-12",
+            reserveHeaderSpace ? "top-24" : "top-4",
+          )}
+        >
+          <div className="hero-slide-counter hidden sm:inline-flex" aria-hidden="true">
+            <span className="num">{padded(activeIndex + 1)}</span>
+            <span className="sep" />
+            <span>{padded(slideCount)}</span>
+          </div>
           <div
-            className={cn(
-              "absolute right-4 z-20 flex items-center gap-2 sm:hidden",
-              reserveHeaderSpace ? "top-24" : "top-4",
-            )}
+            className="hero-progress-rail hidden w-20 sm:block md:w-36"
+            data-paused={advancing ? "false" : "true"}
+            aria-hidden="true"
           >
-            <div className="hero-slide-counter" aria-hidden="true">
+            {/* The key restarts the animation in lockstep with the
+                  setInterval timer: on slide change, and whenever the timer
+                  starts a fresh 8s cycle (unpause, the hero shown again, or
+                  the slide count changing, which the timer effect depends
+                  on). Stopping mid-cycle freezes the bar via
+                  `animation-play-state: paused` without remounting. */}
+            <span key={`${activeIndex}-${playCycle}-${slideCount}`} />
+          </div>
+          {/* On phones the counter rides in the pill, which backs it over
+                bright artwork. */}
+          <div className="flex items-center rounded-full border border-white/10 bg-black/60 backdrop-blur-md">
+            <div
+              className="hero-slide-counter ps-3.5 pe-1 text-white/85 sm:hidden"
+              aria-hidden="true"
+            >
               <span className="num">{padded(activeIndex + 1)}</span>
+              {/* eslint-disable-next-line formatjs/no-literal-string-in-jsx -- a separator glyph, not text */}
               <span>/</span>
               <span>{padded(slideCount)}</span>
             </div>
             <button
               type="button"
-              onClick={togglePause}
-              aria-label={paused ? "Play slideshow" : "Pause slideshow"}
-              className="glass-subtle flex h-7 w-7 items-center justify-center rounded-full text-white/80 transition-colors hover:text-white"
+              onClick={prev}
+              aria-label={t("web.home.hero.previousSlide")}
+              className={slideButtonClass}
             >
-              {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
+              <ChevronLeft className="size-4" />
             </button>
-          </div>
-          <div className="absolute right-6 bottom-6 z-20 hidden items-center gap-3 sm:flex lg:right-10 lg:bottom-8 xl:right-12">
-            <div className="hero-slide-counter" aria-hidden="true">
-              <span className="num">{padded(activeIndex + 1)}</span>
-              <span className="sep" />
-              <span>{padded(slideCount)}</span>
-            </div>
-            <div
-              className="hero-progress-rail"
-              data-paused={paused ? "true" : "false"}
-              aria-hidden="true"
-            >
-              {/* The key restarts the animation in lockstep with the
-                  setInterval timer: on slide change, and on unpause (which
-                  starts a fresh 8s cycle). Pausing mid-cycle freezes the bar
-                  via `animation-play-state: paused` without remounting. */}
-              <span key={`${activeIndex}-${playCycle}`} />
-            </div>
             <button
               type="button"
               onClick={togglePause}
-              aria-label={paused ? "Play slideshow" : "Pause slideshow"}
-              className="flex h-7 w-7 items-center justify-center rounded-full text-white/70 transition-colors hover:text-white"
+              aria-label={
+                wantsPlay ? t("web.home.hero.pauseSlideshow") : t("web.home.hero.playSlideshow")
+              }
+              className={slideButtonClass}
             >
-              {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+              {wantsPlay ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={next}
+              aria-label={t("web.home.hero.nextSlide")}
+              className={slideButtonClass}
+            >
+              <ChevronRight className="size-4" />
             </button>
           </div>
-        </>
+        </div>
       )}
     </section>
   );

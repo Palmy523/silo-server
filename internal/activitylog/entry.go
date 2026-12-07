@@ -18,11 +18,15 @@ type LogEntry struct {
 	StatusCode         int       `json:"status_code"`
 	UserAgent          string    `json:"user_agent"`
 	DurationMs         int       `json:"duration_ms"`
+	// Persisted marks a request whose audited mutation already stored its
+	// activity_log row; the consumer only records its last activity.
+	Persisted bool `json:"-"`
 }
 
 // Writer buffers log entries for asynchronous persistence.
 type Writer interface {
-	// Write enqueues a log entry. Must not block.
+	// Write enqueues a log entry on the request goroutine. It must not
+	// block or log.
 	Write(entry LogEntry)
 
 	// Close flushes remaining entries and releases resources.

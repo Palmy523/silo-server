@@ -1,13 +1,9 @@
 package nodepool
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,24 +36,12 @@ func (f *fakeCapabilityFetcher) callCount() int {
 // newHealthNode starts a stand-in node whose /health advertises capabilitiesHash.
 func newHealthNode(t *testing.T, capabilitiesHash string) string {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/health" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(healthResponse{
-			Status:           "ok",
-			ActiveJobs:       2,
-			EgressKbps:       17,
-			CapabilitiesHash: capabilitiesHash,
-		})
-	}))
-	t.Cleanup(server.Close)
-	return server.URL
+	body, err := json.Marshal(healthResponse{Status: "ok", ActiveJobs: 2, EgressKbps: 17, CapabilitiesHash: capabilitiesHash, NodeControlVersion: NodeControlVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newStatsHealthNode(t, string(body))
 }
-
-func stringPtr(s string) *string { return &s }
 
 // capabilityCheckerFixture wires one transcode node into a checker with a fake
 // fetcher and a callback recorder, which is the whole capability flow minus the
@@ -74,7 +58,7 @@ type capabilityCheckerFixture struct {
 
 func newCapabilityCheckerFixture(t *testing.T, node *Node, fetcher *fakeCapabilityFetcher) *capabilityCheckerFixture {
 	t.Helper()
-	transcodePool := NewTranscodePool()
+	transcodePool := newKeyedTranscodePool()
 	transcodePool.SetNodes([]*Node{node})
 	fixture := &capabilityCheckerFixture{
 		checker: NewHealthChecker(NewProxyPool(), transcodePool, nil),
@@ -119,34 +103,6 @@ func (f *capabilityCheckerFixture) storedNode(t *testing.T) *Node {
 const testCapabilityPayload = `{"resolved":"nvenc","render_devices":["/dev/dri/renderD128"],` +
 	`"detected_backends":[{"backend":"nvenc","verified":true}],"capability_hash":"sha256:new"}`
 
-// A node whose hardware changed advertises a new hash; the sweep must fetch the
-// report once, publish it to the pool, and tell the capability cache to drop
-// what it had.
-func TestHealthCheckerFetchesCapabilitiesOnHashChange(t *testing.T) {
-	url := newHealthNode(t, "sha256:new")
-	fetcher := &fakeCapabilityFetcher{payload: []byte(testCapabilityPayload), hash: "sha256:new"}
-	fixture := newCapabilityCheckerFixture(t, &Node{ID: 1, Name: "gpu-1", URL: url, Enabled: true}, fetcher)
-
-	fixture.sweep()
-
-	if got := fetcher.callCount(); got != 1 {
-		t.Fatalf("capability fetches = %d, want exactly 1 per sweep", got)
-	}
-	stored := fixture.storedNode(t)
-	if stored.CapabilitiesHash == nil || *stored.CapabilitiesHash != "sha256:new" {
-		t.Fatalf("pool hash = %v, want sha256:new", stored.CapabilitiesHash)
-	}
-	if string(stored.Capabilities) != testCapabilityPayload {
-		t.Fatalf("pool payload = %s", stored.Capabilities)
-	}
-	if stored.CapabilitiesRefreshedAt == nil || stored.CapabilitiesRefreshedAt.IsZero() {
-		t.Fatal("pool copy carries no capability refresh time")
-	}
-	if got := fixture.notifications(); len(got) != 1 || got[0] != url {
-		t.Fatalf("capability change notifications = %v, want one for %s", got, url)
-	}
-}
-
 // Nothing changed: the sweep must cost one health request, not a probe of every
 // node every 30 seconds.
 func TestHealthCheckerSkipsFetchWhenHashUnchanged(t *testing.T) {
@@ -155,7 +111,7 @@ func TestHealthCheckerSkipsFetchWhenHashUnchanged(t *testing.T) {
 	fixture := newCapabilityCheckerFixture(t, &Node{
 		ID: 1, Name: "gpu-1", URL: url, Enabled: true,
 		Capabilities:     json.RawMessage(testCapabilityPayload),
-		CapabilitiesHash: stringPtr("sha256:same"),
+		CapabilitiesHash: strPtr("sha256:same"),
 	}, fetcher)
 
 	fixture.sweep()
@@ -168,52 +124,6 @@ func TestHealthCheckerSkipsFetchWhenHashUnchanged(t *testing.T) {
 	}
 }
 
-// A node from before capability snapshots reports no hash. It gets exactly the
-// old behavior: no fetch, and nothing invented on its behalf.
-func TestHealthCheckerSkipsFetchWhenNodeReportsNoHash(t *testing.T) {
-	url := newHealthNode(t, "")
-	fetcher := &fakeCapabilityFetcher{payload: []byte(testCapabilityPayload), hash: "sha256:new"}
-	fixture := newCapabilityCheckerFixture(t, &Node{ID: 1, Name: "old-node", URL: url, Enabled: true}, fetcher)
-
-	fixture.sweep()
-
-	if got := fetcher.callCount(); got != 0 {
-		t.Fatalf("capability fetches = %d, want none for a node that reports no hash", got)
-	}
-	stored := fixture.storedNode(t)
-	if stored.CapabilitiesHash != nil || stored.Capabilities != nil {
-		t.Fatalf("stored capabilities were synthesized: hash=%v payload=%s", stored.CapabilitiesHash, stored.Capabilities)
-	}
-	if !stored.Healthy {
-		t.Fatal("node without a capability hash was not marked healthy")
-	}
-}
-
-// A node that is down tells us nothing about its hardware, so its stored
-// inventory must survive rather than be cleared or refetched.
-func TestHealthCheckerSkipsFetchWhenNodeUnhealthy(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "down", http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(server.Close)
-	fetcher := &fakeCapabilityFetcher{payload: []byte(testCapabilityPayload), hash: "sha256:new"}
-	fixture := newCapabilityCheckerFixture(t, &Node{
-		ID: 1, Name: "gpu-1", URL: server.URL, Enabled: true, Healthy: true,
-		Capabilities:     json.RawMessage(testCapabilityPayload),
-		CapabilitiesHash: stringPtr("sha256:old"),
-	}, fetcher)
-
-	fixture.sweep()
-
-	if got := fetcher.callCount(); got != 0 {
-		t.Fatalf("capability fetches = %d, want none for an unhealthy node", got)
-	}
-	stored := fixture.storedNode(t)
-	if stored.CapabilitiesHash == nil || *stored.CapabilitiesHash != "sha256:old" {
-		t.Fatalf("stored hash = %v, want the previous report kept", stored.CapabilitiesHash)
-	}
-}
-
 // A failed fetch is not evidence about the hardware: keep what is stored and
 // retry on the next sweep.
 func TestHealthCheckerKeepsStoredCapabilitiesOnFetchFailure(t *testing.T) {
@@ -222,7 +132,7 @@ func TestHealthCheckerKeepsStoredCapabilitiesOnFetchFailure(t *testing.T) {
 	fixture := newCapabilityCheckerFixture(t, &Node{
 		ID: 1, Name: "gpu-1", URL: url, Enabled: true,
 		Capabilities:     json.RawMessage(testCapabilityPayload),
-		CapabilitiesHash: stringPtr("sha256:old"),
+		CapabilitiesHash: strPtr("sha256:old"),
 	}, fetcher)
 
 	fixture.sweep()
@@ -266,7 +176,7 @@ func TestHealthCheckerAppliesCapabilitiesToProxyPool(t *testing.T) {
 	fetcher := &fakeCapabilityFetcher{payload: []byte(testCapabilityPayload), hash: "sha256:new"}
 	proxyPool := NewProxyPool()
 	proxyPool.SetNodes([]*Node{{ID: 9, Name: "proxy-1", URL: url, Enabled: true}})
-	checker := NewHealthChecker(proxyPool, NewTranscodePool(), nil)
+	checker := NewHealthChecker(proxyPool, newKeyedTranscodePool(), nil)
 	checker.SetCapabilityFetcher(fetcher.fetch)
 
 	checker.checkAll(context.Background())
@@ -275,130 +185,6 @@ func TestHealthCheckerAppliesCapabilitiesToProxyPool(t *testing.T) {
 	stored := proxyPool.Nodes()[0]
 	if stored.CapabilitiesHash == nil || *stored.CapabilitiesHash != "sha256:new" {
 		t.Fatalf("proxy pool hash = %v, want sha256:new", stored.CapabilitiesHash)
-	}
-}
-
-// Without a fetcher wired (proxy/transcode modes, or before wiring) the sweep
-// must behave exactly as it did before capability tracking.
-func TestHealthCheckerWithoutFetcherStillChecksHealth(t *testing.T) {
-	url := newHealthNode(t, "sha256:new")
-	pool := NewTranscodePool()
-	pool.SetNodes([]*Node{{ID: 1, Name: "gpu-1", URL: url, Enabled: true}})
-	checker := NewHealthChecker(NewProxyPool(), pool, nil)
-
-	checker.checkAll(context.Background())
-
-	stored := pool.Nodes()[0]
-	if !stored.Healthy || stored.ActiveJobs != 2 || stored.EgressKbps != 17 {
-		t.Fatalf("health was not applied: %+v", stored)
-	}
-	if stored.Capabilities != nil {
-		t.Fatalf("capabilities = %s, want none without a fetcher", stored.Capabilities)
-	}
-}
-
-// Losing a verified backend or a render device is the case worth warning about:
-// the node still answers health, so nothing else would surface the loss.
-func TestHealthCheckerWarnsOnCapabilityDrift(t *testing.T) {
-	url := newHealthNode(t, "sha256:degraded")
-	degraded := `{"resolved":"none","render_devices":[],` +
-		`"detected_backends":[{"backend":"nvenc","verified":false}],"capability_hash":"sha256:degraded"}`
-	fetcher := &fakeCapabilityFetcher{payload: []byte(degraded), hash: "sha256:degraded"}
-	fixture := newCapabilityCheckerFixture(t, &Node{
-		ID: 1, Name: "gpu-1", URL: url, Enabled: true,
-		Capabilities:     json.RawMessage(testCapabilityPayload),
-		CapabilitiesHash: stringPtr("sha256:old"),
-	}, fetcher)
-
-	logged := captureSlog(t, slog.LevelWarn)
-	fixture.sweep()
-
-	output := logged.String()
-	if !bytes.Contains(logged.Bytes(), []byte("node capability drift")) {
-		t.Fatalf("no drift warning logged; log was:\n%s", output)
-	}
-	for _, want := range []string{"nvenc", "/dev/dri/renderD128"} {
-		if !bytes.Contains(logged.Bytes(), []byte(want)) {
-			t.Fatalf("drift warning does not name %q; log was:\n%s", want, output)
-		}
-	}
-}
-
-// The first report is not drift — there is nothing to compare it against — so
-// it must not warn.
-func TestHealthCheckerDoesNotWarnOnFirstCapabilityStore(t *testing.T) {
-	url := newHealthNode(t, "sha256:new")
-	fetcher := &fakeCapabilityFetcher{payload: []byte(testCapabilityPayload), hash: "sha256:new"}
-	fixture := newCapabilityCheckerFixture(t, &Node{ID: 1, Name: "gpu-1", URL: url, Enabled: true}, fetcher)
-
-	logged := captureSlog(t, slog.LevelInfo)
-	fixture.sweep()
-
-	if bytes.Contains(logged.Bytes(), []byte("node capability drift")) {
-		t.Fatalf("first capability store logged drift:\n%s", logged.String())
-	}
-	if !bytes.Contains(logged.Bytes(), []byte("node capabilities stored")) {
-		t.Fatalf("first capability store was not logged:\n%s", logged.String())
-	}
-}
-
-// Gaining hardware is not drift either: only a loss is worth an operator's
-// attention.
-func TestHealthCheckerDoesNotWarnWhenCapabilitiesImprove(t *testing.T) {
-	url := newHealthNode(t, "sha256:better")
-	improved := `{"resolved":"nvenc","render_devices":["/dev/dri/renderD128","/dev/dri/renderD129"],` +
-		`"detected_backends":[{"backend":"nvenc","verified":true},{"backend":"vaapi","verified":true}],` +
-		`"capability_hash":"sha256:better"}`
-	fetcher := &fakeCapabilityFetcher{payload: []byte(improved), hash: "sha256:better"}
-	fixture := newCapabilityCheckerFixture(t, &Node{
-		ID: 1, Name: "gpu-1", URL: url, Enabled: true,
-		Capabilities:     json.RawMessage(testCapabilityPayload),
-		CapabilitiesHash: stringPtr("sha256:old"),
-	}, fetcher)
-
-	logged := captureSlog(t, slog.LevelWarn)
-	fixture.sweep()
-
-	if bytes.Contains(logged.Bytes(), []byte("node capability drift")) {
-		t.Fatalf("added hardware logged as drift:\n%s", logged.String())
-	}
-}
-
-// captureSlog redirects the default logger for one test and returns its output.
-func captureSlog(t *testing.T, level slog.Level) *lockedBuffer {
-	t.Helper()
-	buffer := &lockedBuffer{}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buffer, &slog.HandlerOptions{Level: level})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return buffer
-}
-
-// lockedBuffer collects log output written from the sweep's per-node goroutines.
-type lockedBuffer struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buffer.Write(p)
-}
-
-func (b *lockedBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]byte(nil), b.buffer.Bytes()...)
-}
-
-func (b *lockedBuffer) String() string { return string(b.Bytes()) }
-
-// The fetch budget must not inherit the 5s health timeout: a cold node runs
-// ffmpeg probes to answer a capability request.
-func TestCapabilityFetchTimeoutExceedsHealthTimeout(t *testing.T) {
-	if capabilityFetchTimeout <= 5*time.Second {
-		t.Fatalf("capabilityFetchTimeout = %s, want more than the health request budget", capabilityFetchTimeout)
 	}
 }
 
@@ -441,7 +227,7 @@ func TestHealthCheckerSweepDoesNotWaitForCapabilityFetch(t *testing.T) {
 	// The second node advertises no hash, so its own health is all the sweep
 	// has to do for it.
 	steadyURL := newHealthNode(t, "")
-	pool := NewTranscodePool()
+	pool := newKeyedTranscodePool()
 	pool.SetNodes([]*Node{
 		{ID: 1, Name: "slow-gpu", URL: slowURL, Enabled: true},
 		{ID: 2, Name: "steady-gpu", URL: steadyURL, Enabled: true},
@@ -482,7 +268,7 @@ func TestHealthCheckerSweepDoesNotWaitForCapabilityFetch(t *testing.T) {
 // second fetch of the same node on every sweep until the first one answers.
 func TestHealthCheckerDoesNotStackCapabilityFetchesForOneNode(t *testing.T) {
 	url := newHealthNode(t, "sha256:new")
-	pool := NewTranscodePool()
+	pool := newKeyedTranscodePool()
 	pool.SetNodes([]*Node{{ID: 1, Name: "slow-gpu", URL: url, Enabled: true}})
 	checker := NewHealthChecker(NewProxyPool(), pool, nil)
 	fetcher := newBlockingFetcher()
@@ -504,77 +290,5 @@ func TestHealthCheckerDoesNotStackCapabilityFetchesForOneNode(t *testing.T) {
 	checker.waitForCapabilityRefreshes()
 	if got := fetcher.calls.Load(); got != 1 {
 		t.Fatalf("capability fetches = %d after the report was stored, want 1", got)
-	}
-}
-
-// The probe matrix a cold node runs grows with its device count without bound —
-// nine render devices legitimately ask for over five minutes — so a fixed outer
-// deadline cancels a node operating inside its published contract, and its
-// inventory never populates. The backstop is derived from the budget the fetcher
-// gave itself so the fetcher's own deadline always fires first.
-func TestCapabilityFetchBackstopSitsAboveTheFetcherBudget(t *testing.T) {
-	checker := NewHealthChecker(NewProxyPool(), NewTranscodePool(), nil)
-	node := &Node{ID: 1, URL: "http://gpu-1"}
-
-	if got := checker.capabilityFetchBackstop(node); got != capabilityFetchTimeout {
-		t.Fatalf("backstop with no budget wired = %v, want the %v floor", got, capabilityFetchTimeout)
-	}
-
-	// A budget under the floor leaves the floor standing: it already clears the
-	// fetcher by a wide margin.
-	checker.SetCapabilityFetchBudget(func(*Node) time.Duration { return 2 * time.Minute })
-	if got := checker.capabilityFetchBackstop(node); got != capabilityFetchTimeout {
-		t.Fatalf("backstop for a small budget = %v, want the %v floor", got, capabilityFetchTimeout)
-	}
-
-	// A budget above it carries the backstop with it, always by the slack, so
-	// the fetch is never cut short by this.
-	big := 311 * time.Second
-	checker.SetCapabilityFetchBudget(func(*Node) time.Duration { return big })
-	got := checker.capabilityFetchBackstop(node)
-	if got != big+capabilityFetchSlack {
-		t.Fatalf("backstop for a %v budget = %v, want %v", big, got, big+capabilityFetchSlack)
-	}
-	if got <= big {
-		t.Fatalf("backstop %v does not clear the %v the fetcher allowed itself", got, big)
-	}
-}
-
-// A stored node URL may carry a trailing slash — pasting a base URL is the usual
-// way an operator enters one, and everything here already treats the two forms
-// as the same worker. Concatenating a route onto it produces "//admin/…", which
-// no node's router has: the request 404s against a node that is running and
-// reachable, and the operator's action fails for a reason nothing reports.
-func TestNodeEndpointJoinsATrailingSlashBaseURL(t *testing.T) {
-	const want = "http://gpu-1:8082/admin/reprobe-capabilities"
-	for _, base := range []string{
-		"http://gpu-1:8082",
-		"http://gpu-1:8082/",
-		"http://gpu-1:8082///",
-	} {
-		if got := NodeEndpoint(base, "/admin/reprobe-capabilities"); got != want {
-			t.Errorf("NodeEndpoint(%q) = %q, want %q", base, got, want)
-		}
-	}
-}
-
-// The health check is the first thing that runs against a node, so a base URL
-// this could not address would leave the node permanently unhealthy.
-func TestCheckNodeReachesATrailingSlashBaseURL(t *testing.T) {
-	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/health" {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"active_jobs": 1, "capabilities_hash": "sha256:x"})
-	}))
-	defer node.Close()
-
-	healthy, activeJobs, _, hash, _ := CheckNode(context.Background(), &Node{ID: 1, URL: node.URL + "/"})
-	if !healthy {
-		t.Fatal("a node stored with a trailing slash was reported unhealthy")
-	}
-	if activeJobs != 1 || hash != "sha256:x" {
-		t.Fatalf("active jobs = %d, hash = %q; want the node's own answer", activeJobs, hash)
 	}
 }

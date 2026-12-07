@@ -5,16 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Silo-Server/silo-server/internal/collage"
 	"github.com/Silo-Server/silo-server/internal/collectionutil"
+	"github.com/Silo-Server/silo-server/internal/logredact"
+	"github.com/Silo-Server/silo-server/internal/mdblist"
 	"github.com/Silo-Server/silo-server/internal/models"
+	"github.com/Silo-Server/silo-server/internal/ratingsources"
 )
 
 // TMDBCollectionEntry is a lightweight TMDB preset result used by the collection sync.
@@ -26,18 +28,6 @@ type TMDBCollectionEntry struct {
 	TVDBID    int
 }
 
-// TraktCollectionEntry is a lightweight Trakt discovery result used by collection sync.
-type TraktCollectionEntry struct {
-	TraktID   int
-	TMDBID    int
-	TVDBID    int
-	IMDbID    string
-	MediaType string
-	Title     string
-	Year      int
-	Rank      int
-}
-
 // TMDBCollectionFetcher abstracts the TMDB preset API so the catalog package
 // does not import the tmdb package directly.
 type TMDBCollectionFetcher interface {
@@ -46,9 +36,9 @@ type TMDBCollectionFetcher interface {
 
 // TMDBCollectionByIDFetcher abstracts TMDB's /collection/{id} franchise/saga
 // endpoint. It returns the curated, ordered list of parts in a TMDB
-// collection (e.g. all MCU films in MCU collection 86311), already enriched
-// with external IDs so the matcher can fall back to IMDb / TVDB when the
-// local catalog doesn't carry a TMDB ID.
+// collection (e.g. all MCU films in MCU collection 86311). Entries carry only
+// their TMDB IDs; MatchTMDBEntries asks the fetcher for more when it needs
+// them.
 //
 // Implementations are expected to deal with pagination internally — TMDB
 // collection responses are single-page, so this is currently trivial.
@@ -80,25 +70,32 @@ type TMDBDiscoverFetcher interface {
 	Discover(ctx context.Context, mediaType string, params TMDBDiscoverParams, limit int) ([]TMDBCollectionEntry, error)
 }
 
-// TraktCollectionFetcher abstracts the Trakt discovery API.
-type TraktCollectionFetcher interface {
-	GetCollectionPreset(ctx context.Context, preset, mediaType string, limit int, accessToken string) ([]TraktCollectionEntry, error)
-	// GetUserList fetches a user-authored Trakt list in list order. Public
-	// lists need no access token.
-	GetUserList(ctx context.Context, user, list string, limit int, accessToken string) ([]TraktCollectionEntry, error)
+// TMDBListFetcher abstracts TMDB's `/list/{id}` endpoint for public,
+// user-authored lists. Entries come back in list order, carrying only their
+// TMDB IDs like the other TMDB fetchers. A limit <= 0 reads the whole list.
+type TMDBListFetcher interface {
+	GetList(ctx context.Context, id, limit int) ([]TMDBCollectionEntry, error)
 }
 
-// TraktAccessTokenResolver returns a profile-scoped Trakt access token for
-// personalized recommendation collection sync.
-type TraktAccessTokenResolver interface {
-	ResolveTraktAccessToken(ctx context.Context, profileID string) (string, error)
+// MDBListListReader reads an MDBList list through the MDBList API with the
+// server's key (internal/mdblist.Client). Refusals are
+// *collectionutil.MDBListReadError.
+type MDBListListReader interface {
+	Configured() bool
+	ListItems(ctx context.Context, ref collectionutil.MDBListRef, maxEntries int) ([]collectionutil.MDBListEntry, error)
 }
 
-// CollageGenerator generates a poster collage for a collection.
-// It receives the collection ID, resolves item poster images, composes them,
-// and stores the result. Returns the S3 path and thumbhash of the generated poster.
+// CollageGenerator composes and stores collection collages. Stored collages
+// are deleted through the artwork revision collector, never directly.
 type CollageGenerator interface {
-	GenerateCollectionPoster(ctx context.Context, collectionID string) error
+	// CollectionCollagePath returns the path ComposeCollectionCollage stores
+	// the collection's collage key under.
+	CollectionCollagePath(collectionID, key string) string
+	// ComposeCollectionCollage composes a poster from the source poster paths,
+	// in order, and stores it as the collection's collage key. It returns the
+	// stored poster path and its thumbhash, or collage.ErrNotEnoughImages when
+	// no source image is usable.
+	ComposeCollectionCollage(ctx context.Context, collectionID, key string, sources []string) (path, thumbhash string, err error)
 }
 
 var ErrLibraryCollectionSyncUnsupported = errors.New("smart collections cannot be synchronized")
@@ -125,14 +122,25 @@ type LibraryCollectionService struct {
 	// `tmdb_discover` source mode (genre matrices, decade filters, etc.).
 	TMDBDiscovers TMDBDiscoverFetcher
 
-	// TraktCollections is nil when Trakt collection discovery is not configured.
-	TraktCollections TraktCollectionFetcher
+	// TMDBLists is nil when TMDB is not configured. It serves the `tmdb_list`
+	// source mode (public user-authored lists).
+	TMDBLists TMDBListFetcher
 
-	// TraktTokenResolver is required for Trakt recommended collections.
-	TraktTokenResolver TraktAccessTokenResolver
+	// MDBList reads a list the public MDBList feed refuses, such as a
+	// private one, through the MDBList API with the server's key. Nil
+	// leaves such lists failing with the feed's refusal.
+	MDBList MDBListListReader
 
 	// CollageGen is nil when S3/image processing is not configured.
 	CollageGen CollageGenerator
+
+	// RatingSources tells which optional ratings clients are shown, so a smart
+	// collection's collage skips a default or own sort by a hidden one. Nil
+	// shows only IMDb and TMDB.
+	RatingSources *ratingsources.Policy
+
+	collageBuildsOnce sync.Once
+	collageBuilds     *collageBuildQueue
 }
 
 func NewLibraryCollectionService(
@@ -178,9 +186,27 @@ type libraryCollectionSourceConfig struct {
 
 	// Discover holds the TMDB /discover parameters for the `tmdb_discover`
 	// mode. The pointer lets the JSON omit the object entirely for non-
-	// discover modes so existing tmdb_preset / trakt_preset / mdblist_json
+	// discover modes so existing tmdb_preset / mdblist_json
 	// configs round-trip unchanged.
 	Discover *libraryCollectionDiscoverConfig `json:"discover,omitempty"`
+}
+
+// TMDBCollectionSourceUnset reports whether a collection's source names no
+// TMDB collection: the placeholder a franchise template creates until an
+// administrator sets one.
+func TMDBCollectionSourceUnset(sourceConfig json.RawMessage) bool {
+	var cfg libraryCollectionSourceConfig
+	return json.Unmarshal(sourceConfig, &cfg) != nil || cfg.CollectionID <= 0
+}
+
+// TMDBCollectionSourceID is the TMDB collection a collection syncs from, or
+// false when its source is not a TMDB collection.
+func TMDBCollectionSourceID(sourceConfig json.RawMessage) (int64, bool) {
+	var cfg libraryCollectionSourceConfig
+	if json.Unmarshal(sourceConfig, &cfg) != nil || cfg.Mode != "tmdb_collection" || cfg.CollectionID <= 0 {
+		return 0, false
+	}
+	return int64(cfg.CollectionID), true
 }
 
 // libraryCollectionDiscoverConfig persists TMDB /discover filters in the
@@ -201,16 +227,6 @@ type libraryCollectionDiscoverConfig struct {
 	OriginalLanguage string   `json:"original_language,omitempty"`
 }
 
-type mdblistEntry struct {
-	ID          int    `json:"id"`
-	Rank        int    `json:"rank"`
-	TVDBID      *int   `json:"tvdbid"`
-	IMDbID      string `json:"imdb_id"`
-	MediaType   string `json:"mediatype"`
-	Title       string `json:"title"`
-	ReleaseYear int    `json:"release_year"`
-}
-
 func (s *LibraryCollectionService) SyncCollection(ctx context.Context, collectionID string) (*models.LibraryCollectionSyncRun, error) {
 	return s.SyncCollectionWithOptions(ctx, collectionID, SyncCollectionOptions{})
 }
@@ -229,24 +245,41 @@ func (s *LibraryCollectionService) SyncCollectionWithOptions(ctx context.Context
 		return nil, fmt.Errorf("parsing collection source config: %w", err)
 	}
 
+	startedAt := syncTimestamp()
+	var run *models.LibraryCollectionSyncRun
 	switch source.Mode {
 	case "smart":
 		return nil, ErrLibraryCollectionSyncUnsupported
 	case "mdblist_json":
-		return s.syncMDBListCollection(ctx, collection, collectionutil.MDBListURLCandidates(source.URL, collection.SourceURL), source.Limit, opts)
+		run, err = s.syncMDBListCollection(ctx, collection, collectionutil.MDBListURLCandidates(source.URL, collection.SourceURL), source.Limit, opts)
 	case "tmdb_preset":
-		return s.syncTMDBPresetCollection(ctx, collection, source, opts)
+		run, err = s.syncTMDBPresetCollection(ctx, collection, source, opts)
 	case "tmdb_collection":
-		return s.syncTMDBFranchiseCollection(ctx, collection, source, opts)
+		run, err = s.syncTMDBFranchiseCollection(ctx, collection, source, opts)
 	case "tmdb_discover":
-		return s.syncTMDBDiscoverCollection(ctx, collection, source, opts)
-	case "trakt_preset":
-		return s.syncTraktPresetCollection(ctx, collection, source, opts)
-	case "trakt_list":
-		return s.syncTraktListCollection(ctx, collection, source, opts)
+		run, err = s.syncTMDBDiscoverCollection(ctx, collection, source, opts)
+	case "tmdb_list":
+		run, err = s.syncTMDBListCollection(ctx, collection, source, opts)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrLibraryCollectionSyncModeUnsupported, source.Mode)
 	}
+	if err != nil && run == nil {
+		// A source error that returned before RecordSyncRun would otherwise
+		// leave last_sync_status on the previous success. The ctx may be the
+		// one that just expired, so the insert runs detached from it. The
+		// message is stored and shown to admins, and a transport error embeds
+		// the request URL, which for TMDB carries the API key.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		message := logredact.SanitizeURLError(err).Error()
+		if _, recordErr := s.recordFailedCollectionSync(recordCtx, collection.ID, startedAt, message); recordErr != nil {
+			slog.ErrorContext(ctx, "recording failed collection sync run", "component", "catalog",
+				"collection_id", collection.ID,
+				"error", recordErr,
+			)
+		}
+	}
+	return run, err
 }
 
 func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, collection *models.LibraryCollection, listURLs []string, limit *int, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
@@ -255,19 +288,16 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 	if len(listURLs) == 0 {
 		return nil, fmt.Errorf("mdblist sync: url is required")
 	}
-	entries, err := collectionutil.FetchMDBListWithFallback(listURLs, func(listURL string) ([]mdblistEntry, error) {
-		return s.fetchMDBListEntries(ctx, listURL)
+	// Read only as far as the same fetch-multiplier bound used for TMDB
+	// sources. MDBList lists can hold thousands of entries; without this,
+	// the two GetByExternalIDs IN arrays balloon to the full list size even
+	// when the user's limit is small.
+	fetchLimit := collectionutil.SourceFetchLimit(limit)
+	entries, err := collectionutil.FetchMDBListEntries(ctx, s.httpClient, listURLs, fetchLimit, func(ref collectionutil.MDBListRef, feedErr *collectionutil.MDBListFeedError) ([]collectionutil.MDBListEntry, error) {
+		return s.readMDBListWithServerKey(ctx, ref, fetchLimit, feedErr)
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	// Trim the entry list to the same fetch-multiplier bound used for TMDB and
-	// Trakt sources before building the external-ID batches. MDBList lists can
-	// return hundreds of entries; without this, the two GetByExternalIDs IN
-	// arrays balloon to the full list size even when the user's limit is small.
-	if fetchLimit := collectionutil.SourceFetchLimit(limit); fetchLimit > 0 && len(entries) > fetchLimit {
-		entries = entries[:fetchLimit]
 	}
 
 	// Pre-fetch all external-ID lookups grouped by item type (movie vs series)
@@ -275,7 +305,7 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 	// (audit 2026-05-01 §3.7).
 	var movieBatch, seriesBatch ExternalIDBatch
 	for _, entry := range entries {
-		itemType := mdbListEntryItemType(entry)
+		itemType := entry.ItemType()
 		if entry.ID > 0 {
 			idStr := fmt.Sprintf("%d", entry.ID)
 			if itemType == "movie" {
@@ -322,7 +352,7 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 	warnings := make([]string, 0)
 
 	for index, entry := range entries {
-		itemType := mdbListEntryItemType(entry)
+		itemType := entry.ItemType()
 		var lookup *ExternalIDLookup
 		if itemType == "movie" {
 			lookup = movieLookup
@@ -361,11 +391,10 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 
 	scannedEntries := 0
 	limitReached := false
-	for index, entry := range entries {
+	for index := range entries {
 		scannedEntries = index + 1
 		r, ok := resolvedByIndex[index]
 		if !ok {
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
 			continue
 		}
 		var chosen string
@@ -376,7 +405,6 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 			}
 		}
 		if chosen == "" {
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
 			continue
 		}
 		matchedItems = append(matchedItems, LibraryCollectionItemInput{
@@ -430,7 +458,7 @@ func (s *LibraryCollectionService) syncMDBListCollection(ctx context.Context, co
 	}
 
 	if !opts.SkipCollage {
-		s.maybeGenerateCollage(ctx, collection.ID)
+		s.MaybeGenerateCollage(ctx, collection.ID)
 	}
 
 	return run, nil
@@ -474,122 +502,7 @@ func (s *LibraryCollectionService) syncTMDBPresetCollection(ctx context.Context,
 		"count", len(results),
 	)
 
-	matchedItems := make([]LibraryCollectionItemInput, 0, len(results))
-	seenContentIDs := make(map[string]int, len(results))
-	warnings := make([]string, 0)
-	unmatchedCount := 0
-	duplicateCount := 0
-	scannedEntries := 0
-	limitReached := false
-
-	for i, entry := range results {
-		scannedEntries = i + 1
-		item, err := s.resolveTMDBEntry(ctx, collection.LibraryIDs, entry)
-		if err != nil {
-			return nil, err
-		}
-		if item == nil {
-			slog.DebugContext(ctx, "TMDB preset sync: no match", "component", "catalog",
-				"rank", i+1,
-				"title", entry.Title,
-				"type", entry.MediaType,
-				"tmdb_id", entry.ID,
-				"imdb_id", entry.IMDbID,
-				"tvdb_id", entry.TVDBID,
-			)
-			unmatchedCount++
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
-			continue
-		}
-		if firstRank, exists := seenContentIDs[item.ContentID]; exists {
-			slog.DebugContext(ctx, "TMDB preset sync: duplicate match skipped", "component", "catalog",
-				"rank", i+1,
-				"title", entry.Title,
-				"type", entry.MediaType,
-				"tmdb_id", entry.ID,
-				"imdb_id", entry.IMDbID,
-				"tvdb_id", entry.TVDBID,
-				"content_id", item.ContentID,
-				"first_rank", firstRank,
-			)
-			duplicateCount++
-			warnings = append(warnings, fmt.Sprintf("Duplicate TMDB entry for %s matched existing item %s", entry.Title, item.ContentID))
-			continue
-		}
-		seenContentIDs[item.ContentID] = i + 1
-
-		slog.DebugContext(ctx, "TMDB preset sync: matched", "component", "catalog",
-			"rank", i+1,
-			"title", entry.Title,
-			"type", entry.MediaType,
-			"tmdb_id", entry.ID,
-			"imdb_id", entry.IMDbID,
-			"tvdb_id", entry.TVDBID,
-			"content_id", item.ContentID,
-		)
-		matchedItems = append(matchedItems, LibraryCollectionItemInput{
-			MediaItemID: item.ContentID,
-			Position:    len(matchedItems),
-			SourceRank:  i + 1,
-		})
-		if collectionutil.ItemLimitReached(len(matchedItems), cfg.Limit) {
-			limitReached = true
-			break
-		}
-	}
-
-	slog.InfoContext(ctx, "TMDB preset sync: complete", "component", "catalog",
-		"collection_id", collection.ID,
-		"preset", preset,
-		"matched", len(matchedItems),
-		"unmatched", unmatchedCount,
-		"duplicates", duplicateCount,
-		"scanned", scannedEntries,
-		"total", len(results),
-	)
-
-	if err := s.collections.ReplaceItems(ctx, collection.ID, matchedItems); err != nil {
-		return nil, err
-	}
-
-	status := "success"
-	if len(warnings) > 0 {
-		status = "warning"
-	}
-	message := fmt.Sprintf("Matched %d of %d entries", len(matchedItems), len(results))
-	if limitReached {
-		message = fmt.Sprintf("%s (item limit reached after %d scanned)", message, scannedEntries)
-	}
-	if duplicateCount > 0 {
-		message = fmt.Sprintf("%s (%d duplicates skipped)", message, duplicateCount)
-	}
-	warningsJSON, err := json.Marshal(warnings)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling sync warnings: %w", err)
-	}
-
-	completedAt := syncTimestamp()
-	run, err := s.collections.RecordSyncRun(ctx, RecordLibraryCollectionSyncRunInput{
-		CollectionID:   collection.ID,
-		Status:         status,
-		Message:        message,
-		ItemsAdded:     len(matchedItems),
-		ItemsRemoved:   0,
-		ItemsMatched:   len(matchedItems),
-		ItemsUnmatched: unmatchedCount,
-		Warnings:       warningsJSON,
-		StartedAt:      startedAt,
-		CompletedAt:    completedAt,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if !opts.SkipCollage {
-		s.maybeGenerateCollage(ctx, collection.ID)
-	}
-
-	return run, nil
+	return s.completeTMDBEntrySync(ctx, collection, s.TMDBCollections, results, cfg.Limit, startedAt, opts, "preset")
 }
 
 // syncTMDBFranchiseCollection populates a collection from TMDB's curated
@@ -638,113 +551,7 @@ func (s *LibraryCollectionService) syncTMDBFranchiseCollection(ctx context.Conte
 		"count", len(results),
 	)
 
-	matchedItems := make([]LibraryCollectionItemInput, 0, len(results))
-	seenContentIDs := make(map[string]int, len(results))
-	warnings := make([]string, 0)
-	unmatchedCount := 0
-	duplicateCount := 0
-	scannedEntries := 0
-	limitReached := false
-
-	for i, entry := range results {
-		scannedEntries = i + 1
-		item, err := s.resolveTMDBEntry(ctx, collection.LibraryIDs, entry)
-		if err != nil {
-			return nil, err
-		}
-		if item == nil {
-			slog.DebugContext(ctx, "TMDB franchise sync: no match", "component", "catalog",
-				"rank", i+1,
-				"title", entry.Title,
-				"tmdb_id", entry.ID,
-				"imdb_id", entry.IMDbID,
-			)
-			unmatchedCount++
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
-			continue
-		}
-		if firstRank, exists := seenContentIDs[item.ContentID]; exists {
-			slog.DebugContext(ctx, "TMDB franchise sync: duplicate match skipped", "component", "catalog",
-				"rank", i+1,
-				"title", entry.Title,
-				"content_id", item.ContentID,
-				"first_rank", firstRank,
-			)
-			duplicateCount++
-			warnings = append(warnings, fmt.Sprintf("Duplicate TMDB entry for %s matched existing item %s", entry.Title, item.ContentID))
-			continue
-		}
-		seenContentIDs[item.ContentID] = i + 1
-
-		slog.DebugContext(ctx, "TMDB franchise sync: matched", "component", "catalog",
-			"rank", i+1,
-			"title", entry.Title,
-			"tmdb_id", entry.ID,
-			"content_id", item.ContentID,
-		)
-		matchedItems = append(matchedItems, LibraryCollectionItemInput{
-			MediaItemID: item.ContentID,
-			Position:    len(matchedItems),
-			SourceRank:  i + 1,
-		})
-		if collectionutil.ItemLimitReached(len(matchedItems), cfg.Limit) {
-			limitReached = true
-			break
-		}
-	}
-
-	slog.InfoContext(ctx, "TMDB franchise sync: complete", "component", "catalog",
-		"collection_id", collection.ID,
-		"tmdb_collection_id", cfg.CollectionID,
-		"matched", len(matchedItems),
-		"unmatched", unmatchedCount,
-		"duplicates", duplicateCount,
-		"scanned", scannedEntries,
-		"total", len(results),
-	)
-
-	if err := s.collections.ReplaceItems(ctx, collection.ID, matchedItems); err != nil {
-		return nil, err
-	}
-
-	status := "success"
-	if len(warnings) > 0 {
-		status = "warning"
-	}
-	message := fmt.Sprintf("Matched %d of %d entries", len(matchedItems), len(results))
-	if limitReached {
-		message = fmt.Sprintf("%s (item limit reached after %d scanned)", message, scannedEntries)
-	}
-	if duplicateCount > 0 {
-		message = fmt.Sprintf("%s (%d duplicates skipped)", message, duplicateCount)
-	}
-	warningsJSON, err := json.Marshal(warnings)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling sync warnings: %w", err)
-	}
-
-	completedAt := syncTimestamp()
-	run, err := s.collections.RecordSyncRun(ctx, RecordLibraryCollectionSyncRunInput{
-		CollectionID:   collection.ID,
-		Status:         status,
-		Message:        message,
-		ItemsAdded:     len(matchedItems),
-		ItemsRemoved:   0,
-		ItemsMatched:   len(matchedItems),
-		ItemsUnmatched: unmatchedCount,
-		Warnings:       warningsJSON,
-		StartedAt:      startedAt,
-		CompletedAt:    completedAt,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if !opts.SkipCollage {
-		s.maybeGenerateCollage(ctx, collection.ID)
-	}
-
-	return run, nil
+	return s.completeTMDBEntrySync(ctx, collection, s.TMDBFranchises, results, cfg.Limit, startedAt, opts, "collection")
 }
 
 // validateTMDBDiscoverConfig returns a non-empty admin-facing failure message
@@ -813,6 +620,53 @@ func (s *LibraryCollectionService) syncTMDBDiscoverCollection(ctx context.Contex
 		"count", len(results),
 	)
 
+	return s.completeTMDBEntrySync(ctx, collection, s.TMDBDiscovers, results, cfg.Limit, startedAt, opts, "discover")
+}
+
+// syncTMDBListCollection populates a collection from a public, user-authored
+// TMDB list. The list comes from cfg.URL (a themoviedb.org list page URL),
+// falling back to the collection's source_url. Lists mix movies and shows and
+// are synced in list order.
+func (s *LibraryCollectionService) syncTMDBListCollection(ctx context.Context, collection *models.LibraryCollection, cfg libraryCollectionSourceConfig, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
+	startedAt := syncTimestamp()
+
+	listURL := strings.TrimSpace(cfg.URL)
+	if listURL == "" {
+		listURL = strings.TrimSpace(collection.SourceURL)
+	}
+	listID, err := collectionutil.ParseTMDBListURL(listURL)
+	if err != nil {
+		return s.recordFailedCollectionSync(ctx, collection.ID, startedAt, "TMDB list sync: expected a URL like https://www.themoviedb.org/list/{id}")
+	}
+	if s.TMDBLists == nil {
+		return nil, fmt.Errorf("TMDB list sync requires configured TMDB access")
+	}
+
+	results, err := s.TMDBLists.GetList(ctx, listID, collectionutil.SourceFetchLimit(cfg.Limit))
+	if err != nil {
+		return nil, fmt.Errorf("fetching TMDB list %d: %w", listID, err)
+	}
+
+	slog.InfoContext(ctx, "TMDB list sync: fetched results", "component", "catalog",
+		"collection_id", collection.ID,
+		"tmdb_list_id", listID,
+		"count", len(results),
+	)
+
+	return s.completeTMDBEntrySync(ctx, collection, s.TMDBLists, results, cfg.Limit, startedAt, opts, "list")
+}
+
+// completeTMDBEntrySync matches the entries fetcher returned against the
+// collection's libraries in source order and records the sync. fetcher fills
+// in external IDs for entries their TMDB ID leaves unmatched; see
+// MatchTMDBEntries. Shared by every TMDB source mode; source names the mode in
+// logs.
+func (s *LibraryCollectionService) completeTMDBEntrySync(ctx context.Context, collection *models.LibraryCollection, fetcher any, results []TMDBCollectionEntry, limit *int, startedAt time.Time, opts SyncCollectionOptions, source string) (*models.LibraryCollectionSyncRun, error) {
+	contentIDs, err := s.matchTMDBEntriesInLibraries(ctx, collection.LibraryIDs, fetcher, results)
+	if err != nil {
+		return nil, err
+	}
+
 	matchedItems := make([]LibraryCollectionItemInput, 0, len(results))
 	seenContentIDs := make(map[string]int, len(results))
 	warnings := make([]string, 0)
@@ -823,12 +677,10 @@ func (s *LibraryCollectionService) syncTMDBDiscoverCollection(ctx context.Contex
 
 	for i, entry := range results {
 		scannedEntries = i + 1
-		item, err := s.resolveTMDBEntry(ctx, collection.LibraryIDs, entry)
-		if err != nil {
-			return nil, err
-		}
-		if item == nil {
-			slog.DebugContext(ctx, "TMDB discover sync: no match", "component", "catalog",
+		contentID := contentIDs[i]
+		if contentID == "" {
+			slog.DebugContext(ctx, "TMDB sync: no match", "component", "catalog",
+				"source", source,
 				"rank", i+1,
 				"title", entry.Title,
 				"type", entry.MediaType,
@@ -837,272 +689,36 @@ func (s *LibraryCollectionService) syncTMDBDiscoverCollection(ctx context.Contex
 				"tvdb_id", entry.TVDBID,
 			)
 			unmatchedCount++
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
 			continue
 		}
-		if firstRank, exists := seenContentIDs[item.ContentID]; exists {
-			slog.DebugContext(ctx, "TMDB discover sync: duplicate match skipped", "component", "catalog",
+		if firstRank, exists := seenContentIDs[contentID]; exists {
+			slog.DebugContext(ctx, "TMDB sync: duplicate match skipped", "component", "catalog",
+				"source", source,
 				"rank", i+1,
 				"title", entry.Title,
-				"content_id", item.ContentID,
+				"type", entry.MediaType,
+				"tmdb_id", entry.ID,
+				"content_id", contentID,
 				"first_rank", firstRank,
 			)
 			duplicateCount++
-			warnings = append(warnings, fmt.Sprintf("Duplicate TMDB entry for %s matched existing item %s", entry.Title, item.ContentID))
+			warnings = append(warnings, fmt.Sprintf("Duplicate TMDB entry for %s matched existing item %s", entry.Title, contentID))
 			continue
 		}
-		seenContentIDs[item.ContentID] = i + 1
+		seenContentIDs[contentID] = i + 1
 
+		slog.DebugContext(ctx, "TMDB sync: matched", "component", "catalog",
+			"source", source,
+			"rank", i+1,
+			"title", entry.Title,
+			"type", entry.MediaType,
+			"tmdb_id", entry.ID,
+			"content_id", contentID,
+		)
 		matchedItems = append(matchedItems, LibraryCollectionItemInput{
-			MediaItemID: item.ContentID,
+			MediaItemID: contentID,
 			Position:    len(matchedItems),
 			SourceRank:  i + 1,
-		})
-		if collectionutil.ItemLimitReached(len(matchedItems), cfg.Limit) {
-			limitReached = true
-			break
-		}
-	}
-
-	slog.InfoContext(ctx, "TMDB discover sync: complete", "component", "catalog",
-		"collection_id", collection.ID,
-		"media_type", mediaType,
-		"matched", len(matchedItems),
-		"unmatched", unmatchedCount,
-		"duplicates", duplicateCount,
-		"scanned", scannedEntries,
-		"total", len(results),
-	)
-
-	if err := s.collections.ReplaceItems(ctx, collection.ID, matchedItems); err != nil {
-		return nil, err
-	}
-
-	status := "success"
-	if len(warnings) > 0 {
-		status = "warning"
-	}
-	message := fmt.Sprintf("Matched %d of %d entries", len(matchedItems), len(results))
-	if limitReached {
-		message = fmt.Sprintf("%s (item limit reached after %d scanned)", message, scannedEntries)
-	}
-	if duplicateCount > 0 {
-		message = fmt.Sprintf("%s (%d duplicates skipped)", message, duplicateCount)
-	}
-	warningsJSON, err := json.Marshal(warnings)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling sync warnings: %w", err)
-	}
-
-	completedAt := syncTimestamp()
-	run, err := s.collections.RecordSyncRun(ctx, RecordLibraryCollectionSyncRunInput{
-		CollectionID:   collection.ID,
-		Status:         status,
-		Message:        message,
-		ItemsAdded:     len(matchedItems),
-		ItemsRemoved:   0,
-		ItemsMatched:   len(matchedItems),
-		ItemsUnmatched: unmatchedCount,
-		Warnings:       warningsJSON,
-		StartedAt:      startedAt,
-		CompletedAt:    completedAt,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if !opts.SkipCollage {
-		s.maybeGenerateCollage(ctx, collection.ID)
-	}
-
-	return run, nil
-}
-
-func (s *LibraryCollectionService) syncTraktPresetCollection(ctx context.Context, collection *models.LibraryCollection, cfg libraryCollectionSourceConfig, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
-	startedAt := syncTimestamp()
-
-	if s.TraktCollections == nil {
-		return nil, fmt.Errorf("Trakt preset sync requires configured Trakt access")
-	}
-
-	preset := strings.TrimSpace(cfg.Preset)
-	mediaType := strings.TrimSpace(cfg.MediaType)
-	if mediaType == "" {
-		mediaType = "movie"
-	}
-	if preset != "trending" && preset != "popular" && preset != "recommended" {
-		return nil, fmt.Errorf("unsupported Trakt preset: %s", preset)
-	}
-	if mediaType != "movie" && mediaType != "tv" {
-		return nil, fmt.Errorf("unsupported Trakt media type: %s", mediaType)
-	}
-
-	accessToken := ""
-	if preset == "recommended" {
-		profileID := strings.TrimSpace(cfg.ProfileID)
-		if profileID == "" {
-			return s.recordFailedCollectionSync(ctx, collection.ID, startedAt, "Trakt recommendations require a profile")
-		}
-		if s.TraktTokenResolver == nil {
-			slog.ErrorContext(ctx, "Trakt recommendations: token resolver not configured", "component", "catalog",
-				"collection_id", collection.ID,
-				"profile_id", profileID,
-			)
-			return s.recordFailedCollectionSync(ctx, collection.ID, startedAt, "Trakt recommendations: server is not configured for Trakt sync")
-		}
-		token, err := s.TraktTokenResolver.ResolveTraktAccessToken(ctx, profileID)
-		if err != nil {
-			slog.ErrorContext(ctx, "Trakt recommendations: failed to resolve access token", "component", "catalog",
-				"collection_id", collection.ID,
-				"profile_id", profileID,
-				"error", err,
-			)
-			return s.recordFailedCollectionSync(ctx, collection.ID, startedAt, fmt.Sprintf("Trakt recommendations: failed to resolve access token: %v", err))
-		}
-		accessToken = token
-	}
-
-	fetchLimit := collectionutil.SourceFetchLimit(cfg.Limit)
-	results, err := s.TraktCollections.GetCollectionPreset(ctx, preset, mediaType, fetchLimit, accessToken)
-	if err != nil {
-		return nil, fmt.Errorf("fetching Trakt preset: %w", err)
-	}
-
-	slog.InfoContext(ctx, "Trakt preset sync: fetched results", "component", "catalog",
-		"collection_id", collection.ID,
-		"preset", preset,
-		"media_type", mediaType,
-		"count", len(results),
-	)
-
-	return s.completeTraktEntrySync(ctx, collection, results, cfg.Limit, startedAt, opts)
-}
-
-// syncTraktListCollection populates a collection from a user-authored Trakt
-// list (issue #214). The list reference comes from cfg.URL, a trakt.tv list
-// URL like https://trakt.tv/users/{user}/lists/{slug}. Lists mix movies and
-// shows; matching and ordering reuse the preset pipeline.
-func (s *LibraryCollectionService) syncTraktListCollection(ctx context.Context, collection *models.LibraryCollection, cfg libraryCollectionSourceConfig, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
-	startedAt := syncTimestamp()
-
-	if s.TraktCollections == nil {
-		return nil, fmt.Errorf("Trakt list sync requires configured Trakt access")
-	}
-	listURL := strings.TrimSpace(cfg.ListURL)
-	if listURL == "" {
-		listURL = strings.TrimSpace(cfg.URL)
-	}
-	if listURL == "" {
-		listURL = strings.TrimSpace(collection.SourceURL)
-	}
-	user, list, err := ParseTraktListURL(listURL)
-	if err != nil {
-		return s.recordFailedCollectionSync(ctx, collection.ID, startedAt, err.Error())
-	}
-
-	fetchLimit := collectionutil.SourceFetchLimit(cfg.Limit)
-	results, err := s.TraktCollections.GetUserList(ctx, user, list, fetchLimit, "")
-	if err != nil {
-		return nil, fmt.Errorf("fetching Trakt list %s/%s: %w", user, list, err)
-	}
-
-	slog.InfoContext(ctx, "Trakt list sync: fetched results", "component", "catalog",
-		"collection_id", collection.ID,
-		"user", user,
-		"list", list,
-		"count", len(results),
-	)
-
-	return s.completeTraktEntrySync(ctx, collection, results, cfg.Limit, startedAt, opts)
-}
-
-// ParseTraktListURL extracts the user and list slug from a trakt.tv list URL
-// (https://trakt.tv/users/{user}/lists/{slug}[?...]) or a bare
-// "{user}/{slug}" shorthand.
-func ParseTraktListURL(raw string) (user, list string, err error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", "", fmt.Errorf("Trakt list sync: url is required")
-	}
-	badFormat := func() (string, string, error) {
-		return "", "", fmt.Errorf("Trakt list sync: expected a URL like https://trakt.tv/users/{user}/lists/{list}, got %q", raw)
-	}
-	isURL := strings.Contains(trimmed, "://") || strings.Contains(strings.ToLower(trimmed), "trakt.tv")
-	if isURL {
-		normalized := trimmed
-		if !strings.Contains(normalized, "://") {
-			normalized = "https://" + normalized
-		}
-		parsed, parseErr := url.Parse(normalized)
-		if parseErr != nil {
-			return "", "", fmt.Errorf("Trakt list sync: invalid url %q", raw)
-		}
-		host := strings.ToLower(parsed.Hostname())
-		if host != "trakt.tv" && host != "www.trakt.tv" {
-			return badFormat()
-		}
-		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
-		if len(parts) != 4 || parts[0] != "users" || parts[2] != "lists" {
-			return badFormat()
-		}
-		user, list = parts[1], parts[3]
-	} else {
-		// Bare "{user}/{slug}" shorthand.
-		parts := strings.Split(strings.Trim(trimmed, "/"), "/")
-		if len(parts) != 2 {
-			return badFormat()
-		}
-		user, list = parts[0], parts[1]
-	}
-	if user == "" || list == "" {
-		return badFormat()
-	}
-	return user, list, nil
-}
-
-// completeTraktEntrySync matches fetched Trakt entries against the
-// collection's libraries and records the sync run. Shared by the preset and
-// user-list sources.
-func (s *LibraryCollectionService) completeTraktEntrySync(ctx context.Context, collection *models.LibraryCollection, results []TraktCollectionEntry, limit *int, startedAt time.Time, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
-	matchedItems := make([]LibraryCollectionItemInput, 0, len(results))
-	seenContentIDs := make(map[string]int, len(results))
-	warnings := make([]string, 0)
-	unmatchedCount := 0
-	duplicateCount := 0
-	scannedEntries := 0
-	limitReached := false
-
-	for i, entry := range results {
-		scannedEntries = i + 1
-		item, err := s.resolveTraktEntry(ctx, collection.LibraryIDs, entry)
-		if err != nil {
-			return nil, err
-		}
-		if item == nil {
-			unmatchedCount++
-			warnings = append(warnings, fmt.Sprintf("No match in libraries %v for %s", collection.LibraryIDs, entry.Title))
-			continue
-		}
-		if firstRank, exists := seenContentIDs[item.ContentID]; exists {
-			duplicateCount++
-			warnings = append(warnings, fmt.Sprintf("Duplicate Trakt entry for %s matched existing item %s", entry.Title, item.ContentID))
-			slog.InfoContext(ctx, "Trakt preset sync: duplicate match skipped", "component", "catalog",
-				"rank", i+1,
-				"title", entry.Title,
-				"content_id", item.ContentID,
-				"first_rank", firstRank,
-			)
-			continue
-		}
-		seenContentIDs[item.ContentID] = i + 1
-		sourceRank := entry.Rank
-		if sourceRank <= 0 {
-			sourceRank = i + 1
-		}
-		matchedItems = append(matchedItems, LibraryCollectionItemInput{
-			MediaItemID: item.ContentID,
-			Position:    len(matchedItems),
-			SourceRank:  sourceRank,
 		})
 		if collectionutil.ItemLimitReached(len(matchedItems), limit) {
 			limitReached = true
@@ -1110,35 +726,65 @@ func (s *LibraryCollectionService) completeTraktEntrySync(ctx context.Context, c
 		}
 	}
 
-	if err := s.collections.ReplaceItems(ctx, collection.ID, matchedItems); err != nil {
+	slog.InfoContext(ctx, "TMDB sync: complete", "component", "catalog",
+		"collection_id", collection.ID,
+		"source", source,
+		"matched", len(matchedItems),
+		"unmatched", unmatchedCount,
+		"duplicates", duplicateCount,
+		"scanned", scannedEntries,
+		"total", len(results),
+	)
+
+	return s.recordTMDBEntrySync(ctx, collection.ID, tmdbEntrySyncTally{
+		matched:      matchedItems,
+		warnings:     warnings,
+		unmatched:    unmatchedCount,
+		duplicates:   duplicateCount,
+		scanned:      scannedEntries,
+		limitReached: limitReached,
+	}, len(results), startedAt, opts)
+}
+
+// tmdbEntrySyncTally is what a TMDB sync found walking its entries.
+type tmdbEntrySyncTally struct {
+	matched      []LibraryCollectionItemInput
+	warnings     []string
+	unmatched    int
+	duplicates   int
+	scanned      int
+	limitReached bool
+}
+
+// recordTMDBEntrySync stores a TMDB sync's members and its run record out of
+// total fetched entries.
+func (s *LibraryCollectionService) recordTMDBEntrySync(ctx context.Context, collectionID string, tally tmdbEntrySyncTally, total int, startedAt time.Time, opts SyncCollectionOptions) (*models.LibraryCollectionSyncRun, error) {
+	if err := s.collections.ReplaceItems(ctx, collectionID, tally.matched); err != nil {
 		return nil, err
 	}
 
 	status := "success"
-	if len(warnings) > 0 {
+	if len(tally.warnings) > 0 {
 		status = "warning"
 	}
-	message := fmt.Sprintf("Matched %d of %d entries", len(matchedItems), len(results))
-	if limitReached {
-		message = fmt.Sprintf("%s (item limit reached after %d scanned)", message, scannedEntries)
+	message := fmt.Sprintf("Matched %d of %d entries", len(tally.matched), total)
+	if tally.limitReached {
+		message = fmt.Sprintf("%s (item limit reached after %d scanned)", message, tally.scanned)
 	}
-	if duplicateCount > 0 {
-		message = fmt.Sprintf("%s (%d duplicates skipped)", message, duplicateCount)
+	if tally.duplicates > 0 {
+		message = fmt.Sprintf("%s (%d duplicates skipped)", message, tally.duplicates)
 	}
-	warningsJSON, err := json.Marshal(warnings)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling sync warnings: %w", err)
-	}
+	warningsJSON, _ := json.Marshal(tally.warnings)
 
 	completedAt := syncTimestamp()
 	run, err := s.collections.RecordSyncRun(ctx, RecordLibraryCollectionSyncRunInput{
-		CollectionID:   collection.ID,
+		CollectionID:   collectionID,
 		Status:         status,
 		Message:        message,
-		ItemsAdded:     len(matchedItems),
+		ItemsAdded:     len(tally.matched),
 		ItemsRemoved:   0,
-		ItemsMatched:   len(matchedItems),
-		ItemsUnmatched: unmatchedCount,
+		ItemsMatched:   len(tally.matched),
+		ItemsUnmatched: tally.unmatched,
 		Warnings:       warningsJSON,
 		StartedAt:      startedAt,
 		CompletedAt:    completedAt,
@@ -1148,8 +794,9 @@ func (s *LibraryCollectionService) completeTraktEntrySync(ctx context.Context, c
 	}
 
 	if !opts.SkipCollage {
-		s.maybeGenerateCollage(ctx, collection.ID)
+		s.MaybeGenerateCollage(ctx, collectionID)
 	}
+
 	return run, nil
 }
 
@@ -1168,148 +815,61 @@ func (s *LibraryCollectionService) recordFailedCollectionSync(ctx context.Contex
 	})
 }
 
-// resolveTMDBEntry finds a media item in the library matching a TMDB preset entry.
-// It tries TMDB ID, IMDb ID, and TVDB ID (for TV shows) to maximize match rate.
-func (s *LibraryCollectionService) resolveTMDBEntry(ctx context.Context, libraryIDs []int, entry TMDBCollectionEntry) (*models.MediaItem, error) {
-	itemType := "movie"
-	if entry.MediaType == "tv" {
-		itemType = "series"
-	}
-
-	tmdbID := ""
-	if entry.ID > 0 {
-		tmdbID = fmt.Sprintf("%d", entry.ID)
-	}
-	tvdbID := ""
-	if entry.TVDBID > 0 {
-		tvdbID = fmt.Sprintf("%d", entry.TVDBID)
-	}
-
-	item, err := s.items.GetByExternalID(ctx, tmdbID, entry.IMDbID, tvdbID, itemType)
-	if err != nil {
-		if !errors.Is(err, ErrItemNotFound) {
-			return nil, err
-		}
-		return nil, nil
-	}
-
-	membership, err := s.libraryItems.GetItemsInFolders(ctx, []string{item.ContentID}, libraryIDs)
+// matchTMDBEntriesInLibraries returns, for each entry in order, the
+// content_id of the title it names in one of libraryIDs, or "" when it names
+// none there.
+func (s *LibraryCollectionService) matchTMDBEntriesInLibraries(ctx context.Context, libraryIDs []int, fetcher any, entries []TMDBCollectionEntry) ([]string, error) {
+	contentIDs, err := MatchTMDBEntries(ctx, s.items, fetcher, entries)
 	if err != nil {
 		return nil, err
 	}
-	if !membership[item.ContentID] {
-		return nil, nil
+	matched := make([]string, 0, len(contentIDs))
+	for _, id := range contentIDs {
+		if id != "" {
+			matched = append(matched, id)
+		}
 	}
-
-	return item, nil
-}
-
-// resolveTraktEntry finds a local item matching a Trakt discovery entry.
-func (s *LibraryCollectionService) resolveTraktEntry(ctx context.Context, libraryIDs []int, entry TraktCollectionEntry) (*models.MediaItem, error) {
-	itemType := "movie"
-	if entry.MediaType == "tv" {
-		itemType = "series"
-	}
-	batch := ExternalIDBatch{}
-	if entry.TMDBID > 0 {
-		batch.TMDBIDs = []string{fmt.Sprintf("%d", entry.TMDBID)}
-	}
-	if entry.IMDbID != "" {
-		batch.IMDbIDs = []string{entry.IMDbID}
-	}
-	if entry.TVDBID > 0 && itemType == "series" {
-		batch.TVDBIDs = []string{fmt.Sprintf("%d", entry.TVDBID)}
-	}
-	lookup, err := s.items.GetByExternalIDs(ctx, batch, itemType)
+	inLibraries, err := s.libraryItems.GetItemsInFolders(ctx, matched, libraryIDs)
 	if err != nil {
 		return nil, err
 	}
-	candidates := traktCandidatesByPriority(lookup, entry, itemType)
-	if len(candidates) == 0 {
-		return nil, nil
+	for i, id := range contentIDs {
+		if !inLibraries[id] {
+			contentIDs[i] = ""
+		}
 	}
+	return contentIDs, nil
+}
 
-	membership, err := s.libraryItems.GetItemsInFolders(ctx, candidates, libraryIDs)
-	if err != nil {
+// readMDBListWithServerKey reads a list the public feed refused through the
+// MDBList API with the server's key, so an admin's private list can sync.
+// Its errors are the messages the sync stores, which say what to change.
+func (s *LibraryCollectionService) readMDBListWithServerKey(ctx context.Context, ref collectionutil.MDBListRef, maxEntries int, feedErr *collectionutil.MDBListFeedError) ([]collectionutil.MDBListEntry, error) {
+	noKey := func() error {
+		return fmt.Errorf("%w. To sync a private list, add an MDBList API key from the account that owns it in Settings › Providers", feedErr)
+	}
+	if s.MDBList == nil || !s.MDBList.Configured() {
+		return nil, noKey()
+	}
+	entries, err := s.MDBList.ListItems(ctx, ref, maxEntries)
+	if err == nil {
+		return entries, nil
+	}
+	// The key can be cleared between the check above and the read.
+	if errors.Is(err, mdblist.ErrNotConfigured) {
+		return nil, noKey()
+	}
+	var readErr *collectionutil.MDBListReadError
+	if !errors.As(err, &readErr) {
 		return nil, err
 	}
-	for _, candidate := range candidates {
-		if membership[candidate] {
-			return s.items.GetByID(ctx, candidate)
-		}
-	}
-
-	return nil, nil
-}
-
-func traktCandidatesByPriority(lookup *ExternalIDLookup, entry TraktCollectionEntry, itemType string) []string {
-	if lookup == nil {
-		return nil
-	}
-	var candidates []string
-	seen := make(map[string]struct{}, 3)
-	add := func(id string) {
-		if id == "" {
-			return
-		}
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		candidates = append(candidates, id)
-	}
-	if itemType == "series" && entry.TVDBID > 0 {
-		add(lookup.ByTVDB[fmt.Sprintf("%d", entry.TVDBID)])
-	}
-	if entry.TMDBID > 0 {
-		add(lookup.ByTMDB[fmt.Sprintf("%d", entry.TMDBID)])
-	}
-	if entry.IMDbID != "" {
-		add(lookup.ByIMDb[entry.IMDbID])
-	}
-	return candidates
-}
-
-func (s *LibraryCollectionService) fetchMDBListEntries(ctx context.Context, listURL string) ([]mdblistEntry, error) {
-	listURL, err := collectionutil.CanonicalMDBListURL(listURL)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating mdblist request: %w", err)
-	}
-
-	res, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetching mdblist list: %w", err)
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, fmt.Errorf("mdblist request failed with status %d", res.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	if err != nil {
-		return nil, fmt.Errorf("reading mdblist response: %w", err)
-	}
-
-	var entries []mdblistEntry
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, fmt.Errorf("parsing mdblist response: %w", err)
-	}
-	return entries, nil
-}
-
-// mdbListEntryItemType normalizes an MDBList entry's media_type field to the
-// internal "movie"/"series" item type taxonomy.
-func mdbListEntryItemType(entry mdblistEntry) string {
-	switch strings.ToLower(entry.MediaType) {
-	case "show", "tv", "series":
-		return "series"
+	switch readErr.Kind {
+	case collectionutil.MDBListKeyRejected:
+		return nil, errors.New("MDBList rejected the server's MDBList API key. Check it in Settings › Providers")
+	case collectionutil.MDBListRateLimited:
+		return nil, errors.New("the server's MDBList API key has used up its daily MDBList limit. The next sync tries again")
 	default:
-		return "movie"
+		return nil, fmt.Errorf("%w. The server's MDBList API key can't read this list; if it is private, use a key from the account that owns it in Settings › Providers", readErr)
 	}
 }
 
@@ -1320,7 +880,7 @@ func mdbListEntryItemType(entry mdblistEntry) string {
 // which external ID resolved it.
 //
 // Priority order: for series TVDB > TMDB > IMDb, for movies TMDB > IMDb.
-func pickCandidatesByPriority(lookup *ExternalIDLookup, entry mdblistEntry, itemType string) []string {
+func pickCandidatesByPriority(lookup *ExternalIDLookup, entry collectionutil.MDBListEntry, itemType string) []string {
 	if lookup == nil {
 		return nil
 	}
@@ -1364,10 +924,14 @@ func slugifyCollectionTitle(title string) string {
 	return strings.Trim(builder.String(), "-")
 }
 
-// maybeGenerateCollage triggers poster collage generation for a collection
-// if no admin-uploaded poster exists. Errors are logged but never propagated
-// so that sync operations are not blocked by collage failures.
-func (s *LibraryCollectionService) maybeGenerateCollage(ctx context.Context, collectionID string) {
+// MaybeGenerateCollage builds the collage an unrestricted viewer sees after a
+// sync, unless the collection has an uploaded or template poster, so the
+// common case is ready before anyone asks. For a smart collection, saved
+// rather than synced, it queues the build in the background. Restricted
+// viewers' collages are built when first read (CollectionPosters). Errors are
+// logged but never propagated so that sync operations are not blocked by
+// collage failures.
+func (s *LibraryCollectionService) MaybeGenerateCollage(ctx context.Context, collectionID string) {
 	if s.CollageGen == nil {
 		return
 	}
@@ -1377,13 +941,18 @@ func (s *LibraryCollectionService) maybeGenerateCollage(ctx context.Context, col
 		slog.WarnContext(ctx, "collage: failed to load collection", "component", "catalog", "collection_id", collectionID, "error", err)
 		return
 	}
-
-	// Skip if an admin-uploaded poster exists.
-	if collection.PosterURL != "" && !collection.PosterAutoGenerated {
+	if _, assigned := AssignedCollectionPoster(collection); assigned {
 		return
 	}
 
-	if err := s.CollageGen.GenerateCollectionPoster(ctx, collectionID); err != nil {
+	if collectionUsesLiveQuery(collection) {
+		// Through the build queue, so a read of the saved collection that
+		// asked for the same refresh shares this one.
+		s.smartCollageSet().refreshLater(s.smartCollection(collection, AccessFilter{}), serverSmartCollageAccessKey(AccessFilter{}))
+		return
+	}
+
+	if err := s.PrepareCollectionCollage(ctx, collectionID, AccessFilter{}); err != nil {
 		if errors.Is(err, collage.ErrNotEnoughImages) {
 			slog.DebugContext(ctx, "collage: not enough images", "component", "catalog", "collection_id", collectionID)
 		} else {

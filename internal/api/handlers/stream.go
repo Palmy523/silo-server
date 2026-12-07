@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"math"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -26,9 +26,11 @@ import (
 )
 
 const (
-	subtitleFormatASS = "ass"
-	subtitleFormatSSA = "ssa"
-	subtitleFormatSUP = "sup"
+	subtitleFormatASS  = "ass"
+	subtitleFormatSSA  = "ssa"
+	subtitleFormatSUP  = "sup"
+	subtitleFormatSRT  = "srt"
+	subtitleMIMESubRip = "application/x-subrip"
 )
 
 // FilePathResolver looks up a media file by its ID.
@@ -61,22 +63,36 @@ type StreamHandler struct {
 	// PlaybackHandler's); an aborted session's attempt row is marked stopped
 	// through it. May be nil (tests / minimal setups).
 	PlanStoreV3 playback.PlanStoreV3
+	// SessionRecipeStore is the PlaybackHandler's store of header-authenticated
+	// session recipes (same instance), the only reconstruction source for a
+	// session whose URLs carry no stream token. May be nil.
+	SessionRecipeStore sessionRecipeStoreV3
+	// FinishOtherEnd is the PlaybackHandler's finisher for a stop an abort
+	// here took over (same instance). May be nil; the finish hook then
+	// records the stop's history without its provider event.
+	FinishOtherEnd func(ctx context.Context, claim nativeEndClaim, sessionID string)
 	// PlaybackConfig returns the current playback config; read it through
 	// ffmpegPath(). May be nil (tests).
 	PlaybackConfig func() config.PlaybackConfig
-	// CopySafetyRacer gates and covers a revived progressive remux: it answers
-	// whether this replica already condemns a video stream-copy of the source,
-	// and re-engages the copy-safety race for one whose verdict is still open.
-	// Optional — without it a revived remux is gated on the persisted row alone
-	// and no race is started here.
-	CopySafetyRacer PlaybackCopySafetyRacer
 	// SubtitleCache stores complete embedded subtitle extracts under the transcode
 	// dir so repeat selections skip the whole-file ffmpeg demux. May be nil
 	// (tests / minimal setups) — extraction then always streams uncached.
 	SubtitleCache *playback.SubtitleCache
 	SubtitleRepo  subtitles.Repository // optional; enables S3-sourced subtitles
-	S3Client      subtitles.S3Client   // optional; needed for fetching S3 subtitles
-	S3Bucket      string               // bucket for subtitle storage
+	SubtitleBlobs subtitles.BlobStore  // optional; backs downloaded subtitle reads
+	// ExternalTimings finds sidecar timing corrections; nil serves sidecars as
+	// they are on disk.
+	ExternalTimings subtitles.ExternalTimingLookup
+	// PlaySync aligns a subtitle the first time a player is served it, when
+	// it was never synced; nil leaves that to a request.
+	PlaySync subtitles.PlaySyncer
+}
+
+// subtitlePlayed hands a subtitle a player is being served to PlaySync.
+func (h *StreamHandler) subtitlePlayed(r *http.Request, target subtitles.SyncTarget) {
+	if h.PlaySync != nil {
+		h.PlaySync.SubtitlePlayed(r.Context(), target)
+	}
 }
 
 // ffmpegPath returns the currently configured ffmpeg binary path.
@@ -117,59 +133,35 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setPlaybackSessionLogContext(r, sessionID)
-	if h.StreamDeny.Denied(r.Context(), sessionID) {
-		writePlaybackSessionEnded(w)
-		return
+
+	// Fast path for live sessions in memory: check GetSession once and overlap
+	// the Redis deny check with the Postgres media file lookup instead of
+	// running them serially or calling GetSession twice.
+	var (
+		session *playback.Session
+		claims  *streamtoken.Claims
+		file    *models.MediaFile
+		fileErr error
+	)
+	if rawToken := r.URL.Query().Get(streamTokenParam); rawToken != "" && h.JWTSecret != "" {
+		_, claims = verifiedStreamCardFromToken(rawToken, sessionID, h.JWTSecret)
+	}
+	if liveSession, getErr := h.sessionMgr.GetSession(sessionID); getErr == nil {
+		var ok bool
+		session, file, fileErr, ok = h.resolveLiveStreamSession(w, r, liveSession, sessionID, userID)
+		if !ok {
+			return
+		}
+	} else {
+		var ok bool
+		session, claims, file, fileErr, ok = h.resolveReconstructedStreamSession(w, r, sessionID, userID, getErr, claims)
+		if !ok {
+			return
+		}
 	}
 
-	// Look up the session, reconstructing it from the recipe card on a not-found
-	// miss (e.g. after a server restart) so a direct/remux stream resumes instead
-	// of 404-ing. The client re-supplies its position (HTTP Range for direct, the
-	// ?seek= query for remux), so no runtime beyond the Session needs rebuilding.
-	// Without a token (or signing secret) reconstruct is off, collapsing to a
-	// plain GetSession + ownership check.
-	card, claims := verifiedStreamCardFromToken(r.URL.Query().Get(streamTokenParam), sessionID, h.JWTSecret)
-	loadCard := card
-	if _, err := h.sessionMgr.GetSession(sessionID); err == nil {
-		// A live route may have been replanned since this token was issued. Do not
-		// let stale recipe routing override the current session, and do not revive
-		// the stale recipe if the live session disappears during this request.
-		loadCard = nil
-	} else if errors.Is(err, playback.ErrSessionNotFound) && !requireNativeRecipeAPIEgressV3(w, card) {
-		return
-	} else if err != nil && !errors.Is(err, playback.ErrSessionNotFound) {
-		// Do not turn an inconsistent backend read into authority to reconstruct
-		// from a recipe whose route was never checked against a clean miss.
-		loadCard = nil
-	}
-	session, status, reconstructed := h.TM.LoadOrReconstructSessionDetail(r.Context(), h.sessionMgr.GetSession, sessionID, userID, loadCard)
-	switch status {
-	case playback.SessionMissing:
-		writePlaybackSessionNotFound(w)
-		return
-	case playback.SessionLoadFailed:
-		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to load playback session")
-		return
-	case playback.SessionForbidden:
-		writeError(w, http.StatusForbidden, "forbidden", "Session belongs to another user")
-		return
-	case playback.SessionUnauthorized:
-		// Defensive against invariant drift, not a reachable path: this caller
-		// resolves a non-zero user before loading. Falling through would
-		// dereference the nil session the status carries.
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
-		return
-	}
-	if !requireNativeSessionAPIEgressV3(w, session) {
-		return
-	}
-	if !requireOwningProfile(w, r, session) {
-		return
-	}
-
-	file, err := h.fileResolver.GetByID(r.Context(), session.MediaFileID)
-	if err != nil {
-		if isPlaybackFileLookupMissing(err) {
+	if fileErr != nil {
+		if isPlaybackFileLookupMissing(fileErr) {
 			h.abortPlaybackSession(r.Context(), session)
 			writeError(w, http.StatusNotFound, "not_found", "Media file not found")
 			return
@@ -191,22 +183,6 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	attachPlaybackSession(r.Context(), session, claims)
 
-	// A reconstructed remux replays a recipe committed before the copy-safety
-	// verdict existed, and no notifier can reach it — see playback_copy_safety.go.
-	// One that the verdict does not condemn re-engages the race here, which is
-	// what gives the single long response below something able to withdraw it.
-	// Starting that race before the abort watcher is registered is safe: a
-	// verdict fast enough to stop the session first leaves WatchTransportStop
-	// with no session to watch, and it reports the stop it missed.
-	if reconstructed && session.PlayMethod == playback.PlayRemux &&
-		videoCopyRevivalRefused(r.Context(), h.CopySafetyRacer, file, sessionID) {
-		// The reconstruct already registered the session; tear it down again so
-		// the refusal leaves no half-live session behind the client's replan.
-		h.abortPlaybackSession(r.Context(), session)
-		writePlaybackSessionNotFound(w)
-		return
-	}
-
 	switch session.PlayMethod {
 	case playback.PlayDirect:
 		if err := h.sessionMgr.BeginTransport(sessionID); err == nil {
@@ -219,6 +195,18 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case playback.PlayRemux:
+		// A refused mid-stream range leaves the session as it is: the client
+		// reopens it at its current position. Only the /api/v2 stream route
+		// opts in to the refusal.
+		if isNativeAPIV2(r.Context()) && playback.RefusesRemuxRange(r) {
+			writeError(w, http.StatusConflict, "conflict", playback.RemuxRangeRefusedMessage)
+			return
+		}
+		if setter, ok := h.sessionMgr.(interface {
+			SetOutputFormat(string, string, string) error
+		}); ok {
+			_ = setter.SetOutputFormat(sessionID, playback.OutputContainerFMP4, playback.OutputProtocolHTTP)
+		}
 		if err := h.sessionMgr.BeginTransport(sessionID); err == nil {
 			defer func() {
 				_ = h.sessionMgr.EndTransport(sessionID)
@@ -241,14 +229,18 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		// source buffer whose advertised type its probe rejected — so the
 		// response has to keep the same promise the plan made.
 		if err := playback.ServeRemuxWithOptions(w, r, file.FilePath, "mp4", seekSeconds, session.TranscodeAudio, session.AudioTrackIndex, file.PrimaryDVProfile(), playback.RemuxServeOptions{
-			DVMode:                 session.RemuxDVMode,
-			FFmpegPath:             h.ffmpegPath(),
-			ContentType:            playback.RemuxContentType(file.IsAudioOnly()),
-			AudioOnly:              file.IsAudioOnly(),
-			SourceAudioChannels:    session.SourceAudioChannels,
-			TargetAudioChannels:    session.TargetAudioChannels,
-			TargetAudioBitrateKbps: session.TargetAudioBitrateKbps,
-			Abort:                  abort,
+			DVMode:                    session.RemuxDVMode,
+			FFmpegPath:                h.ffmpegPath(),
+			DropResumeLeadingPictures: session.RemuxResumeLeadingPictureDrop,
+			StreamOriginSeconds:       playback.RemuxStreamOrigin(r.URL.Query()),
+			ContentType:               playback.RemuxContentType(file.IsAudioOnly()),
+			AudioOnly:                 file.IsAudioOnly(),
+			SourceAudioChannels:       session.SourceAudioChannels,
+			TargetAudioChannels:       session.TargetAudioChannels,
+			TargetAudioBitrateKbps:    session.TargetAudioBitrateKbps,
+			// For a copied track the planned codec is the source's.
+			CopyAudioCodec: session.TargetAudioCodec,
+			Abort:          abort,
 		}); err != nil {
 			h.handleTransportStartFailure(r.Context(), session, file, err)
 		}
@@ -274,6 +266,12 @@ func (h *StreamHandler) loadSidecarSession(ctx context.Context, reference, sessi
 		loadCard = nil
 	} else if !errors.Is(err, playback.ErrSessionNotFound) {
 		loadCard = nil
+	} else if loadCard == nil {
+		// A header-authenticated session's sidecar URLs carry no reference either.
+		var recipeErr error
+		if loadCard, recipeErr = h.storedSessionRecipeV3(ctx, sessionID, userID); recipeErr != nil {
+			return nil, nil, apiError(http.StatusInternalServerError, "internal_error", "Failed to load playback session")
+		}
 	}
 	session, status, _ := h.TM.LoadOrReconstructSessionDetail(ctx, h.sessionMgr.GetSession, sessionID, userID, loadCard)
 	switch status {
@@ -312,7 +310,7 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	setPlaybackSessionLogContext(r, sessionID)
 	if h.StreamDeny.Denied(r.Context(), sessionID) {
-		writePlaybackSessionEnded(w)
+		writeDeniedPlaybackSession(w, r, h.PlanStoreV3, sessionID)
 		return
 	}
 
@@ -366,7 +364,7 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "Invalid downloaded subtitle identity")
 			return
 		}
-		if h.SubtitleRepo == nil || h.S3Client == nil {
+		if h.SubtitleRepo == nil || h.SubtitleBlobs == nil {
 			writeError(w, http.StatusNotFound, "not_found", "Subtitle track not found")
 			return
 		}
@@ -385,7 +383,7 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodHead {
-			writeSubtitleRepresentationHead(w, requestedFormat)
+			writeSubtitleRepresentationHead(w, subtitleRepresentationFormat(requestedFormat, servesOriginalSubRip(r, string(downloaded.Format), requestedFormat)))
 			return
 		}
 		h.serveDownloadedSubtitle(w, r, *downloaded, requestedFormat)
@@ -400,29 +398,35 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodHead {
-			writeSubtitleRepresentationHead(w, requestedFormat)
+			writeSubtitleRepresentationHead(w, subtitleRepresentationFormat(requestedFormat, servesOriginalSubRip(r, sub.Format, requestedFormat)))
 			return
 		}
 
-		// Serve ASS/SSA external subtitles as raw data for client-side rendering.
-		if playback.IsASS(sub.Format) && requestedFormat != "vtt" {
-			data, err := playback.LoadExternalSubtitleRaw(sub.Path)
+		// A sidecar's timing correction can change behind the same URL.
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if subtitles.SupportsRetime(subtitles.SubtitleFormat(sub.Format)) {
+			data, err := playback.LoadExternalSubtitle(r.Context(), h.ExternalTimings, file.ID, sub)
 			if err != nil {
+				slog.ErrorContext(r.Context(), "load sidecar subtitle failed", "component", "api",
+					"file_id", file.ID, "error", err)
 				writeError(w, http.StatusInternalServerError, "internal_error",
 					"Failed to load external subtitle")
 				return
 			}
-			playback.ServeSubtitle(w, data, subtitleFormatASS)
+			h.subtitlePlayed(r, subtitles.SyncTarget{MediaFileID: file.ID, ExternalPath: sub.Path})
+			h.serveSubtitleData(w, r, sub.Format, data, requestedFormat)
 			return
 		}
 
-		vttData, err := playback.LoadExternalSubtitleAsVTT(r.Context(), sub.Path, sub.Format, h.ffmpegPath())
+		// Other formats (MicroDVD .sub) cannot be retimed; ffmpeg converts
+		// them from the file.
+		vttData, err := playback.LoadExternalSubtitleAsVTT(r.Context(), sub, h.ffmpegPath())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error",
 				"Failed to load external subtitle")
 			return
 		}
-		playback.ServeSubtitle(w, vttData, "vtt")
+		serveSubtitleVTT(w, vttData)
 		return
 	}
 
@@ -445,7 +449,8 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodHead && requestedFormat != subtitleFormatSUP {
-			writeSubtitleRepresentationHead(w, requestedFormat)
+			// Embedded text streams as WebVTT whatever the extension.
+			writeSubtitleRepresentationHead(w, subtitleRepresentationFormat(requestedFormat, false))
 			return
 		}
 
@@ -458,8 +463,8 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check downloaded subtitles (from S3).
-	if h.SubtitleRepo != nil && h.S3Client != nil {
+	// Check downloaded subtitles (from blob storage).
+	if h.SubtitleRepo != nil && h.SubtitleBlobs != nil {
 		downloaded, err := h.SubtitleRepo.ListDownloadedSubtitles(r.Context(), file.ID)
 		if err != nil {
 			// A DB failure here must not masquerade as "track not found":
@@ -478,7 +483,7 @@ func (h *StreamHandler) handleSubtitle(w http.ResponseWriter, r *http.Request) {
 		downloadedIndex := embeddedIndex - len(file.SubtitleTracks)
 		if downloadedIndex >= 0 && downloadedIndex < len(downloaded) {
 			if r.Method == http.MethodHead {
-				writeSubtitleRepresentationHead(w, requestedFormat)
+				writeSubtitleRepresentationHead(w, subtitleRepresentationFormat(requestedFormat, servesOriginalSubRip(r, string(downloaded[downloadedIndex].Format), requestedFormat)))
 				return
 			}
 			h.serveDownloadedSubtitle(w, r, downloaded[downloadedIndex], requestedFormat)
@@ -495,31 +500,55 @@ func (h *StreamHandler) serveDownloadedSubtitle(w http.ResponseWriter, r *http.R
 			"Requested subtitle extension does not match the selected track")
 		return
 	}
-	data, err := h.S3Client.GetObject(r.Context(), h.S3Bucket, subtitle.S3Key)
+	data, err := h.SubtitleBlobs.Get(r.Context(), subtitle.S3Key)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "s3_error", "Failed to load subtitle from storage")
 		return
 	}
+	// Both routes to a stored subtitle (the pinned ID and the ordinal) are
+	// plays; callers answer HEAD requests before this.
+	h.subtitlePlayed(r, subtitles.SyncTarget{MediaFileID: subtitle.MediaFileID, StoredID: subtitle.ID})
+	// The stored timing correction can change behind the same URL; a player
+	// refetching after a sync or reset must not get a cached copy.
+	w.Header().Set("Cache-Control", "private, no-cache")
+	// Apply the stored timing correction to the original bytes, before any
+	// conversion; a per-request timestamp_offset still stacks on top.
+	data, err = subtitles.DeliveryBytes(&subtitle, data)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "apply downloaded subtitle timing failed", "component", "api",
+			"downloaded_subtitle_id", subtitle.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to prepare subtitle")
+		return
+	}
+	h.serveSubtitleData(w, r, string(subtitle.Format), data, requestedFormat)
+}
 
-	// Serve ASS/SSA downloaded subtitles as raw data.
-	if playback.IsASS(string(subtitle.Format)) && requestedFormat != "vtt" {
+// serveSubtitleData answers a subtitle request from text subtitle bytes that
+// already carry their timing correction: ASS/SSA raw, and SRT as stored when
+// the URL asks for .srt; anything else as WebVTT.
+func (h *StreamHandler) serveSubtitleData(w http.ResponseWriter, r *http.Request, format string, data []byte, requestedFormat string) {
+	if servesOriginalSubRip(r, format, requestedFormat) {
+		serveOriginalSubRip(w, data)
+		return
+	}
+	if playback.IsASS(format) && requestedFormat != subtitleFormatVTTV3 {
 		playback.ServeSubtitle(w, data, subtitleFormatASS)
 		return
 	}
 
 	// If the subtitle is already VTT, serve directly.
-	if subtitle.Format == subtitles.FormatVTT {
-		playback.ServeSubtitle(w, data, "vtt")
+	if subtitles.SubtitleFormat(strings.ToLower(format)) == subtitles.FormatVTT {
+		serveSubtitleVTT(w, data)
 		return
 	}
 
 	// Convert other text formats to VTT using the playback conversion pipeline.
-	vttData, err := playback.ConvertToVTTWithFFmpeg(r.Context(), data, string(subtitle.Format), h.ffmpegPath())
+	vttData, err := playback.ConvertToVTTWithFFmpeg(r.Context(), data, format, h.ffmpegPath())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "convert_error", "Failed to convert subtitle")
 		return
 	}
-	playback.ServeSubtitle(w, vttData, "vtt")
+	serveSubtitleVTT(w, vttData)
 }
 
 // subtitleSidecarFormatSupported keeps bitmap and styled-text requests within
@@ -544,10 +573,54 @@ func subtitleSidecarFormatSupported(codec, requestedFormat string, embeddedPGS b
 	return true
 }
 
+// servesOriginalSubRip reports whether a sidecar request is answered with the
+// original SRT bytes: only a SubRip track requested as .srt with original=1,
+// which is the URL subrip_sidecar_v1 publishes. Every other request for a
+// SubRip track keeps the WebVTT response.
+func servesOriginalSubRip(r *http.Request, codec, requestedFormat string) bool {
+	return playback.IsSubRip(codec) &&
+		strings.EqualFold(strings.TrimSpace(requestedFormat), subtitleFormatSRT) &&
+		r.URL.Query().Get(playback.SubtitleOriginalParamV3) == "1"
+}
+
+// serveSubtitleVTT writes a sidecar or downloaded subtitle as WebVTT. Files
+// written for left-to-right players get their right-to-left lines marked so
+// the punctuation lands where the author put it.
+func serveSubtitleVTT(w http.ResponseWriter, data []byte) {
+	playback.ServeSubtitle(w, subtitles.MarkLTRAuthoredLines(data), "vtt")
+}
+
+// serveOriginalSubRip writes stored SRT bytes as they are. SRT declares no
+// encoding, so the response claims UTF-8 only when the bytes are valid UTF-8;
+// a legacy-encoded file is labeled without a charset rather than mislabeled.
+func serveOriginalSubRip(w http.ResponseWriter, data []byte) {
+	contentType := subtitleMIMESubRip
+	if utf8.Valid(data) {
+		contentType += "; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	w.Write(data) //nolint:errcheck
+}
+
+// subtitleRepresentationFormat names the representation a GET would serve, so
+// a HEAD reports the same content type: a .srt request that is not answered
+// with the original SRT is answered with WebVTT.
+func subtitleRepresentationFormat(requestedFormat string, servesOriginalSRT bool) string {
+	if strings.EqualFold(strings.TrimSpace(requestedFormat), subtitleFormatSRT) && !servesOriginalSRT {
+		return "vtt"
+	}
+	return requestedFormat
+}
+
 func writeSubtitleRepresentationHead(w http.ResponseWriter, requestedFormat string) {
 	switch strings.ToLower(strings.TrimSpace(requestedFormat)) {
 	case subtitleFormatASS, subtitleFormatSSA:
 		w.Header().Set("Content-Type", "text/x-ssa; charset=utf-8")
+	case subtitleFormatSRT:
+		// HEAD does not read the stored bytes, so it cannot vouch for UTF-8.
+		w.Header().Set("Content-Type", subtitleMIMESubRip)
 	case subtitleFormatSUP:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	default:
@@ -607,7 +680,7 @@ func (h *StreamHandler) SubtitleFonts(ctx context.Context, in SubtitleFontReques
 		lc.PlaybackSessionID = in.SessionID
 	}
 	if h.StreamDeny.Denied(ctx, in.SessionID) {
-		return nil, apiError(http.StatusGone, playbackSessionEndedErrorCode, "Playback session has ended")
+		return nil, deniedPlaybackSessionError(ctx, h.PlanStoreV3, in.SessionID)
 	}
 	session, claims, err := h.loadSidecarSession(ctx, in.Query.Get(streamTokenParam), in.SessionID, userID)
 	if err != nil {
@@ -650,30 +723,13 @@ func (h *StreamHandler) SubtitleFonts(ctx context.Context, in SubtitleFontReques
 	if !playback.IsASS(file.SubtitleTracks[embeddedIndex].Codec) {
 		return nil, apiError(http.StatusBadRequest, "bad_request", "Subtitle font bundles are only available for ASS/SSA tracks")
 	}
-	fonts, err := playback.ExtractAttachedSubtitleFonts(ctx, file.FilePath, h.ffmpegPath())
+	fonts, err := playback.ExtractAttachedSubtitleFonts(ctx, file.FilePath, h.ffmpegPath(), embeddedIndex, h.SubtitleCache)
 	if err != nil {
 		slog.WarnContext(ctx, "subtitle font extraction failed", "component", "api",
 			"file_id", file.ID, "track", trackIndex, "error", err)
 		return nil, apiError(http.StatusInternalServerError, "font_extract_failed", "Failed to extract subtitle fonts")
 	}
 	return playback.EncodeSubtitleFontBundle(fonts), nil
-}
-
-// HandleSubtitleFonts preserves the bridge API's array response.
-func (h *StreamHandler) HandleSubtitleFonts(w http.ResponseWriter, r *http.Request) {
-	fonts, err := h.SubtitleFonts(r.Context(), SubtitleFontRequest{
-		SessionID: chi.URLParam(r, "session_id"), Track: chi.URLParam(r, "track"), Query: r.URL.Query(),
-	})
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Cache-Control", "no-store")
-	if err := json.NewEncoder(w).Encode(fonts); err != nil {
-		slog.WarnContext(r.Context(), "subtitle font response encode failed", "component", "api", "error", err)
-	}
 }
 
 func (h *StreamHandler) syncSessionsNow(ctx context.Context, reason string) {
@@ -710,15 +766,33 @@ func (h *StreamHandler) abortPlaybackSession(ctx context.Context, session *playb
 	if err := h.sessionMgr.StopSession(session.ID); err != nil {
 		return
 	}
+	claim := claimNativeEnd(ctx, h.PlanStoreV3, h.StreamDeny, session.ID, abortStopID(session.ID))
 	h.finalizeSessionAbort(ctx, session, true, "stream_abort")
-	markAttemptStoppedServerSide(ctx, h.PlanStoreV3, h.StreamDeny, session.ID)
+	// An earlier stop that won the row and never finished is finished as
+	// that stop by the playback handler, which has its writers.
+	if claim.owned && !claim.ownEnd(abortStopID(session.ID)) && h.FinishOtherEnd != nil {
+		h.FinishOtherEnd(withEndWatch(ctx, session), claim, session.ID)
+		deleteSessionRecipeV3(ctx, h.SessionRecipeStore, session.ID)
+		return
+	}
+	// The playback handler's finish hook writes the play's history, as it
+	// does for every other end, unless another stop already owns it.
+	if finisher, ok := h.sessionMgr.(detachedFinisher); ok && claim.owned {
+		snapshot := *session
+		claim.applyAccepted(&snapshot)
+		finisher.FinishDetached(playback.WithEndReason(ctx, string(claim.reason(session.ID, PlaybackEndAborted))), snapshot)
+		claim.finish(ctx, session.ID, "")
+	}
+	deleteSessionRecipeV3(ctx, h.SessionRecipeStore, session.ID)
 }
 
 func (h *StreamHandler) handleTransportStartFailure(ctx context.Context, session *playback.Session, file *models.MediaFile, err error) {
 	if ctx == nil || session == nil || err == nil {
 		return
 	}
-	if preflightErr := preflightPlaybackFile(ctx, file, h.MissingMarker, h.EventsHub); preflightErr != nil {
+	// A request that already ended cannot stat the file; keep the transport's
+	// own error for the log instead of the preflight's context error.
+	if preflightErr := preflightPlaybackFile(ctx, file, h.MissingMarker, h.EventsHub); preflightErr != nil && ctx.Err() == nil {
 		err = preflightErr
 	}
 	if isPlaybackFileMissing(err) || errors.Is(err, os.ErrNotExist) {
@@ -733,10 +807,12 @@ func (h *StreamHandler) handleTransportStartFailure(ctx context.Context, session
 	)
 }
 
-// streamEmbeddedSubtitle runs a dedicated ffmpeg for a single embedded
-// track, optionally windowed by explicit client parameters, and pipes its
-// stdout directly to w. Because this ffmpeg is independent of the video
-// pipeline, it works the same for direct play, remux, and transcode.
+// streamEmbeddedSubtitle serves a single embedded track, optionally windowed
+// by explicit client parameters: from the subtitle cache, a kept copy, or
+// the container's index when it can, else from a dedicated ffmpeg demux of
+// the source that pipes its stdout to w (SubtitleCache.ServeExtract).
+// Because none of these depends on the video pipeline, it works the same for
+// direct play, remux, and transcode.
 func (h *StreamHandler) streamEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, file *models.MediaFile, embeddedIndex int, requestedFormat ...string) {
 	track := file.SubtitleTracks[embeddedIndex]
 	outFormat := "vtt"
@@ -777,6 +853,7 @@ func (h *StreamHandler) streamEmbeddedSubtitle(w http.ResponseWriter, r *http.Re
 		SeekSeconds:     seek,
 		DurationSeconds: duration,
 		AllowWindow:     allowWindow,
+		Embedded:        playback.EmbeddedSubtitleRefFor(file, embeddedIndex),
 		FFmpegPath:      h.ffmpegPath(),
 	}
 	if len(requestedFormat) > 0 && requestedFormat[0] == "vtt" {
@@ -793,14 +870,16 @@ func (h *StreamHandler) streamEmbeddedSubtitle(w http.ResponseWriter, r *http.Re
 		opts.TargetFormat = "vtt"
 	}
 
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-
 	// Only complete successful extracts enter the cache; explicit windows
 	// remain streamed. Keep failures distinguishable from a clean subtitle EOF.
 	response := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 	if err := h.SubtitleCache.ServeExtract(response, r, opts, playback.StreamExtractSubtitle); err != nil {
 		playback.LogSubtitleStreamError(r.Context(), err, file.ID, embeddedIndex)
 		if r.Context().Err() != nil {
+			return
+		}
+		if response.Status() == 0 && errors.Is(err, playback.ErrSubtitleReadsBusy) {
+			writeSubtitleReadsBusy(w)
 			return
 		}
 		if response.Status() == 0 {
@@ -810,6 +889,13 @@ func (h *StreamHandler) streamEmbeddedSubtitle(w http.ResponseWriter, r *http.Re
 		// A successful HTTP EOF would make clients accept the partial track.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// writeSubtitleReadsBusy answers a subtitle the node had no room to read
+// (playback.ErrSubtitleReadsBusy) as a retryable 503.
+func writeSubtitleReadsBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", strconv.Itoa(playback.SubtitleReadsRetryAfter))
+	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "The server is busy; try again in a moment")
 }
 
 // subtitleSeekPosition uses only the caller's explicit position. Session

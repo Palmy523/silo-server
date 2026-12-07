@@ -1,5 +1,15 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { adminKeys, libraryKeys, sectionKeys } from "@/hooks/queries/keys";
+import {
+  adminKeys,
+  calendarKeys,
+  collectionKeys,
+  downloadKeys,
+  episodeKeys,
+  libraryKeys,
+  profileKeys,
+  requestKeys,
+  sectionKeys,
+} from "@/hooks/queries/keys";
 import { invalidateMediaSurfaceQueries } from "@/hooks/queries/mediaSurfaceRefresh";
 import { bumpHomeRefreshSignal } from "@/pages/homeSurfaceRefresh";
 
@@ -8,13 +18,21 @@ export interface CatalogInvalidationOptions {
   libraryId?: number;
   allowDashboardRefetch: boolean;
   includeLibraryLists?: boolean;
+  /** Refresh catalog lists even while a list page is on its first read. */
+  skipFirstReadHold?: boolean;
 }
 
 export function invalidateCatalogState(
   queryClient: QueryClient,
   options: CatalogInvalidationOptions,
 ) {
-  const { itemId, libraryId, allowDashboardRefetch, includeLibraryLists = true } = options;
+  const {
+    itemId,
+    libraryId,
+    allowDashboardRefetch,
+    includeLibraryLists = true,
+    skipFirstReadHold,
+  } = options;
   // Library-scoped sweeps leave home section queries out (see
   // activeSectionQueryMatchesLibrary) so a scan cannot storm them — but the
   // refresh-signal bump below still reloads Home's rows through fetchQuery,
@@ -24,7 +42,12 @@ export function invalidateCatalogState(
   if (libraryId !== undefined) {
     void queryClient.invalidateQueries({ queryKey: sectionKeys.home(), refetchType: "none" });
   }
-  void invalidateMediaSurfaceQueries(queryClient, { itemId, libraryId }).then(() => {
+  void invalidateMediaSurfaceQueries(queryClient, {
+    itemId,
+    libraryId,
+    itemMayBeNew: true,
+    skipFirstReadHold,
+  }).then(() => {
     bumpHomeRefreshSignal(queryClient);
   });
   if (includeLibraryLists) {
@@ -42,6 +65,37 @@ export function invalidateCatalogState(
 }
 
 /**
+ * Refetches everything the viewer's access decides: which libraries and titles
+ * they see (home, browse, search, details, people, collections, calendar) and
+ * what they may do with them (requests, downloads, and the profile list that
+ * carries the household manager's per-profile limits). Runs when the events
+ * socket reports that the account's access group, permissions, playback
+ * quality, role or a profile's access limits changed.
+ */
+export function invalidateAccessDependentState(
+  queryClient: QueryClient,
+  options: Pick<CatalogInvalidationOptions, "allowDashboardRefetch">,
+) {
+  // Lists showing titles the viewer may no longer see refresh now, without
+  // waiting for a page still on its first read.
+  invalidateCatalogState(queryClient, {
+    allowDashboardRefetch: options.allowDashboardRefetch,
+    includeLibraryLists: true,
+    skipFirstReadHold: true,
+  });
+  for (const queryKey of [
+    collectionKeys.all,
+    episodeKeys.all,
+    calendarKeys.all,
+    requestKeys.all,
+    downloadKeys.all,
+    profileKeys.list(),
+  ]) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+}
+
+/**
  * A scan emits one catalog event per file it touches. Running the full
  * invalidation sweep for each of them refetches every open surface hundreds of
  * times a minute for data that is still changing, so events are coalesced into
@@ -53,6 +107,7 @@ interface PendingCatalogInvalidation {
   itemIds: Set<string>;
   libraryIds: Set<number>;
   hasUnscopedEvent: boolean;
+  hasItemUnscopedEvent: boolean;
   allowDashboardRefetch: boolean;
   includeLibraryLists: boolean;
 }
@@ -116,11 +171,13 @@ function mergeCatalogInvalidation(
     itemIds: new Set(),
     libraryIds: new Set(),
     hasUnscopedEvent: false,
+    hasItemUnscopedEvent: false,
     allowDashboardRefetch: false,
     includeLibraryLists: false,
   };
 
   if (options.itemId) next.itemIds.add(options.itemId);
+  else next.hasItemUnscopedEvent = true;
   if (options.libraryId === undefined) {
     next.hasUnscopedEvent = true;
   } else {
@@ -136,7 +193,7 @@ function resolveBatch(batch: PendingCatalogInvalidation): CatalogInvalidationOpt
   const [onlyItemId] = batch.itemIds;
   const [onlyLibraryId] = batch.libraryIds;
   return {
-    itemId: batch.itemIds.size === 1 ? onlyItemId : undefined,
+    itemId: !batch.hasItemUnscopedEvent && batch.itemIds.size === 1 ? onlyItemId : undefined,
     libraryId: !batch.hasUnscopedEvent && batch.libraryIds.size === 1 ? onlyLibraryId : undefined,
     allowDashboardRefetch: batch.allowDashboardRefetch,
     includeLibraryLists: batch.includeLibraryLists,
@@ -144,35 +201,9 @@ function resolveBatch(batch: PendingCatalogInvalidation): CatalogInvalidationOpt
 }
 
 /**
- * Whether a `user_state` change can move an item in or out of a home section.
- *
- * Progress ticks arrive every few seconds throughout playback and only move a
- * position, so they must not reset the home load queue per event; they refresh
- * through `scheduleProgressHomeRefresh` instead.
+ * Whether to refresh Home immediately. Progress can also move a card, and
+ * coalesces with the related media reads before refreshing Home.
  */
 export function userStateChangeAffectsSectionMembership(change: string | undefined): boolean {
   return change !== "progress";
-}
-
-/**
- * One trailing home refresh per window for progress ticks. Another client's
- * playback still has to reach an OPEN home page: the first tick moves an item
- * into Continue Watching and the bar itself should advance — but Home renders
- * from its own loaded-section state, which only the refresh signal reloads.
- * A per-tick bump would reset the load queue every few seconds for the whole
- * playback; one bump per window keeps home current without that storm.
- */
-export const PROGRESS_HOME_REFRESH_WINDOW_MS = 30_000;
-
-let progressHomeRefreshTimer: number | undefined;
-
-export function scheduleProgressHomeRefresh(
-  queryClient: QueryClient,
-  windowMs: number = PROGRESS_HOME_REFRESH_WINDOW_MS,
-) {
-  if (progressHomeRefreshTimer !== undefined) return;
-  progressHomeRefreshTimer = window.setTimeout(() => {
-    progressHomeRefreshTimer = undefined;
-    bumpHomeRefreshSignal(queryClient);
-  }, windowMs);
 }

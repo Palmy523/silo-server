@@ -1,43 +1,13 @@
 package markers
 
 import (
+	"math"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/Silo-Server/silo-server/internal/models"
 )
-
-// CanWriteMarker reports whether a new marker write should be accepted given
-// the existing source/confidence. A strictly higher-priority source always
-// wins; an equal-priority source wins only if its confidence is strictly
-// higher than what's already stored. Unknown/empty existing source is treated
-// as priority zero so any defined source can replace it.
-//
-// A manual write is the exception: an explicit human edit is authoritative and
-// always applies at equal-or-higher priority (last-writer-wins). Without this,
-// correcting a previously hand-set marker — whose confidence is fixed at 1.0 —
-// would be silently rejected by the strictly-higher-confidence rule, leaving
-// users unable to fix their own (or each other's) edits.
-func CanWriteMarker(existingSource *string, existingConfidence *float64, newSource string, newConfidence *float64) bool {
-	currentSource := ""
-	if existingSource != nil {
-		currentSource = *existingSource
-	}
-	existingPriority := models.MarkerSourcePriority(currentSource)
-	newPriority := models.MarkerSourcePriority(newSource)
-	if newPriority > existingPriority {
-		return true
-	}
-	if newPriority < existingPriority {
-		return false
-	}
-	if newSource == models.MarkerSourceManual {
-		return true
-	}
-	if existingConfidence != nil && newConfidence != nil {
-		return *newConfidence > *existingConfidence
-	}
-	return false
-}
 
 // SegmentPayload is the storage-agnostic per-segment marker write: its bounds
 // plus the provenance (provider/confidence/algorithm) of the marker that
@@ -45,6 +15,7 @@ func CanWriteMarker(existingSource *string, existingConfidence *float64, newSour
 // segment; a single-source result repeats the same provider across segments.
 type SegmentPayload struct {
 	Start, End *float64
+	Ranges     []models.MarkerSegment
 	Source     string
 	Provider   *string
 	Confidence *float64
@@ -52,7 +23,269 @@ type SegmentPayload struct {
 }
 
 // Present reports whether the segment carries a bound to write.
-func (s SegmentPayload) Present() bool { return s.Start != nil || s.End != nil }
+func (s SegmentPayload) Present() bool { return len(s.Ranges) > 0 || s.Start != nil || s.End != nil }
+
+// Absent reports whether the segment is a tombstone: a source without bounds,
+// saying the file has no segment of the kind. A manual clear stores one, and so
+// does a provider's absent answer. Neither is a marker to play.
+func (s SegmentPayload) Absent() bool { return !s.Present() && s.Source != "" }
+
+// CanWriteMarkerUpdate applies source precedence and local detector refinement.
+// Online provider selection has already happened in the registry; a refreshed
+// selection is authoritative even when a provider's confidence has not risen.
+// A marker placed from the file's own chapters and a provider marker are
+// weighed by confidence instead: the chapters were authored for this file,
+// while a provider answers from other copies, so a provider marker rated
+// below the chapter's does not replace it, and the chapter replaces one.
+func CanWriteMarkerUpdate(existing, incoming SegmentPayload) bool {
+	// Manual provenance also represents a deliberate absence: clearing a kind
+	// keeps it suppressed until another manual write supplies a range.
+	if existing.Source == models.MarkerSourceManual && incoming.Source != models.MarkerSourceManual {
+		return false
+	}
+	// A provider's absent answer holds its kind like a provider marker would.
+	if !existing.Present() && !existing.Absent() {
+		return true
+	}
+	// A tie goes to the provider, as source priority would have it.
+	if fromFileChapters(existing) && isProviderMarker(incoming) {
+		return !confidenceGreater(existing.Confidence, incoming.Confidence)
+	}
+	if fromFileChapters(incoming) && isProviderMarker(existing) {
+		return confidenceGreater(incoming.Confidence, existing.Confidence)
+	}
+	existingPriority := models.MarkerSourcePriority(existing.Source)
+	incomingPriority := models.MarkerSourcePriority(incoming.Source)
+	if existingPriority != incomingPriority {
+		return incomingPriority > existingPriority
+	}
+	switch incoming.Source {
+	case models.MarkerSourceManual, models.MarkerSourceOnline, models.MarkerSourcePlugin:
+		return true
+	case models.MarkerSourceScanner:
+		if existing.Confidence == nil || existing.Algorithm == "" {
+			return true
+		}
+		// Chromaprint intro and credits audio results are scored against the
+		// whole season on every analysis, so the latest result of the same
+		// detector version replaces the stored one even at lower confidence:
+		// a season that no longer agrees must not keep an older, higher
+		// score. A plain and a refined result of one version count as the
+		// same detector, so a file that loses its subtitle or video evidence
+		// also loses the refined score.
+		if sameSeasonScoredVersion(existing.Algorithm, incoming.Algorithm) {
+			return incoming.Algorithm != existing.Algorithm ||
+				confidenceGreater(incoming.Confidence, existing.Confidence) ||
+				confidenceGreater(existing.Confidence, incoming.Confidence) ||
+				!sameMarkerRanges(existing, incoming)
+		}
+		currentRank, nextRank := scannerAlgorithmPriority(existing.Algorithm), scannerAlgorithmPriority(incoming.Algorithm)
+		if currentRank != nextRank {
+			return nextRank > currentRank
+		}
+		if confidenceGreater(incoming.Confidence, existing.Confidence) {
+			return true
+		}
+		if confidenceGreater(existing.Confidence, incoming.Confidence) {
+			return false
+		}
+		if incoming.Algorithm != existing.Algorithm {
+			return nextRank == 0
+		}
+		return !sameMarkerRanges(existing, incoming)
+	default:
+		if confidenceGreater(incoming.Confidence, existing.Confidence) {
+			return true
+		}
+		if confidenceGreater(existing.Confidence, incoming.Confidence) {
+			return false
+		}
+		return !sameMarkerRanges(existing, incoming)
+	}
+}
+
+// markerRangeTolerance is the largest bound difference that still counts as the
+// same occurrence. Provider and detector timestamps are second-resolution but
+// arrive through floats, so sub-half-second noise is not a change.
+const markerRangeTolerance = 0.5
+
+// sameMarkerRanges reports whether two payloads describe the same occurrences.
+// A kind can occur several times, so an equal-confidence update is only
+// redundant when every occurrence on one side has a counterpart on the other.
+// Comparing just the first occurrence (the pre-multi-occurrence behavior, where
+// the singular bounds were the whole answer) discarded corrections to any later
+// range; comparing positionally after an exact-value sort paired the wrong
+// occurrences whenever sub-tolerance noise reordered two starts, which reported
+// a change for an equivalent set and could flip the legacy projection onto the
+// other occurrence.
+//
+// Matching is greedy and tolerance-aware in both bounds, so it does not depend on
+// input order at all. Greedy can report a difference where another pairing would
+// have matched, which errs toward writing the row rather than skipping a real
+// change.
+func sameMarkerRanges(existing, incoming SegmentPayload) bool {
+	existingRanges := markerRanges(existing)
+	incomingRanges := markerRanges(incoming)
+	if len(existingRanges) != len(incomingRanges) {
+		return false
+	}
+	matched := make([]bool, len(incomingRanges))
+	for _, want := range existingRanges {
+		found := false
+		for index, have := range incomingRanges {
+			if matched[index] {
+				continue
+			}
+			if math.Abs(want.StartSeconds-have.StartSeconds) > markerRangeTolerance ||
+				math.Abs(want.EndSeconds-have.EndSeconds) > markerRangeTolerance {
+				continue
+			}
+			matched[index] = true
+			found = true
+			break
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// markerRanges returns a payload's occurrences, treating singular bounds as a
+// single occurrence so rows and callers written before multi-occurrence support
+// stay comparable.
+func markerRanges(payload SegmentPayload) []models.MarkerSegment {
+	ranges := slices.Clone(payload.Ranges)
+	if len(ranges) == 0 && payload.Start != nil && payload.End != nil {
+		ranges = []models.MarkerSegment{{StartSeconds: *payload.Start, EndSeconds: *payload.End}}
+	}
+	return ranges
+}
+
+// seasonScoredFamilies are the scanner detectors whose results are rated
+// against a whole season, each with the infixes its other results carry:
+// Chromaprint intros refined by subtitles or placed from an anchor episode,
+// and credits audio refined by video.
+var seasonScoredFamilies = []struct {
+	family string
+	infix  []string
+}{
+	{"chromaprint:", []string{"dialogue:", "anchor:"}}, //nolint:misspell // Persisted algorithm identifier.
+	{"credits-audio:", []string{"video:"}},
+}
+
+// sameSeasonScoredVersion reports whether two scanner algorithms are results
+// of one version of a season-scored detector, plain, refined, or placed from
+// an anchor, whose result is recomputed from the whole season each time it is
+// analyzed.
+func sameSeasonScoredVersion(a, b string) bool {
+	for _, f := range seasonScoredFamilies {
+		version := func(algorithm string) (string, bool) {
+			rest, ok := strings.CutPrefix(algorithm, f.family)
+			if !ok {
+				return "", false
+			}
+			for _, infix := range f.infix {
+				rest = strings.TrimPrefix(rest, infix)
+			}
+			return rest, true
+		}
+		va, okA := version(a)
+		vb, okB := version(b)
+		if okA || okB {
+			return okA && okB && va == vb
+		}
+	}
+	return false
+}
+
+// fromFileChapters reports whether p is a local result placed from the file's
+// own chapters. A copy from another version of the episode is not.
+func fromFileChapters(p SegmentPayload) bool {
+	if p.Source != models.MarkerSourceScanner {
+		return false
+	}
+	switch p.Algorithm {
+	case chapterAlgorithm, legacyChapterSilenceAlgorithm, chapterSilenceAlgorithm, creditsChapterAlgorithm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Intro chapter detector identifiers, as local analysis persists them.
+const (
+	chapterAlgorithm              = "chapter:v1"
+	chapterSilenceAlgorithm       = "chapter:silence:v2"
+	legacyChapterSilenceAlgorithm = "chapter:silence:v1"
+)
+
+// Credits detector identifiers, as local analysis persists them.
+const (
+	creditsChapterAlgorithm          = "credits-chapter:v1"
+	creditsVersionCopyAlgorithm      = "credits-version-copy:v1"
+	creditsAudioVideoAlgorithm       = "credits-audio:video:v2"
+	creditsAudioAlgorithm            = "credits-audio:v2" //nolint:gosec // G101: a detector identifier, not a credential.
+	creditsVideoAlgorithm            = "credits-video:v2"
+	legacyCreditsAudioVideoAlgorithm = "credits-audio:video:v1"
+	legacyCreditsAudioAlgorithm      = "credits-audio:v1"
+	legacyCreditsVideoAlgorithm      = "credits-video:v1"
+)
+
+// scannerAlgorithmPriority ranks local detector outputs. A superseded version
+// ranks below its replacement so re-analysis can overwrite what it wrote.
+func scannerAlgorithmPriority(algorithm string) int {
+	switch algorithm {
+	case chapterSilenceAlgorithm:
+		return 40
+	case chapterAlgorithm:
+		return 30
+	case legacyChapterSilenceAlgorithm: // Extended chapter ends too far; below chapter:v1.
+		return 25
+	case "episode-version-copy:v1":
+		return 24
+	case "chromaprint:v5", "chromaprint:anchor:v5":
+		return 23
+	case "chromaprint:dialogue:v4": //nolint:misspell // Persisted algorithm identifier.
+		return 22
+	case "chromaprint:v4":
+		return 21
+	case "chromaprint:dialogue:v3": //nolint:misspell // Persisted algorithm identifier.
+		return 20
+	case "chromaprint:v3":
+		return 19
+	case "chromaprint:dialogue:v2": //nolint:misspell // Persisted algorithm identifier.
+		return 18
+	case "chromaprint:v2":
+		return 17
+	case "chromaprint:dialogue:v1": //nolint:misspell // Persisted algorithm identifier.
+		return 15
+	case "chromaprint:v1":
+		return 10
+	// Credits detectors rank like their intro counterparts: chapters, then
+	// version copies, then season-scored audio, then video alone. Every v2
+	// detector outranks every v1 detector so re-analysis replaces stale v1
+	// markers even when the winning signal changes.
+	case creditsChapterAlgorithm:
+		return 30
+	case creditsVersionCopyAlgorithm:
+		return 28
+	case creditsAudioVideoAlgorithm:
+		return 26
+	case creditsAudioAlgorithm:
+		return 25
+	case creditsVideoAlgorithm:
+		return 23
+	case legacyCreditsAudioVideoAlgorithm:
+		return 22
+	case legacyCreditsAudioAlgorithm:
+		return 21
+	case legacyCreditsVideoAlgorithm:
+		return 12
+	default:
+		return 0
+	}
+}
 
 // MarkerUpdatePayload is the storage-agnostic shape produced from a provider
 // Result. Repositories convert it into their concrete write column set. Source
@@ -60,17 +293,24 @@ func (s SegmentPayload) Present() bool { return s.Start != nil || s.End != nil }
 // carries its own provider/confidence/algorithm so a merged multi-provider
 // result records correct per-segment provenance.
 type MarkerUpdatePayload struct {
-	Intro   SegmentPayload
-	Credits SegmentPayload
-	Recap   SegmentPayload
-	Preview SegmentPayload
-	Source  string
+	Intro              SegmentPayload
+	Credits            SegmentPayload
+	Recap              SegmentPayload
+	Preview            SegmentPayload
+	Source             string
+	RefreshedProviders []string
 }
 
-// HasAnySegment reports whether the payload carries at least one segment
-// range. Callers can short-circuit empty writes without touching the DB.
+// HasAnySegment reports whether the payload can change marker state, including
+// absent answers and removing ranges withdrawn by a successfully refreshed
+// provider.
 func (p MarkerUpdatePayload) HasAnySegment() bool {
-	return p.Intro.Present() || p.Credits.Present() || p.Recap.Present() || p.Preview.Present()
+	for _, s := range []SegmentPayload{p.Intro, p.Credits, p.Recap, p.Preview} {
+		if s.Present() || s.Absent() {
+			return true
+		}
+	}
+	return len(p.RefreshedProviders) > 0
 }
 
 // SummaryConfidence returns the highest per-segment confidence present, for the
@@ -118,40 +358,135 @@ func (p MarkerUpdatePayload) SummarySource() string {
 // marker maps to its segment with its own provenance: ProviderID/Algorithm fall
 // back to the Result-level values (used for single-provider results), and the
 // algorithm finally falls back to external:<source> so every write carries an
-// algorithm tag.
+// algorithm tag. An absent answer maps to a tombstone, which a range of the
+// same kind replaces.
 func BuildUpdatePayload(result Result) MarkerUpdatePayload {
-	payload := MarkerUpdatePayload{Source: result.SourceClass}
+	payload := MarkerUpdatePayload{Source: result.SourceClass, RefreshedProviders: result.RefreshedProviders}
 	for _, m := range result.Markers {
 		start := m.Start.Seconds()
 		end := m.End.Seconds()
-		if end <= start {
+		rangeValue := models.MarkerSegment{Kind: markerKindName(m.Kind), StartSeconds: start, EndSeconds: end}
+		source := markerSource(m, result)
+		if (!m.Absent && !rangeValue.Valid()) || (m.Absent && source == "") {
 			continue
 		}
-		startPtr, endPtr := start, end
-		source := markerSource(m, result)
 		seg := SegmentPayload{
-			Start:     &startPtr,
-			End:       &endPtr,
 			Source:    source,
 			Provider:  markerProvider(m, result),
 			Algorithm: markerAlgorithm(m, result.Algorithm, source),
+		}
+		if !m.Absent {
+			startPtr, endPtr := start, end
+			seg.Start, seg.End = &startPtr, &endPtr
+			seg.Ranges = []models.MarkerSegment{rangeValue}
 		}
 		if m.Confidence > 0 {
 			conf := m.Confidence
 			seg.Confidence = &conf
 		}
+		var target *SegmentPayload
 		switch m.Kind {
 		case MarkerKindIntro:
-			payload.Intro = seg
+			target = &payload.Intro
 		case MarkerKindCredits:
-			payload.Credits = seg
+			target = &payload.Credits
 		case MarkerKindRecap:
-			payload.Recap = seg
+			target = &payload.Recap
 		case MarkerKindPreview:
-			payload.Preview = seg
+			target = &payload.Preview
+		}
+		switch {
+		case target == nil || (m.Absent && target.Present()):
+		case !target.Present():
+			*target = seg
+		default:
+			target.Ranges = append(target.Ranges, rangeValue)
+		}
+	}
+	for kind, segment := range map[string]*SegmentPayload{
+		models.MarkerSegmentIntro: &payload.Intro, models.MarkerSegmentCredits: &payload.Credits,
+		models.MarkerSegmentRecap: &payload.Recap, models.MarkerSegmentPreview: &payload.Preview,
+	} {
+		models.SortMarkerSegments(segment.Ranges)
+		if singular := models.SingularMarkerSegment(kind, segment.Ranges); singular != nil {
+			segment.Start, segment.End = &singular.StartSeconds, &singular.EndSeconds
 		}
 	}
 	return payload
+}
+
+// ApplyResult projects a provider response onto a copy of the file. On-demand
+// lookups use the same source precedence as persisted writes without changing
+// the stored catalog row.
+func ApplyResult(file *models.MediaFile, result Result) *models.MediaFile {
+	if file == nil {
+		return nil
+	}
+	next := *file
+	byKind := segmentsByKind(file)
+	payload := BuildUpdatePayload(result)
+	incomingByKind := map[string]SegmentPayload{
+		models.MarkerSegmentIntro:   payload.Intro,
+		models.MarkerSegmentCredits: payload.Credits,
+		models.MarkerSegmentRecap:   payload.Recap,
+		models.MarkerSegmentPreview: payload.Preview,
+	}
+	now := time.Now().UTC()
+	for _, target := range fileSegmentFields(&next) {
+		existing := target.payload(file, byKind[target.kind])
+		incoming := incomingByKind[target.kind]
+		if target.kind == models.MarkerSegmentCredits {
+			// Intro is projected first, so this checks against the intro
+			// the projection is left with.
+			incoming = placedCredits(incoming, &next)
+		}
+		if !incoming.Present() && !incoming.Absent() {
+			if existing.Source != models.MarkerSourceManual && existing.Provider != nil && slices.Contains(result.RefreshedProviders, *existing.Provider) {
+				delete(byKind, target.kind)
+				target.clear()
+			}
+			continue
+		}
+		valid := true
+		for _, segment := range incoming.Ranges {
+			if file.Duration > 0 && segment.EndSeconds > float64(file.Duration)+1 {
+				valid = false
+			}
+		}
+		if !valid || !CanWriteMarkerUpdate(existing, incoming) {
+			continue
+		}
+		if incoming.Absent() {
+			delete(byKind, target.kind)
+		} else {
+			byKind[target.kind] = incoming.Ranges
+		}
+		*target.start, *target.end = incoming.Start, incoming.End
+		*target.source, *target.provider, *target.algorithm = &incoming.Source, incoming.Provider, &incoming.Algorithm
+		*target.confidence, *target.detectedAt = incoming.Confidence, &now
+	}
+	setSegments(&next, byKind)
+	summarizeSources(&next, file.MarkersSource, file.MarkersConfidence)
+	return &next
+}
+
+// placedCredits drops the credits in incoming that fail
+// CheckCreditsPlacement for file. Dropping them before precedence lets a
+// refresh that returns only misplaced credits clear the provider's stored ones
+// like any other withdrawn range. KeepPlaced keeps BuildUpdatePayload's
+// sorted order, so the singular bounds name the end credits among those kept.
+func placedCredits(incoming SegmentPayload, file *models.MediaFile) SegmentPayload {
+	if incoming.Absent() {
+		return incoming
+	}
+	kept := CreditsLimitsForFile(file).KeepPlaced(incoming.Ranges, float64(file.Duration), file.IntroEnd)
+	if len(kept) == 0 {
+		return SegmentPayload{}
+	}
+	incoming.Ranges = kept
+	end := models.SingularMarkerSegment(models.MarkerSegmentCredits, kept)
+	incoming.Start, incoming.End = &end.StartSeconds, &end.EndSeconds
+	return incoming
 }
 
 func markerSource(m Marker, result Result) string {

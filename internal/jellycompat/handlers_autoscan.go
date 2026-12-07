@@ -29,6 +29,9 @@ type AutoscanHandler struct {
 	queue    scantrigger.Queuer
 	codec    *ResourceIDCodec
 	fallback autoscanVirtualFolderFallback
+	// realtimeMonitoring reads the live server-wide
+	// scanner.realtime_monitoring switch. Nil counts as on, the default.
+	realtimeMonitoring func() bool
 }
 
 func NewAutoscanHandler(
@@ -78,7 +81,7 @@ func (h *AutoscanHandler) HandleVirtualFolders(w http.ResponseWriter, r *http.Re
 			ItemID:         h.codec.EncodeIntID(EncodedIDLibrary, int64(folder.ID)),
 			LibraryOptions: virtualLibraryOptDTO{
 				Enabled:                 true,
-				EnableRealtimeMonitor:   true,
+				EnableRealtimeMonitor:   enableRealtimeMonitor(h.realtimeMonitoring, folder.RealtimeMonitoring),
 				EnableInternetProviders: true,
 				SeasonZeroDisplayName:   "Specials",
 				TypeOptions:             []string{},
@@ -294,9 +297,9 @@ func parentFallbackAutoscanUpdateError(err error) bool {
 }
 
 // softAutoscanUpdateError reports whether a rejected path should be dropped
-// silently. Jellyfin clients batch updates for paths Silo does not manage, and
-// failing the whole batch over one of them would lose the updates that are
-// valid.
+// silently. Jellyfin clients batch updates for paths Silo does not manage or
+// that the library's ignore files exclude, and failing the whole batch over
+// one of them would lose the updates that are valid.
 func softAutoscanUpdateError(err error) bool {
 	var reqErr *scantrigger.RequestError
 	if !errors.As(err, &reqErr) || reqErr.Status != http.StatusBadRequest {
@@ -304,6 +307,7 @@ func softAutoscanUpdateError(err error) bool {
 	}
 	switch reqErr.Reason {
 	case scantrigger.ReasonNoLibraryMatch,
+		scantrigger.ReasonPathIgnored,
 		scantrigger.ReasonPathMissing,
 		scantrigger.ReasonPathNotFileOrDir,
 		scantrigger.ReasonUnsupportedExtension:

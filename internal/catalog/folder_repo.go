@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,6 +59,12 @@ func retryOnDeadlock(ctx context.Context, op func() error) error {
 	}
 }
 
+// RetryOnDeadlock is retryOnDeadlock for catalog writers outside this package.
+// op must run a whole transaction, so a retry starts it again.
+func RetryOnDeadlock(ctx context.Context, op func() error) error {
+	return retryOnDeadlock(ctx, op)
+}
+
 // deleteInBatches repeatedly runs deleteBatch (each a single autocommit
 // statement) until a batch removes fewer than batchSize rows. Each batch is
 // retried on deadlock. It returns the total number of rows deleted.
@@ -97,10 +104,34 @@ type CreateFolderInput struct {
 	MetadataLanguage         string // ISO 639-1 code; defaults to "en" if empty
 	ChapterThumbnailsEnabled bool
 	IntroDetectionEnabled    bool
+	TrickplayEnabled         bool
+	BoxSetsEnabled           bool
+	// BoxSetMinMovies is the fewest library movies that make a box set;
+	// zero applies the default.
+	BoxSetMinMovies int
+	// BoxSetsInSearch nil means on.
+	BoxSetsInSearch *bool
 	// TrailerKinds is the allow-list of remote video kinds fetched during
 	// metadata refresh; nil applies the default (all provider kinds), an
 	// empty slice disables remote videos.
 	TrailerKinds []string
+	// RealtimeMonitoring is the library's real-time monitoring switch; nil
+	// means on.
+	RealtimeMonitoring *bool
+
+	// The fields below restore a library from a backup; the library editor
+	// leaves them zero.
+
+	// ID is an id reserved with ReserveFolderID; zero assigns one.
+	ID int
+	// Disabled creates the library disabled.
+	Disabled                     bool
+	AutoTranslateMetadata        bool
+	PosterPath                   string
+	CollectionUngroupedSortOrder *int
+	// EpisodeOrderProvider is "tvdb", "tmdb", or "" for the Episodes chain
+	// order (models.MediaFolder.EpisodeOrderProvider).
+	EpisodeOrderProvider string
 }
 
 // FolderReorderEntry carries a folder ID and its new sort position.
@@ -120,7 +151,17 @@ type UpdateFolderInput struct {
 	AutoTranslateMetadata    *bool
 	ChapterThumbnailsEnabled *bool
 	IntroDetectionEnabled    *bool
+	TrickplayEnabled         *bool
+	BoxSetsEnabled           *bool
+	BoxSetMinMovies          *int
+	BoxSetsInSearch          *bool
 	TrailerKinds             *[]string // nil = no change; empty slice disables remote videos
+	// RealtimeMonitoring is nil on the frozen /api/v1 update path, which
+	// never sets it, so the column stays unchanged there.
+	RealtimeMonitoring *bool
+	// EpisodeOrderProvider is "tvdb", "tmdb", or "" for the Episodes chain
+	// order; nil leaves it unchanged.
+	EpisodeOrderProvider *string
 }
 
 // FolderRepository provides CRUD operations for the media_folders table.
@@ -185,8 +226,8 @@ func normalizeTrailerKindsInput(kinds []string) []string {
 
 // folderColumns is the list of columns returned by all SELECT queries.
 // Kept in one place so scanFolder stays in sync.
-const folderColumns = `id, type, name, enabled, metadata_language, auto_translate_metadata, chapter_thumbnails_enabled, intro_detection_enabled, trailer_kinds, poster_path, last_scanned_at,
-	scan_warning_code, scan_warning_message, scan_warning_at, allow_empty_cleanup_once, sort_order`
+const folderColumns = `id, type, name, enabled, metadata_language, auto_translate_metadata, chapter_thumbnails_enabled, intro_detection_enabled, trickplay_enabled, box_sets_enabled, box_set_min_movies, box_sets_in_search, realtime_monitoring, trailer_kinds, poster_path, last_scanned_at,
+	scan_warning_code, scan_warning_message, scan_warning_at, allow_empty_cleanup_once, sort_order, episode_order_provider`
 
 // scanFolder scans a single row into a *models.MediaFolder.
 func scanFolder(row pgx.Row) (*models.MediaFolder, error) {
@@ -201,6 +242,11 @@ func scanFolder(row pgx.Row) (*models.MediaFolder, error) {
 		&f.AutoTranslateMetadata,
 		&f.ChapterThumbnailsEnabled,
 		&f.IntroDetectionEnabled,
+		&f.TrickplayEnabled,
+		&f.BoxSetsEnabled,
+		&f.BoxSetMinMovies,
+		&f.BoxSetsInSearch,
+		&f.RealtimeMonitoring,
 		&f.TrailerKinds,
 		&f.PosterPath,
 		&f.LastScannedAt,
@@ -209,6 +255,7 @@ func scanFolder(row pgx.Row) (*models.MediaFolder, error) {
 		&f.ScanWarningAt,
 		&f.AllowEmptyCleanupOnce,
 		&f.SortOrder,
+		&f.EpisodeOrderProvider,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -235,6 +282,11 @@ func scanFolders(rows pgx.Rows) ([]*models.MediaFolder, error) {
 			&f.AutoTranslateMetadata,
 			&f.ChapterThumbnailsEnabled,
 			&f.IntroDetectionEnabled,
+			&f.TrickplayEnabled,
+			&f.BoxSetsEnabled,
+			&f.BoxSetMinMovies,
+			&f.BoxSetsInSearch,
+			&f.RealtimeMonitoring,
 			&f.TrailerKinds,
 			&f.PosterPath,
 			&f.LastScannedAt,
@@ -243,6 +295,7 @@ func scanFolders(rows pgx.Rows) ([]*models.MediaFolder, error) {
 			&f.ScanWarningAt,
 			&f.AllowEmptyCleanupOnce,
 			&f.SortOrder,
+			&f.EpisodeOrderProvider,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning folder row: %w", err)
@@ -301,6 +354,31 @@ func (r *FolderRepository) Create(ctx context.Context, input CreateFolderInput) 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	folder, err := CreateFolderInTx(ctx, tx, input)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing create transaction: %w", err)
+	}
+	return folder, nil
+}
+
+// ReserveFolderID takes the next library id without creating the library,
+// so objects keyed by it (the library poster) can be written before the
+// transaction that creates it.
+func (r *FolderRepository) ReserveFolderID(ctx context.Context) (int, error) {
+	var id int
+	if err := r.pool.QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('public.media_folders', 'id'))`).Scan(&id); err != nil {
+		return 0, fmt.Errorf("reserving a library id: %w", err)
+	}
+	return id, nil
+}
+
+// CreateFolderInTx inserts a media folder with its paths in the caller's
+// transaction: the library editor's create, for a caller that commits it
+// with other writes.
+func CreateFolderInTx(ctx context.Context, tx pgx.Tx, input CreateFolderInput) (*models.MediaFolder, error) {
 	metaLang := input.MetadataLanguage
 	if metaLang == "" {
 		metaLang = "en"
@@ -311,18 +389,54 @@ func (r *FolderRepository) Create(ctx context.Context, input CreateFolderInput) 
 	} else {
 		trailerKinds = normalizeTrailerKindsInput(trailerKinds)
 	}
+	realtimeMonitoring := true
+	if input.RealtimeMonitoring != nil {
+		realtimeMonitoring = *input.RealtimeMonitoring
+	}
 
-	query := `INSERT INTO media_folders (type, name, metadata_language, chapter_thumbnails_enabled, intro_detection_enabled, trailer_kinds, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM media_folders))
+	boxSetMinMovies := input.BoxSetMinMovies
+	if boxSetMinMovies <= 0 {
+		boxSetMinMovies = DefaultBoxSetMinMovies
+	}
+	boxSetsInSearch := true
+	if input.BoxSetsInSearch != nil {
+		boxSetsInSearch = *input.BoxSetsInSearch
+	}
+	ungroupedOrder := 9999
+	if input.CollectionUngroupedSortOrder != nil {
+		ungroupedOrder = *input.CollectionUngroupedSortOrder
+	}
+	query := `INSERT INTO media_folders (id, type, name, metadata_language, chapter_thumbnails_enabled, intro_detection_enabled, realtime_monitoring, trailer_kinds, trickplay_enabled,
+			box_sets_enabled, box_set_min_movies, box_sets_in_search,
+			enabled, auto_translate_metadata, poster_path, collection_ungrouped_sort_order, sort_order, episode_order_provider)
+		OVERRIDING SYSTEM VALUE
+		VALUES (COALESCE($9::bigint, nextval(pg_get_serial_sequence('public.media_folders', 'id'))), $1, $2, $3, $4, $5, $6, $7, $8,
+			$14, $15, $16,
+			$10, $11, $12, $13, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM media_folders), $17)
 		RETURNING ` + folderColumns
 
+	var id *int
+	if input.ID > 0 {
+		id = &input.ID
+	}
 	row := tx.QueryRow(ctx, query,
 		input.Type,
 		input.Name,
 		metaLang,
 		input.ChapterThumbnailsEnabled,
 		input.IntroDetectionEnabled,
+		realtimeMonitoring,
 		trailerKinds,
+		input.TrickplayEnabled,
+		id,
+		!input.Disabled,
+		input.AutoTranslateMetadata,
+		input.PosterPath,
+		ungroupedOrder,
+		input.BoxSetsEnabled,
+		boxSetMinMovies,
+		boxSetsInSearch,
+		input.EpisodeOrderProvider,
 	)
 
 	folder, err := scanFolder(row)
@@ -344,8 +458,8 @@ func (r *FolderRepository) Create(ctx context.Context, input CreateFolderInput) 
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("committing create transaction: %w", err)
+	if err := seedCanonicalUserCollectionsGroup(ctx, tx, folder.ID); err != nil {
+		return nil, err
 	}
 
 	folder.Paths = input.Paths
@@ -448,58 +562,30 @@ func (r *FolderRepository) ListByIDs(ctx context.Context, ids []int) ([]*models.
 	return folders, nil
 }
 
-// Update modifies a folder's fields. Only non-nil fields in the input are updated.
-func (r *FolderRepository) Update(ctx context.Context, id int, input UpdateFolderInput) error {
+// Update modifies a folder's fields. Only non-nil fields in the input are
+// updated. enabledChanged reports whether it changed enabled, read under a
+// row lock so concurrent toggles each compare against the value the one
+// before them committed.
+func (r *FolderRepository) Update(ctx context.Context, id int, input UpdateFolderInput) (enabledChanged bool, err error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("beginning update transaction: %w", err)
+		return false, fmt.Errorf("beginning update transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	setClauses := []string{}
-	args := []any{}
-	argIndex := 1
-
-	if input.Type != nil {
-		setClauses = append(setClauses, fmt.Sprintf("type = $%d", argIndex))
-		args = append(args, *input.Type)
-		argIndex++
-	}
-	if input.Name != nil {
-		setClauses = append(setClauses, fmt.Sprintf("name = $%d", argIndex))
-		args = append(args, *input.Name)
-		argIndex++
-	}
 	if input.Enabled != nil {
-		setClauses = append(setClauses, fmt.Sprintf("enabled = $%d", argIndex))
-		args = append(args, *input.Enabled)
-		argIndex++
+		var wasEnabled bool
+		if err := tx.QueryRow(ctx, "SELECT enabled FROM media_folders WHERE id = $1 FOR UPDATE", id).Scan(&wasEnabled); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, ErrFolderNotFound
+			}
+			return false, fmt.Errorf("locking folder: %w", err)
+		}
+		enabledChanged = wasEnabled != *input.Enabled
 	}
-	if input.MetadataLanguage != nil {
-		setClauses = append(setClauses, fmt.Sprintf("metadata_language = $%d", argIndex))
-		args = append(args, *input.MetadataLanguage)
-		argIndex++
-	}
-	if input.AutoTranslateMetadata != nil {
-		setClauses = append(setClauses, fmt.Sprintf("auto_translate_metadata = $%d", argIndex))
-		args = append(args, *input.AutoTranslateMetadata)
-		argIndex++
-	}
-	if input.ChapterThumbnailsEnabled != nil {
-		setClauses = append(setClauses, fmt.Sprintf("chapter_thumbnails_enabled = $%d", argIndex))
-		args = append(args, *input.ChapterThumbnailsEnabled)
-		argIndex++
-	}
-	if input.IntroDetectionEnabled != nil {
-		setClauses = append(setClauses, fmt.Sprintf("intro_detection_enabled = $%d", argIndex))
-		args = append(args, *input.IntroDetectionEnabled)
-		argIndex++
-	}
-	if input.TrailerKinds != nil {
-		setClauses = append(setClauses, fmt.Sprintf("trailer_kinds = $%d", argIndex))
-		args = append(args, normalizeTrailerKindsInput(*input.TrailerKinds))
-		argIndex++
-	}
+
+	setClauses, args := folderUpdateAssignments(input)
+	argIndex := len(args) + 1
 	if len(setClauses) > 0 {
 		query := fmt.Sprintf("UPDATE media_folders SET %s WHERE id = $%d",
 			strings.Join(setClauses, ", "), argIndex)
@@ -507,20 +593,20 @@ func (r *FolderRepository) Update(ctx context.Context, id int, input UpdateFolde
 
 		tag, execErr := tx.Exec(ctx, query, args...)
 		if execErr != nil {
-			return fmt.Errorf("updating folder: %w", execErr)
+			return false, fmt.Errorf("updating folder: %w", execErr)
 		}
 		if tag.RowsAffected() == 0 {
-			return ErrFolderNotFound
+			return false, ErrFolderNotFound
 		}
 	} else if input.Paths == nil {
 		// Nothing to update; still verify the folder exists.
 		var exists bool
 		err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM media_folders WHERE id = $1)", id).Scan(&exists)
 		if err != nil {
-			return fmt.Errorf("checking folder existence: %w", err)
+			return false, fmt.Errorf("checking folder existence: %w", err)
 		}
 		if !exists {
-			return ErrFolderNotFound
+			return false, ErrFolderNotFound
 		}
 	}
 
@@ -531,16 +617,16 @@ func (r *FolderRepository) Update(ctx context.Context, id int, input UpdateFolde
 			var exists bool
 			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM media_folders WHERE id = $1)", id).Scan(&exists)
 			if err != nil {
-				return fmt.Errorf("checking folder existence: %w", err)
+				return false, fmt.Errorf("checking folder existence: %w", err)
 			}
 			if !exists {
-				return ErrFolderNotFound
+				return false, ErrFolderNotFound
 			}
 		}
 
 		_, err := tx.Exec(ctx, "DELETE FROM media_folder_paths WHERE media_folder_id = $1", id)
 		if err != nil {
-			return fmt.Errorf("deleting old paths: %w", err)
+			return false, fmt.Errorf("deleting old paths: %w", err)
 		}
 
 		for _, p := range *input.Paths {
@@ -550,17 +636,69 @@ func (r *FolderRepository) Update(ctx context.Context, id int, input UpdateFolde
 			)
 			if err != nil {
 				if isDuplicateKeyError(err) {
-					return fmt.Errorf("%w: %s", ErrDuplicatePath, extractConstraint(err))
+					return false, fmt.Errorf("%w: %s", ErrDuplicatePath, extractConstraint(err))
 				}
-				return fmt.Errorf("inserting folder path %q: %w", p, err)
+				return false, fmt.Errorf("inserting folder path %q: %w", p, err)
 			}
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("committing update transaction: %w", err)
+		return false, fmt.Errorf("committing update transaction: %w", err)
 	}
-	return nil
+	return enabledChanged, nil
+}
+
+// folderUpdateAssignments returns the SET clauses and their arguments for
+// the non-nil fields of input, numbered from $1.
+func folderUpdateAssignments(input UpdateFolderInput) (clauses []string, args []any) {
+	set := func(column string, value any) {
+		args = append(args, value)
+		clauses = append(clauses, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if input.Type != nil {
+		set("type", *input.Type)
+	}
+	if input.Name != nil {
+		set("name", *input.Name)
+	}
+	if input.Enabled != nil {
+		set("enabled", *input.Enabled)
+	}
+	if input.MetadataLanguage != nil {
+		set("metadata_language", *input.MetadataLanguage)
+	}
+	if input.AutoTranslateMetadata != nil {
+		set("auto_translate_metadata", *input.AutoTranslateMetadata)
+	}
+	if input.ChapterThumbnailsEnabled != nil {
+		set("chapter_thumbnails_enabled", *input.ChapterThumbnailsEnabled)
+	}
+	if input.TrickplayEnabled != nil {
+		set("trickplay_enabled", *input.TrickplayEnabled)
+	}
+	if input.BoxSetsEnabled != nil {
+		set("box_sets_enabled", *input.BoxSetsEnabled)
+	}
+	if input.BoxSetMinMovies != nil {
+		set("box_set_min_movies", *input.BoxSetMinMovies)
+	}
+	if input.BoxSetsInSearch != nil {
+		set("box_sets_in_search", *input.BoxSetsInSearch)
+	}
+	if input.IntroDetectionEnabled != nil {
+		set("intro_detection_enabled", *input.IntroDetectionEnabled)
+	}
+	if input.TrailerKinds != nil {
+		set("trailer_kinds", normalizeTrailerKindsInput(*input.TrailerKinds))
+	}
+	if input.EpisodeOrderProvider != nil {
+		set("episode_order_provider", *input.EpisodeOrderProvider)
+	}
+	if input.RealtimeMonitoring != nil {
+		set("realtime_monitoring", *input.RealtimeMonitoring)
+	}
+	return clauses, args
 }
 
 // Delete removes a media folder by its ID and cleans up any media items that
@@ -674,16 +812,20 @@ func (r *FolderRepository) DeleteWithStats(
 	if progress != nil {
 		progress(orphanTotal, orphanTotal, "Deleting media files")
 	}
+	// An extra whose parent survives in another library loses its image with
+	// its last file.
 	if _, err := deleteInBatches(ctx, folderChildDeleteBatch, func(ctx context.Context) (int64, error) {
-		tag, e := r.pool.Exec(ctx, `
-			DELETE FROM media_files
-			WHERE id IN (
-				SELECT id FROM media_files WHERE media_folder_id = $1 LIMIT $2
-			)`, id, folderChildDeleteBatch)
-		if e != nil {
-			return 0, e
-		}
-		return tag.RowsAffected(), nil
+		var deleted int64
+		e := r.pool.QueryRow(ctx, `
+			WITH deleted AS (
+				DELETE FROM media_files
+				WHERE id IN (
+					SELECT id FROM media_files WHERE media_folder_id = $1 LIMIT $2
+				)
+				RETURNING id, extra_id
+			)`+ClearEmptiedExtraStillsCTE+`
+			SELECT count(*) FROM deleted`, id, folderChildDeleteBatch).Scan(&deleted)
+		return deleted, e
 	}); err != nil {
 		return nil, fmt.Errorf("deleting media files: %w", err)
 	}
@@ -716,10 +858,38 @@ func (r *FolderRepository) DeleteWithStats(
 
 	// Phase 4: delete the now-lightweight folder row. Tolerate 0 rows so a
 	// resumed run that already removed it still succeeds.
-	if err := retryOnDeadlock(ctx, func() error {
-		_, e := r.pool.Exec(ctx, `DELETE FROM media_folders WHERE id = $1`, id)
-		return e
-	}); err != nil {
+	deleteFolder := func() error {
+		tx, e := r.pool.Begin(ctx)
+		if e != nil {
+			return e
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if e := moveCollectionsOffFolder(ctx, tx, id); e != nil {
+			return e
+		}
+		// The folder's episode memberships cascade with it; series that
+		// survive in other libraries recompute the denorms read from them.
+		var seriesIDs []string
+		if e := tx.QueryRow(ctx, `
+			SELECT COALESCE(array_agg(DISTINCT e.series_id), ARRAY[]::text[])
+			FROM episode_libraries el
+			JOIN episodes e ON e.content_id = el.episode_id
+			WHERE el.media_folder_id = $1`, id).Scan(&seriesIDs); e != nil {
+			return e
+		}
+		if _, e := tx.Exec(ctx, `DELETE FROM media_folders WHERE id = $1`, id); e != nil {
+			return e
+		}
+		if e := RecomputeSeriesEpisodeMembershipDenorms(ctx, tx, seriesIDs); e != nil {
+			return e
+		}
+		return tx.Commit(ctx)
+	}
+	err = retryOnDeadlock(ctx, deleteFolder)
+	for attempt := 1; errors.Is(err, errFolderCollectionsChanged) && attempt < 5; attempt++ {
+		err = retryOnDeadlock(ctx, deleteFolder)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("deleting folder: %w", err)
 	}
 
@@ -727,6 +897,124 @@ func (r *FolderRepository) DeleteWithStats(
 		progress(orphanTotal, orphanTotal, "Library deletion completed")
 	}
 	return stats, nil
+}
+
+// errFolderCollectionsChanged reports that a collection started using a folder
+// while its delete waited for the folder lock.
+var errFolderCollectionsChanged = errors.New("collections changed while locking the folder")
+
+// moveCollectionsOffFolder keeps admin collections that cover other libraries
+// when folderID is deleted. library_collections.library_id still holds the
+// first library an admin picked and cascades with it, so a collection whose
+// library_id is folderID moves to another library it covers. Collections that
+// cover only folderID are left for the cascade.
+func moveCollectionsOffFolder(ctx context.Context, tx pgx.Tx, folderID int) error {
+	// Collection writers lock collections in ID order
+	// (lockLibraryCollectionParents) before their foreign keys lock the folder,
+	// so take the collections the cascade touches first, then hold the folder so
+	// no writer adds a reference to it. A collection that gained a reference in
+	// between can't be locked now without breaking the ID order, so the caller
+	// starts over.
+	const touchedCollections = `
+		SELECT c.id FROM library_collections c
+		WHERE c.library_id = $1
+		   OR EXISTS (SELECT 1 FROM library_collection_libraries l WHERE l.collection_id = c.id AND l.library_id = $1)
+		ORDER BY c.id`
+	rows, err := tx.Query(ctx, touchedCollections+` FOR UPDATE OF c`, folderID)
+	if err != nil {
+		return fmt.Errorf("locking folder collections: %w", err)
+	}
+	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("locking folder collections: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM media_folders WHERE id = $1 FOR UPDATE`, folderID); err != nil {
+		return fmt.Errorf("locking folder: %w", err)
+	}
+	rows, err = tx.Query(ctx, touchedCollections, folderID)
+	if err != nil {
+		return fmt.Errorf("listing folder collections: %w", err)
+	}
+	touched, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("listing folder collections: %w", err)
+	}
+	for _, id := range touched {
+		if !slices.Contains(locked, id) {
+			return errFolderCollectionsChanged
+		}
+	}
+
+	rows, err = tx.Query(ctx, `
+		SELECT c.id, c.slug, array_agg(l.library_id ORDER BY l.library_id)
+		FROM library_collections c
+		JOIN library_collection_libraries l ON l.collection_id = c.id AND l.library_id <> $1
+		WHERE c.library_id = $1
+		GROUP BY c.id
+		ORDER BY c.id`, folderID)
+	if err != nil {
+		return fmt.Errorf("listing collections to move: %w", err)
+	}
+	type sharedCollection struct {
+		id, slug  string
+		libraries []int32
+	}
+	shared, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sharedCollection, error) {
+		var c sharedCollection
+		err := row.Scan(&c.id, &c.slug, &c.libraries)
+		return c, err
+	})
+	if err != nil {
+		return fmt.Errorf("listing collections to move: %w", err)
+	}
+	for _, c := range shared {
+		if err := moveCollectionToLibrary(ctx, tx, c.id, c.slug, c.libraries); err != nil {
+			return fmt.Errorf("moving collection %s: %w", c.id, err)
+		}
+	}
+	return nil
+}
+
+// moveCollectionToLibrary points a collection at the lowest of libraries where
+// its slug is free, keeping links that name the slug working. When every
+// library already has the slug, it takes the lowest library and the first free
+// "<slug>-<n>". A writer that claims the slug first is retried.
+func moveCollectionToLibrary(ctx context.Context, tx pgx.Tx, collectionID, slug string, libraries []int32) error {
+	for range 5 {
+		var libraryID int32
+		target := slug
+		err := tx.QueryRow(ctx, `
+			SELECT lib FROM unnest($2::int[]) lib
+			WHERE NOT EXISTS (SELECT 1 FROM library_collections WHERE library_id = lib AND slug = $1)
+			ORDER BY lib LIMIT 1`, slug, libraries).Scan(&libraryID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			libraryID = libraries[0]
+			err = tx.QueryRow(ctx, `
+				SELECT candidate FROM (
+					SELECT n, $1 || '-' || n AS candidate FROM generate_series(2, 10000) n
+				) s
+				WHERE NOT EXISTS (SELECT 1 FROM library_collections WHERE library_id = $2 AND slug = s.candidate)
+				ORDER BY n LIMIT 1`, slug, libraryID).Scan(&target)
+		}
+		if err != nil {
+			return fmt.Errorf("choosing library and slug: %w", err)
+		}
+
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = sp.Exec(ctx, `UPDATE library_collections SET library_id = $2, slug = $3 WHERE id = $1`, collectionID, libraryID, target)
+		if err == nil {
+			return sp.Commit(ctx)
+		}
+		_ = sp.Rollback(ctx)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != "library_collections_library_slug_unique" {
+			return err
+		}
+	}
+	return errors.New("slug kept being claimed by other writers")
 }
 
 // collectOrphanBatch returns up to limit content IDs whose only library
@@ -973,26 +1261,24 @@ func collectOrphanIDs(ctx context.Context, tx pgx.Tx, contentIDs []string) ([]st
 	return ids, rows.Err()
 }
 
-// collectImageDirs returns S3 directory prefixes for images belonging to the
-// given content IDs that are not still referenced by other surviving content.
-func collectImageDirs(ctx context.Context, q rowQuerier, contentIDs []string) ([]string, error) {
-	dirs, err := collectRawImageDirs(ctx, q, contentIDs)
-	if err != nil {
-		return nil, err
-	}
-	return filterUnreferencedImageDirs(ctx, q, dirs, contentIDs)
-}
-
 // collectRawImageDirs returns the deduped S3 directory prefixes referenced by
-// the given content IDs (items, their seasons, and their episodes), without
+// the given content IDs (items, their seasons, episodes and local extras), without
 // filtering out dirs still used by other content.
 func collectRawImageDirs(ctx context.Context, q rowQuerier, contentIDs []string) ([]string, error) {
 	imgRows, err := q.Query(ctx, `
 		SELECT poster_path, backdrop_path, logo_path FROM media_items WHERE content_id = ANY($1)
 		UNION ALL
-		SELECT poster_path, '', '' FROM seasons WHERE series_id = ANY($1)
+		SELECT banner_path, thumb_path, clearart_path FROM media_items WHERE content_id = ANY($1)
+		UNION ALL
+		SELECT disc_path, '', '' FROM media_items WHERE content_id = ANY($1)
+		UNION ALL
+		SELECT path, '', '' FROM media_item_backdrops WHERE content_id = ANY($1)
+		UNION ALL
+		SELECT poster_path, backdrop_path, '' FROM seasons WHERE series_id = ANY($1)
 		UNION ALL
 		SELECT still_path, '', '' FROM episodes WHERE series_id = ANY($1)
+		UNION ALL
+		SELECT still_path, '', '' FROM media_extras WHERE parent_id = ANY($1)
 	`, contentIDs)
 	if err != nil {
 		return nil, fmt.Errorf("collecting image paths: %w", err)
@@ -1022,38 +1308,93 @@ func collectRawImageDirs(ctx context.Context, q rowQuerier, contentIDs []string)
 	return dirs, nil
 }
 
+// filterUnreferencedImageDirs returns the candidate directories that no
+// surviving row still has artwork under: no item artwork slot, extra backdrop,
+// season poster or backdrop, or episode still outside deletingContentIDs has a path that
+// starts with the directory.
+//
+// The obvious form is a correlated `path LIKE candidate || '%'` per candidate,
+// and that is what this used to run. A pattern built from a column cannot be
+// turned into range quals, so it cost one sequential scan of media_items,
+// seasons and episodes per candidate. Reconcile runs it inside the scan's
+// transaction, and on a large catalog a big delete held that transaction open
+// long enough to block vacuum.
+//
+// This reads each table once instead. Every candidate ends in '/', so "path
+// starts with candidate" holds exactly when the candidate equals the path cut
+// just after one of its own '/' separators. The query cuts each surviving path
+// at the candidate lengths where it has a '/' and looks each cut up among the
+// candidates. Work grows with the number of distinct candidate lengths, which
+// the shape of artwork keys keeps small, not with the number of candidates.
+// Matching is literal, so '%' and '_' in a directory name no longer act as
+// wildcards.
+//
+// The lookup is a jsonb key test rather than a join on purpose. The planner
+// cannot estimate how many cuts end in '/', and with a generic plan (pgx caches
+// statements) and no parallel workers it underestimated that count badly and
+// chose a nested-loop anti join over the cuts, which brought back the
+// per-candidate scaling this replaces. A per-row lookup leaves it no join to get wrong, and
+// the only set that reaches the final anti join is the referenced candidates,
+// which cannot outnumber the candidates.
+//
+// lookup is deliberately not MATERIALIZED. Inlined, its aggregate still runs
+// once per process (the leader and each parallel worker), never per path row;
+// a materialized CTE scan is parallel-restricted and pins the whole per-row
+// lookup to the leader, which measured about 4x slower.
+//
+// Candidates come from imageDeletePrefix, which always ends a directory in '/'.
+// Anything else is reported as referenced rather than guessed at: keeping a
+// directory costs storage, deleting a live one loses artwork.
 func filterUnreferencedImageDirs(ctx context.Context, q rowQuerier, dirs, deletingContentIDs []string) ([]string, error) {
-	if len(dirs) == 0 {
+	candidates := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if strings.HasSuffix(dir, "/") {
+			candidates = append(candidates, dir)
+		}
+	}
+	if len(candidates) == 0 {
 		return nil, nil
+	}
+	// pgx sends a nil slice as NULL, and NOT (x = ANY(NULL)) is NULL, which
+	// would drop every surviving row and report every candidate unreferenced.
+	if deletingContentIDs == nil {
+		deletingContentIDs = []string{}
 	}
 
 	rows, err := q.Query(ctx, `
-		SELECT candidate.dir
-		FROM unnest($1::text[]) AS candidate(dir)
-		WHERE NOT EXISTS (
-			SELECT 1
-			FROM media_items mi
-			WHERE NOT (mi.content_id = ANY($2::text[]))
-			  AND (
-				mi.poster_path LIKE candidate.dir || '%'
-				OR mi.backdrop_path LIKE candidate.dir || '%'
-				OR mi.logo_path LIKE candidate.dir || '%'
-			  )
+		WITH lookup AS (
+			SELECT jsonb_object_agg(dir, true) AS keys, array_agg(DISTINCT length(dir)) AS lens
+			FROM unnest($1::text[]) AS t(dir)
+		), referenced_path AS (
+			SELECT a.path FROM media_items mi
+				CROSS JOIN LATERAL (VALUES (mi.poster_path), (mi.backdrop_path), (mi.logo_path),
+					(mi.banner_path), (mi.thumb_path), (mi.clearart_path), (mi.disc_path)) AS a(path)
+				WHERE NOT (mi.content_id = ANY($2::text[])) AND a.path <> ''
+			UNION ALL
+			SELECT b.path FROM media_item_backdrops b
+				WHERE NOT (b.content_id = ANY($2::text[])) AND b.path <> ''
+			UNION ALL
+			SELECT a.path FROM seasons s
+				CROSS JOIN LATERAL (VALUES (s.poster_path), (s.backdrop_path)) AS a(path)
+				WHERE NOT (s.series_id = ANY($2::text[])) AND a.path <> ''
+			UNION ALL
+			SELECT e.still_path FROM episodes e
+				WHERE NOT (e.series_id = ANY($2::text[])) AND e.still_path <> ''
+			UNION ALL
+			SELECT x.still_path FROM media_extras x
+				WHERE NOT (x.parent_id = ANY($2::text[])) AND x.still_path <> ''
+		), referenced AS (
+			SELECT DISTINCT left(p.path, n) AS dir
+			FROM referenced_path p
+			CROSS JOIN lookup
+			CROSS JOIN LATERAL unnest(lookup.lens) AS n
+			WHERE substr(p.path, n, 1) = '/' AND lookup.keys ? left(p.path, n)
 		)
-		AND NOT EXISTS (
-			SELECT 1
-			FROM seasons s
-			WHERE NOT (s.series_id = ANY($2::text[]))
-			  AND s.poster_path LIKE candidate.dir || '%'
-		)
-		AND NOT EXISTS (
-			SELECT 1
-			FROM episodes e
-			WHERE NOT (e.series_id = ANY($2::text[]))
-			  AND e.still_path LIKE candidate.dir || '%'
-		)
-		ORDER BY candidate.dir
-	`, dirs, deletingContentIDs)
+		SELECT DISTINCT c.dir
+		FROM unnest($1::text[]) AS c(dir)
+		WHERE NOT EXISTS (SELECT 1 FROM referenced r WHERE r.dir = c.dir)
+		ORDER BY c.dir
+	`, candidates, deletingContentIDs)
 	if err != nil {
 		return nil, fmt.Errorf("filtering referenced image dirs: %w", err)
 	}
@@ -1097,6 +1438,25 @@ func (r *FolderRepository) DistinctLibraryPaths(ctx context.Context) ([]string, 
 	return paths, rows.Err()
 }
 
+// DistinctTypes returns the media_folders.type value of every library, once
+// each, whether or not the library is enabled.
+func (r *FolderRepository) DistinctTypes(ctx context.Context) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `SELECT DISTINCT type FROM media_folders`)
+	if err != nil {
+		return nil, fmt.Errorf("querying library types: %w", err)
+	}
+	defer rows.Close()
+	var types []string
+	for rows.Next() {
+		var libraryType string
+		if err := rows.Scan(&libraryType); err != nil {
+			return nil, fmt.Errorf("scanning library type: %w", err)
+		}
+		types = append(types, libraryType)
+	}
+	return types, rows.Err()
+}
+
 // UpdateLastScanned sets the last_scanned_at timestamp for the given folder.
 // LibraryRootsForContent returns the media folder root paths the given
 // content belongs to, resolved through media_item_libraries. The metadata
@@ -1122,6 +1482,30 @@ func (r *FolderRepository) LibraryRootsForContent(ctx context.Context, contentID
 		paths = append(paths, path)
 	}
 	return paths, rows.Err()
+}
+
+// CatalogedFilesUnder returns up to limit present media file paths of
+// contentID under dir that sort after after, in path order, as the scanner
+// recorded them; pass the last path of a page to read the next one. An
+// episode's file carries its series' content ID, so a series lists its
+// episodes' files. The metadata image-cache processor uses this to accept
+// local artwork in a title folder that is a symlink out of the library
+// (metadata.catalogedFileLister).
+func (r *FolderRepository) CatalogedFilesUnder(ctx context.Context, contentID, dir, after string, limit int) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT file_path
+		FROM media_files
+		WHERE content_id = $1
+		  AND missing_since IS NULL
+		  AND starts_with(file_path, $2)
+		  AND file_path > $3
+		ORDER BY file_path
+		LIMIT $4
+	`, contentID, strings.TrimSuffix(dir, "/")+"/", after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("querying cataloged files of %q under %q: %w", contentID, dir, err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func (r *FolderRepository) UpdateLastScanned(ctx context.Context, id int, scannedAt time.Time) error {
@@ -1157,6 +1541,50 @@ func (r *FolderRepository) SetScanWarning(ctx context.Context, id int, code, mes
 		return ErrFolderNotFound
 	}
 
+	return nil
+}
+
+// ScanWarning identifies the warning observed by a scan before it walks a folder.
+type ScanWarning struct {
+	Code    *string
+	Message *string
+	At      *time.Time
+}
+
+// GetScanWarning captures warning identity, including the absence of a warning.
+func (r *FolderRepository) GetScanWarning(ctx context.Context, id int) (ScanWarning, error) {
+	var warning ScanWarning
+	err := r.pool.QueryRow(ctx, `
+		SELECT scan_warning_code, scan_warning_message, scan_warning_at
+		FROM media_folders WHERE id = $1`, id).Scan(&warning.Code, &warning.Message, &warning.At)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ScanWarning{}, ErrFolderNotFound
+	}
+	if err != nil {
+		return ScanWarning{}, fmt.Errorf("reading scan warning: %w", err)
+	}
+	return warning, nil
+}
+
+// UpdateScanWarningIfUnchanged leaves warnings from overlapping scans untouched.
+// An empty replacement clears the warning and its one-shot cleanup allowance;
+// changing a message retains that allowance. Identity avoids relying on clocks
+// being synchronized between scanning nodes. A changed warning is a normal no-op.
+func (r *FolderRepository) UpdateScanWarningIfUnchanged(ctx context.Context, id int, expected, replacement ScanWarning) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE media_folders
+		SET scan_warning_code = $2,
+			scan_warning_message = $3,
+			scan_warning_at = $4,
+			allow_empty_cleanup_once = CASE WHEN $2::text IS NULL THEN false ELSE allow_empty_cleanup_once END
+		WHERE id = $1
+			AND scan_warning_code IS NOT DISTINCT FROM $5::text
+			AND scan_warning_message IS NOT DISTINCT FROM $6::text
+			AND scan_warning_at IS NOT DISTINCT FROM $7::timestamptz`,
+		id, replacement.Code, replacement.Message, replacement.At, expected.Code, expected.Message, expected.At)
+	if err != nil {
+		return fmt.Errorf("updating unchanged scan warning: %w", err)
+	}
 	return nil
 }
 

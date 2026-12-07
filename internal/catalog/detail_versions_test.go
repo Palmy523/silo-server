@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -14,8 +15,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Silo-Server/silo-server/internal/access"
 	"github.com/Silo-Server/silo-server/internal/models"
 	"github.com/Silo-Server/silo-server/internal/settingscontract"
+	"github.com/Silo-Server/silo-server/internal/settingskeys"
+	"github.com/Silo-Server/silo-server/internal/userstore"
 )
 
 type versionsQueryCounter struct{ calls atomic.Int64 }
@@ -57,6 +61,7 @@ func (f *versionsFileFetcher) GetByExtraID(ctx context.Context, id string) ([]*m
 }
 
 type versionsFixture struct {
+	pool    *pgxpool.Pool
 	svc     *DetailService
 	queries *versionsQueryCounter
 	images  *versionsImageCounter
@@ -90,7 +95,7 @@ func newVersionsFixture(t testing.TB) *versionsFixture {
 			t.Fatal(err)
 		}
 	}
-	f := &versionsFixture{queries: counter, images: &versionsImageCounter{}, files: &versionsFileFetcher{files: map[string][]*models.MediaFile{}}, ids: map[string]string{}}
+	f := &versionsFixture{pool: pool, queries: counter, images: &versionsImageCounter{}, files: &versionsFileFetcher{files: map[string][]*models.MediaFile{}}, ids: map[string]string{}}
 	prefix := fmt.Sprintf("versions-%d-", time.Now().UnixNano())
 	if err := pool.QueryRow(t.Context(), `INSERT INTO media_folders (type,name) VALUES ('movies',$1) RETURNING id`, prefix).Scan(&f.library); err != nil {
 		t.Fatal(err)
@@ -110,7 +115,7 @@ func newVersionsFixture(t testing.TB) *versionsFixture {
 	for _, kind := range []string{"movie", "audiobook", "ebook", "manga", "series"} {
 		id := prefix + kind
 		f.ids[kind] = id
-		exec(`INSERT INTO media_items (content_id,type,title,overview,genres,content_rating,default_metadata_language,poster_path) VALUES ($1,$2,$3,'Overview','{}','PG','en','tmdb/poster/original.jpg')`, id, kind, kind)
+		exec(`INSERT INTO media_items (content_id,type,title,overview,genres,content_rating,content_rating_age,default_metadata_language,poster_path) VALUES ($1,$2,$3,'Overview','{}','PG',8,'en','tmdb/poster/original.jpg')`, id, kind, kind)
 		exec(`INSERT INTO media_item_libraries (content_id,media_folder_id) VALUES ($1,$2)`, id, f.library)
 	}
 	f.ids["season"] = prefix + "season"
@@ -199,7 +204,7 @@ func TestGetItemVersionsAccessAndMissing(t *testing.T) {
 	f := newVersionsFixture(t)
 	for _, kind := range []string{"movie", "series", "season", "episode", "extra"} {
 		for name, filter := range map[string]AccessFilter{
-			"empty allowlist": {AllowedLibraryIDs: []int{}}, "other library": {AllowedLibraryIDs: []int{f.library + 1}}, "disabled library": {DisabledLibraryIDs: []int{f.library}}, "rating": {MaxContentRating: "G"}, "wrong presentation library": {PresentationLibraryID: new(f.library + 1)},
+			"empty allowlist": {AllowedLibraryIDs: []int{}}, "other library": {AllowedLibraryIDs: []int{f.library + 1}}, "disabled library": {DisabledLibraryIDs: []int{f.library}}, "rating": {MaturityLimits: access.MaturityLimits{MaxContentRating: "G"}}, "wrong presentation library": {PresentationLibraryID: new(f.library + 1)},
 		} {
 			t.Run(kind+"/"+name, func(t *testing.T) {
 				_, oldErr := f.svc.GetItemDetail(t.Context(), f.ids[kind], filter)
@@ -280,7 +285,7 @@ func TestGetItemVersionsSkipsPresentationAndPlaybackSafety(t *testing.T) {
 func TestGetItemVersionsKeepsChapterImagesAndEmptyFiles(t *testing.T) {
 	f := newVersionsFixture(t)
 	file := f.files.files[f.ids["movie"]][0]
-	file.Chapters[0].ThumbnailPath = "chapters/movie/original.jpg"
+	file.Chapters[0].ThumbnailPath = "chapter-images/7/0/w300.webp"
 	file.ExternalSubtitles = []models.ExternalSubtitle{{Path: "/media/movie.fr.srt", Language: "fr", Format: "srt", Forced: true}}
 	detail, err := f.svc.GetItemDetail(t.Context(), f.ids["movie"], AccessFilter{})
 	if err != nil {
@@ -298,6 +303,10 @@ func TestGetItemVersionsKeepsChapterImagesAndEmptyFiles(t *testing.T) {
 	}
 	if f.images.calls.Load() != 1 {
 		t.Fatal("versions must still resolve the returned chapter thumbnail")
+	}
+	// thumbnail_path names the served object and is signed as stored.
+	if got, want := fileVersion(t, versions, file.ID).Chapters[0].ThumbnailURL, "https://images.invalid/chapter-images/7/0/w300.webp"; got != want {
+		t.Fatalf("chapter thumbnail_url = %q, want %q", got, want)
 	}
 	f.files.files[f.ids["movie"]] = nil
 	versions, err = f.svc.GetItemVersions(t.Context(), f.ids["movie"], AccessFilter{})
@@ -319,29 +328,224 @@ func TestGetItemVersionsKeepsChapterImagesAndEmptyFiles(t *testing.T) {
 	}
 }
 
-func BenchmarkGetItemVersions(b *testing.B) {
-	f := newVersionsFixture(b)
-	for _, kind := range []string{"movie", "audiobook", "episode"} {
-		for _, full := range []bool{true, false} {
-			b.Run(fmt.Sprintf("%s/full_detail=%t", kind, full), func(b *testing.B) {
-				filter := AccessFilter{ProfilePreferredLanguage: "fr"}
-				b.ReportAllocs()
-				f.queries.calls.Store(0)
-				f.images.calls.Store(0)
-				for b.Loop() {
-					var err error
-					if full {
-						_, err = f.svc.GetItemDetail(b.Context(), f.ids[kind], filter)
-					} else {
-						_, err = f.svc.GetItemVersions(b.Context(), f.ids[kind], filter)
-					}
-					if err != nil {
-						b.Fatal(err)
-					}
+func TestGetItemVersionsBatchesChapterImages(t *testing.T) {
+	f := newVersionsFixture(t)
+	file := f.files.files[f.ids["movie"]][0]
+	for _, count := range []int{1, 64} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			file.Chapters = make([]models.MediaChapter, count)
+			for i := range count {
+				file.Chapters[i] = models.MediaChapter{
+					Index: i, Title: fmt.Sprintf("Chapter %d", i), StartSeconds: float64(i * 10), EndSeconds: float64((i + 1) * 10),
+					Source: "embedded", ThumbnailPath: fmt.Sprintf("chapter-images/7/%d/w300.webp", i), ThumbnailThumbhash: "thumbhash",
 				}
-				b.ReportMetric(float64(f.queries.calls.Load())/float64(b.N), "SQL/op")
-				b.ReportMetric(float64(f.images.calls.Load())/float64(b.N), "image-calls/op")
-			})
+			}
+			f.images.calls.Store(0)
+			versions, err := f.svc.GetItemVersions(t.Context(), f.ids["movie"], AccessFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls := f.images.calls.Load(); calls != 1 {
+				t.Fatalf("%d chapter images made %d resolver calls; want one batch", count, calls)
+			}
+			if len(versions) != 2 || len(fileVersion(t, versions, file.ID).Chapters) != count {
+				t.Fatalf("chapter metadata missing: %+v", versions)
+			}
+			for i, chapter := range fileVersion(t, versions, file.ID).Chapters {
+				input := file.Chapters[i]
+				if chapter.Index != input.Index || chapter.Title != input.Title || chapter.StartSeconds != input.StartSeconds || chapter.EndSeconds != input.EndSeconds || chapter.Source != input.Source || chapter.ThumbnailThumbhash != input.ThumbnailThumbhash || chapter.ThumbnailURL != "https://images.invalid/"+input.ThumbnailPath {
+					t.Fatalf("chapter %d metadata changed: %+v", i, chapter)
+				}
+			}
+		})
+	}
+}
+
+// fileVersion finds a version by file ID; versions come best first, not in
+// fixture order.
+func fileVersion(t *testing.T, versions []FileVersion, fileID int) FileVersion {
+	t.Helper()
+	i := slices.IndexFunc(versions, func(v FileVersion) bool { return v.FileID == fileID })
+	if i < 0 {
+		t.Fatalf("file %d missing from versions", fileID)
+	}
+	return versions[i]
+}
+
+type countingUserStores struct {
+	store userstore.UserStore
+	calls int
+}
+
+func (p *countingUserStores) ForUser(context.Context, int) (userstore.UserStore, error) {
+	p.calls++
+	return p.store, nil
+}
+
+func (*countingUserStores) Close() error { return nil }
+
+// Jellyfin season pages build every episode's detail in one batch; neither
+// the viewer's preference lookups nor the episode row reads may grow with the
+// number of episodes. With no presentation library and no translated
+// episodes, that leaves the statement count flat.
+func TestGetEpisodeDetailsForSeriesResolvesPreferencesOncePerSeries(t *testing.T) {
+	f := newVersionsFixture(t)
+	store := newDetailTestStore(t)
+	setProfileAudioLanguage(t, store, "fr")
+	encoded, _ := json.Marshal("always")
+	if _, err := store.UpsertSettingValue(t.Context(), userstore.SettingIdentity{Key: settingskeys.PlaybackSubtitleMode, Scope: settingscontract.ScopeProfile, ProfileID: "profile-1"}, encoded); err != nil {
+		t.Fatal(err)
+	}
+	users := &countingUserStores{store: store}
+	f.svc.SetUserStoreProvider(users)
+
+	episodes := []string{f.ids["episode"]}
+	for n := 2; n <= 4; n++ {
+		id := fmt.Sprintf("%s-%d", f.ids["episode"], n)
+		if _, err := f.pool.Exec(t.Context(), `INSERT INTO episodes (content_id,series_id,season_id,season_number,episode_number,title) VALUES ($1,$2,$3,1,$4,'Episode')`, id, f.ids["series"], f.ids["season"], n); err != nil {
+			t.Fatal(err)
 		}
+		if _, err := f.pool.Exec(t.Context(), `INSERT INTO episode_libraries (episode_id,media_folder_id) VALUES ($1,$2)`, id, f.library); err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range f.files.files[f.ids["episode"]] {
+			clone := *file
+			clone.ContentID = id
+			f.files.files[id] = append(f.files.files[id], &clone)
+		}
+		episodes = append(episodes, id)
+	}
+
+	lookups := func(ids []string) (userStores int, statements int64) {
+		t.Helper()
+		users.calls = 0
+		f.queries.calls.Store(0)
+		details, err := f.svc.GetEpisodeDetailsForSeries(t.Context(), f.ids["series"], ids, AccessFilter{UserID: 1, ProfileID: "profile-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			detail := details[id]
+			if detail == nil || detail.EffectiveSubtitleMode != "always" || *detail.Versions[0].EffectiveAudioTrackIndex != 1 {
+				t.Fatalf("episode %s lost the viewer's preferences: %+v", id, detail)
+			}
+		}
+		return users.calls, f.queries.calls.Load()
+	}
+	// Warm anything a first call caches, so the two counts compare like for like.
+	lookups(episodes[:1])
+	oneUsers, oneStatements := lookups(episodes[:1])
+	allUsers, allStatements := lookups(episodes)
+	if allUsers != oneUsers {
+		t.Fatalf("user store lookups = %d for %d episodes, %d for one", allUsers, len(episodes), oneUsers)
+	}
+	if allStatements != oneStatements {
+		t.Fatalf("statements = %d for %d episodes, %d for one", allStatements, len(episodes), oneStatements)
+	}
+}
+
+// Under a presentation library the batch checks every episode's membership in
+// one query, and still leaves out episodes the library does not hold.
+func TestGetEpisodeDetailsForSeriesChecksLibraryMembershipOnce(t *testing.T) {
+	f := newVersionsFixture(t)
+	addEpisode := func(n int, inLibrary bool) string {
+		t.Helper()
+		id := fmt.Sprintf("%s-%d", f.ids["episode"], n)
+		if _, err := f.pool.Exec(t.Context(), `INSERT INTO episodes (content_id,series_id,season_id,season_number,episode_number,title) VALUES ($1,$2,$3,1,$4,'Episode')`, id, f.ids["series"], f.ids["season"], n); err != nil {
+			t.Fatal(err)
+		}
+		if inLibrary {
+			if _, err := f.pool.Exec(t.Context(), `INSERT INTO episode_libraries (episode_id,media_folder_id) VALUES ($1,$2)`, id, f.library); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.files.files[id] = f.files.files[f.ids["episode"]]
+		return id
+	}
+	episodes := []string{f.ids["episode"]}
+	for n := 2; n <= 6; n++ {
+		episodes = append(episodes, addEpisode(n, true))
+	}
+	base := AccessFilter{UserID: 1, ProfileID: "profile-1"}
+	scoped := base
+	scoped.PresentationLibraryID = new(f.library)
+
+	statements := func(ids []string) int64 {
+		t.Helper()
+		f.queries.calls.Store(0)
+		details, err := f.svc.GetEpisodeDetailsForSeries(t.Context(), f.ids["series"], ids, scoped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(details) != len(ids) {
+			t.Fatalf("got %d details for %d episodes", len(details), len(ids))
+		}
+		return f.queries.calls.Load()
+	}
+	statements(episodes[:2]) // warm anything a first call caches
+	if two, all := statements(episodes[:2]), statements(episodes); all != two {
+		t.Errorf("statements = %d for %d episodes, %d for 2", all, len(episodes), two)
+	}
+
+	// An episode outside the library and an unknown ID are left out, not errors.
+	outside := addEpisode(99, false)
+	ids := []string{episodes[0], outside, f.ids["episode"] + "-unknown"}
+	for _, c := range []struct {
+		filter AccessFilter
+		want   []string
+	}{{base, []string{episodes[0], outside}}, {scoped, []string{episodes[0]}}} {
+		details, err := f.svc.GetEpisodeDetailsForSeries(t.Context(), f.ids["series"], ids, c.filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Sorted(maps.Keys(details)); !slices.Equal(got, c.want) {
+			t.Errorf("presentation library %t: details for %v, want %v", c.filter.PresentationLibraryID != nil, got, c.want)
+		}
+	}
+}
+
+// The picker and flat file list must agree even when the request displays
+// only one of the libraries containing the movie.
+func TestPlaybackEditionAliasProjection(t *testing.T) {
+	probedAt := time.Now()
+	original := &models.MediaFile{ID: 1, ContentID: "movie", MediaFolderID: 1, CodecVideo: "hevc", Resolution: "2160p", ProbeUpdatedAt: &probedAt, Duration: 7200, EditionKey: "extended_cut", EditionRaw: "Extended Cut"}
+	hd := &models.MediaFile{ID: 2, ContentID: "movie", MediaFolderID: 2, CodecVideo: "h264", Resolution: "1080p", ProbeUpdatedAt: &probedAt, Duration: 7204, EditionKey: "extended_version", EditionRaw: "Extended Version"}
+	files := []*models.MediaFile{original, hd}
+	filter := AccessFilter{ScopeFilesToLibrary: true, PresentationLibraryID: new(hd.MediaFolderID)}
+	aliases := ResolveEditionAliases(files, filter)
+	service := &DetailService{}
+	versions, variants, _, _, _, _, _ := service.buildPlaybackInfo(t.Context(), FilterMediaFilesByAccess(files, filter), filter, "movie", aliases)
+	if !aliases.AllowsSubstitution(original, hd) || len(versions) != 1 || len(variants) != 1 ||
+		versions[0].EditionKey != "extended" || versions[0].EditionRaw != "Extended Version" ||
+		variants[0].EditionKey != "extended" || variants[0].EditionRaw != "Extended" || variants[0].VariantID != "extended||" ||
+		hd.EditionKey != "extended_version" {
+		t.Fatalf("alias projection = %v, %v; stored key = %q", versions, variants, hd.EditionKey)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		change func(*models.MediaFile)
+		merges bool
+	}{
+		{"outside authorized libraries", func(f *models.MediaFile) { f.MediaFolderID, f.Duration = 3, 7500 }, true},
+		{"definitively unreadable", func(f *models.MediaFile) {
+			f.ProbeUpdatedAt, f.ProbeFailedAt, f.CodecVideo, f.Duration = nil, &probedAt, "", 0
+		}, false},
+		{"unprobed third file", func(f *models.MediaFile) { f.ProbeUpdatedAt = nil }, false},
+		{"implausible duration", func(f *models.MediaFile) { f.Duration, f.FileSize = 61, 100<<30 }, false},
+		{"different parts", func(f *models.MediaFile) { f.PresentationKind, f.PresentationPartIndex = "multipart_movie", 2 }, false},
+		{"different episode range", func(f *models.MediaFile) { f.MultiEpisodeStart, f.MultiEpisodeEnd = 1, 2 }, false},
+		{"adjacent pairs fit but whole group does not", func(f *models.MediaFile) { f.Duration = 7208 }, false},
+		{"qualified edition", func(f *models.MediaFile) { f.EditionKey, f.Duration = "extended_open_matte", 7500 }, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := *hd
+			f.ID, f.EditionKey = 3, "extended"
+			tt.change(&f)
+			a := ResolveEditionAliases([]*models.MediaFile{&f, hd, original}, AccessFilter{AllowedLibraryIDs: []int{1, 2}})
+			if a.AllowsSubstitution(original, hd) != tt.merges {
+				t.Fatalf("aliases = %v, want merge = %t", a, tt.merges)
+			}
+		})
 	}
 }

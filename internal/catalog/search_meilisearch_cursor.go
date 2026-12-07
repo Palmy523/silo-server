@@ -42,8 +42,11 @@ func (p *MeilisearchSearchProvider) searchCursorPage(ctx context.Context, req Ca
 		if cursor.Provider != SearchProviderMeilisearch || cursor.Config != config {
 			return nil, ErrCatalogCursorChanged
 		}
+		if p.sessions == nil {
+			return nil, ErrSearchContinuationUnavailable
+		}
 		var err error
-		session, err = p.sessions.get(ctx, req.Access.UserID, cursor.SessionID)
+		session, err = p.sessions.get(ctx, req.sessionAccount(), cursor.SessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -63,7 +66,10 @@ func (p *MeilisearchSearchProvider) searchCursorPage(ctx context.Context, req Ca
 			}
 			return p.fallbackSearch(ctx, req, "Meilisearch ranking unavailable before traversal")
 		}
-		sessionID, err = p.sessions.put(ctx, req.Access.UserID, *session)
+		if p.sessions == nil {
+			return nil, ErrSearchContinuationUnavailable
+		}
+		sessionID, err = p.sessions.put(ctx, req.sessionAccount(), *session)
 		if err != nil {
 			return nil, err
 		}
@@ -143,86 +149,111 @@ func (p *MeilisearchSearchProvider) visibleRankingBoundary(ctx context.Context, 
 	return position, nil
 }
 
-func (p *MeilisearchSearchProvider) createRankingSession(ctx context.Context, req CatalogSearchRequest, config string) (*searchRankingSession, error) {
-	if p.client == nil || p.stateRepo == nil || !p.indexCoversRequest(req.ItemTypes) {
-		return nil, ErrSearchProviderFallback
+// rankingIndex returns the active index, its compatibility, and its result
+// window when Meilisearch can rank a search now. ErrSearchProviderFallback
+// means ranking falls back to PostgreSQL; ErrSearchWindowUnsupported means the
+// index is configured with a window Silo cannot use.
+func (p *MeilisearchSearchProvider) rankingIndex(ctx context.Context) (SearchIndexState, catalogSearchIndexCompatibility, int, error) {
+	if p.client == nil || p.stateRepo == nil {
+		return SearchIndexState{}, 0, 0, ErrSearchProviderFallback
 	}
 	if _, blocked := p.circuitBlocked(time.Now()); blocked {
-		return nil, ErrSearchProviderFallback
+		return SearchIndexState{}, 0, 0, ErrSearchProviderFallback
 	}
 	state, _, err := p.indexState(ctx)
-	if err != nil || strings.TrimSpace(state.ActiveIndexUID) == "" {
-		return nil, ErrSearchProviderFallback
+	if err != nil {
+		return SearchIndexState{}, 0, 0, fmt.Errorf("%w: %w", ErrSearchProviderFallback, err)
+	}
+	if strings.TrimSpace(state.ActiveIndexUID) == "" {
+		return SearchIndexState{}, 0, 0, ErrSearchProviderFallback
 	}
 	compatibility := catalogSearchMeilisearchIndexCompatibility(state.SchemaVersion, p.config.Embedder, p.config.IndexTypes, p.config.SemanticEnabled, p.config.BinaryQuantized)
 	if compatibility == catalogSearchIndexIncompatible {
-		return nil, ErrSearchProviderFallback
+		return SearchIndexState{}, 0, 0, ErrSearchProviderFallback
 	}
 	settings, err := p.client.GetSettings(ctx, state.ActiveIndexUID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrSearchProviderFallback, err)
+		if p.shouldTripCircuit(err) {
+			p.tripCircuit(err)
+		}
+		return SearchIndexState{}, 0, 0, fmt.Errorf("%w: %w", ErrSearchProviderFallback, err)
 	}
 	window := settings.Pagination.MaxTotalHits
 	if window < 1 || window > meilisearchCandidateScanCap {
-		return nil, fmt.Errorf("%w: maxTotalHits must be between 1 and %d", ErrSearchWindowUnsupported, meilisearchCandidateScanCap)
+		return SearchIndexState{}, 0, 0, fmt.Errorf("%w: maxTotalHits must be between 1 and %d", ErrSearchWindowUnsupported, meilisearchCandidateScanCap)
 	}
-	request, fallback := p.buildMeilisearchSearchRequest(ctx, req)
-	if compatibility == catalogSearchIndexKeywordOnly {
-		request = p.buildMeilisearchKeywordSearchRequest(req)
-		fallback = "search index rebuild required; using Meilisearch keyword search"
+	return state, compatibility, window, nil
+}
+
+func (p *MeilisearchSearchProvider) createRankingSession(ctx context.Context, req CatalogSearchRequest, config string) (*searchRankingSession, error) {
+	if !p.indexCoversRequest(req.ItemTypes) {
+		return nil, ErrSearchProviderFallback
 	}
-	request.Offset, request.Limit = 0, window
-	var response meilisearchSearchResponse
-	if request.Hybrid != nil && searchRequestMixesEpisodeAndMedia(req.ItemTypes) && !p.isFederationUnsupported() {
-		response, err = p.client.FederatedSearch(ctx, p.buildFederatedSearchRequest(state.ActiveIndexUID, req, request, 0, window))
-		if err != nil && isMeilisearchFederationUnsupported(err) {
-			p.markFederationUnsupported()
-			request.Hybrid, request.Vector = nil, nil
-			fallback = "Meilisearch federation unsupported; using keyword search"
-			response, err = p.client.Search(ctx, state.ActiveIndexUID, request)
-		}
-	} else {
-		if request.Hybrid != nil && searchRequestMixesEpisodeAndMedia(req.ItemTypes) {
-			request.Hybrid, request.Vector = nil, nil
-			fallback = "Meilisearch federation unsupported; using keyword search"
-		}
-		response, err = p.client.Search(ctx, state.ActiveIndexUID, request)
-	}
-	if err != nil && request.Hybrid != nil {
-		request.Hybrid, request.Vector = nil, nil
-		fallback = "Meilisearch hybrid search failed; using keyword search"
-		response, err = p.client.Search(ctx, state.ActiveIndexUID, request)
-	}
+	state, compatibility, window, err := p.rankingIndex(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrSearchProviderFallback, err)
+		return nil, err
 	}
-	ids := make([]string, 0, len(response.Hits))
-	seen := make(map[string]struct{}, len(response.Hits))
-	for _, hit := range response.Hits {
-		id := strings.TrimSpace(hit.ContentID)
-		if id == "" {
-			continue
+	request, fallback := p.buildIndexSearchRequest(ctx, req, state, compatibility == catalogSearchIndexKeywordOnly)
+	request.Offset, request.Limit = 0, window
+	var ids []string
+	semanticUsed := false
+	if request.Hybrid != nil {
+		merged, hybridErr := p.hybridSearch(ctx, state.ActiveIndexUID, req, request, window)
+		if hybridErr == nil {
+			ids, semanticUsed = merged.IDs, merged.SemanticRanked > 0
+		} else {
+			p.warnHybridFallback(ctx, hybridErr)
+			request.Hybrid, request.Vector = nil, nil
+			fallback = "Meilisearch hybrid search failed; using keyword search"
 		}
-		if _, exists := seen[id]; exists {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
 	}
-	if len(response.Hits) > window {
-		return nil, ErrSearchWindowUnsupported
+	if request.Hybrid == nil {
+		ids, err = p.keywordRankingWindow(ctx, state.ActiveIndexUID, request, window)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ids, err = p.filterRankingWindow(ctx, req, ids)
 	if err != nil {
 		return nil, err
 	}
+	// A hybrid search whose meaning half matched nothing above the floor
+	// ranked by keyword alone, so it reports keyword without a fallback.
 	mode := searchModeKeyword
-	if request.Hybrid != nil {
+	if semanticUsed {
 		mode = searchModeHybrid
 	}
 	return &searchRankingSession{Scope: searchScopeDigest(req), Config: config, IDs: ids,
-		Mode: mode, SemanticUsed: request.Hybrid != nil, FallbackReason: fallback,
+		Mode: mode, SemanticUsed: semanticUsed, FallbackReason: fallback,
 		WindowLimit: window, ExpiresAt: time.Now().UTC().Add(searchSessionTTL)}, nil
+}
+
+// keywordRankingWindow returns the content IDs of a keyword search's ranking
+// window: the keyword and people queries combined (keywordRanking), or, while
+// no people query is sent, the one keyword query cut to the hits that match
+// as well as its first (keywordSearch). A failure falls back to PostgreSQL
+// and trips the circuit when Meilisearch itself is at fault.
+func (p *MeilisearchSearchProvider) keywordRankingWindow(ctx context.Context, indexUID string, request meilisearchSearchRequest, window int) ([]string, error) {
+	var ids []string
+	var fetched int
+	var err error
+	if _, withPeople := peopleSearchRequest(request); withPeople {
+		ids, fetched, err = p.keywordRanking(ctx, indexUID, request, window)
+	} else {
+		var page meilisearchKeywordPage
+		page, err = p.keywordSearch(ctx, indexUID, request, nil)
+		ids, fetched = meilisearchHitIDs(page.Kept), page.Fetched
+	}
+	if err != nil {
+		if p.shouldTripCircuit(err) {
+			p.tripCircuit(err)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrSearchProviderFallback, err)
+	}
+	if fetched > window {
+		return nil, ErrSearchWindowUnsupported
+	}
+	return ids, nil
 }
 
 // The source is the provider's bounded ranking window, never the full catalog.

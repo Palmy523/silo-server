@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,13 +32,20 @@ type WatchSyncPluginClient interface {
 	GetAccount(context.Context, *pluginv1.WatchSyncGetAccountRequest) (*pluginv1.WatchSyncGetAccountResponse, error)
 	ApplyEvents(context.Context, *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error)
 	ListRemoteState(context.Context, *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error)
+	ListCustomLists(context.Context, *pluginv1.WatchSyncCustomListServiceListCustomListsRequest) (*pluginv1.WatchSyncCustomListServiceListCustomListsResponse, error)
+	ListCustomListItems(context.Context, *pluginv1.WatchSyncCustomListServiceListCustomListItemsRequest) (*pluginv1.WatchSyncCustomListServiceListCustomListItemsResponse, error)
 }
 
 type WatchSyncPluginClientResolver func(context.Context, int, string) (WatchSyncPluginClient, error)
 type WatchSyncPluginConfigResolver func(context.Context, int) (*pluginv1.WatchSyncProviderConfig, error)
 
+// WatchSyncPluginConfigReady reports whether an installation has the global
+// config its manifest requires.
+type WatchSyncPluginConfigReady func(context.Context, int) (bool, error)
+
 type PluginCredentialRepository interface {
-	UpsertConnection(context.Context, Connection) (Connection, error)
+	GetConnectionByID(ctx context.Context, id string) (Connection, bool, error)
+	UpdateConnectionTokens(ctx context.Context, expected, updated Connection) (Connection, error)
 }
 
 type PluginProviderOptions struct {
@@ -48,7 +57,9 @@ type PluginProviderOptions struct {
 	ConnectionConfigSchema []*pluginv1.ConfigSchema
 	ResolveClient          WatchSyncPluginClientResolver
 	ResolveConfig          WatchSyncPluginConfigResolver
-	Repository             PluginCredentialRepository
+	// ConfigReady is optional; without it the plugin counts as configured.
+	ConfigReady WatchSyncPluginConfigReady
+	Repository  PluginCredentialRepository
 }
 
 type PluginProvider struct {
@@ -62,12 +73,15 @@ type PluginProvider struct {
 	supportedMedia         map[pluginv1.WatchSyncMediaType]struct{}
 	resolveClient          WatchSyncPluginClientResolver
 	resolveConfig          WatchSyncPluginConfigResolver
+	configReady            WatchSyncPluginConfigReady
 	repository             PluginCredentialRepository
+	now                    func() time.Time
 }
 
 const (
 	watchSyncUnsupportedMovieMediaMessage   = "watch sync plugin does not support movie media"
 	watchSyncUnsupportedEpisodeMediaMessage = "watch sync plugin does not support episode media"
+	watchSyncUnsupportedSeriesMediaMessage  = "watch sync plugin does not support series media"
 	watchSyncUnsupportedMediaMessage        = "watch sync plugin does not support this media type"
 	watchSyncJSONSchemaNumberType           = "number"
 	watchSyncJSONSchemaBooleanType          = "boolean"
@@ -111,7 +125,9 @@ func NewPluginProvider(options PluginProviderOptions) (*PluginProvider, error) {
 		supportedMedia:         supportedMedia,
 		resolveClient:          options.ResolveClient,
 		resolveConfig:          options.ResolveConfig,
+		configReady:            options.ConfigReady,
 		repository:             options.Repository,
+		now:                    time.Now,
 	}, nil
 }
 
@@ -150,6 +166,16 @@ func (p *PluginProvider) ConnectionConfigSchema() []hostplugins.ConfigSchemaView
 
 func (p *PluginProvider) usesHostPluginConfig() {}
 
+// CredentialsConfigured reports whether the plugin has the global config its
+// manifest requires, such as a provider app's client ID, so a profile can
+// connect.
+func (p *PluginProvider) CredentialsConfigured(ctx context.Context) (bool, error) {
+	if p.configReady == nil {
+		return true, nil
+	}
+	return p.configReady(ctx, p.installationID)
+}
+
 func (p *PluginProvider) authoritativeRefreshProvider() {}
 
 func (p *PluginProvider) ExportBatchSize() int {
@@ -161,10 +187,12 @@ func (p *PluginProvider) ExportBatchSize() int {
 
 func (p *PluginProvider) Capabilities() Capabilities {
 	return Capabilities{
-		ImportWatched:          p.descriptor.GetImportWatched(),
-		ImportProgress:         p.descriptor.GetImportProgress(),
-		ExportWatched:          p.descriptor.GetExportWatched(),
-		ExportUnwatched:        p.descriptor.GetExportUnwatched(),
+		ImportWatched:  p.descriptor.GetImportWatched(),
+		ImportProgress: p.descriptor.GetImportProgress(),
+		ExportWatched:  p.descriptor.GetExportWatched(),
+		// Mark unwatched keeps watch history, so Silo sends a provider no
+		// history removals whatever its descriptor offers.
+		ExportUnwatched:        false,
 		ImportFavorites:        p.descriptor.GetImportFavorites(),
 		ExportFavorites:        p.descriptor.GetExportFavorites(),
 		RemoveFavorites:        p.descriptor.GetRemoveFavorites(),
@@ -173,6 +201,9 @@ func (p *PluginProvider) Capabilities() Capabilities {
 		RemoveWatchlist:        p.descriptor.GetRemoveWatchlist(),
 		ProvidesWatchlistOrder: p.descriptor.GetProvidesWatchlistOrder(),
 		ScrobblePlayback:       p.descriptor.GetScrobblePlayback(),
+		ImportRatings:          p.descriptor.GetImportRatings(),
+		ExportRatings:          p.descriptor.GetExportRatings(),
+		SyncDropped:            p.descriptor.GetSyncDropped(),
 	}
 }
 
@@ -210,8 +241,9 @@ func (p *PluginProvider) ConnectWithAPIKeyConfig(
 		return TokenSet{}, ProviderAccount{}, watchSyncRPCError()
 	}
 	faultSecrets := append([]string{apiKey}, connectionSecrets...)
+	faultSecrets = append(faultSecrets, providerConfigSecretStrings(config)...)
 	if err := watchSyncFaultError(p.Key(), response.GetFault(), faultSecrets...); err != nil {
-		return TokenSet{}, ProviderAccount{}, err
+		return TokenSet{}, ProviderAccount{}, connectFaultError(err)
 	}
 	tokens, err := tokenSetFromProto(response.GetCredentials())
 	if err != nil {
@@ -310,9 +342,9 @@ func (p *PluginProvider) PollDeviceAuth(ctx context.Context, _ ServerConfig, ses
 		}
 		return TokenSet{}, deviceAuthorizationPendingError{session: updated}
 	case pluginv1.WatchSyncDeviceAuthorizationStatus_WATCH_SYNC_DEVICE_AUTHORIZATION_STATUS_DENIED:
-		return TokenSet{}, errors.New("watch sync plugin device authorization was denied")
+		return TokenSet{}, fmt.Errorf("watch sync plugin: %w", ErrDeviceAuthDenied)
 	case pluginv1.WatchSyncDeviceAuthorizationStatus_WATCH_SYNC_DEVICE_AUTHORIZATION_STATUS_EXPIRED:
-		return TokenSet{}, errors.New("watch sync plugin device authorization expired")
+		return TokenSet{}, fmt.Errorf("watch sync plugin: %w", ErrAuthSessionExpired)
 	case pluginv1.WatchSyncDeviceAuthorizationStatus_WATCH_SYNC_DEVICE_AUTHORIZATION_STATUS_AUTHORIZED:
 		return tokenSetFromProto(response.GetCredentials())
 	default:
@@ -441,6 +473,10 @@ func (p *PluginProvider) ExportHistory(ctx context.Context, _ ServerConfig, conn
 	if len(events) == 0 {
 		return result, nil
 	}
+	conn, err = p.latestCredentials(ctx, conn)
+	if err != nil {
+		return result, err
+	}
 	authContext, err := p.authenticatedContext(ctx, conn)
 	if err != nil {
 		return result, err
@@ -501,6 +537,11 @@ func (p *PluginProvider) ExportHistory(ctx context.Context, _ ServerConfig, conn
 	return result, rateLimited
 }
 
+// stopsEndedSessions marks plugins: a plugin may mirror live sessions, and
+// the plugin contract has no other signal that one ended. The service
+// exempts the first-party plugins that replaced Silo's built-ins.
+func (p *PluginProvider) stopsEndedSessions() {}
+
 func (p *PluginProvider) Start(ctx context.Context, _ ServerConfig, conn Connection, event ScrobbleEvent) error {
 	return p.applyScrobble(ctx, conn, event, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START)
 }
@@ -557,10 +598,62 @@ func (p *PluginProvider) authenticatedContext(ctx context.Context, conn Connecti
 		return nil, err
 	}
 	return &pluginv1.WatchSyncAuthenticatedContext{
-		CapabilityId:   p.capabilityID,
-		ProviderConfig: config,
-		Credentials:    credentialsFromConnection(conn),
+		CapabilityId:       p.capabilityID,
+		ProviderConfig:     config,
+		Credentials:        credentialsFromConnection(conn),
+		ConnectionSettings: encodedConnectionSettings(p.ConnectionSettings(), conn.ConnectionSettings),
 	}, nil
+}
+
+// ConnectionSettings returns the connection settings the plugin declares that
+// this server can show and store. A setting of a type the server does not
+// know is skipped, and the plugin uses its default for it.
+func (p *PluginProvider) ConnectionSettings() []ConnectionSetting {
+	var settings []ConnectionSetting
+	for _, declared := range p.descriptor.GetConnectionSettings() {
+		switch declared.GetType() {
+		case pluginv1.WatchSyncConnectionSettingType_WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN:
+			defaultValue, _ := declared.GetDefaultValue().AsInterface().(bool)
+			settings = append(settings, ConnectionSetting{
+				Key:         declared.GetKey(),
+				Label:       declared.GetLabel(),
+				Description: declared.GetDescription(),
+				Type:        ConnectionSettingTypeBoolean,
+				Default:     defaultValue,
+			})
+		}
+	}
+	return settings
+}
+
+// authenticatedContextSecrets lists every secret an RPC carried to the
+// plugin: its tokens, secret credential attributes, and secret config values,
+// such as a provider app's client secret. Text the plugin returns is scrubbed
+// of all of them.
+func authenticatedContextSecrets(authContext *pluginv1.WatchSyncAuthenticatedContext) []string {
+	credentials := authContext.GetCredentials()
+	secrets := []string{credentials.GetAccessToken(), credentials.GetRefreshToken()}
+	for _, value := range credentials.GetSecretAttributes() {
+		secrets = append(secrets, value)
+	}
+	return append(secrets, providerConfigSecretStrings(authContext.GetProviderConfig())...)
+}
+
+// providerConfigSecretStrings lists a provider config's secret values and,
+// for a value holding an encoded JSON object or array, every scalar inside
+// it: a field holding an object is stored encoded, and a plugin can quote one
+// of its members.
+func providerConfigSecretStrings(config *pluginv1.WatchSyncProviderConfig) []string {
+	var secrets []string
+	for _, value := range config.GetSecretValues() {
+		secrets = append(secrets, value)
+		trimmed := strings.TrimSpace(value)
+		var decoded any
+		if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Unmarshal([]byte(trimmed), &decoded) == nil {
+			secrets = append(secrets, connectionConfigSecretStrings(decoded)...)
+		}
+	}
+	return secrets
 }
 
 func (p *PluginProvider) providerConfig(ctx context.Context) (*pluginv1.WatchSyncProviderConfig, error) {
@@ -606,7 +699,10 @@ func (p *PluginProvider) connectionConfig(values ConnectionConfigValues) (*plugi
 		value, exists := values[schema.GetKey()]
 		if !exists {
 			if schema.GetRequired() {
-				return nil, nil, fmt.Errorf("watch sync connection config %q is required", schema.GetKey())
+				return nil, nil, sanitizedConnectionConfigError(
+					fmt.Errorf("watch sync connection config %q is required", schema.GetKey()),
+					secrets,
+				)
 			}
 			continue
 		}
@@ -686,11 +782,23 @@ func connectionConfigSecrets(schemas []*pluginv1.ConfigSchema, values Connection
 }
 
 func sanitizedConnectionConfigError(err error, secrets []string) error {
-	return errors.New(sanitizeWatchSyncMessage(
+	return InvalidConnectionInputError{Message: sanitizeWatchSyncMessage(
 		err.Error(),
 		"watch sync connection config is invalid",
 		secrets...,
-	))
+	)}
+}
+
+// connectFaultError classifies a plugin's fault answer to a connect. The
+// profile supplied the API key and connection config, so INVALID_REQUEST and
+// PERMANENT mean that input can't work and the plugin's safe message says why.
+func connectFaultError(err error) error {
+	var fault watchSyncProviderFaultError
+	if errors.As(err, &fault) && (fault.code == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST ||
+		fault.code == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT) {
+		return InvalidConnectionInputError{Message: fault.message}
+	}
+	return err
 }
 
 func connectionConfigSecretStrings(value any) []string {
@@ -1075,6 +1183,28 @@ func mergeWatchSyncProviderConfig(base, connection *pluginv1.WatchSyncProviderCo
 	return merged
 }
 
+// latestCredentials starts a plugin call from the credentials stored for
+// conn. A sync flow hands every call the connection it loaded at the start,
+// so after one call rotates the credentials, a later one would otherwise send
+// the old ones, and its own rotation could not be saved over the new ones.
+func (p *PluginProvider) latestCredentials(ctx context.Context, conn Connection) (Connection, error) {
+	if p.repository == nil || conn.ID == "" {
+		return conn, nil
+	}
+	stored, ok, err := p.repository.GetConnectionByID(ctx, conn.ID)
+	if err != nil {
+		return Connection{}, retryableProviderError{message: "watch sync plugin credentials could not be read"}
+	}
+	if !ok {
+		return Connection{}, retryableProviderError{message: "watch sync connection was removed during the sync", cause: ErrConnectionNotFound}
+	}
+	if stored.ProviderAccountID != conn.ProviderAccountID {
+		// Reconnected to another account: its credentials aren't this call's.
+		return conn, nil
+	}
+	return connectionWithTokens(conn, storedTokens(stored)), nil
+}
+
 func (p *PluginProvider) persistUpdatedCredentials(
 	ctx context.Context,
 	conn Connection,
@@ -1087,12 +1217,28 @@ func (p *PluginProvider) persistUpdatedCredentials(
 	if err != nil {
 		return Connection{}, err
 	}
-	conn = connectionWithTokens(conn, tokens)
-	persisted, err := p.repository.UpsertConnection(ctx, conn)
-	if err != nil {
+	updated := connectionWithTokens(conn, tokens)
+	if conn.ID == "" {
+		// Nothing is saved yet, so there is nothing to update.
+		return updated, nil
+	}
+	// Compare and set against the credentials this call started with: a
+	// disconnect, reconnect or token refresh made meanwhile is not undone.
+	persisted, err := p.repository.UpdateConnectionTokens(ctx, conn, updated)
+	switch {
+	case err == nil:
+		return persisted, nil
+	case errors.Is(err, ErrStaleConnection):
+		// The stored credentials changed during the call and win; this call
+		// finishes with the ones the plugin just handed back.
+		slog.WarnContext(ctx, "watch sync plugin rotated credentials that changed meanwhile; keeping the stored ones",
+			"component", "watchsync", "provider", conn.Provider, "connection_id", conn.ID)
+		return updated, nil
+	case errors.Is(err, ErrConnectionNotFound):
+		return Connection{}, retryableProviderError{message: "watch sync connection was removed during the plugin call", cause: ErrConnectionNotFound}
+	default:
 		return Connection{}, retryableProviderError{message: "watch sync plugin credential update could not be persisted"}
 	}
-	return persisted, nil
 }
 
 func watchEventFromLocalPlay(play LocalPlay, origin pluginv1.WatchSyncOrigin) *pluginv1.WatchSyncEvent {
@@ -1115,9 +1261,17 @@ func watchEventFromScrobble(event ScrobbleEvent, operation pluginv1.WatchSyncOpe
 	if operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE {
 		eventID += fmt.Sprintf(":%.3f", event.PositionSeconds)
 	}
+	// Silo decides whether a stop finishes the item: past its watched
+	// threshold or inside the end credits. A finished stop reaches providers
+	// as a play to the end, so one that judges completion from progress
+	// (Trakt records a play at 80%) records it too.
+	position := event.PositionSeconds
+	if operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP && event.Completed && event.DurationSeconds > 0 {
+		position = event.DurationSeconds
+	}
 	completion := 0.0
 	if event.DurationSeconds > 0 {
-		completion = event.PositionSeconds / event.DurationSeconds * 100
+		completion = position / event.DurationSeconds * 100
 	}
 	return &pluginv1.WatchSyncEvent{
 		EventId:           eventID,
@@ -1126,13 +1280,13 @@ func watchEventFromScrobble(event ScrobbleEvent, operation pluginv1.WatchSyncOpe
 		OccurredAt:        timestamppb.New(event.OccurredAt),
 		WatchHistoryId:    event.HistoryID,
 		PlaybackSessionId: event.PlaybackSessionID,
-		PositionSeconds:   event.PositionSeconds,
+		PositionSeconds:   position,
 		DurationSeconds:   event.DurationSeconds,
 		CompletionPercent: completion,
 		Completed:         event.Completed,
 		ProviderItemKey:   event.ProviderItemKey,
-		Media: mediaFromIdentity(event.MediaItemID, event.Kind, "", 0,
-			event.IMDbID, event.TMDBID, event.TVDBID, "", 0,
+		Media: mediaFromIdentity(event.MediaItemID, event.Kind, event.Title, event.Year,
+			event.IMDbID, event.TMDBID, event.TVDBID, event.SeriesTitle, event.SeriesYear,
 			event.SeriesIMDbID, event.SeriesTMDBID, event.SeriesTVDBID, event.SeasonNumber, event.EpisodeNumber),
 	}
 }
@@ -1152,12 +1306,41 @@ func mediaFromIdentity(mediaItemID, kind, title string, year int, imdbID, tmdbID
 	}
 }
 
+// SyncsRatingKind reports whether the plugin rates items of kind, from the
+// media types it supports. Without it, the host would send a movie-only plugin
+// every series rating on each sync and log the rejection.
+func (p *PluginProvider) SyncsRatingKind(kind string) bool {
+	return p.supportsMedia(watchSyncMediaType(kind))
+}
+
+// RatingExportRequiresWatched reports whether the plugin lists the media type
+// of kind in rating_export_requires_watched, meaning its SET_RATING also marks
+// the title watched upstream. Only movie and series ratings are synced.
+func (p *PluginProvider) RatingExportRequiresWatched(kind string) bool {
+	mediaType := watchSyncMediaType(kind)
+	if mediaType != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE &&
+		mediaType != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES {
+		return false
+	}
+	return slices.Contains(p.descriptor.GetRatingExportRequiresWatched(), mediaType)
+}
+
+// mediaFromLocalFavorite builds list and rating media. A series item carries
+// its own ids, so its SERIES media has them in external_ids and no series_*.
+func mediaFromLocalFavorite(item LocalFavorite) *pluginv1.WatchSyncMedia {
+	return mediaFromIdentity(item.MediaItemID, item.Kind, item.Title, item.Year,
+		item.IMDbID, item.TMDBID, item.TVDBID, "", 0,
+		item.SeriesIMDbID, item.SeriesTMDBID, item.SeriesTVDBID, 0, 0)
+}
+
 func watchSyncMediaType(kind string) pluginv1.WatchSyncMediaType {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case historyimport.KindMovie:
 		return pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
 	case historyimport.KindEpisode:
 		return pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
+	case historyimport.KindSeries:
+		return pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES
 	default:
 		return pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_UNSPECIFIED
 	}
@@ -1263,11 +1446,19 @@ func supportedWatchSyncMediaTypes(descriptor *pluginv1.WatchSyncProviderDescript
 	for _, mediaType := range media {
 		switch mediaType {
 		case pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE,
-			pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE:
+			pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
+			pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES:
 			supported[mediaType] = struct{}{}
-		default:
+		case pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_UNSPECIFIED:
 			return nil, fmt.Errorf("advertises unsupported media type %q", mediaType.String())
+		default:
+			// A media type added by a newer SDK is ignored rather than
+			// rejecting the plugin, so a plugin release that opts into a new
+			// type keeps its existing sync on servers that predate the type.
 		}
+	}
+	if len(supported) == 0 {
+		return nil, errors.New("advertises no media type this server supports")
 	}
 	return supported, nil
 }
@@ -1286,6 +1477,8 @@ func unsupportedWatchSyncMediaMessage(mediaType pluginv1.WatchSyncMediaType) str
 		return watchSyncUnsupportedMovieMediaMessage
 	case pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE:
 		return watchSyncUnsupportedEpisodeMediaMessage
+	case pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES:
+		return watchSyncUnsupportedSeriesMediaMessage
 	default:
 		return watchSyncUnsupportedMediaMessage
 	}
@@ -1300,10 +1493,17 @@ func safeApplyMessage(result *pluginv1.WatchSyncApplyResult, secrets ...string) 
 
 func sanitizeWatchSyncMessage(message string, fallback string, secrets ...string) string {
 	message = normalizeWatchSyncText(message)
+	// Longest first, so a secret that contains a shorter one is still
+	// redacted whole.
+	ordered := make([]string, 0, len(secrets))
 	for _, secret := range secrets {
 		if secret = normalizeWatchSyncText(secret); secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+			ordered = append(ordered, secret)
 		}
+	}
+	slices.SortFunc(ordered, func(a, b string) int { return len(b) - len(a) })
+	for _, secret := range ordered {
+		message = strings.ReplaceAll(message, secret, "[REDACTED]")
 	}
 	if message == "" {
 		return fallback

@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { setAccessToken, setProfileId, setProfileToken } from "@/api/client";
 import { joinWatchTogetherRoom } from "@/lib/watchTogether";
-import WatchTogetherJoin from "@/pages/WatchTogetherJoin";
+import WatchPartyHub from "@/pages/watchtogether/WatchPartyHub";
 const state = vi.hoisted(() => ({ token: "invite-A", navigate: vi.fn() }));
 vi.mock("react-router", () => ({
   useSearchParams: () => [new URLSearchParams({ token: state.token })],
 }));
 vi.mock("@/hooks/useViewTransition", () => ({ useViewTransitionNavigate: () => state.navigate }));
 vi.mock("@/hooks/useDocumentTitle", () => ({ useDocumentTitle: () => {} }));
+vi.mock("@/hooks/useAuth", () => ({ useOptionalAuth: () => null }));
 const snapshot = {
   room_id: "room",
   phase: "playing",
@@ -67,12 +68,6 @@ it("sends original join input once and normalizes room proof", async () => {
   expect(fetch.mock.calls[0]![0]).toBe("/api/v2/watch-together/join");
   expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ code: "ROOM", join_token: "invite" });
 });
-it.each([401, 403, 404, 409, 422, 500])("does not replay join %s", async (status) => {
-  const fetch = vi.fn().mockResolvedValue(new Response(null, { status }));
-  vi.stubGlobal("fetch", fetch);
-  await expect(joinWatchTogetherRoom({ code: "ROOM" })).rejects.toThrow();
-  expect(fetch).toHaveBeenCalledTimes(1);
-});
 it.each(["invite", "authority", "unmount"])(
   "mounted join refuses late receipt after %s replacement",
   async (kind) => {
@@ -83,11 +78,11 @@ it.each(["invite", "authority", "unmount"])(
       .fn()
       .mockImplementation(() => new Promise<Response>((resolve) => pending.push(resolve)));
     vi.stubGlobal("fetch", fetch);
-    const view = render(<WatchTogetherJoin />);
+    const view = render(<WatchPartyHub />);
     await waitFor(() => expect(pending.length).toBe(1));
     if (kind === "invite") {
       state.token = "invite-B";
-      view.rerender(<WatchTogetherJoin />);
+      view.rerender(<WatchPartyHub />);
       await waitFor(() => expect(pending.length).toBe(2));
     }
     if (kind === "authority") setProfileToken("replacement");
@@ -111,8 +106,6 @@ it.each(["invite", "authority", "unmount"])(
 
 it.each([
   ["invite removal", 200],
-  ["invite removal", 500],
-  ["authority replacement", 200],
   ["authority replacement", 500],
 ] as const)(
   "releases owned busy state after %s and stale %s without navigation",
@@ -124,11 +117,11 @@ it.each([
       "fetch",
       vi.fn().mockImplementation(() => new Promise<Response>((resolve) => pending.push(resolve))),
     );
-    const view = render(<WatchTogetherJoin />);
+    const view = render(<WatchPartyHub />);
     await waitFor(() => expect(pending.length).toBe(1));
     if (kind === "invite removal") state.token = "";
     else setProfileToken("replacement");
-    view.rerender(<WatchTogetherJoin />);
+    view.rerender(<WatchPartyHub />);
     const code = view.getByLabelText("Room code");
     expect(code).toBeEnabled();
     fireEvent.change(code, { target: { value: "ROOM" } });

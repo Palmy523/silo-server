@@ -10,6 +10,13 @@ const VIDEO_CODEC_MAP: Record<string, string> = {
   vp9: "vp09.00.10.08",
 };
 
+// Probes per bit depth for codecs whose higher-depth profile browsers often
+// refuse. Firefox and Safari decode H.264 High but not High 10, which a bare
+// "h264" claim would cover; Chromium decodes both.
+const VIDEO_BIT_DEPTH_PROBES: Record<string, Record<number, string>> = {
+  h264: { 8: "avc1.640028", 10: "avc1.6e0028" },
+};
+
 // Silo's native Dolby Vision remux recipe preserves the DOVI configuration
 // record under a dvh1 sample entry — the one Apple's HLS authoring spec calls
 // for, and the only one Safari answers "probably" for. Probe exactly that
@@ -50,6 +57,27 @@ const HDR10_PROGRESSIVE_CONFIGURATION = {
   },
 } satisfies MediaDecodingConfiguration;
 
+// The same shape at 60 fps. The HDR10 claim's frame-rate ceiling is the
+// fastest shape that decoded in real time, and the server refuses an HDR10
+// copy of anything faster, so a 24 fps-only probe sends every 25-60 fps HDR10
+// source to a tone-mapped transcode.
+const HDR10_PROGRESSIVE_60FPS_CONFIGURATION = {
+  ...HDR10_PROGRESSIVE_CONFIGURATION,
+  video: { ...HDR10_PROGRESSIVE_CONFIGURATION.video, framerate: 60 },
+} satisfies MediaDecodingConfiguration;
+
+/** A small SDR HEVC stream that any hardware HEVC decoder plays in real time. */
+const HEVC_REFERENCE_CONFIGURATION = {
+  type: "file",
+  video: {
+    contentType: 'video/mp4; codecs="hvc1.1.6.L90.90"',
+    width: 640,
+    height: 360,
+    bitrate: 1_000_000,
+    framerate: 24,
+  },
+} satisfies MediaDecodingConfiguration;
+
 const AUDIO_CODEC_MAP: Record<string, string[]> = {
   aac: ['audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="mp4a.40.2"'],
   mp3: ["audio/mpeg"],
@@ -77,12 +105,107 @@ const CONTAINER_MAP: Record<string, string[]> = {
   ogg: ["audio/ogg"],
 };
 
-export function detectMaxResolutionFromScreen(screenWidth: number, screenHeight: number): string {
-  const screenH = Math.max(screenHeight, screenWidth);
-  if (screenH >= 2160) return "2160p";
-  if (screenH >= 1440) return "1080p";
-  if (screenH >= 720) return "720p";
-  return "480p";
+/** The `max_resolution` reported until, or without, a Media Capabilities answer. */
+const UNPROBED_MAX_RESOLUTION = "2160p";
+
+/**
+ * How long a playback start waits for the decoder size probe. Starts already
+ * wait for the HDR10 probe; a slow size answer must not add more than this.
+ */
+const MAX_DECODE_RESOLUTION_WAIT_MS = 2_000;
+
+function mp4VideoConfiguration(
+  codec: string,
+  width: number,
+  height: number,
+  bitrate: number,
+): MediaDecodingConfiguration {
+  return {
+    type: "file",
+    video: { contentType: `video/mp4; codecs="${codec}"`, width, height, bitrate, framerate: 30 },
+  };
+}
+
+/**
+ * A 2160p30 query for each codec the server may direct play, each paired with
+ * a 720p30 stream of the same codec for the power-efficient exception in
+ * decodesInRealTime.
+ */
+const UHD_DECODE_PROBES = [
+  // H.264 High, levels 5.1 and 3.1.
+  { uhd: "avc1.640033", reference: "avc1.64001F" },
+  // HEVC Main, levels 5.0 and 3.1.
+  { uhd: "hvc1.1.6.L150.B0", reference: "hvc1.1.6.L93.B0" },
+  // VP9 profile 0, levels 5.1 and 3.1.
+  { uhd: "vp09.00.51.08", reference: "vp09.00.31.08" },
+  // AV1 Main, levels 5.0 and 3.1.
+  { uhd: "av01.0.12M.08", reference: "av01.0.05M.08" },
+].map(({ uhd, reference }) => ({
+  uhd: mp4VideoConfiguration(uhd, 3840, 2160, 20_000_000),
+  reference: mp4VideoConfiguration(reference, 1280, 720, 2_000_000),
+}));
+
+const H264_1080P_CONFIGURATION = mp4VideoConfiguration("avc1.640028", 1920, 1080, 10_000_000);
+
+/**
+ * Whether the browser decodes a configuration in real time.
+ *
+ * The answer has to be smooth, with one exception. iOS Safari answers
+ * `smooth: false` for every HEVC configuration, even a small SDR stream that
+ * any hardware decoder plays in real time, while `powerEfficient: true` shows
+ * its hardware decoder. Where the browser answers that way for the small
+ * same-codec reference stream too, its smooth flag says nothing, and a
+ * power-efficient decoder is trusted. Elsewhere `smooth: false` stands:
+ * Chromium, for one, derives it from frames dropped in earlier playback.
+ */
+async function decodesInRealTime(
+  configuration: MediaDecodingConfiguration,
+  reference: MediaDecodingConfiguration,
+): Promise<boolean> {
+  const result = await navigator.mediaCapabilities.decodingInfo(configuration);
+  if (!result.supported) return false;
+  if (result.smooth) return true;
+  if (!result.powerEfficient) return false;
+  const referenceResult = await navigator.mediaCapabilities.decodingInfo(reference);
+  return referenceResult.supported && !referenceResult.smooth && referenceResult.powerEfficient;
+}
+
+/**
+ * Finds the largest video size this browser decodes, for `max_resolution`.
+ *
+ * Auto quality treats `max_resolution` as a device limit and transcodes
+ * anything taller, so it describes the decoder, never the screen: the browser
+ * scales a 1080p picture into a 720p window itself. Web evidence is `declared`
+ * with flat codec lists, so this is the only size bound the web sends.
+ *
+ * One value bounds every codec, so the 4K queries cover H.264, HEVC, VP9 and
+ * AV1 in parallel, and a browser that decodes any of them in real time
+ * (decodesInRealTime) reports 2160p. The `file` type matches the media element
+ * loading a direct-play original. Only when all four fail does a browser that
+ * decodes 1080p H.264 get a 1080p cap. With no usable answer (the API is
+ * missing, the 1080p query throws, or the browser rejects H.264 even at
+ * 1080p, which says nothing about size) it reports 2160p: the codec lists
+ * still gate decoding, and the server's failure recovery replans a stream
+ * that will not play.
+ */
+export async function probeMaxDecodeResolution(): Promise<string> {
+  if (typeof navigator === "undefined" || !navigator.mediaCapabilities) {
+    return UNPROBED_MAX_RESOLUTION;
+  }
+
+  try {
+    // A query the browser rejects (some Safari versions throw on codec
+    // strings they cannot parse) means that codec does not decode, and must
+    // not hide the other codecs' answers.
+    const decodes4K = await Promise.allSettled(
+      UHD_DECODE_PROBES.map((probe) => decodesInRealTime(probe.uhd, probe.reference)),
+    );
+    if (decodes4K.some((answer) => answer.status === "fulfilled" && answer.value)) return "2160p";
+    const fhd = await navigator.mediaCapabilities.decodingInfo(H264_1080P_CONFIGURATION);
+    return fhd.supported ? "1080p" : UNPROBED_MAX_RESOLUTION;
+  } catch {
+    return UNPROBED_MAX_RESOLUTION;
+  }
 }
 
 /**
@@ -104,33 +227,82 @@ export function detectHDRFromMatchMedia(matchMediaFn: typeof matchMedia | undefi
  * Probes the exact HDR10 progressive shape produced by Silo's remux path.
  * Deliberately independent of the `dynamic-range` media query: that query
  * describes the active output, not the decoder, and browsers tone-map HDR
- * content onto SDR outputs.
+ * content onto SDR outputs. The shape has to decode in real time
+ * (decodesInRealTime), checked against a small SDR HEVC reference stream.
+ * Resolves to the highest frame rate that does (60 or 24), or 0 when neither
+ * does; the answer is the claim's `hdr10_max_frame_rate`.
  */
-export async function probeHDR10PlaybackSupport(): Promise<boolean> {
-  if (typeof navigator === "undefined" || !navigator.mediaCapabilities) return false;
-
-  try {
-    const result = await navigator.mediaCapabilities.decodingInfo(HDR10_PROGRESSIVE_CONFIGURATION);
-    return result.supported && result.smooth;
-  } catch {
-    return false;
+export async function probeHDR10PlaybackSupport(): Promise<number> {
+  if (typeof navigator === "undefined" || !navigator.mediaCapabilities) {
+    initialHDR10Answer = 0;
+    return 0;
   }
+
+  const decodes = (configuration: MediaDecodingConfiguration) =>
+    decodesInRealTime(configuration, HEVC_REFERENCE_CONFIGURATION).catch(() => false);
+  if (!(await decodes(HDR10_PROGRESSIVE_CONFIGURATION))) {
+    initialHDR10Answer = 0;
+    return 0;
+  }
+  const rate = (await decodes(HDR10_PROGRESSIVE_60FPS_CONFIGURATION)) ? 60 : 24;
+  initialHDR10Answer = rate;
+  return rate;
 }
 
-let initialHDR10Probe: Promise<boolean> | null = null;
+let initialHDR10Probe: Promise<number> | null = null;
+let initialHDR10Answer: number | null = null;
+let maxDecodeResolutionProbe: Promise<string> | null = null;
+let maxDecodeResolutionAnswer: string | null = null;
 
 /**
- * Starts the expensive Media Capabilities query once for the lifetime of the
+ * The decoder's size limit does not change with the output route, so unlike
+ * the HDR10 probe it runs once for the lifetime of the app.
+ */
+function startMaxDecodeResolutionProbe(): Promise<string> {
+  maxDecodeResolutionProbe ??= probeMaxDecodeResolution().then((resolution) => {
+    maxDecodeResolutionAnswer = resolution;
+    return resolution;
+  });
+  return maxDecodeResolutionProbe;
+}
+
+/**
+ * The size probe's answer, or 2160p if it has not answered within
+ * MAX_DECODE_RESOLUTION_WAIT_MS. Once the probe has answered, even late, its
+ * answer is used without waiting, so an output-change refresh settles as
+ * soon as its HDR10 re-probe does.
+ */
+function maxDecodeResolutionWithDeadline(): Promise<string> {
+  const probe = startMaxDecodeResolutionProbe();
+  if (maxDecodeResolutionAnswer !== null) return Promise.resolve(maxDecodeResolutionAnswer);
+  return new Promise((resolve) => {
+    const deadline = setTimeout(
+      () => resolve(UNPROBED_MAX_RESOLUTION),
+      MAX_DECODE_RESOLUTION_WAIT_MS,
+    );
+    void probe.then((resolution) => {
+      clearTimeout(deadline);
+      resolve(resolution);
+    });
+  });
+}
+
+/**
+ * Starts the expensive Media Capabilities queries once for the lifetime of the
  * app. The shell calls this before playback is requested so opening a video
  * does not have to wait several seconds for the browser's first decoder probe.
  */
-export function prewarmCodecDetection(): Promise<boolean> {
+export function prewarmCodecDetection(): Promise<number> {
+  void startMaxDecodeResolutionProbe();
   initialHDR10Probe ??= probeHDR10PlaybackSupport();
   return initialHDR10Probe;
 }
 
 export function resetCodecDetectionForTests(): void {
   initialHDR10Probe = null;
+  initialHDR10Answer = null;
+  maxDecodeResolutionProbe = null;
+  maxDecodeResolutionAnswer = null;
 }
 
 function testMediaType(mime: string): boolean {
@@ -170,9 +342,10 @@ function testMediaElementType(mime: string): boolean {
  * Every answer here comes from `MediaSource.isTypeSupported(...)` or
  * `HTMLMediaElement.canPlayType(...)`, which is why the v3 capability block
  * built from this probe is `declared` evidence and never claims hardware decode
- * detail it cannot observe. The screen-derived resolution and the HDR media
- * queries are hints about the *output*, not the decoder, and the server treats
- * them as such.
+ * detail it cannot observe. The HDR media queries are hints about the
+ * *output*, not the decoder, and the server treats them as such.
+ * `maxResolution` starts at 2160p until useCodecDetection joins the
+ * asynchronous decoder probe (see probeMaxDecodeResolution).
  */
 export function probeWebCapabilities(): WebCapabilityProbe {
   const codecsVideo: string[] = [];
@@ -202,6 +375,14 @@ export function probeWebCapabilities(): WebCapabilityProbe {
     }
   }
 
+  const videoBitDepths: Record<string, number[]> = {};
+  for (const [name, probes] of Object.entries(VIDEO_BIT_DEPTH_PROBES)) {
+    if (!codecsVideo.includes(name)) continue;
+    videoBitDepths[name] = Object.entries(probes)
+      .filter(([, codec]) => testMediaType(`video/mp4; codecs="${codec}"`))
+      .map(([depth]) => Number(depth));
+  }
+
   // Test audio codecs.
   for (const [name, mimeTypes] of Object.entries(AUDIO_CODEC_MAP)) {
     if (mimeTypes.some(testMediaType)) {
@@ -215,20 +396,6 @@ export function probeWebCapabilities(): WebCapabilityProbe {
       progressiveCodecsAudio.push(name);
     }
   }
-
-  // `screen` reports logical CSS pixels; a 2160p-class panel on a 2x display
-  // measures 1080p without the device pixel ratio applied.
-  const pixelRatio =
-    typeof window !== "undefined" &&
-    typeof window.devicePixelRatio === "number" &&
-    Number.isFinite(window.devicePixelRatio) &&
-    window.devicePixelRatio > 0
-      ? window.devicePixelRatio
-      : 1;
-  const maxResolution =
-    typeof screen !== "undefined"
-      ? detectMaxResolutionFromScreen(screen.width * pixelRatio, screen.height * pixelRatio)
-      : "1080p";
 
   // HDR detection (best effort). Wrap matchMedia so it keeps its Window
   // receiver — invoking a detached reference throws in some browsers.
@@ -275,9 +442,10 @@ export function probeWebCapabilities(): WebCapabilityProbe {
     containers,
     codecsVideo,
     progressiveCodecsVideo,
+    videoBitDepths,
     codecsAudio,
     progressiveCodecsAudio,
-    maxResolution,
+    maxResolution: UNPROBED_MAX_RESOLUTION,
     hdr,
     hdrDetails,
     hls: hlsSupport.supported,
@@ -295,11 +463,45 @@ export interface SettledWebCapabilityProbe extends WebCapabilityProbe {
   settled: boolean;
 }
 
+function applySettledProbeAnswers(
+  base: WebCapabilityProbe,
+  hdr10MaxFrameRate: number,
+  maxResolution: string,
+): SettledWebCapabilityProbe {
+  return {
+    ...base,
+    settled: true,
+    maxResolution,
+    // The exact HDR10 query proves the HEVC Main10 base codec for the
+    // progressive MP4 route even when the separate generic HEVC probe was
+    // rejected. Keep that evidence scoped away from original and HLS.
+    progressiveCodecsVideo:
+      !hdr10MaxFrameRate || base.progressiveCodecsVideo.includes("hevc")
+        ? base.progressiveCodecsVideo
+        : [...base.progressiveCodecsVideo, "hevc"],
+    hdrDetails: {
+      ...base.hdrDetails,
+      ...(hdr10MaxFrameRate
+        ? {
+            hdr10: true,
+            hdr10_max_width: 3840,
+            hdr10_max_height: 2160,
+            hdr10_max_frame_rate: hdr10MaxFrameRate,
+            hdr10_max_bitrate_kbps: 80_000,
+          }
+        : {}),
+    },
+  };
+}
+
 export function useCodecDetection(): SettledWebCapabilityProbe {
-  const [capabilities, setCapabilities] = useState<SettledWebCapabilityProbe>(() => ({
-    ...probeWebCapabilities(),
-    settled: false,
-  }));
+  const [capabilities, setCapabilities] = useState<SettledWebCapabilityProbe>(() => {
+    const base = probeWebCapabilities();
+    if (initialHDR10Answer !== null && maxDecodeResolutionAnswer !== null) {
+      return applySettledProbeAnswers(base, initialHDR10Answer, maxDecodeResolutionAnswer);
+    }
+    return { ...base, settled: false };
+  });
 
   useEffect(() => {
     let disposed = false;
@@ -308,40 +510,38 @@ export function useCodecDetection(): SettledWebCapabilityProbe {
       typeof matchMedia === "undefined"
         ? []
         : [matchMedia("(dynamic-range: high)"), matchMedia("(video-dynamic-range: high)")];
-    const refresh = (hdr10Probe: Promise<boolean>) => {
+    const refresh = (hdr10Probe: Promise<number>, forceReset = true) => {
       const generation = ++probeGeneration;
-      const next = probeWebCapabilities();
-      setCapabilities({ ...next, settled: false });
+      if (forceReset) {
+        const next = probeWebCapabilities();
+        setCapabilities({ ...next, settled: false });
+      }
 
-      void hdr10Probe.then((hdr10) => {
+      const probes = Promise.all([hdr10Probe, maxDecodeResolutionWithDeadline()]);
+      void probes.then(([hdr10MaxFrameRate, maxResolution]) => {
         if (disposed || generation !== probeGeneration) return;
-        setCapabilities((current) => ({
-          ...current,
-          settled: true,
-          // The exact HDR10 query proves the HEVC Main10 base codec for the
-          // progressive MP4 route even when the separate generic HEVC probe was
-          // rejected. Keep that evidence scoped away from original and HLS.
-          progressiveCodecsVideo:
-            !hdr10 || current.progressiveCodecsVideo.includes("hevc")
-              ? current.progressiveCodecsVideo
-              : [...current.progressiveCodecsVideo, "hevc"],
-          hdrDetails: {
-            ...current.hdrDetails,
-            ...(hdr10
-              ? {
-                  hdr10: true,
-                  hdr10_max_width: 3840,
-                  hdr10_max_height: 2160,
-                  hdr10_max_frame_rate: 24,
-                  hdr10_max_bitrate_kbps: 80_000,
-                }
-              : {}),
-          },
-        }));
+        setCapabilities((current) =>
+          applySettledProbeAnswers(current, hdr10MaxFrameRate, maxResolution),
+        );
       });
     };
-    refresh(prewarmCodecDetection());
-    const refreshForOutputChange = () => refresh(probeHDR10PlaybackSupport());
+    // When prewarming has already settled both async probes before mount,
+    // avoid resetting `settled` back to false (which would stall start).
+    const hdr10Answer = initialHDR10Answer;
+    const resolutionAnswer = maxDecodeResolutionAnswer;
+    if (hdr10Answer === null || resolutionAnswer === null) {
+      refresh(prewarmCodecDetection(), false);
+    } else {
+      // The answers can land after the state initializer ran but before this
+      // effect, which leaves the state unsettled with nothing left to settle
+      // it; playback start waits on `settled`.
+      setCapabilities((current) =>
+        current.settled
+          ? current
+          : applySettledProbeAnswers(current, hdr10Answer, resolutionAnswer),
+      );
+    }
+    const refreshForOutputChange = () => refresh(probeHDR10PlaybackSupport(), true);
     for (const query of queries) {
       if (typeof query.addEventListener === "function")
         query.addEventListener("change", refreshForOutputChange);

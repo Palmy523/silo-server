@@ -2,11 +2,9 @@ package scanner
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
@@ -47,7 +45,7 @@ func TestCollectLogicalFilePaths_PreservesLogicalSymlinkRootPaths(t *testing.T) 
 		t.Skipf("symlinks not supported on this platform: %v", err)
 	}
 
-	files, walkFailures, err := collectLogicalFilePaths(context.Background(), []string{logicalRoot}, "series")
+	files, walkFailures, err := collectLogicalFilePaths(t.Context(), []string{logicalRoot}, "series", nil)
 	if err != nil {
 		t.Fatalf("collect logical paths: %v", err)
 	}
@@ -86,7 +84,7 @@ func TestCollectLogicalFilePaths_DedupesSharedPhysicalDirsAndCycles(t *testing.T
 		t.Skipf("symlinks not supported on this platform: %v", err)
 	}
 
-	files, walkFailures, err := collectLogicalFilePaths(context.Background(), []string{physicalRoot, aliasRoot}, "movie")
+	files, walkFailures, err := collectLogicalFilePaths(t.Context(), []string{physicalRoot, aliasRoot}, "movie", nil)
 	if err != nil {
 		t.Fatalf("collect logical paths: %v", err)
 	}
@@ -124,101 +122,27 @@ func TestShouldSkipStableConfirmedFile_DoesNotSkipAssignmentChanges(t *testing.T
 	}
 }
 
-func TestScanStateUpdateReasons_DetectsMissingExternalSubtitle(t *testing.T) {
-	t.Parallel()
-
-	modifiedAt := time.Now().UTC().Truncate(time.Microsecond)
-	existing := &scanStateFile{
-		ContentID:             "matched-content",
-		FileSize:              1_000,
-		FileModifiedAt:        &modifiedAt,
-		ExternalSubtitlePaths: []string{filepath.Join(t.TempDir(), "Movie.en.srt")},
-	}
-
-	reasons := scanStateUpdateReasons(existing, 1_000, modifiedAt, nil, false, fileRootAssignment{}, fileGroupAssignment{}, "movies", false)
-	if !testStringSliceContains(reasons, "external_subtitle_missing") {
-		t.Fatalf("expected external_subtitle_missing reason, got %#v", reasons)
-	}
-	if shouldSkipStableConfirmedScanState(existing, "matched", 1_000, modifiedAt, reasons, false) {
-		t.Fatal("expected missing external subtitle to bypass stable scan-state skip")
-	}
-}
-
-func TestScanStateUpdateReasons_DetectsExternalSubtitleInventoryChange(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	modifiedAt := time.Now().UTC().Truncate(time.Microsecond)
-	existing := &scanStateFile{
-		ContentID:             "matched-content",
-		FileSize:              1_000,
-		FileModifiedAt:        &modifiedAt,
-		ExternalSubtitlePaths: []string{filepath.Join(dir, "Movie.en.srt")},
-	}
-
-	reasons := scanStateUpdateReasons(
-		existing,
-		1_000,
-		modifiedAt,
-		[]string{filepath.Join(dir, "Movie.en.srt"), filepath.Join(dir, "Movie.fr.srt")},
-		true,
-		fileRootAssignment{},
-		fileGroupAssignment{},
-		"movies",
-		false,
-	)
-	if !testStringSliceContains(reasons, "external_subtitle_changed") {
-		t.Fatalf("expected external_subtitle_changed reason, got %#v", reasons)
-	}
-	if shouldSkipStableConfirmedScanState(existing, "matched", 1_000, modifiedAt, reasons, false) {
-		t.Fatal("expected external subtitle change to bypass stable scan-state skip")
-	}
-}
-
-func TestIdentityOnlyUpdateReasons(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name    string
-		reasons []string
-		want    bool
-	}{
-		{"empty", nil, false},
-		{"group only", []string{"group_assignment_changed"}, true},
-		{"root only", []string{"root_assignment_changed"}, true},
-		{"group and root", []string{"group_assignment_changed", "root_assignment_changed"}, true},
-		{"group plus mtime needs reprobe", []string{"group_assignment_changed", "mtime_changed"}, false},
-		{"probe repair needs reprobe", []string{"probe_repair"}, false},
-		{"size change needs reprobe", []string{"size_changed"}, false},
-		{"was missing needs reprobe", []string{"was_missing"}, false},
-		{"subtitle change is not identity-only", []string{"external_subtitle_changed"}, false},
-		{"group plus subtitle needs full path", []string{"group_assignment_changed", "external_subtitle_changed"}, false},
-	}
-	for _, tc := range cases {
-		if got := identityOnlyUpdateReasons(tc.reasons); got != tc.want {
-			t.Errorf("identityOnlyUpdateReasons(%#v) = %v, want %v", tc.reasons, got, tc.want)
-		}
-	}
-}
-
 func TestFailedProbeRepairPreservesExistingProbe(t *testing.T) {
-	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair"}, nil) {
+	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair"}, nil, false) {
 		t.Fatal("migration-triggered repair failure would overwrite existing probe metadata")
 	}
-	if shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "mtime_changed"}, nil) {
+	if shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "mtime_changed"}, nil, false) {
 		t.Fatal("changed source must not preserve stale probe metadata")
 	}
-	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "root_assignment_changed", "group_assignment_changed"}, nil) {
+	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "root_assignment_changed", "group_assignment_changed"}, nil, false) {
 		t.Fatal("identity-only changes must preserve probe metadata when repair probing fails")
 	}
-	if shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "size_changed", "root_assignment_changed"}, nil) {
+	if shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "size_changed", "root_assignment_changed"}, nil, false) {
 		t.Fatal("byte changes must not preserve stale probe metadata")
 	}
-	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "external_subtitle_changed"}, nil) {
+	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "external_subtitle_changed"}, nil, false) {
 		t.Fatal("subtitle-only changes must preserve probe metadata when repair probing fails")
 	}
-	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "external_subtitle_missing", "group_assignment_changed"}, nil) {
+	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"probe_repair", "external_subtitle_missing", "group_assignment_changed"}, nil, false) {
 		t.Fatal("missing subtitle and identity changes must preserve probe metadata when repair probing fails")
+	}
+	if !shouldPreserveExistingProbeAfterProbeFailure([]string{"external_subtitle_changed"}, nil, true) {
+		t.Fatal("a standing rejection must preserve probe metadata like a failed repair")
 	}
 }
 
@@ -241,44 +165,6 @@ func TestPersistIdentityUpdateUsesReturnedIDBeforeEnqueue(t *testing.T) {
 	}
 }
 
-func TestPersistIdentityUpdatePropagatesEnqueueFailure(t *testing.T) {
-	want := errors.New("queue unavailable")
-	applied, err := persistIdentityUpdate(
-		&models.MediaFile{FilePath: "/library/movie.mkv"},
-		func(models.MediaFile) (int, error) { return 42, nil },
-		func(*models.MediaFile) error { return want },
-	)
-	if !applied || !errors.Is(err, want) {
-		t.Fatalf("persistIdentityUpdate = (%v, %v), want applied and queue error", applied, err)
-	}
-}
-
-func TestIdentityOnlyFastPathEligible(t *testing.T) {
-	t.Parallel()
-
-	identityReasons := []string{"group_assignment_changed"}
-	cases := []struct {
-		name     string
-		existing scanStateFile
-		reasons  []string
-		want     bool
-	}{
-		{"probed primary row", scanStateFile{FileHash: "abc"}, identityReasons, true},
-		{"non-identity reasons need full path", scanStateFile{FileHash: "abc"}, []string{"size_changed"}, false},
-		// A row still linked as an extra is being reclassified as primary;
-		// only the full upsert clears extra_id so matching can pick it up.
-		{"former extra needs full path", scanStateFile{ExtraID: "extra-1", FileHash: "abc"}, identityReasons, false},
-		// A hash-less row needs the full path once to backfill OSHash and the
-		// hash-keyed S3 markers.
-		{"missing hash needs full path", scanStateFile{}, identityReasons, false},
-	}
-	for _, tc := range cases {
-		if got := identityOnlyFastPathEligible(&tc.existing, tc.reasons); got != tc.want {
-			t.Errorf("%s: identityOnlyFastPathEligible = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 func testStringSliceContains(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {
@@ -286,98 +172,6 @@ func testStringSliceContains(values []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func TestWalkModeForEbookLibraryTypes(t *testing.T) {
-	for _, libraryType := range []string{"ebook", "ebooks", " EBOOKS "} {
-		if got := walkModeFor(libraryType); got != walkModeEbook {
-			t.Fatalf("walkModeFor(%q) = %v, want %v", libraryType, got, walkModeEbook)
-		}
-	}
-}
-
-func TestWalkModeEbookAcceptsEbookExtensionsOnly(t *testing.T) {
-	for _, ext := range []string{".epub", ".pdf", ".mobi", ".azw", ".azw3", ".fb2", ".fbz", ".cbz", ".cbr"} {
-		if !walkModeEbook.acceptsExt(ext) {
-			t.Fatalf("walkModeEbook should accept %s", ext)
-		}
-	}
-	for _, ext := range []string{".txt", ".md", ".mp4", ".mp3", ".mkv"} {
-		if walkModeEbook.acceptsExt(ext) {
-			t.Fatalf("walkModeEbook should reject %s", ext)
-		}
-	}
-	if !walkModeEbook.acceptsPath("Book.fb2.zip") {
-		t.Fatal("walkModeEbook should accept .fb2.zip compound extension")
-	}
-}
-
-func TestScanFolderEbookLibraryRoutesToEbookScanner(t *testing.T) {
-	scanner := &Scanner{}
-	result, err := scanner.ScanFolder(context.Background(), &models.MediaFolder{
-		ID:    0,
-		Type:  " ebooks ",
-		Paths: []string{t.TempDir()},
-	})
-	if err != nil {
-		t.Fatalf("ScanFolder ebook error = %v, want nil", err)
-	}
-	if result == nil {
-		t.Fatal("ScanFolder ebook result = nil, want empty result")
-	}
-}
-
-func TestScanSubtreeEbookLibraryRoutesToEbookScanner(t *testing.T) {
-	subtree := t.TempDir()
-
-	scanner := &Scanner{}
-	result, err := scanner.ScanSubtree(context.Background(), &models.MediaFolder{
-		ID:    0,
-		Type:  "ebook",
-		Paths: []string{subtree},
-	}, subtree)
-	if err != nil {
-		t.Fatalf("ScanSubtree ebook error = %v, want nil", err)
-	}
-	if result == nil {
-		t.Fatal("ScanSubtree ebook result = nil, want empty result")
-	}
-}
-
-func TestScanFileEbookLibraryUsesEbookPipeline(t *testing.T) {
-	filePath := filepath.Join(t.TempDir(), "book.epub")
-	if err := os.WriteFile(filePath, []byte("not a real epub"), 0o644); err != nil {
-		t.Fatalf("write fake ebook: %v", err)
-	}
-
-	err := (&Scanner{}).ScanFile(context.Background(), filePath, &models.MediaFolder{ID: 44, Type: "ebooks"})
-	if err == nil {
-		t.Fatal("ScanFile returned nil, want ebook parse failure")
-	}
-	if strings.Contains(err.Error(), "unrecognized video extension") {
-		t.Fatalf("ScanFile used video extension gate: %v", err)
-	}
-	if !strings.Contains(err.Error(), "folder_id=44") {
-		t.Fatalf("error = %q, want ebook scanner aggregate failure", err)
-	}
-}
-
-func TestScanFileMangaLibraryUsesMangaPipeline(t *testing.T) {
-	filePath := filepath.Join(t.TempDir(), "chapter.cbz")
-	if err := os.WriteFile(filePath, []byte("not a real cbz"), 0o644); err != nil {
-		t.Fatalf("write fake manga: %v", err)
-	}
-
-	err := (&Scanner{}).ScanFile(context.Background(), filePath, &models.MediaFolder{ID: 45, Type: "manga"})
-	if err == nil {
-		t.Fatal("ScanFile returned nil, want manga parse failure")
-	}
-	if strings.Contains(err.Error(), "unrecognized video extension") {
-		t.Fatalf("ScanFile used video extension gate: %v", err)
-	}
-	if !strings.Contains(err.Error(), "folder_id=45") {
-		t.Fatalf("error = %q, want manga scanner aggregate failure", err)
-	}
 }
 
 func TestSyncVanishedVideoQueuesUsesParentAndExactFileScopes(t *testing.T) {

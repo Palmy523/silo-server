@@ -1,17 +1,11 @@
 # Scan API
 
 > **API lifecycle:** this documents the stable `/api/v2` native contract, which locks with Silo
-> 1.0. The frozen alpha `/api/v1` scan routes are summarized in [Bridge note](#bridge-note) and
-> are retired after the pre-1.0 bridge window. See
-> [the native API contract](architecture/api-contract.md).
+> 1.0. See [the native API contract](architecture/api-contract.md).
 
 Silo's scan API lets external tools trigger media library scans on demand. Use it to integrate
 with download managers like Sonarr and Radarr, or with relay tools like Autoscan that notify your
 server when new media arrives.
-
-This page is the integration guide. The contract itself — authority, retry safety, and what an
-accepted scan does and does not promise — is in
-[the scan control API](scan-control-api.md).
 
 ## Prerequisites
 
@@ -22,7 +16,8 @@ accepted scan does and does not promise — is in
 
 ## Authentication
 
-Every scan operation requires an acting administrator, authenticated with either a **JWT access
+Every scan operation requires an acting administrator, with the same acting-administrator and
+profile-verification gates as library administration. Authenticate with either a **JWT access
 token** or an **API key** in the `Authorization` header:
 
 ```
@@ -68,7 +63,8 @@ POST /api/v2/scan
 ```
 
 Accepts a library ID, a filesystem path, or both. The server picks the scan mode and runs the
-scan asynchronously.
+scan asynchronously, through the same target resolution, dispatch, and cancellation as the
+administration UI's scans; this operation adds no scheduler of its own.
 
 | Field        | Type   | Required | Description |
 | ------------ | ------ | -------- | ----------- |
@@ -84,12 +80,28 @@ scan asynchronously.
 | `library_id` only | — | `library` | Full scan of all paths in the library. |
 | `path` equals a library root | directory | `library` | Full scan of that library. |
 | `path` is a subdirectory within a library | directory | `subtree` | Scans only that directory and its descendants. |
-| `path` is a media file | file | `file` | Scans only that single file. |
+| `path` is a video file inside a subdirectory | file | `subtree` | Scans the file's directory and its descendants. |
+| `path` is a video file whose directory no longer exists | file | `file` | Reconciles only that single file. |
+| `path` is a video file directly under a library root | file | `file` | Scans only that single file. |
+| `path` is an audiobook, ebook, or manga file | file | `file` | Scans only that single file. |
 
 When only `path` is provided, the server resolves which library owns that path. When both are
-provided, the server verifies the path belongs to the named library. A single-file scan is
-rejected when the file's extension is not a media extension for the library's kind; matching is
+provided, the server verifies the path belongs to the named library. A file path is rejected when
+the file's extension is not a media extension for the library's kind; matching is
 case-insensitive.
+
+A video file path widens to its directory because a release rarely changes one file in isolation:
+an upgrade deletes the replaced version and rewrites sidecars (`.nfo`, posters, subtitles), and
+change publishers batch per directory, so not every event reaches the caller. Scanning the
+directory reconciles all of it. The widening stops at the library root so a flat library never
+turns one file event into a full library scan, and it only happens when the directory still exists:
+a video reported from a directory that has already been removed keeps the exact-file scan, since
+a scan of a missing directory cannot see anything. A directory that exists but cannot be inspected
+is rejected with `400`. The response `mode` reports the scan that actually ran.
+
+A request for a scope that is already being scanned is coalesced into that run. If the run had
+already started, one follow-up scan of the same scope is queued when it finishes, so a file that
+landed after the running scan walked the directory is still picked up.
 
 #### Response
 
@@ -105,14 +117,17 @@ case-insensitive.
 
 `mode` is `library`, `subtree`, or `file`.
 
-`202` means the request was validated and dispatched to the durable queue, or to the
-process-local ingester when no queue is configured. It is not a completion, a durable command
-identity, or a replay receipt, and it does not promise that process-local execution survives a
-restart. A conflicting scan that is already running for the same library is deduplicated (see
-[Deduplication](#deduplication)) and still answers `202`.
+`202` means the request was validated and dispatched to the durable queue (or, in a server built
+without a database, such as some tests, to the process-local ingester). It is not a completion, a
+durable command identity, or a replay receipt, and it does not promise that process-local
+execution survives a restart. A request that overlaps a scan already running for the same library
+still answers `202`; it is coalesced or waits its turn (see [Deduplication](#deduplication)).
 
 This operation is **non-retryable**. Do not replay it automatically after an uncertain response;
-observe the library's scan state and make a new explicit decision.
+observe the library's scan state and make a new explicit decision. The web client's library page,
+dashboard widget, and autoscan activity view call it, and the cancel operation, with mutation and
+authentication retries off, and capture the selected library and administrator/profile authority
+at submission; a result that arrives after that authority was replaced shows nothing.
 
 #### Errors
 
@@ -121,7 +136,7 @@ Errors are RFC 9457 problem documents. The trailing segment of `type` is the sta
 | Status | Problem code             | Cause |
 | ------ | ------------------------ | ----- |
 | 400    | `malformed_request`      | Malformed JSON body, or a target the resolver rejects: neither `library_id` nor `path` supplied, a path outside the library's roots, a missing or uninspectable path, a path that is neither file nor directory, a permission-denied path, an ambiguous path matching several libraries, or an unsupported media extension. |
-| 401    | `authentication_required` / `invalid_token` / `session_expired` | Missing, unreadable, or expired credential. |
+| 401    | `authentication_required` / `invalid_token` / `session_expired` / `token_refresh_required` | Missing, unreadable, or expired credential, or an access token to refresh after a role change. |
 | 403    | `permission_denied`      | The caller is not an acting administrator. The demo-mode guard also answers here; it exempts acting administrators. |
 | 403    | `profile_verification_required` | A PIN-protected profile without `X-Profile-Token`. |
 | 404    | `not_found`              | The library ID does not exist. |
@@ -151,10 +166,16 @@ Cancels the library's currently queued and local scans.
 }
 ```
 
-`cancelled` preserves the queue and local-ingester result. It does not assert that every cluster
-worker has stopped or that cleanup has finished. This operation is **non-retryable**: repeating
-it may cancel scans created after the original dispatch, so it is not an idempotent cancellation
-of a stable scan identity.
+`cancelled` counts the scans the queue and the local ingester cancelled. It does not assert that
+every cluster worker has stopped or that cleanup has finished. This operation is
+**non-retryable**: repeating it may cancel scans created after the original dispatch, so it is
+not an idempotent cancellation of a stable scan identity. Neither scan operation provides
+scheduling, leases, durable cancellation receipts, or cross-replica replay guarantees.
+
+Errors follow the trigger table above: `422 validation_failed` at `body.library_id` for a
+missing or non-canonical ID, `403` for a caller that is not an acting administrator or is
+refused by the demo guard, and `503 dependency_unavailable` when the scanner is not
+initialized.
 
 ## Examples
 
@@ -276,7 +297,7 @@ case "$sonarr_eventtype" in
     # On rename, rescan the entire series folder
     SCAN_PATH="$sonarr_series_path"
     ;;
-  SeriesDelete|EpisodeFileDelete)
+  EpisodeFileDelete)
     # On deletion, rescan to mark files as missing
     SCAN_PATH="$sonarr_series_path"
     ;;
@@ -332,7 +353,7 @@ case "$radarr_eventtype" in
   Rename)
     SCAN_PATH="$radarr_movie_path"
     ;;
-  MovieDelete|MovieFileDelete)
+  MovieFileDelete)
     # On deletion, rescan to mark files as missing
     SCAN_PATH="$radarr_movie_path"
     ;;
@@ -355,6 +376,10 @@ curl -s -S --fail -X POST "${SILO_URL}/api/v2/scan" \
   -d "$BODY" || echo "Silo scan failed for: $SCAN_PATH" >&2
 ```
 
+Neither script handles `SeriesDelete` or `MovieDelete`. Sonarr and Radarr run the script before
+they delete the series or movie folder, so a scan started from it still finds the files. The
+built-in receiver waits for the folder to disappear before it scans.
+
 ## How scanning works
 
 Understanding the scan pipeline helps you choose the right scan mode:
@@ -373,23 +398,30 @@ scanned path as missing. That makes them safe and efficient for targeted updates
 
 ### Deduplication
 
-Scans are deduplicated per library. If a conflicting scan is already running, the new request is
-dropped rather than queued, and the operation still answers `202`. The conflict rules:
+A queued request for the same scope as an accepted or running queued scan is coalesced into it, as
+described under [Scan mode resolution](#scan-mode-resolution). Scans of different scopes are never
+dropped. Within one server process, two scans that overlap do not run at the same time: the later
+one stays `running` while it waits for the earlier one to finish, then scans its own scope.
+Overlapping scans that are waiting start in the order they arrived. A waiting queued scan reports
+the progress message "Waiting for an overlapping scan to finish"; a waiting admin item or library
+refresh shows no message. Canceling the library's scans cancels a waiting scan too. The overlap
+rules:
 
-- Two full library scans on the same library conflict with each other.
-- Two subtree/file scans conflict only if their paths overlap.
-- A subtree or file scan does **not** conflict with a full library scan.
+- Two full library scans on the same library overlap.
+- Two subtree/file scans overlap only if one path contains the other (or they are equal).
+- A subtree or file scan does **not** overlap a full library scan, so they run side by side.
 
-So if a full library scan is running and Sonarr fires a subtree scan, the subtree scan still
-runs. If two full library scans are triggered back to back, the second is dropped.
+So if Sonarr fires a season scan while the show folder is still being scanned, the season scan
+runs right after the show scan finishes and picks up files that landed after the show scan walked
+that folder. Scans running on different servers in a cluster are not serialized.
 
 ## Tips
 
 - **Prefer subtree scans** for automation. Scanning a show or movie folder is fast and precise —
   it picks up new files and marks removed ones without touching the rest of the library.
-- **Use file scans sparingly.** They help when you know the exact file, but a subtree scan of the
-  parent folder is usually just as fast and also catches renames, deletions, and new subtitle
-  files.
+- **Sending a file path is fine.** For video libraries the server scans the file's directory
+  when that directory exists, which catches the replaced version, renames, and new sidecar files
+  alongside the file you named. Sending the season or movie folder directly is equivalent.
 - **Full library scans are expensive.** Reserve these for periodic maintenance (Silo runs one
   daily at 02:00 server-local time by default). Do not trigger full scans from download
   automation.
@@ -399,10 +431,3 @@ runs. If two full library scans are triggered back to back, the second is droppe
 - **Scripts require `jq`.** The integration scripts use `jq` to build JSON safely, which handles
   paths containing quotes or backslashes. Install it with your package manager (`apt install jq`,
   `brew install jq`).
-
-## Bridge note
-
-The frozen alpha surface serves the same two commands at `POST /api/v1/scan` and
-`POST /api/v1/scan/cancel`, with integer `library_id` values, a flat `{error, message}` error
-envelope, and no problem-document `type`. Those routes are frozen: no feature work lands on them, and Silo 1.0 answers the whole `/api/v1` namespace with
-`410 Gone` and the `client_upgrade_required` problem code. Point new integrations at `/api/v2`.

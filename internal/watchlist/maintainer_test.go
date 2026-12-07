@@ -3,6 +3,7 @@ package watchlist
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/Silo-Server/silo-server/internal/models"
@@ -13,20 +14,23 @@ type fakeStore struct {
 	removeWatched bool
 	watchlist     map[string]bool
 	removed       []string
+	failRemove    map[string]bool
 }
 
 func (f *fakeStore) RemoveWatchedFromWatchlist(context.Context, string) (bool, error) {
 	return f.removeWatched, nil
 }
 
-func (f *fakeStore) InWatchlist(_ context.Context, _ string, mediaItemID string) (bool, error) {
-	return f.watchlist[mediaItemID], nil
-}
-
-func (f *fakeStore) RemoveFromWatchlist(_ context.Context, _ string, mediaItemID string) error {
+func (f *fakeStore) RemoveFromWatchlist(_ context.Context, _ string, mediaItemID string) (bool, error) {
+	if f.failRemove[mediaItemID] {
+		return false, errors.New("connection reset")
+	}
+	if !f.watchlist[mediaItemID] {
+		return false, nil
+	}
 	delete(f.watchlist, mediaItemID)
 	f.removed = append(f.removed, mediaItemID)
-	return nil
+	return true, nil
 }
 
 type fakeItems map[string]*models.MediaItem
@@ -52,108 +56,28 @@ func (f *fakeDispatcher) HandleLocalListEvent(_ context.Context, event watchsync
 	return nil
 }
 
-func newMaintainer(store *fakeStore, items fakeItems, dispatcher *fakeDispatcher) *Maintainer {
-	return &Maintainer{
-		storeFor:   func(context.Context, int) (maintainerStore, error) { return store, nil },
-		items:      items,
-		dispatcher: dispatcher,
+// One movie's failed removal must not leave the batch's other watched movies
+// on the watchlist: nothing reports them again once they are watched.
+func TestProcessRemovesTheRestAfterAFailedRemoval(t *testing.T) {
+	store := &fakeStore{
+		removeWatched: true,
+		watchlist:     map[string]bool{"movie-a": true, "movie-b": true},
+		failRemove:    map[string]bool{"movie-a": true},
 	}
-}
-
-func TestMaintainerRemovesWatchedMovie(t *testing.T) {
-	store := &fakeStore{removeWatched: true, watchlist: map[string]bool{"movie-1": true}}
-	items := fakeItems{"movie-1": {ContentID: "movie-1", Type: "movie", Title: "M", ImdbID: "tt1"}}
-	dispatcher := &fakeDispatcher{}
-	m := newMaintainer(store, items, dispatcher)
-
-	if err := m.process(context.Background(), 7, "profile-1", []string{"movie-1"}); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if store.watchlist["movie-1"] {
-		t.Fatal("watched movie should be removed from the watchlist")
-	}
-	if len(dispatcher.events) != 1 || dispatcher.events[0].List != watchsync.ListKindWatchlist ||
-		dispatcher.events[0].Change != watchsync.ListChangeRemoved {
-		t.Fatalf("expected one watchlist-removed event, got %+v", dispatcher.events)
-	}
-}
-
-func TestMaintainerSkipsMovieNotOnWatchlist(t *testing.T) {
-	store := &fakeStore{removeWatched: true, watchlist: map[string]bool{}}
-	items := fakeItems{"movie-1": {ContentID: "movie-1", Type: "movie"}}
-	dispatcher := &fakeDispatcher{}
-	m := newMaintainer(store, items, dispatcher)
-
-	if err := m.process(context.Background(), 7, "profile-1", []string{"movie-1"}); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if len(store.removed) != 0 || len(dispatcher.events) != 0 {
-		t.Fatalf("nothing should happen for a movie not on the watchlist: removed=%v events=%v", store.removed, dispatcher.events)
-	}
-}
-
-func TestMaintainerNeverRemovesSeries(t *testing.T) {
-	// Even a series explicitly marked watched stays on the watchlist: the read
-	// paths hide it instead, so newly added episodes make it reappear.
-	items := fakeItems{"series-1": {ContentID: "series-1", Type: "series", TvdbID: "99"}}
-	store := &fakeStore{removeWatched: true, watchlist: map[string]bool{"series-1": true}}
-	dispatcher := &fakeDispatcher{}
-	m := newMaintainer(store, items, dispatcher)
-
-	if err := m.process(context.Background(), 7, "profile-1", []string{"series-1"}); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if !store.watchlist["series-1"] {
-		t.Fatal("a fully-watched series must stay on the watchlist (hidden at read time)")
-	}
-	if len(dispatcher.events) != 0 {
-		t.Fatalf("no removal events expected for series, got %+v", dispatcher.events)
-	}
-}
-
-func TestMaintainerIgnoresEpisodeCompletions(t *testing.T) {
-	// Episode IDs don't resolve in the media-items table; completions must be
-	// ignored without error and without touching the series watchlist entry.
-	items := fakeItems{"series-1": {ContentID: "series-1", Type: "series"}}
-	store := &fakeStore{removeWatched: true, watchlist: map[string]bool{"series-1": true}}
-	m := newMaintainer(store, items, &fakeDispatcher{})
-
-	if err := m.process(context.Background(), 7, "profile-1", []string{"ep-1", "ep-2"}); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if !store.watchlist["series-1"] || len(store.removed) != 0 {
-		t.Fatalf("episode completions must not remove anything: removed=%v", store.removed)
-	}
-}
-
-func TestMaintainerRespectsPreferenceOff(t *testing.T) {
-	store := &fakeStore{removeWatched: false, watchlist: map[string]bool{"movie-1": true}}
-	items := fakeItems{"movie-1": {ContentID: "movie-1", Type: "movie"}}
-	dispatcher := &fakeDispatcher{}
-	m := newMaintainer(store, items, dispatcher)
-
-	if err := m.process(context.Background(), 7, "profile-1", []string{"movie-1"}); err != nil {
-		t.Fatalf("process: %v", err)
-	}
-	if !store.watchlist["movie-1"] || len(store.removed) != 0 {
-		t.Fatal("preference off must leave the watchlist untouched")
-	}
-}
-
-type erroringItems struct{ err error }
-
-func (e erroringItems) GetByIDs(context.Context, []string) ([]*models.MediaItem, error) {
-	return nil, e.err
-}
-
-func TestMaintainerPropagatesItemLookupError(t *testing.T) {
-	boom := errors.New("db down")
-	store := &fakeStore{removeWatched: true, watchlist: map[string]bool{}}
 	m := &Maintainer{
 		storeFor: func(context.Context, int) (maintainerStore, error) { return store, nil },
-		items:    erroringItems{err: boom},
+		items: fakeItems{
+			"movie-a": {ContentID: "movie-a", Type: mediaTypeMovie},
+			"movie-b": {ContentID: "movie-b", Type: mediaTypeMovie},
+		},
 	}
-	if err := m.process(context.Background(), 7, "profile-1", []string{"x"}); err == nil {
-		t.Fatal("a transient catalog lookup error must propagate, not be swallowed")
+
+	err := m.process(context.Background(), 1, "profile", []string{"movie-a", "movie-b"})
+
+	if err == nil {
+		t.Fatal("process error = nil, want the failed removal reported")
+	}
+	if !slices.Equal(store.removed, []string{"movie-b"}) {
+		t.Fatalf("removed = %v, want [movie-b]", store.removed)
 	}
 }

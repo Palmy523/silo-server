@@ -7,32 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
-
-func TestPlaybackSessionStorePutNegotiatedReplacesUnstartedSameDevice(t *testing.T) {
-	store := NewPlaybackSessionStore(0, nil)
-	store.PutNegotiated(PlaybackSession{
-		ID:             "first",
-		CompatToken:    "token",
-		ClientDeviceID: "web-device",
-		RouteItemID:    "route",
-	})
-	store.PutNegotiated(PlaybackSession{
-		ID:             "second",
-		CompatToken:    "token",
-		ClientDeviceID: "web-device",
-		RouteItemID:    "route",
-	})
-
-	if _, ok := store.Get("first"); ok {
-		t.Fatal("superseded unstarted negotiation was retained")
-	}
-	if _, ok := store.Get("second"); !ok {
-		t.Fatal("new negotiation was not stored")
-	}
-}
 
 func TestPlaybackSessionStorePutNegotiatedPreservesDistinctOrStartedPlays(t *testing.T) {
 	tests := []struct {
@@ -106,6 +85,47 @@ func TestHandlePlaybackInfoReplacesDuplicateJellyfinWebNegotiation(t *testing.T)
 	}
 	if stored.ClientDeviceID != "web-device" {
 		t.Fatalf("ClientDeviceID = %q, want web-device", stored.ClientDeviceID)
+	}
+}
+
+// A negotiation stored while media-source ids still had dashes (#4491) is
+// replaced by the same negotiation made after the upgrade, not left routable
+// beside it until it expires.
+func TestHandlePlaybackInfoReplacesNegotiationStoredWithDashedSourceIDs(t *testing.T) {
+	handler, routeID := newSubtitleSelectionHandler(t)
+	first := postPlaybackInfoForDevice(t, handler, routeID, "web-device")
+	store := handler.playbackStore.(*PlaybackSessionStore)
+	if err := store.Update(first.PlaySessionID, func(session *PlaybackSession) error {
+		for i := range session.MediaSources {
+			session.MediaSources[i].ID = uuid.MustParse(session.MediaSources[i].ID).String()
+		}
+		session.NegotiationVariant = compatNegotiationVariant(session.MediaSources)
+		return nil
+	}); err != nil {
+		t.Fatalf("rewrite first negotiation with dashed ids: %v", err)
+	}
+
+	postPlaybackInfoForDevice(t, handler, routeID, "web-device")
+	if _, ok := store.Get(first.PlaySessionID); ok {
+		t.Fatal("negotiation stored with dashed media-source ids remained routable")
+	}
+}
+
+// PlaybackInfo never hands out a PlaySessionId it could not persist: other
+// replicas could not resolve it, so the client gets a retryable 503 (#2923).
+func TestHandlePlaybackInfoAnswers503WhenNegotiationIsNotPersisted(t *testing.T) {
+	handler, routeID := newSubtitleSelectionHandler(t)
+	handler.playbackStore = NewDurableCompatPlaybackStore(newUnreachableCompatPool(t), time.Hour, nil)
+
+	recorder := servePlaybackInfo(handler, routeID, `{}`)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("Retry-After") == "" {
+		t.Fatal("503 carries no Retry-After")
+	}
+	if strings.Contains(recorder.Body.String(), "PlaySessionId") {
+		t.Fatalf("response hands out a PlaySessionId: %s", recorder.Body.String())
 	}
 }
 

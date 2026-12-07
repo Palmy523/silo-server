@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	JobTypeCatalogExport = "catalog_export"
-	JobTypeCatalogImport = "catalog_import"
+	JobTypeCatalogExport     = "catalog_export"
+	JobTypeCatalogImport     = "catalog_import"
+	JobTypeStorageTransition = "storage_transition"
 
 	StatusQueued    = "queued"
 	StatusRunning   = "running"
@@ -28,10 +30,21 @@ const (
 )
 
 var (
-	ErrJobNotFound       = errors.New("admin job not found")
-	ErrActiveJobConflict = errors.New("admin job already active for type")
-	ErrJobNotCancellable = errors.New("admin job is not cancellable")
+	ErrJobNotFound                       = errors.New("admin job not found")
+	ErrActiveJobConflict                 = errors.New("admin job already active for type")
+	ErrJobNotCancellable                 = errors.New("admin job is not cancellable")
+	ErrStorageTransitionAlreadyCommitted = errors.New("storage transition already committed")
 )
+
+// cancellableJobTypes are the job types RequestCancellation accepts. Every v2
+// job resource that reports such a job as cancelable accepts its cancellation.
+var cancellableJobTypes = []string{JobTypeLibraryRefresh, JobTypeStorageTransition, JobTypeImageCacheCleanup, JobTypeBackupRestore}
+
+// IsCancellableJobType reports whether jobs of this type accept cancellation
+// while queued or running.
+func IsCancellableJobType(jobType string) bool {
+	return slices.Contains(cancellableJobTypes, jobType)
+}
 
 type ActiveJobConflictError struct {
 	Job *models.AdminJob
@@ -64,11 +77,17 @@ type CompleteJobInput struct {
 	ArtifactKey       string
 	ArtifactSizeBytes int64
 	ExpiresAt         time.Time
+	// CanceledMessage, when set, is recorded instead of Message if a
+	// cancellation was requested before this write. The result payload is
+	// then kept rather than cleared, so partial totals survive a cancel that
+	// races completion.
+	CanceledMessage string
 }
 
 type FailJobInput struct {
 	Message         string
 	ErrorMessage    string
+	ResultPayload   any
 	ProgressCurrent int
 	ProgressTotal   int
 	ExpiresAt       time.Time
@@ -395,11 +414,71 @@ func (r *Repository) UpdateProgress(ctx context.Context, id string, current, tot
 	return nil
 }
 
+func (r *Repository) UpdateProgressResult(ctx context.Context, id string, current, total int, message string, result any) error {
+	payload, err := marshalPayload(result)
+	if err != nil {
+		return fmt.Errorf("marshaling admin job result payload: %w", err)
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE admin_jobs
+		SET progress_current = $2,
+			progress_total = $3,
+			message = $4,
+			result_payload = $5,
+			heartbeat_at = NOW(),
+			updated_at = NOW()
+		WHERE id = $1 AND status = 'running' AND ($6::bigint IS NULL OR claim_generation = $6)`,
+		id, current, total, message, payload, r.claim,
+	)
+	if err != nil {
+		return fmt.Errorf("updating admin job progress and result: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrJobNotFound
+	}
+	return nil
+}
+
+// HoldStorageTransitionForRestart keeps a committed or possibly committed
+// transition's receipt running until the process restarts. A cancellation
+// requested now cannot undo the commit, so it is cleared instead of leaving the
+// job reported as canceling.
+func (r *Repository) HoldStorageTransitionForRestart(ctx context.Context, id string, current, total int, message string, result any) error {
+	payload, err := marshalPayload(result)
+	if err != nil {
+		return fmt.Errorf("marshaling storage transition receipt: %w", err)
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE admin_jobs
+		SET progress_current = $2,
+			progress_total = $3,
+			message = $4,
+			result_payload = $5,
+			cancel_requested = false,
+			heartbeat_at = NOW(),
+			updated_at = NOW()
+		WHERE id = $1 AND job_type = $7 AND status = 'running'
+			AND ($6::bigint IS NULL OR claim_generation = $6)`,
+		id, current, total, message, payload, r.claim, JobTypeStorageTransition,
+	)
+	if err != nil {
+		return fmt.Errorf("holding storage transition receipt: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrJobNotFound
+	}
+	return nil
+}
+
+// TouchHeartbeat records that the job's worker is alive. The heartbeat
+// only moves forward, at the time the row is written: an update that waited
+// on the row behind a fenced restore item (RunFenced) must not write its
+// statement's start over the time that item committed.
 func (r *Repository) TouchHeartbeat(ctx context.Context, id string) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE admin_jobs
-		SET heartbeat_at = NOW(),
-			updated_at = NOW()
+		SET heartbeat_at = GREATEST(heartbeat_at, clock_timestamp()),
+			updated_at = clock_timestamp()
 		WHERE id = $1 AND status = 'running' AND ($2::bigint IS NULL OR claim_generation = $2)`,
 		id, r.claim,
 	)
@@ -418,11 +497,15 @@ func (r *Repository) Complete(ctx context.Context, id string, input CompleteJobI
 		return fmt.Errorf("marshaling admin job result payload: %w", err)
 	}
 
-	tag, err := r.pool.Exec(ctx, `
+	// A restore's item outcome rows go in the statement that records its
+	// final report, so a crash before it keeps them for the report.
+	var finished int
+	err = r.pool.QueryRow(ctx, `
+		WITH done AS (
 		UPDATE admin_jobs
 		SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
-			result_payload = CASE WHEN cancel_requested THEN '{}'::jsonb ELSE $3 END,
-			message = $4,
+			result_payload = CASE WHEN cancel_requested AND $12 = '' THEN '{}'::jsonb ELSE $3 END,
+			message = CASE WHEN cancel_requested AND $12 <> '' THEN $12 ELSE $4 END,
 			error_message = '',
 			progress_current = $5,
 			progress_total = $6,
@@ -433,7 +516,12 @@ func (r *Repository) Complete(ctx context.Context, id string, input CompleteJobI
 			heartbeat_at = NOW(),
 			expires_at = GREATEST($10, NOW() + INTERVAL '24 hours'),
 			updated_at = NOW()
-		WHERE id = $1 AND status = 'running' AND ($11::bigint IS NULL OR claim_generation = $11)`,
+		WHERE id = $1 AND status = 'running' AND ($11::bigint IS NULL OR claim_generation = $11)
+		RETURNING id
+		), removed AS (
+			DELETE FROM backup_restore_items i USING done WHERE i.run_id = done.id
+		)
+		SELECT count(*) FROM done`,
 		id,
 		StatusCompleted,
 		resultPayload,
@@ -445,9 +533,45 @@ func (r *Repository) Complete(ctx context.Context, id string, input CompleteJobI
 		input.ArtifactSizeBytes,
 		input.ExpiresAt,
 		r.claim,
-	)
+		input.CanceledMessage,
+	).Scan(&finished)
 	if err != nil {
 		return fmt.Errorf("completing admin job: %w", err)
+	}
+	if finished == 0 {
+		return ErrJobNotFound
+	}
+	return nil
+}
+
+// CompleteCommittedStorageTransition records an irreversible storage commit.
+// A cancellation requested after the settings commit cannot undo it, so the
+// committed result takes precedence over that late request.
+func (r *Repository) CompleteCommittedStorageTransition(ctx context.Context, id string, input CompleteJobInput) error {
+	resultPayload, err := marshalPayload(input.ResultPayload)
+	if err != nil {
+		return fmt.Errorf("marshaling storage transition result payload: %w", err)
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE admin_jobs
+		SET status = 'completed',
+			result_payload = $2,
+			message = $3,
+			error_message = '',
+			progress_current = $4,
+			progress_total = $5,
+			cancel_requested = false,
+			completed_at = NOW(),
+			heartbeat_at = NOW(),
+			expires_at = GREATEST($6, NOW() + INTERVAL '24 hours'),
+			updated_at = NOW()
+		WHERE id = $1 AND job_type = $7 AND status = 'running'
+			AND ($8::bigint IS NULL OR claim_generation = $8)`,
+		id, resultPayload, input.Message, input.ProgressCurrent, input.ProgressTotal,
+		input.ExpiresAt, JobTypeStorageTransition, r.claim,
+	)
+	if err != nil {
+		return fmt.Errorf("completing committed storage transition: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrJobNotFound
@@ -474,31 +598,48 @@ func (r *Repository) MarkPublic(ctx context.Context, id, publicURL string, publi
 }
 
 func (r *Repository) Fail(ctx context.Context, id string, input FailJobInput) error {
-	tag, err := r.pool.Exec(ctx, `
+	var resultPayload []byte
+	if input.ResultPayload != nil {
+		var err error
+		resultPayload, err = marshalPayload(input.ResultPayload)
+		if err != nil {
+			return fmt.Errorf("marshaling failed admin job result payload: %w", err)
+		}
+	}
+	var finished int
+	err := r.pool.QueryRow(ctx, `
+		WITH done AS (
 		UPDATE admin_jobs
 		SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
 			message = $3,
 			error_message = $4,
-			progress_current = $5,
-			progress_total = $6,
+			result_payload = COALESCE($5::jsonb, result_payload),
+			progress_current = $6,
+			progress_total = $7,
 			completed_at = NOW(),
 			heartbeat_at = NOW(),
-			expires_at = GREATEST($7, NOW() + INTERVAL '24 hours'),
+			expires_at = GREATEST($8, NOW() + INTERVAL '24 hours'),
 			updated_at = NOW()
-		WHERE id = $1 AND status = 'running' AND ($8::bigint IS NULL OR claim_generation = $8)`,
+		WHERE id = $1 AND status = 'running' AND ($9::bigint IS NULL OR claim_generation = $9)
+		RETURNING id
+		), removed AS (
+			DELETE FROM backup_restore_items i USING done WHERE i.run_id = done.id
+		)
+		SELECT count(*) FROM done`,
 		id,
 		StatusFailed,
 		input.Message,
 		input.ErrorMessage,
+		resultPayload,
 		input.ProgressCurrent,
 		input.ProgressTotal,
 		input.ExpiresAt,
 		r.claim,
-	)
+	).Scan(&finished)
 	if err != nil {
 		return fmt.Errorf("failing admin job: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if finished == 0 {
 		return ErrJobNotFound
 	}
 	return nil
@@ -544,6 +685,47 @@ func (r *Repository) Cancel(ctx context.Context, id, message string, expiresAt t
 	return nil, ErrJobNotFound
 }
 
+// CancelWithResult ends a running job as canceled and records its final
+// progress and result in the same claim-fenced update, so a canceled job can
+// never be left without the totals it reached.
+func (r *Repository) CancelWithResult(ctx context.Context, id string, current, total int, message string, result any, expiresAt time.Time) (*models.AdminJob, error) {
+	payload, err := marshalPayload(result)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling admin job result payload: %w", err)
+	}
+	return scanAdminJob(r.pool.QueryRow(ctx, `
+		WITH done AS (
+		UPDATE admin_jobs
+		SET status = $2,
+			message = $3,
+			error_message = '',
+			progress_current = $4,
+			progress_total = $5,
+			result_payload = $6,
+			completed_at = NOW(),
+			heartbeat_at = NOW(),
+			expires_at = GREATEST($7, NOW() + INTERVAL '24 hours'),
+			updated_at = NOW()
+		WHERE id = $1
+		  AND status = $8
+		  AND ($9::bigint IS NULL OR claim_generation = $9)
+		RETURNING `+adminJobColumns+`
+		), removed AS (
+			DELETE FROM backup_restore_items i USING done WHERE i.run_id = done.id
+		)
+		SELECT `+adminJobColumns+` FROM done`,
+		id, StatusCancelled, message, current, total, payload, expiresAt, StatusRunning, r.claim,
+	))
+}
+
+// CancelState reads only whether cancellation was requested and the current
+// claim generation, for watchers that poll a long-running job.
+func (r *Repository) CancelState(ctx context.Context, id string) (cancelRequested bool, claimGeneration int64, err error) {
+	err = r.pool.QueryRow(ctx, `SELECT cancel_requested, claim_generation FROM admin_jobs WHERE id = $1`, id).
+		Scan(&cancelRequested, &claimGeneration)
+	return cancelRequested, claimGeneration, err
+}
+
 func (r *Repository) CancelQueued(ctx context.Context, id, message string, expiresAt time.Time) (*models.AdminJob, error) {
 	if message == "" {
 		message = "Admin job cancelled"
@@ -582,24 +764,101 @@ func (r *Repository) CancelQueued(ctx context.Context, id, message string, expir
 	return nil, ErrJobNotFound
 }
 
+// Yield returns a running job to the queue with its progress and partial
+// result, so the runner can claim other work before this job continues. The
+// next claim reads both back and resumes from them. requested_at is kept: the
+// admin job list sorts and pages by it, and among queued jobs of one type the
+// oldest still finishes first.
+// Yield returns a running job to the queue with its progress and result.
+// When canceledMessage is set and a cancellation was requested before this
+// write, the same write ends the job as canceled with that message instead,
+// so a cancel cannot slip in between a separate check and the requeue.
+func (r *Repository) Yield(ctx context.Context, id string, current, total int, message string, result any, canceledMessage string, expiresAt time.Time) error {
+	payload, err := marshalPayload(result)
+	if err != nil {
+		return fmt.Errorf("marshaling admin job result payload: %w", err)
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE admin_jobs
+		SET status = CASE WHEN cancel_requested AND $9 <> '' THEN $10 ELSE $2 END,
+			progress_current = $3,
+			progress_total = $4,
+			message = CASE WHEN cancel_requested AND $9 <> '' THEN $9 ELSE $5 END,
+			result_payload = $6,
+			started_at = CASE WHEN cancel_requested AND $9 <> '' THEN started_at ELSE NULL END,
+			completed_at = CASE WHEN cancel_requested AND $9 <> '' THEN NOW() ELSE completed_at END,
+			heartbeat_at = CASE WHEN cancel_requested AND $9 <> '' THEN NOW() ELSE NULL END,
+			expires_at = CASE WHEN cancel_requested AND $9 <> '' THEN GREATEST($11, NOW() + INTERVAL '24 hours') ELSE expires_at END,
+			updated_at = NOW()
+		WHERE id = $1 AND status = $7 AND ($8::bigint IS NULL OR claim_generation = $8)`,
+		id, StatusQueued, current, total, message, payload, StatusRunning, r.claim,
+		canceledMessage, StatusCancelled, expiresAt,
+	)
+	if err != nil {
+		return fmt.Errorf("yielding admin job: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrJobNotFound
+	}
+	return nil
+}
+
+// RequeueStaleRunning requeues running jobs whose worker stopped
+// heartbeating, except backup restores: a restore is never run twice by
+// recovery. It is marked failed as interrupted instead, keeping the report of
+// what committed; running the same restore again is safe. A restore item's
+// fenced transaction holds the job row locked, so this update waits for it
+// and then sees a fresh heartbeat.
 func (r *Repository) RequeueStaleRunning(ctx context.Context, before time.Time) (int, error) {
+	// The report keeps every outcome the restore committed: until the run
+	// ends they are backup_restore_items rows, which this collects into its
+	// result and removes.
+	var interrupted int64
+	err := r.pool.QueryRow(ctx, `
+		WITH stale AS (
+			UPDATE admin_jobs
+			SET status = $2,
+				message = 'Restore interrupted: the server running it stopped',
+				error_message = $4,
+				result_payload = CASE WHEN EXISTS (SELECT 1 FROM backup_restore_items i WHERE i.run_id = admin_jobs.id)
+					THEN jsonb_set(coalesce(result_payload, '{}'::jsonb), '{items}',
+						(SELECT jsonb_agg(i.item ORDER BY i.seq) FROM backup_restore_items i WHERE i.run_id = admin_jobs.id))
+					ELSE result_payload END,
+				completed_at = NOW(),
+				expires_at = NOW() + INTERVAL '7 days',
+				updated_at = NOW()
+			WHERE status = $1 AND job_type = $5
+			  AND COALESCE(heartbeat_at, started_at, requested_at) < $3
+			RETURNING id
+		), removed AS (
+			DELETE FROM backup_restore_items i USING stale WHERE i.run_id = stale.id
+		)
+		SELECT count(*) FROM stale`,
+		StatusRunning, StatusFailed, before, BackupRestoreInterrupted, JobTypeBackupRestore,
+	).Scan(&interrupted)
+	if err != nil {
+		return 0, fmt.Errorf("failing interrupted restores: %w", err)
+	}
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE admin_jobs
 		SET status = $2,
-			message = 'Requeued after stale worker heartbeat',
+			message = CASE
+				WHEN job_type = 'storage_transition' THEN 'Resuming storage transition after an interrupted or unconfirmed commit'
+				ELSE 'Requeued after stale worker heartbeat'
+			END,
 			error_message = '',
 			started_at = NULL,
 			completed_at = NULL,
 			heartbeat_at = NULL,
 			updated_at = NOW()
-		WHERE status = $1
+		WHERE status = $1 AND job_type <> $4
 		  AND COALESCE(heartbeat_at, started_at, requested_at) < $3`,
-		StatusRunning, StatusQueued, before,
+		StatusRunning, StatusQueued, before, JobTypeBackupRestore,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("requeueing stale admin jobs: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	return int(tag.RowsAffected() + interrupted), nil
 }
 
 func (r *Repository) ListExpired(ctx context.Context, now time.Time, limit int) ([]*models.AdminJob, error) {
@@ -657,8 +916,8 @@ func (r *Repository) withClaim(job *models.AdminJob) *Repository {
 func (r *Repository) RequestCancellation(ctx context.Context, id string) (*models.AdminJob, error) {
 	job, err := scanAdminJob(r.pool.QueryRow(ctx, `UPDATE admin_jobs
  SET cancel_requested = true, updated_at = CASE WHEN cancel_requested THEN updated_at ELSE NOW() END
- WHERE id = $1 AND job_type = $2 AND status IN ('queued', 'running')
- RETURNING `+adminJobColumns, id, JobTypeLibraryRefresh))
+ WHERE id = $1 AND job_type = ANY($2) AND status IN ('queued', 'running')
+	 RETURNING `+adminJobColumns, id, cancellableJobTypes))
 	if err == nil {
 		return job, nil
 	}
@@ -669,7 +928,7 @@ func (r *Repository) RequestCancellation(ctx context.Context, id string) (*model
 	if err != nil {
 		return nil, err
 	}
-	if job.JobType == JobTypeLibraryRefresh && job.Status == StatusCancelled {
+	if IsCancellableJobType(job.JobType) && job.Status == StatusCancelled {
 		return job, nil
 	}
 	return nil, ErrJobNotCancellable
