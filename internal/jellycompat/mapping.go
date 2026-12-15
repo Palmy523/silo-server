@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -442,7 +444,7 @@ func (m *mapper) itemFromDetailWithFields(item upstreamItemDetail, isFavorite bo
 					dto.MediaStreams = append(dto.MediaStreams, streams...)
 				}
 				if wantMediaSources {
-					dto.MediaSources = append(dto.MediaSources, detailMediaSourceDTO(sourceID, version, streams))
+					dto.MediaSources = append(dto.MediaSources, detailMediaSourceDTO(routeItemID, sourceID, version, streams))
 				}
 			}
 		}
@@ -1002,8 +1004,8 @@ func derefString(value *string) string {
 	return *value
 }
 
-func detailMediaSourceDTO(sourceID string, version catalog.FileVersion, streams []mediaStreamDTO) mediaSourceDTO {
-	return mediaSourceDTO{
+func detailMediaSourceDTO(routeItemID, sourceID string, version catalog.FileVersion, streams []mediaStreamDTO) mediaSourceDTO {
+	dto := mediaSourceDTO{
 		Protocol:                            "File",
 		ID:                                  sourceID,
 		Path:                                compatMediaPath(version),
@@ -1011,14 +1013,14 @@ func detailMediaSourceDTO(sourceID string, version catalog.FileVersion, streams 
 		Container:                           strings.ToLower(version.Container),
 		Size:                                version.FileSize,
 		Name:                                mediaSourceName(version),
-		IsRemote:                            false,
+		IsRemote:                            true,
 		ETag:                                mediaSourceETag(version),
 		RunTimeTicks:                        secondsToTicks(float64(version.Duration)),
 		ReadAtNativeFramerate:               false,
 		IgnoreDts:                           false,
 		IgnoreIndex:                         false,
 		GenPtsInput:                         false,
-		SupportsTranscoding:                 true,
+		SupportsTranscoding:                 false,
 		SupportsDirectStream:                true,
 		SupportsDirectPlay:                  true,
 		IsInfiniteStream:                    false,
@@ -1038,6 +1040,12 @@ func detailMediaSourceDTO(sourceID string, version catalog.FileVersion, streams 
 		DefaultSubtitleStreamIndex:          defaultSubtitleStreamIndex(version),
 		MediaStreams:                        streams,
 	}
+	dto.DirectStreamURL = fmt.Sprintf(
+		"%s/stream?static=true&mediaSourceId=%s",
+		compatVideoPath(routeItemID, false),
+		url.QueryEscape(sourceID),
+	)
+	return dto
 }
 
 // Every compat user is a non-administrator (see userDTO), and only a viewer

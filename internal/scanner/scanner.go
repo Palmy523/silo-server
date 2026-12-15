@@ -1106,6 +1106,9 @@ func (s *Scanner) scanPaths(
 	if len(filePaths) == 0 && allowEmptyCleanup {
 		staleFileIDs = make([]int, 0, len(existingFiles))
 		for _, existing := range existingFiles {
+			if isGCSIndexedVirtualFile(existing.ProbeSource, existing.FilePath) {
+				continue
+			}
 			staleFileIDs = append(staleFileIDs, existing.ID)
 		}
 	}
@@ -1892,6 +1895,9 @@ func (s *Scanner) applyScopedScan(
 	if forceDeleteAll && scope.walkedFiles == 0 {
 		staleFileIDs = make([]int, 0, len(scope.unseenExisting))
 		for _, existing := range scope.unseenExisting {
+			if isGCSIndexedVirtualFile(existing.ProbeSource, existing.FilePath) {
+				continue
+			}
 			if pathWithinAnyRoot(existing.FilePath, protectedRoots) {
 				continue
 			}
@@ -1948,6 +1954,10 @@ func (s *Scanner) markMissingExcludingProtected(
 	now := time.Now().UTC()
 	for _, existing := range existingFiles {
 		if seenPaths[existing.FilePath] {
+			continue
+		}
+		if isGCSIndexedVirtualFile(existing.ProbeSource, existing.FilePath) {
+			result.MissingSkippedProtected++
 			continue
 		}
 		if pathWithinAnyRoot(existing.FilePath, protectedRoots) {
@@ -2257,6 +2267,11 @@ func (s *Scanner) syncPresentLibraryState(ctx context.Context, folderID int) err
 	return s.syncPresentState(ctx, folderID, presentStateScope{})
 }
 
+// SyncPresentLibraryState is the exported entry for library-cloud post-scan repair.
+func (s *Scanner) SyncPresentLibraryState(ctx context.Context, folderID int) error {
+	return s.syncPresentLibraryState(ctx, folderID)
+}
+
 // syncPresentFileState repairs the catalog memberships owned by one present
 // media file. Single-file Autoscan work must not pay the folder-wide cost of
 // syncPresentLibraryState: a large library can contain hundreds of thousands
@@ -2353,6 +2368,25 @@ func (s *Scanner) syncPresentState(ctx context.Context, folderID int, scope pres
 		ON CONFLICT (content_id, media_folder_id) DO NOTHING
 	`,
 		},
+	}
+	if scope.filePath == "" && scope.pathPrefix == "" {
+		statements = append(statements, struct {
+			desc string
+			sql  string
+		}{
+			desc: "removing library memberships without present files",
+			sql: `
+		DELETE FROM media_item_libraries mil
+		WHERE mil.media_folder_id = $1
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM media_files mf
+			WHERE mf.media_folder_id = mil.media_folder_id
+			  AND mf.content_id = mil.content_id
+			  AND mf.missing_since IS NULL
+		  )
+	`,
+		})
 	}
 
 	// target_episode selects the episodes in scope; candidate then re-joins
@@ -2585,12 +2619,26 @@ func collectStaleRemovedPathFileIDs(existingFiles []scanPresence, seenPaths map[
 		if seenPaths[existing.FilePath] {
 			continue
 		}
+		if isGCSIndexedVirtualFile(existing.ProbeSource, existing.FilePath) {
+			continue
+		}
 		if pathWithinAnyRoot(existing.FilePath, roots) {
 			continue
 		}
 		ids = append(ids, existing.ID)
 	}
 	return ids
+}
+
+// isGCSIndexedVirtualFile is true for library-cloud catalog rows. They never
+// appear on a disk walk under local library roots and must not be marked
+// missing or deleted during local reconcile.
+func isGCSIndexedVirtualFile(probeSource, filePath string) bool {
+	if probeSource == "gcs_index" {
+		return true
+	}
+	path := filepath.ToSlash(strings.TrimSpace(filePath))
+	return strings.HasPrefix(path, "/cloud/movies/") || strings.HasPrefix(path, "/cloud/tv/")
 }
 
 func collectScanStateContentIDs(files []*scanStateFile) []string {

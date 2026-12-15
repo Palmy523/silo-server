@@ -1,0 +1,25 @@
+# Restarts labeled containers when Docker healthchecks report unhealthy.
+# Use with up-local.ps1 (default) or: COMPOSE_FILE=docker-compose.yml;docker-compose.autoheal.yml
+#
+# Postgres and Redis are intentionally not labeled: home-watchdog owns clean PG
+# restarts after stopping Silo. Autoheal-on-Postgres during a NAS/Docker stall
+# caused extra restart storms and 503s while pg_isready was already true.
+services:
+  autoheal:
+    image: willfarrell/autoheal:1.2.0
+    restart: unless-stopped
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: silo.autoheal
+      AUTOHEAL_INTERVAL: 15
+      AUTOHEAL_START_PERIOD: 120
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: 15
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  silo:
+    labels:
+      silo.autoheal: "true"
+
+  cloudflared:
+    labels:
+      silo.autoheal: "true"

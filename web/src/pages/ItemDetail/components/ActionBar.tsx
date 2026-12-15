@@ -266,6 +266,8 @@ export interface ActionBarProps {
   isRedetectingMarkers?: boolean;
   onEditMetadata?: () => void;
   onMatchItem?: () => void;
+  /** Flags the title for the home pipeline to review. */
+  onFlagBadTitle?: () => void;
   onSplitItem?: () => void;
   onArrangeSeries?: () => void;
   onShowMediaInfo?: () => void;
@@ -373,6 +375,7 @@ export default function ActionBar({
   isRedetectingMarkers = false,
   onEditMetadata,
   onMatchItem,
+  onFlagBadTitle,
   onSplitItem,
   onArrangeSeries,
   onShowMediaInfo,
@@ -1070,6 +1073,12 @@ export default function ActionBar({
       >
         <Info className="size-4" />
         {t("web.detail.mediaInfo.title")}
+      </DetailOverflowMenuItem>
+    ),
+    onFlagBadTitle && (
+      <DetailOverflowMenuItem key="bad-title" closeMenu={closeOverflowMenu} onAction={onFlagBadTitle}>
+        <Flag className="size-4" />
+        Bad title
       </DetailOverflowMenuItem>
     ),
     canReport && (

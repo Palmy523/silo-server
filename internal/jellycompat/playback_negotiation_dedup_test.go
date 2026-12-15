@@ -172,6 +172,52 @@ func TestHandlePlaybackInfoIgnoresStaleRequestUserID(t *testing.T) {
 	}
 }
 
+func TestHandlePlaybackInfoAcceptsMediaSourceRouteID(t *testing.T) {
+	handler, _ := newSubtitleSelectionHandler(t)
+	const contentID = "movie-1"
+	handler.codec.RegisterMediaSourceOwner(42, contentID)
+	sourceID := handler.codec.EncodeIntID(EncodedIDMediaSource, 42)
+
+	req := httptest.NewRequest(http.MethodPost, "/Items/"+sourceID+"/PlaybackInfo", strings.NewReader(`{}`))
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("id", sourceID)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx))
+	req = req.WithContext(context.WithValue(req.Context(), compatSessionKey, &Session{Token: "token-1"}))
+
+	recorder := httptest.NewRecorder()
+	handler.HandlePlaybackInfo(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var response playbackInfoResponseDTO
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(response.MediaSources) != 1 {
+		t.Fatalf("media sources = %d, want 1", len(response.MediaSources))
+	}
+	if !mediaSourceIDsEqual(response.MediaSources[0].ID, sourceID) {
+		t.Fatalf("media source id = %q, want %q", response.MediaSources[0].ID, sourceID)
+	}
+}
+
+func TestHandlePlaybackInfoUnknownMediaSourceIsNotFound(t *testing.T) {
+	handler, _ := newSubtitleSelectionHandler(t)
+	sourceID := handler.codec.EncodeIntID(EncodedIDMediaSource, 99)
+
+	req := httptest.NewRequest(http.MethodPost, "/Items/"+sourceID+"/PlaybackInfo", strings.NewReader(`{}`))
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("id", sourceID)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx))
+	req = req.WithContext(context.WithValue(req.Context(), compatSessionKey, &Session{Token: "token-1"}))
+
+	recorder := httptest.NewRecorder()
+	handler.HandlePlaybackInfo(recorder, req)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestHandlePlaybackInfoFallsBackFromStaleMediaSourceID(t *testing.T) {
 	handler, routeID := newSubtitleSelectionHandler(t)
 	req := httptest.NewRequest(http.MethodPost, "/Items/"+routeID+"/PlaybackInfo", strings.NewReader(`{"MediaSourceId":"previous-episode-source"}`))

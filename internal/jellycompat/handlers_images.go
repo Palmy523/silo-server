@@ -140,6 +140,24 @@ func NewImagesHandler(content ContentService, codec *ResourceIDCodec, sessions *
 	}
 }
 
+// HandleItemImageList serves GET /Items/{id}/Images. Jellyfin returns the
+// item's ImageInfo array. Moonfin requests it on the detail screen; an empty
+// array keeps that probe from 404ing. Artwork URLs still come from the item
+// ImageTags.
+func (h *ImagesHandler) HandleItemImageList(w http.ResponseWriter, r *http.Request) {
+	if SessionFromContext(r.Context()) == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized", "Missing authentication token")
+		return
+	}
+	writeJSON(w, http.StatusOK, []compatImageInfoDTO{})
+}
+
+type compatImageInfoDTO struct {
+	ImageType  string `json:"ImageType"`
+	ImageIndex int    `json:"ImageIndex"`
+	ImageTag   string `json:"ImageTag,omitempty"`
+}
+
 // HandleItemImage serves item artwork through compat-owned routes.
 func (h *ImagesHandler) HandleItemImage(w http.ResponseWriter, r *http.Request) {
 	session := SessionFromContext(r.Context())

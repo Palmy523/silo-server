@@ -160,6 +160,17 @@ func preflightPlaybackFile(
 	marker MissingFileMarker,
 	eventsHub *evt.Hub,
 ) error {
+	return preflightPlaybackFileWithResolver(ctx, file, marker, eventsHub, nil, nil)
+}
+
+func preflightPlaybackFileWithResolver(
+	ctx context.Context,
+	file *models.MediaFile,
+	marker MissingFileMarker,
+	eventsHub *evt.Hub,
+	resolver PlaybackPathResolver,
+	opener DirectPlayOpener,
+) error {
 	if file == nil {
 		return &playbackFilePreflightError{notFound: true}
 	}
@@ -167,7 +178,12 @@ func preflightPlaybackFile(
 		return &playbackFilePreflightError{notFound: true}
 	}
 
-	if _, err := fspath.StatContext(ctx, file.FilePath); err != nil {
+	if opener != nil && opener.CanPlay(ctx, file) {
+		return nil
+	}
+
+	path := resolvePlaybackPath(ctx, resolver, file)
+	if _, err := fspath.StatContext(ctx, path); err != nil {
 		if os.IsNotExist(err) {
 			markPlaybackFileMissing(ctx, file, marker, eventsHub)
 			return &playbackFilePreflightError{notFound: true, err: err}

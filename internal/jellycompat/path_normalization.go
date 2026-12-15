@@ -67,6 +67,9 @@ var compatPathSegments = map[string]string{
 	"stopped":            "Stopped",
 	"ping":               "Ping",
 	"filters":            "Filters",
+	"filters2":           "Filters2",
+	"additionalparts":    "AdditionalParts",
+	"collections":        "Collections",
 	"mediasegments":      "MediaSegments",
 	"episode":            "Episode",
 	"timestamps":         "Timestamps",
@@ -83,6 +86,15 @@ var compatPathSegments = map[string]string{
 	"library":            "Library",
 	"virtualfolders":     "VirtualFolders",
 	"socket":             "socket",
+	"web":                "web",
+	"audio-v2":           "audio-v2",
+	"remux-v1":           "remux-v1",
+	"remux-ts-v1":        "remux-ts-v1",
+	"activeencodings":    "ActiveEncodings",
+	"clientlog":          "ClientLog",
+	"document":           "Document",
+	"media":              "Media",
+	"updated":            "Updated",
 }
 
 func normalizeCompatPathMiddleware(next http.Handler) http.Handler {
@@ -95,11 +107,22 @@ func normalizeCompatPathMiddleware(next http.Handler) http.Handler {
 			rctx.RoutePath = canonicalizeCompatPath(rctx.RoutePath)
 		}
 		normalized := canonicalizeCompatPath(r.URL.Path)
-		if normalized == r.URL.Path {
+		// StripSlashes records the pre-canonical path on the chi context, and
+		// chi matches that RoutePath instead of URL.Path. A Moonfin request to
+		// /items/ therefore stayed /items and never reached GET /Items.
+		rctx := chi.RouteContext(r.Context())
+		routePath := ""
+		if rctx != nil {
+			routePath = rctx.RoutePath
+		}
+		if normalized == r.URL.Path && (routePath == "" || routePath == normalized) && (r.URL.RawPath == "" || r.URL.RawPath == normalized) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
+		if rctx != nil {
+			rctx.RoutePath = normalized
+		}
 		ctx := context.WithValue(r.Context(), originalPathKey, r.URL.Path)
 		clone := r.Clone(ctx)
 		urlCopy := *clone.URL
@@ -177,7 +200,14 @@ func canonicalizeCompatPath(path string) string {
 		}
 		parts[i] = canonicalizeCompatSegment(part)
 	}
-	return strings.Join(parts, "/")
+	normalized := strings.Join(parts, "/")
+	// Moonfin requests "/Items/" (trailing slash). Chi will not match that to
+	// GET /Items, so the library query 404s. Leave the web root alone; /web is
+	// a directory redirect.
+	if len(normalized) > 1 && strings.HasSuffix(normalized, "/") && !strings.HasPrefix(normalized, "/web/") {
+		normalized = strings.TrimRight(normalized, "/")
+	}
+	return normalized
 }
 
 func canonicalizeCompatSegment(segment string) string {

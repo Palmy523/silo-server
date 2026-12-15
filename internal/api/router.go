@@ -55,6 +55,7 @@ import (
 	"github.com/Silo-Server/silo-server/internal/issues"
 	"github.com/Silo-Server/silo-server/internal/jellycompat"
 	"github.com/Silo-Server/silo-server/internal/keptsub"
+	"github.com/Silo-Server/silo-server/internal/librarycloud"
 	"github.com/Silo-Server/silo-server/internal/libraryingest"
 	"github.com/Silo-Server/silo-server/internal/literaryworks"
 	"github.com/Silo-Server/silo-server/internal/logstream"
@@ -269,6 +270,7 @@ type Dependencies struct {
 	EventsHub                 *evt.Hub
 	ScanRegistry              *evt.ScanRegistry
 	LibraryScanQueue          *scanqueue.Service
+	LibraryCloud              *librarycloud.Service // optional; GCS index + local-first playback (home server)
 	LibraryMonitor            interface{ Poke() }            // real-time library monitor, reconciled after library mutations (nil when this node runs none)
 	Trickplay                 interface{ ReconcileSoon() }   // seek preview service, reconciled after a library's trickplay setting changes (nil when not configured)
 	TrickplayReader           *trickplay.Reader              // published seek previews for players (nil when not configured)
@@ -1598,6 +1600,14 @@ func newChiRouter(deps Dependencies) chi.Router {
 		if deps.FileRepo != nil {
 			playbackHandler.MissingMarker = deps.FileRepo
 		}
+		if deps.LibraryCloud != nil {
+			if resolver := deps.LibraryCloud.Resolver(); resolver != nil {
+				playbackHandler.PathResolver = resolver
+			}
+			if opener := deps.LibraryCloud.Opener(); opener != nil {
+				playbackHandler.DirectPlayOpener = opener
+			}
+		}
 		if deps.SessionSyncer != nil {
 			playbackHandler.SessionSyncer = deps.SessionSyncer
 		}
@@ -1615,6 +1625,14 @@ func newChiRouter(deps Dependencies) chi.Router {
 			streamHandler.AdminStore = playbackAdminStore
 			streamHandler.EventsHub = deps.EventsHub
 			streamHandler.SessionSyncer = deps.SessionSyncer
+			if deps.LibraryCloud != nil {
+				if resolver := deps.LibraryCloud.Resolver(); resolver != nil {
+					streamHandler.PathResolver = resolver
+				}
+				if opener := deps.LibraryCloud.Opener(); opener != nil {
+					streamHandler.DirectPlayOpener = opener
+				}
+			}
 			if deps.FileRepo != nil {
 				streamHandler.MissingMarker = deps.FileRepo
 			}
@@ -3574,6 +3592,18 @@ func newChiRouter(deps Dependencies) chi.Router {
 	}
 	v2deps.ObserveRoutes = deps.v2RouteSnapshot
 	r.Handle("/api/v2/*", apiv2.NewHandler(v2deps))
+
+	// Home pipeline "Bad title" stays on the paths the desktop UI already calls.
+	// Registered before the v1 tombstone so those two posts are not retired.
+	if authMiddleware != nil {
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireAuth)
+			r.Post("/api/v1/pipeline/movies/{tmdbId}/bad-title", handlers.HandleFlagPipelineBadTitle)
+			r.Post("/api/v1/pipeline/episodes/{contentId}/bad-title", func(w http.ResponseWriter, req *http.Request) {
+				handlers.HandleFlagPipelineEpisodeBadTitle(w, req, episodeRepo, itemRepo)
+			})
+		})
+	}
 
 	// The retired /api/v1 namespace: the operational probes stay at their
 	// paths, and everything else answers the retirement tombstone.

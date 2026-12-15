@@ -210,10 +210,12 @@ type PlaybackHandler struct {
 	LifecycleViews   PlaybackLifecycleViews
 	// LiveRowJSON renders a session as the live row a sync would store for
 	// it (worker.SessionSyncRowJSON), for a start announced before a sync.
-	LiveRowJSON   func(*playback.Session) (json.RawMessage, error)
-	MissingMarker MissingFileMarker
-	NodePlanner   nodepool.SessionPlanner // optional; enables proxy/transcode node selection
-	JWTSecret     string                  // needed for signing stream tokens
+	LiveRowJSON      func(*playback.Session) (json.RawMessage, error)
+	MissingMarker    MissingFileMarker
+	PathResolver     PlaybackPathResolver // optional; local-first cloud fallback (librarycloud)
+	DirectPlayOpener DirectPlayOpener     // optional; native GCS direct play
+	NodePlanner      nodepool.SessionPlanner // optional; enables proxy/transcode node selection
+	JWTSecret        string                  // needed for signing stream tokens
 	// NodeKeys signs calls to transcode nodes with each node's own key.
 	NodeKeys nodeauth.Keyring
 	// SourceGrants grants transcode nodes the source of each start and move;

@@ -87,6 +87,7 @@ import (
 	"github.com/Silo-Server/silo-server/internal/jellycompat"
 	"github.com/Silo-Server/silo-server/internal/keptsub"
 	"github.com/Silo-Server/silo-server/internal/lantls"
+	"github.com/Silo-Server/silo-server/internal/librarycloud"
 	"github.com/Silo-Server/silo-server/internal/libraryingest"
 	"github.com/Silo-Server/silo-server/internal/librarymonitor"
 	"github.com/Silo-Server/silo-server/internal/literaryworks"
@@ -2734,6 +2735,38 @@ func main() {
 			// workers before that wiring would complete without recording
 			// episode availability, silently losing release notifications.
 			deps.LibraryScanQueue = libraryScanQueue
+		}
+		lcCfg := librarycloud.LoadConfigFromEnv()
+		if lcCfg.OK() && deps.DB != nil && deps.FolderRepo != nil && libraryScanQueue != nil {
+			if len(lcCfg.LocalRoots) == 0 {
+				if mediaRoot := strings.TrimSpace(os.Getenv("MEDIA_ROOT")); mediaRoot != "" {
+					lcCfg.LocalRoots = []string{mediaRoot}
+				}
+			}
+			lcRepo := librarycloud.NewRepository(deps.DB)
+			deps.LibraryCloud = librarycloud.NewService(lcCfg, lcRepo, deps.FolderRepo, libraryScanQueue)
+			if deps.FileRepo != nil {
+				deps.LibraryCloud.SetLazyFileWriter(deps.FileRepo)
+			}
+			if movieQueueRepo != nil {
+				deps.LibraryCloud.SetMatchQueueEnqueuer(movieQueueRepo)
+				deps.LibraryCloud.SetMovieMatchQueueWake(movieQueueRepo)
+			}
+			if matchWorker != nil {
+				deps.LibraryCloud.SetCloudMatchDrainer(matchWorker)
+			}
+			if libraryIngestExecutor != nil {
+				libraryIngestExecutor.SetCloudCatalogSyncer(deps.LibraryCloud)
+			}
+			if deps.Scanner != nil {
+				deps.LibraryCloud.SetPresentLibrarySyncer(deps.Scanner)
+			}
+			if ensurer, ok := deps.ProbeEnsurer.(*scanner.PlaybackProbeEnsurer); ok {
+				ensurer.SetProbeTargetResolver(librarycloud.NewProbeTargetResolver(lcCfg, lcRepo))
+			}
+			backgroundInit = append(backgroundInit, func(ctx context.Context) {
+				deps.LibraryCloud.Start(ctx)
+			})
 		}
 		if deps.DB != nil && deps.FileRepo != nil && metadataService != nil {
 			itemRefreshResolver := adminjob.NewItemRefreshResolver(

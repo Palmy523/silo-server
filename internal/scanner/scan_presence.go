@@ -20,13 +20,14 @@ type scanPresence struct {
 	ID           int
 	FilePath     string
 	MissingSince *time.Time
+	ProbeSource  string
 }
 
 // ListScanPresenceByFolderAndPathPrefix returns the presence rows of a folder
 // subtree: the same files GetScanStateByFolderAndPathPrefix returns, in the
 // same order.
 func (r *FileRepository) ListScanPresenceByFolderAndPathPrefix(ctx context.Context, folderID int, pathPrefix string) ([]scanPresence, error) {
-	query, args := folderPathPrefixQuery(`id, file_path, missing_since`, folderID, pathPrefix)
+	query, args := folderPathPrefixQuery(`id, file_path, missing_since, COALESCE(probe_source, '')`, folderID, pathPrefix)
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying scan presence by folder and path prefix: %w", err)
@@ -54,7 +55,7 @@ func (s *Scanner) scanInventoryTime(ctx context.Context) (time.Time, error) {
 // time it began walking, so rows another scan wrote since stay that scan's.
 func (r *FileRepository) ListScanPresenceWrittenBefore(ctx context.Context, folderID int, pathPrefix string, before time.Time) ([]scanPresence, error) {
 	clauses, args := pathscope.RangeCoverageClauses("file_path", []string{pathPrefix}, 3)
-	query := `SELECT id, file_path, missing_since FROM media_files
+	query := `SELECT id, file_path, missing_since, COALESCE(probe_source, '') FROM media_files
 		WHERE media_folder_id = $1 AND updated_at < $2 AND (` + strings.Join(clauses, " OR ") + `)
 		ORDER BY file_path ASC`
 	rows, err := r.pool.Query(ctx, query, append([]any{folderID, before}, args...)...)
@@ -69,7 +70,7 @@ func scanPresenceRows(rows pgx.Rows) ([]scanPresence, error) {
 	files := make([]scanPresence, 0)
 	for rows.Next() {
 		var file scanPresence
-		if err := rows.Scan(&file.ID, &file.FilePath, &file.MissingSince); err != nil {
+		if err := rows.Scan(&file.ID, &file.FilePath, &file.MissingSince, &file.ProbeSource); err != nil {
 			return nil, fmt.Errorf("scanning scan presence row: %w", err)
 		}
 		files = append(files, file)
@@ -99,7 +100,7 @@ func (r *FileRepository) GetScanStateByFolderAndPaths(ctx context.Context, folde
 func scanPresenceOf(files []*scanStateFile) []scanPresence {
 	presence := make([]scanPresence, 0, len(files))
 	for _, file := range files {
-		presence = append(presence, scanPresence{ID: file.ID, FilePath: file.FilePath, MissingSince: file.MissingSince})
+		presence = append(presence, scanPresence{ID: file.ID, FilePath: file.FilePath, MissingSince: file.MissingSince, ProbeSource: file.ProbeSource})
 	}
 	return presence
 }

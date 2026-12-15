@@ -48,6 +48,12 @@ type FolderRepository interface {
 	UpdateLastScanned(ctx context.Context, id int, scannedAt time.Time) error
 }
 
+// CloudCatalogSyncer runs after a library scan to index cloud-only titles for the same library.
+type CloudCatalogSyncer interface {
+	AfterLibraryScan(ctx context.Context, folder *models.MediaFolder) error
+	MatchPathPrefixes(folder *models.MediaFolder) []string
+}
+
 // SkippedRootRepository persists and reconciles skipped roots discovered by scans.
 type SkippedRootRepository interface {
 	Upsert(ctx context.Context, root models.SkippedMediaRoot) error
@@ -108,6 +114,7 @@ type Executor struct {
 	events          cache.EventBus
 	realtime        *notifications.Hub
 	availability    *notifications.AvailabilityDetector
+	cloudCatalog    CloudCatalogSyncer
 	localSidecars   LocalSidecarChecker
 	now             func() time.Time
 
@@ -146,6 +153,12 @@ func NewExecutor(
 // SetAvailabilityDetector wires episode-availability detection for release
 // notifications. Optional; runs after matching completes and never blocks or
 // fails the ingest.
+func (e *Executor) SetCloudCatalogSyncer(syncer CloudCatalogSyncer) {
+	if e != nil {
+		e.cloudCatalog = syncer
+	}
+}
+
 func (e *Executor) SetAvailabilityDetector(detector *notifications.AvailabilityDetector) {
 	if e != nil {
 		e.availability = detector
@@ -406,6 +419,39 @@ func (e *Executor) ingest(ctx context.Context, folder *models.MediaFolder, mode 
 		}
 	}
 	e.checkLocalSidecars(scanCtx, folder, matchScopes, scanResult, result)
+
+	if e.cloudCatalog != nil && mode == scopeModeLibrary {
+		reportProgress(scanCtx, ProgressUpdate{
+			Phase:        "cloud_catalog",
+			Message:      "Linking cloud catalog",
+			CurrentScope: claim.path,
+			MatchedFiles: result.MatchedFiles,
+		})
+		if err := e.cloudCatalog.AfterLibraryScan(scanCtx, folder); err != nil {
+			slog.WarnContext(scanCtx, "library cloud after-scan sync failed", "component", "libraryingest",
+				"folder_id", folder.ID, "error", err)
+		}
+		for _, scopePath := range e.cloudCatalog.MatchPathPrefixes(folder) {
+			if usesDedicatedEnrichment(folder.Type) {
+				continue
+			}
+			matchStarted := time.Now()
+			matched, err := e.matcher.ProcessAllByFolderAndPathPrefix(scanCtx, folder.ID, scopePath, runStartedAt)
+			result.MatchDuration += time.Since(matchStarted)
+			result.MatchedFiles += matched
+			if err != nil {
+				return result, fmt.Errorf("cloud catalog match scope %q: %w", scopePath, err)
+			}
+			retryStarted := time.Now()
+			retried, stillUnmatched, err := e.matcher.RetryUnmatchedItemsByFolderAndPathPrefix(scanCtx, folder.ID, scopePath)
+			result.RetryDuration += time.Since(retryStarted)
+			result.RetriedItems += retried
+			result.StillUnmatchedWarnings += stillUnmatched
+			if err != nil {
+				return result, fmt.Errorf("cloud catalog retry scope %q: %w", scopePath, err)
+			}
+		}
+	}
 
 	if mode == scopeModeLibrary && e.folders != nil {
 		if err := e.folders.UpdateLastScanned(scanCtx, folder.ID, e.now().UTC()); err != nil {

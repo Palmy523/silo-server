@@ -366,7 +366,7 @@ func (h *PlaybackHandler) lowerBufferedVersionForIntent(r *http.Request, req pla
 		if !ok {
 			continue
 		}
-		if err := preflightPlaybackFile(r.Context(), candidate, h.MissingMarker, h.EventsHub); err != nil {
+		if err := preflightPlaybackFileWithResolver(r.Context(), candidate, h.MissingMarker, h.EventsHub, h.PathResolver, h.DirectPlayOpener); err != nil {
 			continue
 		}
 		result, _ := h.planPlaybackWithCapabilitiesV3(r.Context(), h.plannerInputV3(r.Context(), planningV3{plannerRequestedFile: base, settings: settings}, next, candidate, nextAudio))

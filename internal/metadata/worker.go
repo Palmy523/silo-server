@@ -889,6 +889,15 @@ func (w *MatchWorker) processQueuedMovieFile(ctx context.Context, job models.Mov
 			w.logStatusUpdateFailure(ctx, skeleton.ContentID, "unmatched", "content_id", skeleton.ContentID, "file_id", file.ID, "path", file.FilePath)
 			return false
 		} else if result != nil && !result.Updated && !result.Pinned {
+			if appliedID, ok := w.tryGCSIndexTopCandidateApply(ctx, file, skeleton, result.Decision); ok {
+				w.publishCatalogItemChanged(ctx, file.MediaFolderID, appliedID, "metadata_updated")
+				if err := w.movieClaimer.Delete(ctx, file.ID, job.LeaseToken); err != nil {
+					slog.WarnContext(ctx, "metadata: failed to delete movie queue row after gcs apply", "component", "metadata",
+						"file_id", file.ID, "path", file.FilePath, "error", err)
+					return false
+				}
+				return true
+			}
 			if updateErr := w.updateMovieFailure(ctx, file.ID, job.LeaseToken, result.Decision); updateErr != nil {
 				slog.WarnContext(ctx, "metadata: failed to update movie queue error", "component", "metadata",
 					"file_id", file.ID,
@@ -914,6 +923,66 @@ func (w *MatchWorker) processQueuedMovieFile(ctx context.Context, job models.Mov
 		return false
 	}
 	return true
+}
+
+// tryGCSIndexTopCandidateApply accepts a clear TMDB winner for cloud-indexed stubs when
+// automatic threshold matching failed (typical for GCS folder names without a release year).
+func (w *MatchWorker) tryGCSIndexTopCandidateApply(ctx context.Context, file *models.MediaFile, skeleton *skeletonResult, decision *MatchDecision) (string, bool) {
+	if w == nil || w.service == nil || file == nil || skeleton == nil || decision == nil {
+		return "", false
+	}
+	if strings.TrimSpace(file.ProbeSource) != "gcs_index" {
+		return "", false
+	}
+	if len(decision.TopCandidates) == 0 {
+		return "", false
+	}
+	top := decision.TopCandidates[0]
+	if top.Score < automaticMatchAcceptanceFloor {
+		return "", false
+	}
+	providerIDs := copyMap(top.ProviderIDs)
+	if len(providerIDs) == 0 || strings.TrimSpace(providerIDs["tmdb"]) == "" {
+		return "", false
+	}
+	accept := false
+	switch len(decision.TopCandidates) {
+	case 1:
+		accept = top.Score >= 70
+	default:
+		gap := top.Score - decision.TopCandidates[1].Score
+		accept = gap >= 15 || (gap >= 10 && top.Score >= 65)
+	}
+	if !accept {
+		return "", false
+	}
+	contentID := strings.TrimSpace(skeleton.ContentID)
+	if contentID == "" {
+		return "", false
+	}
+	folderIDStr := ""
+	if file.MediaFolderID > 0 {
+		folderIDStr = strconv.Itoa(file.MediaFolderID)
+	}
+	result, err := w.service.Process(ctx, ProcessRequest{
+		ContentID:   contentID,
+		ProviderIDs: providerIDs,
+		FolderID:    folderIDStr,
+		Mode:        ModeIdentify,
+	})
+	if err != nil || result == nil || !result.Updated {
+		return "", false
+	}
+	finalID := resultContentID(result, contentID)
+	if finalID != "" && finalID != contentID && w.service.fileRepo != nil {
+		if err := w.service.fileRepo.UpdateContentID(ctx, file.ID, file.FilePath, finalID); err != nil {
+			slog.WarnContext(ctx, "metadata: gcs_index relink after apply failed", "component", "metadata",
+				"file_id", file.ID, "from", contentID, "to", finalID, "error", err)
+		}
+	}
+	slog.InfoContext(ctx, "metadata: gcs_index applied top match candidate", "component", "metadata",
+		"file_id", file.ID, "path", file.FilePath, "content_id", finalID, "score", top.Score)
+	return finalID, true
 }
 
 func (w *MatchWorker) queuedMovieSkeleton(ctx context.Context, file *models.MediaFile, allowMatched bool, libraryRoots ...string) (*skeletonResult, bool, error) {

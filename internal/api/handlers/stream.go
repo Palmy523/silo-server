@@ -40,10 +40,12 @@ type FilePathResolver interface {
 
 // StreamHandler handles HTTP endpoints for streaming media content.
 type StreamHandler struct {
-	sessionMgr    SessionManagerInterface
-	fileResolver  FilePathResolver
-	MissingMarker MissingFileMarker
-	EventsHub     *evt.Hub
+	sessionMgr       SessionManagerInterface
+	fileResolver     FilePathResolver
+	MissingMarker    MissingFileMarker
+	PathResolver     PlaybackPathResolver
+	DirectPlayOpener DirectPlayOpener
+	EventsHub        *evt.Hub
 	AdminStore    PlaybackAdminStore
 	SessionSyncer PlaybackSessionSyncer
 	// TM is the shared transcode/reconstruct manager (same instance as the
@@ -174,7 +176,7 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "Media file not found")
 		return
 	}
-	if err := preflightPlaybackFile(r.Context(), file, h.MissingMarker, h.EventsHub); err != nil {
+	if err := preflightPlaybackFileWithResolver(r.Context(), file, h.MissingMarker, h.EventsHub, h.PathResolver, h.DirectPlayOpener); err != nil {
 		if isPlaybackFileMissing(err) {
 			h.abortPlaybackSession(r.Context(), session)
 		}
@@ -182,6 +184,7 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attachPlaybackSession(r.Context(), session, claims)
+	mediaPath := h.playbackPath(r.Context(), file)
 
 	switch session.PlayMethod {
 	case playback.PlayDirect:
@@ -190,7 +193,7 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 				_ = h.sessionMgr.EndTransport(sessionID)
 			}()
 		}
-		if err := playback.ServeDirectPlay(w, r, file.FilePath); err != nil {
+		if err := serveDirectPlay(w, r, h.DirectPlayOpener, r.Context(), file, mediaPath); err != nil {
 			h.handleTransportStartFailure(r.Context(), session, file, err)
 		}
 
@@ -228,7 +231,7 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 		// audio/mp4 for it, and a declared-tier client refuses to attach a
 		// source buffer whose advertised type its probe rejected — so the
 		// response has to keep the same promise the plan made.
-		if err := playback.ServeRemuxWithOptions(w, r, file.FilePath, "mp4", seekSeconds, session.TranscodeAudio, session.AudioTrackIndex, file.PrimaryDVProfile(), playback.RemuxServeOptions{
+		if err := playback.ServeRemuxWithOptions(w, r, mediaPath, "mp4", seekSeconds, session.TranscodeAudio, session.AudioTrackIndex, file.PrimaryDVProfile(), playback.RemuxServeOptions{
 			DVMode:                    session.RemuxDVMode,
 			FFmpegPath:                h.ffmpegPath(),
 			DropResumeLeadingPictures: session.RemuxResumeLeadingPictureDrop,
@@ -696,7 +699,7 @@ func (h *StreamHandler) SubtitleFonts(ctx context.Context, in SubtitleFontReques
 	if err != nil || file == nil {
 		return nil, apiError(http.StatusNotFound, "not_found", "Media file not found")
 	}
-	if err := preflightPlaybackFile(ctx, file, h.MissingMarker, h.EventsHub); err != nil {
+	if err := preflightPlaybackFileWithResolver(ctx, file, h.MissingMarker, h.EventsHub, h.PathResolver, h.DirectPlayOpener); err != nil {
 		if isPlaybackFileMissing(err) {
 			h.abortPlaybackSession(ctx, session)
 			return nil, apiError(http.StatusNotFound, "not_found", "Source media file is missing")
@@ -723,7 +726,7 @@ func (h *StreamHandler) SubtitleFonts(ctx context.Context, in SubtitleFontReques
 	if !playback.IsASS(file.SubtitleTracks[embeddedIndex].Codec) {
 		return nil, apiError(http.StatusBadRequest, "bad_request", "Subtitle font bundles are only available for ASS/SSA tracks")
 	}
-	fonts, err := playback.ExtractAttachedSubtitleFonts(ctx, file.FilePath, h.ffmpegPath(), embeddedIndex, h.SubtitleCache)
+	fonts, err := playback.ExtractAttachedSubtitleFonts(ctx, h.playbackPath(ctx, file), h.ffmpegPath(), embeddedIndex, h.SubtitleCache)
 	if err != nil {
 		slog.WarnContext(ctx, "subtitle font extraction failed", "component", "api",
 			"file_id", file.ID, "track", trackIndex, "error", err)
@@ -792,7 +795,7 @@ func (h *StreamHandler) handleTransportStartFailure(ctx context.Context, session
 	}
 	// A request that already ended cannot stat the file; keep the transport's
 	// own error for the log instead of the preflight's context error.
-	if preflightErr := preflightPlaybackFile(ctx, file, h.MissingMarker, h.EventsHub); preflightErr != nil && ctx.Err() == nil {
+	if preflightErr := preflightPlaybackFileWithResolver(ctx, file, h.MissingMarker, h.EventsHub, h.PathResolver, h.DirectPlayOpener); preflightErr != nil && ctx.Err() == nil {
 		err = preflightErr
 	}
 	if isPlaybackFileMissing(err) || errors.Is(err, os.ErrNotExist) {
@@ -847,7 +850,7 @@ func (h *StreamHandler) streamEmbeddedSubtitle(w http.ResponseWriter, r *http.Re
 	)
 
 	opts := playback.StreamExtractOpts{
-		InputPath:       file.FilePath,
+		InputPath:       h.playbackPath(r.Context(), file),
 		TrackIndex:      embeddedIndex,
 		SourceCodec:     track.Codec,
 		SeekSeconds:     seek,

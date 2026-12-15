@@ -1371,6 +1371,22 @@ func (h *ItemsHandler) HandleStudios(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, queryResultDTO{Items: items, TotalRecordCount: total, StartIndex: q.startIndex})
 }
 
+// HandleAdditionalParts serves GET /Videos/{id}/AdditionalParts. Jellyfin
+// returns a bare BaseItemDto array of other parts of a multi-part video. Each
+// Silo item is one file, so the array is empty. Moonfin requests this while
+// opening playback and treats a 404 as a failed play.
+func (h *ItemsHandler) HandleAdditionalParts(w http.ResponseWriter, r *http.Request) {
+	h.writeEmptyItemArray(w, r)
+}
+
+func (h *ItemsHandler) writeEmptyItemArray(w http.ResponseWriter, r *http.Request) {
+	if SessionFromContext(r.Context()) == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized", "Missing authentication token")
+		return
+	}
+	writeJSON(w, http.StatusOK, []baseItemDTO{})
+}
+
 // HandleLocalTrailers serves GET /Items/{id}/LocalTrailers (and the legacy
 // /Users/{userId}/Items/{id}/LocalTrailers alias). Jellyfin returns a bare
 // BaseItemDto array — not the {Items,TotalRecordCount,StartIndex} envelope, so

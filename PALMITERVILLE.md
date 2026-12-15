@@ -7,6 +7,8 @@ Public AGPL source offer for https://silo.palmiterville.app.
 
 ## Delta
 
+**Home library cloud fallback** (`internal/librarycloud/`): when `SILO_LIBRARY_CLOUD_*` env is set, Silo lists GCS `media/`, maintains local/cloud path aliases, enqueues scans for cloud-only files, and resolves playback to the local archive path when present (otherwise the gcsfuse mount). Native Silo apps stay on one server URL.
+
 Native `@sigil/ui` ingest (no index.html overlay):
 
 - `web/src/lib/sigil/` — vendored client

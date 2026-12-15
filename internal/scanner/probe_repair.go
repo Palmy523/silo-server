@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -214,6 +215,30 @@ type PlaybackProbeEnsurer struct {
 	// copySafetyFlight collapses concurrent first scans of the same file so a
 	// burst of playback/detail requests spawns one ffmpeg, not one each.
 	copySafetyFlight singleflight.Group
+	probeTarget      ProbeTargetResolver
+}
+
+// ProbeTargetResolver maps a catalog file to a path or URL ffprobe/ffmpeg can open.
+type ProbeTargetResolver interface {
+	ResolveProbeTarget(ctx context.Context, file *models.MediaFile) (target string, cleanup func(), err error)
+}
+
+// SetProbeTargetResolver enables probing cloud-backed media (signed GCS URLs, etc.).
+func (e *PlaybackProbeEnsurer) SetProbeTargetResolver(resolver ProbeTargetResolver) {
+	if e != nil {
+		e.probeTarget = resolver
+	}
+}
+
+func (e *PlaybackProbeEnsurer) resolveProbeTarget(ctx context.Context, file *models.MediaFile) (string, func(), error) {
+	noop := func() {}
+	if e == nil || file == nil {
+		return "", noop, fmt.Errorf("probe target: missing ensurer or file")
+	}
+	if e.probeTarget != nil {
+		return e.probeTarget.ResolveProbeTarget(ctx, file)
+	}
+	return file.FilePath, noop, nil
 }
 
 type copySafetyResult struct {
@@ -496,7 +521,14 @@ func (e *PlaybackProbeEnsurer) ensureCriticalProbe(ctx context.Context, file *mo
 				probeFile = probeFileStreamsOnly
 			}
 		}
-		probe, err := probeFile(probeCtx, ffprobePath, current.FilePath)
+		target, cleanup, targetErr := e.resolveProbeTarget(probeCtx, current)
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		probe, err := probeFile(probeCtx, ffprobePath, target)
 		if err != nil && IsProbeRejection(probeCtx, current.FilePath, err) {
 			return e.recordProbeRejection(sharedCtx, current, err)
 		}
@@ -504,7 +536,11 @@ func (e *PlaybackProbeEnsurer) ensureCriticalProbe(ctx context.Context, file *mo
 			return nil, err
 		}
 		updated := *current
-		applyProbeData(&updated, probe, "local")
+		probeSource := "local"
+		if strings.HasPrefix(strings.ToLower(target), "http://") || strings.HasPrefix(strings.ToLower(target), "https://") {
+			probeSource = "cloud"
+		}
+		applyProbeData(&updated, probe, probeSource)
 		carryCheckedHDR10Plus(current.VideoTracks, updated.VideoTracks)
 		carryUnprobedChapters(current.Chapters, &updated)
 		// The probe may have used all of probeCtx, its end read included;
@@ -656,7 +692,6 @@ func copySafetyFlightKey(file *models.MediaFile) string {
 // downstream notification would be facts about bytes nobody is serving.
 func (e *PlaybackProbeEnsurer) scanAndPersistCopySafety(ctx context.Context, file *models.MediaFile, ffmpegPath string) (bool, bool, error) {
 	fileID := file.ID
-	filePath := file.FilePath
 	fileSize := file.FileSize
 	fileModifiedAt := file.FileModifiedAt
 
@@ -666,7 +701,15 @@ func (e *PlaybackProbeEnsurer) scanAndPersistCopySafety(ctx context.Context, fil
 			timeout = 30 * time.Second
 		}
 		scanCtx, cancel := context.WithTimeout(ctx, timeout)
-		multi, err := DetectMultiplePPSH264(scanCtx, ffmpegPath, filePath)
+		target, cleanup, targetErr := e.resolveProbeTarget(scanCtx, file)
+		if targetErr != nil {
+			cancel()
+			return copySafetyOutcome{}, targetErr
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		multi, err := DetectMultiplePPSH264(scanCtx, ffmpegPath, target)
 		cancel()
 		if err != nil {
 			return copySafetyOutcome{}, err

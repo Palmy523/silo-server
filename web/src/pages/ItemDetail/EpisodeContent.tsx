@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import { fetchWithSession } from "@/api/client";
 import { episodeAirDateLabel, episodeSubtitle } from "@/lib/episodeCardLabels";
 import { useLocation, useNavigate } from "react-router";
 import { leafUserData, type FileVersion, type ItemDetail } from "@/api/types";
@@ -101,6 +102,37 @@ export default function EpisodeContent({
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [subtitleSearchOpen, setSubtitleSearchOpen] = useState(false);
   const [mediaInfoOpen, setMediaInfoOpen] = useState(false);
+  const [badTitleNote, setBadTitleNote] = useState("");
+  const [badTitlePending, setBadTitlePending] = useState(false);
+
+  const flagBadTitle = useCallback(async () => {
+    if (item.season_number == null || item.episode_number == null) {
+      setBadTitleNote("This episode has no season or episode number, so the pipeline cannot flag it.");
+      return;
+    }
+    setBadTitlePending(true);
+    setBadTitleNote("");
+    try {
+      const session = await fetchWithSession(
+        `/api/v1/pipeline/episodes/${encodeURIComponent(item.content_id)}/bad-title`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ source: "desktop" }),
+        },
+      );
+      const body = (await session.res.json().catch(() => ({}))) as { error?: string };
+      if (!session.res.ok) {
+        setBadTitleNote(body.error || "Could not flag this episode.");
+        return;
+      }
+      setBadTitleNote("Flagged for review. A replacement is started from the pipeline after review.");
+    } catch (err) {
+      setBadTitleNote(err instanceof Error ? err.message : "Could not flag this episode.");
+    } finally {
+      setBadTitlePending(false);
+    }
+  }, [item.content_id, item.episode_number, item.season_number]);
   const [mediaInfoFileId, setMediaInfoFileId] = useState<number | null>(null);
   const refreshMetadataMutation = useRefreshItemMetadata();
   const redetectMarkersMutation = useRedetectItemMarkers({ introFallback: true });
@@ -405,6 +437,7 @@ export default function EpisodeContent({
           onRevealOverview={() => setRevealedOverviewId(item.content_id)}
           crewLine={<HeroCrewLine crew={item.crew ?? []} />}
           actions={
+            <>
             <WatchedActionBar
               compactMobile
               item={item}
@@ -468,6 +501,7 @@ export default function EpisodeContent({
               canEditMarkers={canEditMarkers}
               canManageTrickplay={canManageTrickplay}
               onEditMetadata={canCurateMetadata ? () => setEditOpen(true) : undefined}
+              onFlagBadTitle={!badTitlePending ? () => void flagBadTitle() : undefined}
               onShowMediaInfo={(item.versions?.length ?? 0) > 0 ? () => openMediaInfo() : undefined}
               versions={item.versions ?? []}
               playbackVariants={item.playback_variants}
@@ -499,6 +533,8 @@ export default function EpisodeContent({
               subtitleMode={item.effective_subtitle_mode as "off" | "auto" | "always" | undefined}
               showForcedSubtitles={item.effective_show_forced_subtitles}
             />
+            {badTitleNote ? <p className="text-muted-foreground text-sm">{badTitleNote}</p> : null}
+            </>
           }
         />
 

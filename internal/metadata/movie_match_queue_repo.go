@@ -68,8 +68,26 @@ const movieQueueFileNeedsMatchCond = `(
 		lower(trim(COALESCE(mi.status, ''))) IN ('pending', 'unmatched', 'ambiguous')
 	  )`
 
+// gcsIndexDeferToCatalogLink: cloud-index stubs should inherit an existing matched
+// movie in the same library (librarycloud repair) instead of spawning parallel local-* items.
+const gcsIndexDeferToCatalogLink = `NOT (
+		lower(trim(COALESCE(mf.probe_source, ''))) = 'gcs_index'
+		AND EXISTS (
+			SELECT 1
+			FROM media_items mi2
+			JOIN media_item_libraries mil2 ON mil2.content_id = mi2.content_id AND mil2.media_folder_id = mf.media_folder_id
+			WHERE mi2.type = 'movie'
+			  AND mi2.status = 'matched'
+			  AND lower(trim(mi2.title)) = lower(trim(COALESCE(NULLIF(mf.base_title, ''), mf.file_path)))
+			  AND (
+				COALESCE(mf.base_year, 0) = 0 OR mi2.year = 0 OR mi2.year = COALESCE(mf.base_year, 0)
+			  )
+		)
+	  )`
+
 const movieQueueFileEligibleCond = movieQueueFileBaseEligibleCond + `
-	  AND ` + movieQueueFileNeedsMatchCond
+	  AND ` + movieQueueFileNeedsMatchCond + `
+	  AND ` + gcsIndexDeferToCatalogLink
 
 const movieQueueClaimEligibleCond = movieQueueFileBaseEligibleCond + `
 	  AND (q.rerun_requested OR q.lease_forced_rerun OR ` + movieQueueFileNeedsMatchCond + `)`
