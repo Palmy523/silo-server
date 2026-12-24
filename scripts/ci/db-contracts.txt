@@ -385,6 +385,9 @@
 ./internal/auth TestUserRepositoryUpdatePromotingToAdminClearsAccessGroupDB
 ./internal/auth TestUserRepositoryUpdateDemotingAdminAssignsDefaultAccessGroupDB
 ./internal/auth TestUserRepositoryUsernameChangeRenamesPrimaryProfileDB
+./internal/auth TestUserRepositoryCreateInheritsPolicyDB
+./migrations TestUsersMaxProfilesNullableMigrationPostgres
+./migrations TestUsersPolicyOverridesNullablePostgres
 ./internal/auth TestUserWithoutEmailOrUsernameDB
 ./internal/auth TestLoginIdentitySpaceDB
 ./internal/auth TestPasswordSignInForDB

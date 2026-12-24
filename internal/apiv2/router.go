@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/textproto"
@@ -1284,6 +1285,9 @@ func serviceProblem(err error) *Problem {
 	if errors.Is(err, passwordhash.ErrBusy) {
 		return passwordHashBusyProblem()
 	}
+	// The response carries no cause, so this log line is the only place an
+	// operator can see why the request failed.
+	slog.Error("apiv2 service error answered as internal_error", logComponentKey, "apiv2", "error", err)
 	return NewProblem(TypeInternalError, "An unexpected error occurred.")
 }
 
