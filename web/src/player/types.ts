@@ -311,6 +311,8 @@ export interface WatchPageProps {
    * The page hosting the player takes the report (WatchIssueReport).
    */
   reportKind?: "movie" | "episode";
+  /** Movie TMDB id for a pipeline file report from the player. */
+  tmdbId?: string;
   title: string;
   year?: number;
   /** Shown dimmed behind the loading spinner. */

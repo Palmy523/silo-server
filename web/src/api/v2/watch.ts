@@ -125,9 +125,15 @@ function userDataFromV2(data: WatchUserDataV2 | undefined): LeafItemUserData | u
   };
 }
 
+function tmdbIdFromWatch(detail: WatchDetailV2): string | undefined {
+  const id = (detail as { tmdb_id?: unknown }).tmdb_id;
+  return typeof id === "string" && id.trim() !== "" ? id : undefined;
+}
+
 export function watchDetailFromV2(detail: WatchDetailV2): WatchDetail {
   return {
     content_id: detail.content_id,
+    tmdb_id: tmdbIdFromWatch(detail),
     type: detail.type,
     title: detail.title,
     year: detail.year,

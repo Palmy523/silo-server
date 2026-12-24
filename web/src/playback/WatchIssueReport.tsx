@@ -1,69 +1,44 @@
 import { useState, type ReactNode } from "react";
 
-import { canReportIssues } from "@/api/v2/issues";
-import { ReportProblemDialog } from "@/components/issues/ReportProblemDialog";
-import { useIssueStatus } from "@/hooks/queries/issues";
+import { ReportFileDialog, submitPipelineFileReport } from "@/pages/ItemDetail/components/ReportFileDialog";
 import { PlayerIssueReportContext } from "@/player/context/PlayerIssueReportContext";
-import type { PlayerProblemReportContext, SeriesContext } from "@/player/types";
 
 /**
- * "Report an issue" from the player: while the viewer can report the movie or
- * episode playing, the player inside offers it, and the report form opens with
- * the playback context the player hands over.
+ * "Report this file" from the player. Movies and episodes send the two-step
+ * report to the home pipeline. Series and seasons are not playable here.
  */
 export function WatchIssueReport({
   kind,
   contentId,
-  title,
-  seriesContext,
+  tmdbId,
   children,
 }: {
   kind?: "movie" | "episode";
   contentId: string;
-  title: string;
-  seriesContext?: SeriesContext;
+  tmdbId?: string;
   children: ReactNode;
 }) {
-  const issueStatus = useIssueStatus({ enabled: kind !== undefined });
-  const canReport = kind !== undefined && canReportIssues(issueStatus.data);
-  const [report, setReport] = useState<PlayerProblemReportContext | null>(null);
+  const canReport = kind === "movie" || kind === "episode";
+  const [open, setOpen] = useState(false);
   return (
-    <PlayerIssueReportContext.Provider value={canReport ? setReport : undefined}>
+    <PlayerIssueReportContext.Provider value={canReport ? () => setOpen(true) : undefined}>
       {children}
-      {canReport && kind ? (
-        <ReportProblemDialog
-          open={report !== null}
-          onOpenChange={(open) => {
-            if (!open) setReport(null);
+      {canReport ? (
+        <ReportFileDialog
+          open={open}
+          onOpenChange={setOpen}
+          videoLabel={kind === "episode" ? "The episode" : "The movie"}
+          onSubmit={async (report) => {
+            if (kind === "movie") {
+              const id = (tmdbId || "").trim();
+              if (!id) {
+                throw new Error("This movie has no TMDB id, so the pipeline cannot flag it.");
+              }
+              await submitPipelineFileReport({ movieTmdbId: id }, report);
+              return;
+            }
+            await submitPipelineFileReport({ episodeContentId: contentId }, report);
           }}
-          target={{ kind, contentId }}
-          subject={{
-            kind,
-            content_id: contentId,
-            title: seriesContext?.seriesTitle || title,
-            ...(seriesContext?.seriesTitle
-              ? {
-                  season_number: seriesContext.currentSeason,
-                  episode_number: seriesContext.currentEpisode,
-                  episode_title: title,
-                }
-              : {}),
-          }}
-          categories={issueStatus.data?.categories ?? []}
-          playback={
-            report
-              ? {
-                  sessionId: report.sessionId,
-                  positionMs: report.positionSeconds * 1000,
-                  fileId: report.fileId != null ? String(report.fileId) : undefined,
-                  observations: {
-                    subtitle_delay_ms: report.subtitleDelayMs,
-                    dropped_frames: report.droppedFrames,
-                    decode_engine: report.decodeEngine,
-                  },
-                }
-              : undefined
-          }
         />
       ) : null}
     </PlayerIssueReportContext.Provider>

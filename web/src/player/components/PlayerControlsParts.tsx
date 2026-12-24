@@ -202,7 +202,7 @@ export function MoreMenuItems({
       {onReportProblem && (
         <OverflowAction
           icon={<Flag />}
-          label={t("web.issues.actions.reportProblem")}
+          label="Report this file"
           onClick={() => {
             close();
             onReportProblem();

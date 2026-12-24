@@ -407,6 +407,7 @@ export function buildWatchPageProps({
     contentId: request.contentId,
     // Only movies and episodes take issue reports from the player; extras don't.
     reportKind: item.type === "movie" || item.type === "episode" ? item.type : undefined,
+    tmdbId: item.tmdb_id,
     title: item.title,
     year: item.year,
     backdrop: { url: item.backdrop_url, thumbhash: item.backdrop_thumbhash },

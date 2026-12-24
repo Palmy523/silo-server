@@ -47,7 +47,7 @@ var nodeSeverity = map[State]int{
 type LibraryStatus struct {
 	LibraryID int
 	State     State
-	// Backend is "inotify", or empty when no folder is recorded.
+	// Backend is "inotify" or "poll", or empty when no folder is recorded.
 	Backend     string
 	Detail      string
 	Directories int

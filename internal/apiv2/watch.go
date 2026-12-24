@@ -35,6 +35,7 @@ type WatchDetail struct {
 	ContentID                       string                  `json:"content_id" example:"movie:heat-1995"`
 	Type                            string                  `json:"type" doc:"movie, episode, audiobook, ebook" example:"movie"`
 	Title                           string                  `json:"title" example:"Heat"`
+	TMDBID                          string                  `json:"tmdb_id,omitempty" doc:"The movie's TMDB id, when it has one. Episodes are reported by content id, so this stays empty for them." example:"766"`
 	Year                            int                     `json:"year,omitempty" example:"1995"`
 	Overview                        string                  `json:"overview,omitempty"`
 	Versions                        []WatchFileVersion      `json:"versions" doc:"Every playable file of the item; video versions are ordered in server preference order (highest resolution, then HDR, then file size, with first presentation parts before later parts), while audiobook and ebook versions keep part and file order; empty, never null"`
@@ -381,6 +382,7 @@ func watchDetailOf(d *catalogpkg.WatchDetail) WatchDetail {
 		ContentID:                  d.ContentID,
 		Type:                       d.Type,
 		Title:                      d.Title,
+		TMDBID:                     d.TMDBID,
 		Year:                       d.Year,
 		Overview:                   d.Overview,
 		Versions:                   watchVersionsOf(d.Versions),

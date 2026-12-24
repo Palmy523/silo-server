@@ -1,5 +1,4 @@
 import { useCallback, useMemo, useState } from "react";
-import { fetchWithSession } from "@/api/client";
 import { useLocation, useNavigate } from "react-router";
 import { leafUserData, type FileVersion, type ItemDetail } from "@/api/types";
 import { buildFieldFilterHref } from "@/pages/catalogSearchParams";
@@ -34,6 +33,7 @@ import ScoreRow from "./components/ScoreRow";
 import HeroCrewLine from "./components/HeroCrewLine";
 import MediaUserActionBar from "./components/MediaUserActionBar";
 import MediaInfoDialog from "./components/MediaInfoDialog";
+import { ReportFileDialog, submitPipelineFileReport, type FileReport } from "./components/ReportFileDialog";
 import SubtitleSearchDialog from "./components/SubtitleSearchDialog";
 import {
   selectDefaultPlaybackVariantVersion,
@@ -109,37 +109,23 @@ export default function MovieContent({
   const [subtitleSearchOpen, setSubtitleSearchOpen] = useState(false);
   const [mediaInfoOpen, setMediaInfoOpen] = useState(false);
   const [badTitleNote, setBadTitleNote] = useState("");
-  const [badTitlePending, setBadTitlePending] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
 
-  const flagBadTitle = useCallback(async () => {
-    const tmdbId = String(item.tmdb_id || "").trim();
-    if (!tmdbId) {
-      setBadTitleNote("This movie has no TMDB id, so the pipeline cannot flag it.");
-      return;
-    }
-    setBadTitlePending(true);
-    setBadTitleNote("");
-    try {
-      const session = await fetchWithSession(
-        `/api/v1/pipeline/movies/${encodeURIComponent(tmdbId)}/bad-title`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ source: "desktop" }),
-        },
-      );
-      const body = (await session.res.json().catch(() => ({}))) as { error?: string };
-      if (!session.res.ok) {
-        setBadTitleNote(body.error || "Could not flag this title.");
-        return;
+  const submitFileReport = useCallback(
+    async (report: FileReport) => {
+      const tmdbId = String(item.tmdb_id || "").trim();
+      if (!tmdbId) {
+        throw new Error("This movie has no TMDB id, so the pipeline cannot flag it.");
       }
-      setBadTitleNote("Flagged for review. A replacement is started from the pipeline after review.");
-    } catch (err) {
-      setBadTitleNote(err instanceof Error ? err.message : "Could not flag this title.");
-    } finally {
-      setBadTitlePending(false);
-    }
-  }, [item.tmdb_id]);
+      await submitPipelineFileReport({ movieTmdbId: tmdbId }, report);
+      setBadTitleNote(
+        report.kind === "subtitle"
+          ? "Subtitle report sent. It stays for review until the pipeline can confirm it."
+          : "Movie report sent. It stays for review. Nothing is replaced automatically.",
+      );
+    },
+    [item.tmdb_id],
+  );
   const crewGroups = useMemo(() => buildCrewGroups(item.crew ?? [], "Director"), [item.crew]);
   const [mediaInfoFileId, setMediaInfoFileId] = useState<number | null>(null);
 
@@ -363,7 +349,7 @@ export default function MovieContent({
               canManageTrickplay={canManageTrickplay}
               onEditMetadata={canCurateMetadata ? () => setEditOpen(true) : undefined}
               onMatchItem={canCurateMetadata ? () => setMatchOpen(true) : undefined}
-              onFlagBadTitle={item.tmdb_id && !badTitlePending ? () => void flagBadTitle() : undefined}
+              onFlagBadTitle={item.tmdb_id ? () => setReportOpen(true) : undefined}
               onSplitItem={
                 canCurateMetadata && item.versions.length > 1 ? () => setSplitOpen(true) : undefined
               }
@@ -399,6 +385,7 @@ export default function MovieContent({
               showForcedSubtitles={item.effective_show_forced_subtitles}
             />
             {badTitleNote ? <p className="text-muted-foreground text-sm">{badTitleNote}</p> : null}
+            <ReportFileDialog open={reportOpen} onOpenChange={setReportOpen} onSubmit={submitFileReport} />
             </>
           }
         />

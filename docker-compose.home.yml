@@ -1,0 +1,45 @@
+# DEPRECATED: GCS library-cloud overlay. Prefer env.local.example + docker-compose.yml only.
+# Home desktop: local archive + GCS library split (librarycloud).
+# Usage (from silo-server repo):
+#   copy .env.home.example .env  # once, fill SECRET_KEY + paths
+#   docker compose -f docker-compose.yml -f docker-compose.home.yml up -d --build
+name: silo-desktop
+
+services:
+  silo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: silo-server:home
+    environment:
+      SILO_LIBRARY_CLOUD_ENABLED: "1"
+      SILO_LIBRARY_CLOUD_NATIVE: ${SILO_LIBRARY_CLOUD_NATIVE:-1}
+      SILO_LIBRARY_CLOUD_BUCKET: ${SILO_LIBRARY_CLOUD_BUCKET}
+      SILO_LIBRARY_CLOUD_MOUNT: ${SILO_LIBRARY_CLOUD_MOUNT:-/cloud}
+      SILO_LIBRARY_CLOUD_PREFIX: ${SILO_LIBRARY_CLOUD_PREFIX:-media/}
+      SILO_LIBRARY_LOCAL_ROOTS: /mnt/media
+      # 0 = GCS list only after library scan (no periodic bucket crawl).
+      SILO_LIBRARY_CLOUD_SYNC_SEC: ${SILO_LIBRARY_CLOUD_SYNC_SEC:-0}
+      GCP_PROJECT: ${GCP_PROJECT:-}
+      GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-/run/gcp/credentials.json}
+      SILO_PIPELINE_URL: ${SILO_PIPELINE_URL:-http://host.docker.internal:8091}
+      SILO_PIPELINE_TOKEN: ${SILO_PIPELINE_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${MEDIA_ROOT}:${MEDIA_CONTAINER_ROOT:-/mnt/media}:ro
+      - ${GCP_CREDENTIALS_HOST}:${GOOGLE_APPLICATION_CREDENTIALS:-/run/gcp/credentials.json}:ro
+
+  # Optional: http://<lan-host>/ without :8090 (compose profile lan-gate).
+  # Pair with router DNS, e.g. silo.lan -> desktop IP (see scripts/home/lan-access.ps1).
+  lan-gate:
+    profiles: ["lan-gate"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${LAN_GATE_HOST:-0.0.0.0}:${LAN_GATE_PORT:-80}:80"
+    volumes:
+      - ./deploy/home/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      silo:
+        condition: service_started

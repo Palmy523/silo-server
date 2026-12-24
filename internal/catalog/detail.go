@@ -757,6 +757,9 @@ type WatchDetail struct {
 	ContentID                       string            `json:"content_id"`
 	Type                            string            `json:"type"`
 	Title                           string            `json:"title"`
+	// TMDBID is the movie's TMDB id, for the home pipeline file report.
+	// Episodes report by content id, so this stays empty for them.
+	TMDBID                          string            `json:"tmdb_id,omitempty"`
 	Year                            int               `json:"year,omitempty"`
 	Overview                        string            `json:"overview,omitempty"`
 	EffectiveSubtitleLanguage       string            `json:"-"`
@@ -3990,6 +3993,9 @@ func (s *DetailService) GetWatchDetail(ctx context.Context, contentID string, fi
 			aliases,
 		)
 		detail.Year = item.Year
+		if item.Type == playableTypeMovie {
+			detail.TMDBID = item.TmdbID
+		}
 		if !filter.OmitWatchArtwork {
 			detail.PosterThumbhash = item.PosterThumbhash
 			detail.BackdropThumbhash = item.BackdropThumbhash

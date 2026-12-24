@@ -1315,8 +1315,7 @@ function WatchPlaybackHostContent() {
         <WatchIssueReport
           kind={watchPageProps.reportKind}
           contentId={watchPageProps.contentId}
-          title={watchPageProps.title}
-          seriesContext={watchPageProps.seriesContext}
+          tmdbId={watchPageProps.tmdbId}
         >
           <WatchPage
             {...watchPageProps}

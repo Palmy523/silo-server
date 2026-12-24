@@ -1,6 +1,7 @@
 // Package librarymonitor implements real-time library monitoring: it watches
-// the folders of enabled libraries with inotify and queues the narrowest scan
-// for each settled change.
+// the folders of enabled libraries with inotify, or by listing them when the
+// filesystem delivers no events, and queues the narrowest scan for each
+// settled change.
 //
 // Monitoring is node-local. Every API or integrated node monitors the library
 // roots it can see and reports a per-library status row; scans go to the
@@ -168,6 +169,8 @@ type Monitor struct {
 	listed       []*models.MediaFolder
 	libraryScans map[int]struct{}
 	primary      Backend
+	// poll lists folders whose filesystem delivers no inotify events.
+	poll Backend
 	// removals counts detached roots; a limit_reached root retries when
 	// watches were freed since it hit the limit.
 	removals uint64
@@ -329,6 +332,7 @@ func (m *Monitor) Stop() {
 		m.mu.Lock()
 		m.stopped = true
 		primary := m.primary
+		poll := m.poll
 		m.mu.Unlock()
 
 		// A walk blocked in a syscall on a hung mount cannot be interrupted;
@@ -343,18 +347,8 @@ func (m *Monitor) Stop() {
 		case <-time.After(m.stopWait()):
 			m.log.Warn("librarymonitor: stopping without waiting for a stuck folder walk")
 		}
-		if primary != nil {
-			closed := make(chan error, 1)
-			go func() { closed <- primary.Close() }()
-			select {
-			case err := <-closed:
-				if err != nil {
-					m.log.Warn("librarymonitor: closing backend failed", "backend", primary.Name(), "err", err)
-				}
-			case <-time.After(m.stopWait()):
-				m.log.Warn("librarymonitor: stopping without waiting for a stuck backend", "backend", primary.Name())
-			}
-		}
+		m.closeBackend(primary)
+		m.closeBackend(poll)
 		if m.cfg.Status != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 			defer cancel()
@@ -363,6 +357,24 @@ func (m *Monitor) Stop() {
 			}
 		}
 	})
+}
+
+// closeBackend releases a backend. A Close stuck in a filesystem call does
+// not hold shutdown past stopWait.
+func (m *Monitor) closeBackend(b Backend) {
+	if b == nil {
+		return
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- b.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			m.log.Warn("librarymonitor: closing backend failed", "backend", b.Name(), "err", err)
+		}
+	case <-time.After(m.stopWait()):
+		m.log.Warn("librarymonitor: stopping without waiting for a stuck backend", "backend", b.Name())
+	}
 }
 
 func (m *Monitor) stopWait() time.Duration {
@@ -736,8 +748,11 @@ func (m *Monitor) attach(ctx context.Context, rs *rootState, ticket *walkTicket,
 		return outcome{state: StateUnsupportedFilesystem, fsName: class.Name}
 	}
 	var notes []string
-	if class.Support == fsMonitoredCaveat {
+	switch class.Support {
+	case fsMonitoredCaveat:
 		notes = append(notes, fuseCaveat)
+	case fsPolled:
+		notes = append(notes, pollNote(class.Name))
 	}
 
 	m.mu.Lock()
@@ -750,7 +765,12 @@ func (m *Monitor) attach(ctx context.Context, rs *rootState, ticket *walkTicket,
 	if err := m.gate.wait(ctx, ticket); err != nil {
 		return outcome{canceled: true}
 	}
-	b, err := m.attachBackend(ctx, rs, ticket)
+	var b Backend
+	if class.Support == fsPolled {
+		b, err = m.attachPoll(ctx, rs, ticket)
+	} else {
+		b, err = m.attachBackend(ctx, rs, ticket)
+	}
 	return m.walkOutcome(ctx, rs.path, b, err, notes, id, mounts)
 }
 
@@ -810,6 +830,37 @@ func (m *Monitor) attachBackend(ctx context.Context, rs *rootState, ticket *walk
 		b.RemoveRoot(rs.path)
 		return nil, err
 	}
+	return b, nil
+}
+
+// attachPoll records the root with the polling backend.
+func (m *Monitor) attachPoll(ctx context.Context, rs *rootState, ticket *walkTicket) (Backend, error) {
+	b, err := m.pollBackend()
+	if err != nil {
+		return nil, err
+	}
+	m.setAttaching(rs, b)
+	m.gate.setProgress(ticket, func() int { return b.Directories(rs.path) })
+	if err := b.AddRoot(ctx, rs.path); err != nil {
+		b.RemoveRoot(rs.path)
+		return nil, err
+	}
+	return b, nil
+}
+
+// pollBackend creates the process's polling backend on first use.
+func (m *Monitor) pollBackend() (Backend, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return nil, errBackendClosed
+	}
+	if m.poll != nil {
+		return m.poll, nil
+	}
+	b := newPollBackend(m.log, DefaultPollInterval)
+	m.poll = b
+	go m.forward(b)
 	return b, nil
 }
 
@@ -900,6 +951,12 @@ func (m *Monitor) finish(rs *rootState, out outcome) {
 	}
 }
 
+// ownsBackendLocked reports whether b is a backend this monitor still runs.
+// m.mu is held.
+func (m *Monitor) ownsBackendLocked(b Backend) bool {
+	return b == m.primary || b == m.poll
+}
+
 // finishLocked applies an attempt's outcome. It returns whether to reconcile
 // again at once, and the releases to run once m.mu is unlocked.
 func (m *Monitor) finishLocked(rs *rootState, out outcome) (retry bool, releases []rootRelease) {
@@ -923,7 +980,7 @@ func (m *Monitor) finishLocked(rs *rootState, out outcome) (retry bool, releases
 		rs.everSeen = true
 		return false, releases
 	}
-	if out.backend != nil && out.backend != m.primary {
+	if out.backend != nil && !m.ownsBackendLocked(out.backend) {
 		// The backend failed while the attempt walked with it.
 		releases = m.discardLocked(rs, out, releases)
 		rs.state = StateStarting
@@ -1038,6 +1095,9 @@ func (m *Monitor) handleBackendClosed(b Backend) {
 	}
 	if m.primary == b {
 		m.primary = nil
+	}
+	if m.poll == b {
+		m.poll = nil
 	}
 	for _, rs := range m.roots {
 		if rs.backend == b {

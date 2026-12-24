@@ -165,6 +165,10 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
 # that Debian removes stops being trusted by npm as well.
 ENV NODE_OPTIONS=--use-openssl-ca
 LABEL io.silo.intel-qsv-runtime="${INTEL_QSV_RUNTIME}"
+
+# Binary copies are their own stage so a home build can tag `runtime` and
+# reuse an already compiled server instead of starting the compilers again.
+FROM runtime AS image
 COPY --from=build /silo /usr/local/bin/silo
 # Not run here: a Mac copies it out to run a transcode node with VideoToolbox.
 COPY --from=node_darwin /silo-darwin-arm64 /usr/share/silo/nodes/silo-darwin-arm64

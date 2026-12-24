@@ -1,5 +1,4 @@
 import { useCallback, useMemo, useState } from "react";
-import { fetchWithSession } from "@/api/client";
 import { episodeAirDateLabel, episodeSubtitle } from "@/lib/episodeCardLabels";
 import { useLocation, useNavigate } from "react-router";
 import { leafUserData, type FileVersion, type ItemDetail } from "@/api/types";
@@ -44,6 +43,7 @@ import HeroCrewLine from "./components/HeroCrewLine";
 import WatchedActionBar from "./components/WatchedActionBar";
 import DetailBreadcrumb from "./components/DetailBreadcrumb";
 import MediaInfoDialog from "./components/MediaInfoDialog";
+import { ReportFileDialog, submitPipelineFileReport, type FileReport } from "./components/ReportFileDialog";
 import SubtitleSearchDialog from "./components/SubtitleSearchDialog";
 import {
   selectDefaultPlaybackVariantVersion,
@@ -103,36 +103,22 @@ export default function EpisodeContent({
   const [subtitleSearchOpen, setSubtitleSearchOpen] = useState(false);
   const [mediaInfoOpen, setMediaInfoOpen] = useState(false);
   const [badTitleNote, setBadTitleNote] = useState("");
-  const [badTitlePending, setBadTitlePending] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
 
-  const flagBadTitle = useCallback(async () => {
-    if (item.season_number == null || item.episode_number == null) {
-      setBadTitleNote("This episode has no season or episode number, so the pipeline cannot flag it.");
-      return;
-    }
-    setBadTitlePending(true);
-    setBadTitleNote("");
-    try {
-      const session = await fetchWithSession(
-        `/api/v1/pipeline/episodes/${encodeURIComponent(item.content_id)}/bad-title`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ source: "desktop" }),
-        },
-      );
-      const body = (await session.res.json().catch(() => ({}))) as { error?: string };
-      if (!session.res.ok) {
-        setBadTitleNote(body.error || "Could not flag this episode.");
-        return;
+  const submitFileReport = useCallback(
+    async (report: FileReport) => {
+      if (item.season_number == null || item.episode_number == null) {
+        throw new Error("This episode has no season or episode number, so the pipeline cannot flag it.");
       }
-      setBadTitleNote("Flagged for review. A replacement is started from the pipeline after review.");
-    } catch (err) {
-      setBadTitleNote(err instanceof Error ? err.message : "Could not flag this episode.");
-    } finally {
-      setBadTitlePending(false);
-    }
-  }, [item.content_id, item.episode_number, item.season_number]);
+      await submitPipelineFileReport({ episodeContentId: item.content_id }, report);
+      setBadTitleNote(
+        report.kind === "subtitle"
+          ? "Subtitle report sent. It stays for review until the pipeline can confirm it."
+          : "Episode report sent. It stays for review. Nothing is replaced automatically.",
+      );
+    },
+    [item.content_id, item.episode_number, item.season_number],
+  );
   const [mediaInfoFileId, setMediaInfoFileId] = useState<number | null>(null);
   const refreshMetadataMutation = useRefreshItemMetadata();
   const redetectMarkersMutation = useRedetectItemMarkers({ introFallback: true });
@@ -501,7 +487,7 @@ export default function EpisodeContent({
               canEditMarkers={canEditMarkers}
               canManageTrickplay={canManageTrickplay}
               onEditMetadata={canCurateMetadata ? () => setEditOpen(true) : undefined}
-              onFlagBadTitle={!badTitlePending ? () => void flagBadTitle() : undefined}
+              onFlagBadTitle={() => setReportOpen(true)}
               onShowMediaInfo={(item.versions?.length ?? 0) > 0 ? () => openMediaInfo() : undefined}
               versions={item.versions ?? []}
               playbackVariants={item.playback_variants}
@@ -534,6 +520,12 @@ export default function EpisodeContent({
               showForcedSubtitles={item.effective_show_forced_subtitles}
             />
             {badTitleNote ? <p className="text-muted-foreground text-sm">{badTitleNote}</p> : null}
+            <ReportFileDialog
+              open={reportOpen}
+              onOpenChange={setReportOpen}
+              onSubmit={submitFileReport}
+              videoLabel="The episode"
+            />
             </>
           }
         />

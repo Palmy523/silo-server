@@ -1,0 +1,24 @@
+# Postgres/Silo recovery sidecar for the silo-desktop project.
+# Included by scripts/home/up-local.ps1 when the sibling silo-borrow-gcp checkout exists.
+# Disable with SILO_HOME_WATCHDOG=0 in silo-server .env.
+# The container mounts the engine socket (same privilege as autoheal) and restarts
+# with the stack. It does not come back if Docker Desktop itself is down.
+services:
+  home-watchdog:
+    build:
+      context: ../silo-borrow-gcp/scripts/home
+      dockerfile: silo-home-watchdog/Dockerfile
+    image: silo-home-watchdog:local
+    restart: unless-stopped
+    env_file:
+      - path: ../silo-borrow-gcp/.env
+        required: false
+    environment:
+      SILO_HOME_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-silo-desktop}
+      SILO_HOME_WATCHDOG_INTERVAL_SEC: ${SILO_HOME_WATCHDOG_INTERVAL_SEC:-180}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - home-watchdog-state:/app/.cache
+
+volumes:
+  home-watchdog-state:

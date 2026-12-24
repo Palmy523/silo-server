@@ -3599,7 +3599,11 @@ func newChiRouter(deps Dependencies) chi.Router {
 		r.Group(func(r chi.Router) {
 			r.Use(authMiddleware.RequireAuth)
 			r.Post("/api/v1/pipeline/movies/{tmdbId}/bad-title", handlers.HandleFlagPipelineBadTitle)
+			r.Post("/api/v1/pipeline/movies/{tmdbId}/subtitle-report", handlers.HandleFlagPipelineBadTitle)
 			r.Post("/api/v1/pipeline/episodes/{contentId}/bad-title", func(w http.ResponseWriter, req *http.Request) {
+				handlers.HandleFlagPipelineEpisodeBadTitle(w, req, episodeRepo, itemRepo)
+			})
+			r.Post("/api/v1/pipeline/episodes/{contentId}/subtitle-report", func(w http.ResponseWriter, req *http.Request) {
 				handlers.HandleFlagPipelineEpisodeBadTitle(w, req, episodeRepo, itemRepo)
 			})
 		})

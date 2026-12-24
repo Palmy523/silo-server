@@ -34660,7 +34660,7 @@ export interface components {
     };
     LibraryRealtimeMonitoringEntry: {
       /**
-       * @description Kernel notification backend of the reporting node: inotify, or empty when none is recorded
+       * @description How the reporting node watches the library: inotify, poll, or empty when none is recorded
        * @example inotify
        */
       backend: string;

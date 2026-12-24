@@ -1,0 +1,5 @@
+# LAN reverse proxy: one easy URL (no :8090) when router DNS points here.
+# Silo listens on silo:8080 inside the compose network.
+:80 {
+	reverse_proxy silo:8080
+}

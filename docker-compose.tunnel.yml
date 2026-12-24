@@ -1,0 +1,17 @@
+# Cloudflare connector on the same network as silo (profile: public).
+# Ingress targets must be http://silo:8080 and http://silo:8096 (see bootstrap in up-local.ps1).
+# Entrypoint waits for Silo health on every start (depends_on is not re-run on daemon reboot).
+services:
+  cloudflared:
+    profiles: [public]
+    build:
+      context: ./deploy/home
+      dockerfile: Dockerfile.cloudflared
+    image: silo-home-cloudflared:2026.10.3
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN in .env}
+      SILO_WAIT_URL: http://silo:8080/api/v1/health
+    depends_on:
+      silo:
+        condition: service_healthy

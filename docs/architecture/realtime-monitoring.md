@@ -2,8 +2,11 @@
 
 On Linux, Silo watches the folders of enabled libraries and scans only what
 changed, usually within seconds of a file being added, finished, renamed, or
-removed. It uses inotify. Network shares are not monitored. Each library
-reports whether monitoring works and, when it doesn't, why.
+removed. It uses inotify. A 9p folder (WSL and the Docker Desktop bind of a
+WSL path) delivers no inotify events, so Silo lists it about once a minute
+and scans a file once its size has stayed the same for one check. NFS, SMB,
+CIFS, and CephFS are not monitored. Each library reports whether monitoring
+works and, when it doesn't, why.
 
 Code lives in `internal/librarymonitor`. The v2 status and capability
 operations are in `internal/apiv2/library_monitoring.go` and are described in
@@ -247,9 +250,12 @@ directories the scanner would enter (`walkTree`). They skip:
   deleted, moved out, or excluded by a marker), the folder is walked again,
   which records the directory under whatever path still reaches it.
 - A network filesystem (NFS, SMB/CIFS, CephFS, 9p, by the mountinfo type)
-  mounted below a folder is not entered, for the same reasons a network folder
-  is not monitored. The walk finds such mounts in `/proc/self/mountinfo`
-  without touching them, so a hung one cannot stall it.
+  mounted below a folder is not entered by the inotify walk, for the same
+  reasons a network folder is not monitored that way. The walk finds such
+  mounts in `/proc/self/mountinfo` without touching them, so a hung one cannot
+  stall it. A library folder that is itself on 9p is listed by the poll
+  backend instead; that listing still skips a different network filesystem
+  mounted inside the folder.
 - A symlink whose target is on such a filesystem is not followed either,
   whether it exists when the folder is walked or is created later. The link
   text is checked against the mount table before the target is touched, so a
@@ -400,7 +406,7 @@ Each folder is classified with `statfs` `f_type`:
 | Local (ext4, xfs, btrfs, ZFS, …) | Monitored |
 | FUSE (mergerfs, Unraid user shares, virtiofs on Docker Desktop) | Monitored, with the note "FUSE filesystem: changes made outside this mount (for example directly on a pool member disk) aren't seen." |
 | NFS, SMB, CIFS, SMB2, CephFS | `unsupported_filesystem`. Writes from other machines produce no events, and a hung network mount would stall the walk. The detail points to arr webhooks, the CephFS autoscan source, or the nightly scan. |
-| 9p (WSL `/mnt/c`, some VM shares) | `unsupported_filesystem`: host-side changes produce no events. |
+| 9p (WSL `/mnt/c`, Docker Desktop binds of `\\wsl.localhost\...`) | Monitored with the `poll` backend. inotify never fires for host-side changes, so Silo lists the folder about once a minute and scans a file after its size stays the same across two listings. The detail names the filesystem. |
 
 ## What was verified
 

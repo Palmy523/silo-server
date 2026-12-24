@@ -293,6 +293,33 @@ func TestUnsupportedAndFuseFilesystems(t *testing.T) {
 	}
 }
 
+func TestNinePRootIsPolled(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "Movie")
+	writeFile(t, filepath.Join(root, "Movie", "movie.mkv"), "full")
+	folders := &fakeFolders{}
+	folders.set(library(1, root))
+	_, b, _, status := fakeMonitor(t, folders, func(cfg *Config) {
+		cfg.hooks.classify = func(string) (fsClass, error) {
+			return classifyFSType(0x01021997), nil
+		}
+	})
+	rows := waitStatus(t, status, "9p polled", onlyMonitoring(1))
+	row, _ := statusOf(rows, 1)
+	if row.Backend != BackendPoll {
+		t.Fatalf("backend = %q, want %s", row.Backend, BackendPoll)
+	}
+	if !strings.Contains(row.Detail, "9p") || !strings.Contains(row.Detail, "once a minute") {
+		t.Fatalf("detail = %q", row.Detail)
+	}
+	if row.Directories < 1 {
+		t.Fatalf("directories = %d", row.Directories)
+	}
+	if b.addCount(root) != 0 {
+		t.Fatal("inotify walked a 9p folder")
+	}
+}
+
 func TestWatchLimitReleasesOnlyThatLibrary(t *testing.T) {
 	tight, roomy := t.TempDir(), t.TempDir()
 	mkdirs(t, tight, "A/1", "A/2", "B/1", "B/2")

@@ -12,6 +12,9 @@ const (
 	// fsUnsupported: writes from other machines produce no events, and a
 	// hung mount would stall the walk. Not monitored.
 	fsUnsupported
+	// fsPolled: inotify delivers nothing (9p). Silo lists the folder on an
+	// interval instead. A hung listing stalls the poll backend only.
+	fsPolled
 )
 
 // Filesystem names shown in status details.
@@ -38,8 +41,9 @@ var knownFilesystems = map[int64]fsClass{
 	0xff534d42: {Name: fsNameCIFS, Support: fsUnsupported},
 	0xfe534d42: {Name: "SMB2", Support: fsUnsupported},
 	0x00c36400: {Name: fsNameCephFS, Support: fsUnsupported},
-	// 9p (WSL /mnt/c, some VM shares): host-side changes produce no events.
-	0x01021997: {Name: fsName9p, Support: fsUnsupported},
+	// 9p (WSL /mnt/c, Docker Desktop binds of \\wsl.localhost\...): host-side
+	// changes produce no inotify events, so the folder is polled.
+	0x01021997: {Name: fsName9p, Support: fsPolled},
 	// FUSE covers mergerfs, Unraid user shares, and virtiofs (Docker
 	// Desktop), which reports the FUSE magic.
 	0x65735546: {Name: "FUSE", Support: fsMonitoredCaveat},

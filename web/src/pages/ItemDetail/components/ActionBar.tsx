@@ -1078,10 +1078,10 @@ export default function ActionBar({
     onFlagBadTitle && (
       <DetailOverflowMenuItem key="bad-title" closeMenu={closeOverflowMenu} onAction={onFlagBadTitle}>
         <Flag className="size-4" />
-        Bad title
+        Report this file
       </DetailOverflowMenuItem>
     ),
-    canReport && (
+    canReport && !onFlagBadTitle && (
       <DetailOverflowMenuItem
         key="report-problem"
         closeMenu={closeOverflowMenu}
@@ -1459,7 +1459,7 @@ export default function ActionBar({
             isPending={isRedetectingMarkers}
           />
         )}
-        {canReport && contentId && reportKind && (
+        {canReport && !onFlagBadTitle && contentId && reportKind && (
           <ReportProblemDialog
             open={reportOpen}
             onOpenChange={setReportOpen}

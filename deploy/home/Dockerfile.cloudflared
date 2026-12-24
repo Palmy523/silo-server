@@ -1,0 +1,9 @@
+# cloudflared + wait-for-Silo (distroless upstream has no shell/curl).
+FROM cloudflare/cloudflared:2026.10.3 AS upstream
+
+FROM alpine:3.21
+RUN apk add --no-cache curl
+COPY --from=upstream /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY cloudflared-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
