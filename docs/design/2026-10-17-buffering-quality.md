@@ -86,6 +86,7 @@ earlier answers where they differ:
 | How long a learned limit lasts | Full strength for `LIMIT_HOLD = 10 minutes`, then doubled at 10 minutes and every `LIMIT_DOUBLING = 10 minutes` after, gone after 2 hours. Any speed test or playback sample faster than the limit clears it. |
 | How low can a dip take Auto? | No lower than `FLOOR_PERCENT = 50`% of the connection's current reading, for the learned limit and for a request's own rebuffer or probe estimate alike. |
 | Which speed test counts? | The best test within the reading lifetime, not the latest, so one low automatic test does not replace a good history. A **Test speed** result restarts that history. |
+| What does an Auto encode's budget cover? | The stream as delivered. In MPEG-TS an AAC track costs 125% of its bitrate and the video up to 110% of its `-maxrate` (measured on NVENC), so the video is sized as `(budget - audio x 1.25) / 1.1` instead of `budget x 0.95 - audio`. |
 
 ## Motivation
 

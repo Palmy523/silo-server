@@ -347,6 +347,22 @@ func (p *candidatePlannerV3) transcodeGates() (*transcodeSetupV3, *PlannerResult
 	return p.sizeTranscode(setup, registry)
 }
 
+// An HLS transcode delivers more than its nominal rates. In MPEG-TS an AAC
+// track costs about a quarter more than its bitrate (a PES header and padded
+// 188-byte packets per frame: 152 kbps measured 188), and the video runs up
+// to about a tenth over its -maxrate (456 kbps measured 451 to 516, whatever
+// the -bufsize). Measured on NVENC, 2026-12-28.
+const (
+	hlsAudioCostPercentV3 = 125
+	hlsVideoCostPercentV3 = 110
+)
+
+// hlsVideoKbpsWithinV3 is the video -maxrate whose HLS stream, with
+// audioKbps of AAC, delivers no more than totalKbps.
+func hlsVideoKbpsWithinV3(totalKbps, audioKbps int) int {
+	return (totalKbps - audioKbps*hlsAudioCostPercentV3/100) * 100 / hlsVideoCostPercentV3
+}
+
 // sizeTranscode sets the encode's audio share, bitrate and frame, and picks
 // HEVC when the executor and the device both take it.
 func (p *candidatePlannerV3) sizeTranscode(setup *transcodeSetupV3, registry *TransformationRegistryV3) (*transcodeSetupV3, *PlannerResultV3) {
@@ -365,24 +381,23 @@ func (p *candidatePlannerV3) sizeTranscode(setup *transcodeSetupV3, registry *Tr
 		}
 	}
 	// A cap or an estimate budget reserves the audio share before the video
-	// is sized, so the stream fits as a whole.
+	// is sized, so the stream fits as a whole, as delivered.
 	setup.audioChannels = aacOutputChannelsV3(in.Request, DeliveryClassHLSV3, source.AudioChannels, true)
 	_, defaultAudioKbps := ResolveAACOutputV3(setup.audioChannels, 0)
 	audioShare := func(budget int) int { return min(defaultAudioKbps, max(64, budget/4)) }
-	budget := quality.BudgetKbps * 95 / 100
+	budget := quality.BudgetKbps
 	if in.ServerBitrateCapKbps > 0 {
-		capBudget := capKbps * 95 / 100
-		if capBudget-audioShare(capBudget) < 64 {
+		if hlsVideoKbpsWithinV3(capKbps, audioShare(capKbps)) < 64 {
 			return nil, refusalV3(terminalPlannerResultV3(TerminalBitratePolicyUnavailableV3, "The server bitrate limit is too low for a playable video stream.", false))
 		}
-		budget = minPositiveV3(budget, capBudget)
+		budget = minPositiveV3(budget, capKbps)
 	}
 	if budget > 0 {
 		setup.audioKbps = audioShare(budget)
 		if _, stereoKbps := ResolveAACOutputV3(2, 0); setup.audioChannels > 2 && setup.audioKbps < stereoKbps {
 			setup.audioChannels = 2
 		}
-		quality.BitrateKbps = min(quality.BitrateKbps, max(budget-setup.audioKbps, 64))
+		quality.BitrateKbps = min(quality.BitrateKbps, max(hlsVideoKbpsWithinV3(budget, setup.audioKbps), 64))
 	}
 	// Encodes stop at the ladder's top class.
 	if top := bitrateLadder[0]; quality.Height > top.Height {
