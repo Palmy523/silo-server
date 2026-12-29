@@ -245,6 +245,75 @@ func TestBriefDipKeepsQualityDB(t *testing.T) {
 	}
 }
 
+// TestNewDeviceUsesHouseholdFloorDB: Seger on 2026-12-29. His TV came back
+// under a new device ID and its first speed test, run while another stream
+// filled the home uplink, read 884 kbps; Auto played the film at 442 kbps
+// although his phone had proved 6630 kbps on the same connection. A speed test
+// estimate is floored by the best reading any of the account's devices holds
+// there. A rebuffer, a kept step-down and a learned limit still answer only
+// to the device's own floor, and another account's readings never count.
+func TestNewDeviceUsesHouseholdFloorDB(t *testing.T) {
+	pool := connectionTestPool(t)
+	ctx := t.Context()
+	newUser := func(name string) int {
+		t.Helper()
+		var user int
+		if err := pool.QueryRow(ctx, `INSERT INTO users(username, role) VALUES ($1, 'user') RETURNING id`, fmt.Sprintf("%s-%d", name, time.Now().UnixNano())).Scan(&user); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.WithoutCancel(ctx), `DELETE FROM users WHERE id = $1`, user) })
+		return user
+	}
+	user, neighbour := newUser("household-floor"), newUser("household-floor-other")
+
+	h := &PlaybackHandler{Connections: &connectionstore.Store{Pool: pool}, JWTSecret: "household-secret", NodeKeys: nodeauthtest.SameKey("household-secret")}
+	deviceCtx := func(user int, device string) context.Context {
+		c := clientip.SetContext(apimw.SetClaims(WithNativeAPIV2(ctx), &auth.Claims{UserID: user, Role: "user", TokenType: auth.TokenTypeAccess}), "203.0.113.9")
+		return context.WithValue(c, playbackConnectionDeviceContextKey{}, device)
+	}
+	probe := func(user int, device string, kbps int) {
+		t.Helper()
+		if err := h.ReportPlaybackProbe(deviceCtx(user, device), device, connectionstore.ProbeResult{Kbps: kbps, Bytes: int64(kbps) * 125, DurationMS: 1000, Transport: "wifi"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tv := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(deviceCtx(user, "tv"))
+	key, _ := connectionstore.Key(tv.Context(), h.JWTSecret, connectionstore.ClassRegular, "")
+	plan := func(source string, estimate int) (int, *playback.BandwidthLimitV3) {
+		t.Helper()
+		req := playback.StartRequestV3{QualityPreference: playback.QualityAutoV3, ClientFeatures: []string{playback.FeatureBufferingQualityV1},
+			BandwidthEstimateKbps: new(estimate), BandwidthEstimateSource: source}
+		limit, err := h.applyLearnedLimit(tv, &req, true, key, key, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *req.BandwidthEstimateKbps, limit
+	}
+
+	probe(neighbour, "tv", 90000)
+	probe(user, "phone", 6630)
+	probe(user, "tv", 884)
+	if got, _ := plan(playback.BandwidthEstimateProbeV3, 884); got != 3315 {
+		t.Fatalf("the new TV's 884 kbps test planned %d, want the household floor 3315", got)
+	}
+	if got, _ := plan(playback.BandwidthEstimateProbeV3, 5000); got != 5000 {
+		t.Fatalf("a test above the household floor planned %d, want 5000", got)
+	}
+	if got, _ := plan(playback.BandwidthEstimateObservedRebufferV3, 300); got != 442 {
+		t.Fatalf("the TV's rebuffer planned %d, want its own floor 442", got)
+	}
+	if got, _ := plan("", 300); got != 442 {
+		t.Fatalf("the TV's kept step-down planned %d, want its own floor 442", got)
+	}
+	seedStrikeV3(t, pool, user, "tv", key, 1200)
+	if got, _ := plan(playback.BandwidthEstimateObservedRebufferV3, 1200); got != 1200 {
+		t.Fatalf("the TV's sustained rebuffer planned %d, want 1200", got)
+	}
+	if got, limit := plan(playback.BandwidthEstimateProbeV3, 884); got != 1200 || limit == nil {
+		t.Fatalf("a start under the TV's learned limit planned %d (limit %+v), want the 1200 limit", got, limit)
+	}
+}
+
 // requireSeekRecoveryKeepsLimitV3 sends a seek_failure_recovery through the
 // native v2 replan dispatch and fails unless it leaves the learned limit as it
 // was. A stall on the same device and connection records the limit first, and

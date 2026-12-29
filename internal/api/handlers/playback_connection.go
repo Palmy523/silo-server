@@ -205,8 +205,24 @@ func (h *PlaybackHandler) applyLearnedLimitWithRow(r *http.Request, req *playbac
 	// A dip, or a speed test taken in one, cannot take Auto below the floor
 	// of what this connection recently proved it carries.
 	floor := h.connectionFloorV3(row)
-	if req.BandwidthEstimateKbps != nil && *req.BandwidthEstimateKbps < floor {
-		req.BandwidthEstimateKbps = new(floor)
+	estimateFloor := floor
+	if req.BandwidthEstimateSource == playback.BandwidthEstimateProbeV3 && req.BandwidthEstimateKbps != nil {
+		// A speed test is only a hint, so it is also floored by what the
+		// account's other devices proved on this connection. Rebuffer
+		// evidence and learned limits stay per device: a device that really
+		// is slower still steps down below this floor once it stalls.
+		household, err := h.Connections.HouseholdReading(r.Context(), user, key, h.playbackConfig().BandwidthProbeMaxAge())
+		if err != nil {
+			return nil, err
+		}
+		estimateFloor = max(floor, connectionstore.Floor(household))
+	}
+	if req.BandwidthEstimateKbps != nil && *req.BandwidthEstimateKbps < estimateFloor {
+		if estimateFloor > floor {
+			slog.InfoContext(r.Context(), "speed test estimate raised to the connection's household floor", "component", "playback",
+				"estimate_kbps", *req.BandwidthEstimateKbps, "floor_kbps", estimateFloor, "device_floor_kbps", floor)
+		}
+		req.BandwidthEstimateKbps = new(estimateFloor)
 	}
 	if row == nil || row.LearnedLimit == nil {
 		return nil, nil

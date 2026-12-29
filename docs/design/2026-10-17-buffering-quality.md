@@ -570,7 +570,13 @@ A limit is recorded when a start or replan carries
   nothing and does not extend it.
 - **Floor**: neither the limit nor a request's estimate takes Auto below
   `FLOOR_PERCENT = 50`% of the connection's current reading, so a brief dip
-  cannot push Auto far below what the link recently proved.
+  cannot push Auto far below what the link recently proved. A `probe`
+  estimate is also floored at 50% of the best current reading any of the
+  account's devices holds on the same connection, so a device new to it (a
+  reinstalled app) whose first test runs while another stream fills the home
+  uplink does not set Auto alone. Rebuffer estimates, kept step-downs and
+  learned limits use only the device's own floor, so a device that really is
+  slower still steps down once it stalls.
 - **Use**: Auto on a matching key plans with `min(request estimate, limit)`, or
   with the limit alone when the request has no estimate. A request without an
   estimate first takes the connection's current reading in its place (see

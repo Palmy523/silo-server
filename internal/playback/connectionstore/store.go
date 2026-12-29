@@ -285,6 +285,30 @@ func Reading(probe *Probe, sample *Sample) int {
 	return kbps
 }
 
+// HouseholdReading is the best reading any of the account's devices holds on
+// connection key within lifetime: a speed test, the best test kept, or a
+// playback sample. A device that is new to the connection, such as a TV whose
+// app was reinstalled, has no history of its own, and a test it runs while
+// another stream fills the home uplink would otherwise set Auto alone.
+func (s *Store) HouseholdReading(ctx context.Context, user int, key string, lifetime time.Duration) (int, error) {
+	if s == nil || key == "" {
+		return 0, nil
+	}
+	var kbps *int
+	err := s.Pool.QueryRow(ctx, `
+		SELECT max(GREATEST(
+		         CASE WHEN measured_at > now() - $3::interval THEN probe_kbps END,
+		         CASE WHEN probe_best_at > now() - $3::interval THEN probe_best_kbps END,
+		         CASE WHEN sample_at > now() - $3::interval THEN sample_kbps END))
+		FROM playback_connections
+		WHERE user_id = $1 AND connection_key = $2`,
+		user, key, lifetime).Scan(&kbps)
+	if err != nil || kbps == nil {
+		return 0, err
+	}
+	return *kbps, nil
+}
+
 // Budget uses the same margin as Auto (playback.StreamBudgetKbpsV3): 80% of
 // the lower of the Reading and the learned limit, capped by capKbps. The
 // limit counts no lower than the Floor of the Reading. A missing measurement
