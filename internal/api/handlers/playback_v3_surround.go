@@ -92,13 +92,15 @@ func routePreparationErrorV3(err *transportErrorV3) *transportErrorV3 {
 	return &marked
 }
 
-// discardRefusedStartSessionV3 tears down a session whose surround conversion
-// failed to start. It ends the session's authority as the start's ordinary
-// abort does, without the user-stop steps that can fail before the session
-// stops, but writes no watch history and sends no scrobble: nothing played.
-func (h *PlaybackHandler) discardRefusedStartSessionV3(ctx context.Context, sessionID string) {
+// discardUnplayedStartSessionV3 tears down the session of a start that failed
+// before its plan reached the client: a transport that never became ready, a
+// refused surround conversion. It ends the session's authority as a stop
+// does, without the user-stop steps that can fail before the session stops,
+// but writes no history row and sends no scrobble: nothing played, and the
+// client retries under a new session.
+func (h *PlaybackHandler) discardUnplayedStartSessionV3(ctx context.Context, sessionID string) {
 	if err := h.dropLiveSession(ctx, sessionID, false); err != nil {
-		slog.ErrorContext(ctx, "failed to discard a refused surround conversion session", logComponentKey, playbackLogValueV3, "session", sessionID, "error", err)
+		slog.ErrorContext(ctx, "failed to discard an unplayed start session", logComponentKey, playbackLogValueV3, "session", sessionID, "error", err)
 		return
 	}
 	if h.AdminStore != nil {

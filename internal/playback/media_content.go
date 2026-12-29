@@ -72,6 +72,7 @@ func ServeDirectPlayContent(w http.ResponseWriter, r *http.Request, media *Media
 	if origin := stringsTrim(media.PlayOrigin); origin != "" {
 		logAttrs = append(logAttrs, "play_origin", origin)
 	}
+	logAttrs = append(logAttrs, directStreamIdentityAttrs(r.Context())...)
 	slog.InfoContext(r.Context(), "direct stream ended", logAttrs...)
 	return nil
 }

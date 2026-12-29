@@ -2699,13 +2699,7 @@ func (h *PlaybackHandler) startPlannedPlaybackV3(r *http.Request, userID int, pr
 	if err != nil {
 		return playback.DecisionResponseV3{}, sessionStartErrorV3(err)
 	}
-	abort := func() { _ = h.stopPlaybackSessionByID(context.WithoutCancel(r.Context()), session.ID, "") }
-	if playback.IsSurroundBitstreamConversionV3(result.Plan) {
-		// A refused surround conversion usually falls back to another route
-		// for the same playback; its session never played, so it must not
-		// leave a history row or scrobble behind.
-		abort = func() { h.discardRefusedStartSessionV3(context.WithoutCancel(r.Context()), session.ID) }
-	}
+	abort := func() { h.discardUnplayedStartSessionV3(context.WithoutCancel(r.Context()), session.ID) }
 	if req.ProgressPersistence == playback.ProgressPersistenceClientV3 || !sessionOwnsResumeTimelineV3(effectiveFile) {
 		if err := h.sessionMgr.SetProgressPersistenceDisabled(session.ID, true); err != nil {
 			abort()

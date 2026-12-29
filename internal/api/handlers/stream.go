@@ -193,6 +193,7 @@ func (h *StreamHandler) HandleStream(w http.ResponseWriter, r *http.Request) {
 				_ = h.sessionMgr.EndTransport(sessionID)
 			}()
 		}
+		r = r.WithContext(playback.WithDirectStreamIdentity(r.Context(), sessionID, file.ID))
 		if err := serveDirectPlay(w, r, h.DirectPlayOpener, r.Context(), file, mediaPath); err != nil {
 			h.handleTransportStartFailure(r.Context(), session, file, err)
 		}

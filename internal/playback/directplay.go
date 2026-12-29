@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -19,6 +20,35 @@ import (
 	"github.com/Silo-Server/silo-server/internal/fspath"
 	"github.com/Silo-Server/silo-server/internal/httpstream"
 )
+
+type directStreamIdentityKey struct{}
+
+type directStreamIdentity struct {
+	sessionID string
+	fileID    int
+}
+
+// WithDirectStreamIdentity names the playback session and media file a direct
+// stream serves, so its "direct stream ended" log can be tied to the session.
+func WithDirectStreamIdentity(ctx context.Context, sessionID string, fileID int) context.Context {
+	return context.WithValue(ctx, directStreamIdentityKey{}, directStreamIdentity{sessionID: sessionID, fileID: fileID})
+}
+
+// directStreamIdentityAttrs are the log attributes WithDirectStreamIdentity set.
+func directStreamIdentityAttrs(ctx context.Context) []any {
+	id, ok := ctx.Value(directStreamIdentityKey{}).(directStreamIdentity)
+	if !ok {
+		return nil
+	}
+	var attrs []any
+	if id.sessionID != "" {
+		attrs = append(attrs, "playback_session_id", id.sessionID)
+	}
+	if id.fileID > 0 {
+		attrs = append(attrs, "media_file_id", id.fileID)
+	}
+	return attrs
+}
 
 // unknownMediaMIME is the MIME type of a file with an unknown extension.
 const unknownMediaMIME = "application/octet-stream"
@@ -165,6 +195,7 @@ func ServeDirectPlay(w http.ResponseWriter, r *http.Request, filePath string) er
 	if fingerprint := directStreamHeaderFingerprint(r.Header, "If-Range"); fingerprint != "" {
 		logAttrs = append(logAttrs, "if_range_fingerprint", fingerprint)
 	}
+	logAttrs = append(logAttrs, directStreamIdentityAttrs(r.Context())...)
 	slog.InfoContext(r.Context(), "direct stream ended", logAttrs...)
 	return nil
 }
