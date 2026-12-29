@@ -286,7 +286,7 @@ func markLearnedLimit(result *playback.PlannerResultV3, limit *playback.Bandwidt
 		baselineKbps = *request.BandwidthCapKbps
 	}
 	delivered := deliveredKbpsV3(result.Plan)
-	if original > playback.StreamBudgetKbpsV3(limit.Kbps) && delivered > 0 && delivered < original && delivered < baselineKbps {
+	if original > playback.DirectPlayKbpsV3(limit.Kbps) && delivered > 0 && delivered < original && delivered < baselineKbps {
 		result.Plan.BandwidthLimit = limit
 	}
 }
@@ -330,9 +330,11 @@ func (h *PlaybackHandler) lowerBufferedVersionForIntent(r *http.Request, req pla
 	if req.QualityPreference != playback.QualityAutoV3 || !req.AllowsAlternateVersions() {
 		return base, req, audio
 	}
+	// Versions play without video encoding, so an estimate admits them up to
+	// what an original may use, not an encode's budget.
 	var budget int
 	if req.BandwidthEstimateKbps != nil {
-		budget = playback.StreamBudgetKbpsV3(*req.BandwidthEstimateKbps)
+		budget = playback.DirectPlayKbpsV3(*req.BandwidthEstimateKbps)
 	}
 	if req.BandwidthCapKbps != nil && *req.BandwidthCapKbps > 0 {
 		if budget <= 0 || *req.BandwidthCapKbps < budget {

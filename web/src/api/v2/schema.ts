@@ -37545,7 +37545,7 @@ export interface components {
       bandwidth_cap_kbps?: number;
       /**
        * Format: int64
-       * @description Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate fits 80% of it as-is and lowers only one that does not. Omit it rather than send a guess.
+       * @description Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate is within it as-is and lowers only one that is not, encoding that within 80% of it. Omit it rather than send a guess.
        */
       bandwidth_estimate_kbps?: number;
       /** @enum {string} */
@@ -38068,7 +38068,7 @@ export interface components {
       bandwidth_cap_kbps?: number;
       /**
        * Format: int64
-       * @description Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate fits 80% of it as-is and lowers only one that does not. Omit it rather than send a guess.
+       * @description Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate is within it as-is and lowers only one that is not, encoding that within 80% of it. Omit it rather than send a guess.
        */
       bandwidth_estimate_kbps?: number;
       /** @enum {string} */

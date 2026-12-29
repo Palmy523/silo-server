@@ -54378,7 +54378,7 @@
             "type": "integer"
           },
           "bandwidth_estimate_kbps": {
-            "description": "Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate fits 80% of it as-is and lowers only one that does not. Omit it rather than send a guess.",
+            "description": "Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate is within it as-is and lowers only one that is not, encoding that within 80% of it. Omit it rather than send a guess.",
             "format": "int64",
             "type": "integer"
           },
@@ -55443,7 +55443,7 @@
             "type": "integer"
           },
           "bandwidth_estimate_kbps": {
-            "description": "Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate fits 80% of it as-is and lowers only one that does not. Omit it rather than send a guess.",
+            "description": "Measured throughput to this server, such as a bandwidth probe result. auto sends a source whose bitrate is within it as-is and lowers only one that is not, encoding that within 80% of it. Omit it rather than send a guess.",
             "format": "int64",
             "type": "integer"
           },

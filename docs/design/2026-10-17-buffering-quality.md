@@ -88,6 +88,16 @@ earlier answers where they differ:
 | Which speed test counts? | The best test within the reading lifetime, not the latest, so one low automatic test does not replace a good history. A **Test speed** result restarts that history. |
 | What does an Auto encode's budget cover? | The stream as delivered. In MPEG-TS an AAC track costs 125% of its bitrate and the video up to 110% of its `-maxrate` (measured on NVENC), so the video is sized as `(budget - audio x 1.25) / 1.1` instead of `budget x 0.95 - audio`. |
 
+Settled on 2026-12-29, by the owner, after originals a little under the
+connection's speed were transcoded for no gain. These replace the earlier
+answers where they differ:
+
+| Question | Decision |
+| --- | --- |
+| When does Auto keep the original? | When its bitrate is at most the whole estimate (`directPlayPercentV3 = 100`), not 80% of it. It plays as-is or as a copy remux. Direct play fills a large client buffer and has no encoder to fall behind; sustained buffering still steps it down through the learned-limit strikes. |
+| What does an Auto encode target? | Unchanged: 80% of the estimate, whether the link, the device or the source's codecs force the encode, and the ladder class an estimate earns is still read from that 80%. |
+| Which lower versions does a budget admit? | Those within the whole estimate, as for the source, since they play without video encoding. A cap still admits only versions within the cap. |
+
 ## Motivation
 
 On 2026-10-17 an onn 4K Pro (Android TV) buffered all the way through a
@@ -133,7 +143,8 @@ Two signals feed Auto, and they get different weight:
 - **A probe estimate is a hint.** It is used when playback starts, and on an
   Auto replan that carries no estimate, where the server puts in the reading it
   holds. It only rules out a source the link clearly cannot carry: the server's
-  existing rule, source bitrate above 80% of the estimate. It never raises
+  existing rule, source bitrate above 80% of the estimate (above the whole
+  estimate since 2026-12-29). It never raises
   quality after a lowering, because the client's later replans carry the
   lowering's estimate.
 - **Repeated rebuffering is the evidence.** It catches whatever the probe
@@ -285,8 +296,9 @@ measured and where it came from, and never do Auto's arithmetic.
   the web's `lowerQualityOption`.
 - **Step-down estimate**: `floor(delivered bitrate × 7 / 10)`, in exact integer
   arithmetic: 22120 gives 15484, while multiplying by the floating-point `0.7`
-  gives 15483. Auto plans for 80% of an estimate, so the next stream targets
-  about 56% of the one that stalled. On Auto, a missing delivered bitrate or an
+  gives 15483. An Auto encode plans for 80% of an estimate, so the next stream
+  targets about 56% of the one that stalled; an original or lower version
+  plays only within 70% of it. On Auto, a missing delivered bitrate or an
   estimate below 100 kbps means there is no lower rung: show `cant_lower` once
   per title, report `cant_lower`, and send no prompt or replan. In `never` mode
   the client only detects and reports (`ignored`).
@@ -602,9 +614,11 @@ The web's 30-minute browser-local observed limit is retired once the web sends
 ### Auto under a budget must go lower or say so
 
 When any Auto budget puts the source over it, Auto tries these in order. The
-budget is 80% of an estimate: a speed test's, the connection's reading the
-server put in for a missing one, an `observed_rebuffer` estimate, a kept
-estimate a client repeats, or a learned limit.
+estimate is a speed test's, the connection's reading the server put in for a
+missing one, an `observed_rebuffer` estimate, a kept estimate a client
+repeats, or a learned limit. The source and a lower version play as they are
+within the whole estimate; an encode's budget is 80% of it (since 2026-12-29;
+before that, both used 80%).
 
 1. a lower-bitrate version of the same edition that fits and plays without
    video encoding. Of those, one that keeps the source's dynamic range comes
@@ -625,7 +639,7 @@ estimate a client repeats, or a learned limit.
 A version comes first because it is an original encode, costs the server
 nothing and keeps the picture's dynamic range. A limit that only returned the
 source again would make every later title on that connection stall and lower
-again. The source still plays as it is only when it fits 80% of the estimate.
+again. The source still plays as it is only when it fits within the estimate.
 
 Any Auto encode, with an estimate or without one, targets no more than its
 class's highest menu rung, even a conversion at the source's own size that
@@ -941,7 +955,9 @@ removes them, current or not, and clients judge whether they are current (see
 and the learned limit, then capped by the admin bitrate cap. The reading is the
 higher of the current probe and the current playback sample. A **Test speed**
 result clears the sample, so until playback reports a new one the reading is
-that result. Clients display the budget and never compute it.
+that result. Clients display the budget and never compute it. It is the
+encode budget; since 2026-12-29 an original plays as-is up to the whole lower
+figure (see *Decisions*).
 
 `DELETE /api/v2/playback/connection/learned-limit` resets the limit. It
 requires `X-Silo-Device-Id`, the device whose limit it resets; without one it

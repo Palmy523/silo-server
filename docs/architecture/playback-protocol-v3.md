@@ -2463,9 +2463,11 @@ cap when none does.
 
 `auto` is best-effort direct play. It sends the source as-is unless the device
 rules it out, through a `max_resolution` below the source or decode
-capabilities the source does not fit, or the source's bitrate exceeds 80% of a
-measured `bandwidth_estimate_kbps`. A source that fits that budget is sent as-is
-at any resolution; the estimate only lowers a source the link cannot carry.
+capabilities the source does not fit, or the source's bitrate exceeds a
+measured `bandwidth_estimate_kbps`. A source within the estimate is sent as-is,
+or copy-remuxed, at any resolution; the estimate only lowers a source the link
+cannot carry. An encode keeps the 80% budget below. (Until 2026-12-29 the
+source also had to fit 80% of the estimate.)
 Without an estimate `auto` assumes the link can carry the source. `metered` is
 accepted from older clients and ignored: a client on a cellular link sends its
 cellular quality as `quality_preference` and `bandwidth_cap_kbps` instead. A
@@ -2473,7 +2475,7 @@ fixed rung or plain resolution never reads the estimate, so a viewer who wants
 the source whatever the estimate says picks a resolution. `original` used to be
 that choice; it is now an alias of `auto`.
 
-A source over the estimate's budget is re-encoded at the class that 80% of the
+A source over the estimate is re-encoded at the class that 80% of the
 estimate earns on the shared bitrate ladder ([quality-ladder.md](quality-ladder.md))
 for the source's frame rate. Under `auto`, a source over `bandwidth_cap_kbps` is
 re-encoded at the tallest class whose class bitrate (below) fits within the cap,
@@ -2495,7 +2497,9 @@ of that for AAC (at least 64 and at most its usual bitrate) and the rest, at
 least 64, for video. When a budget or cap leaves AAC less than 192 kbps, the
 usual stereo bitrate, a surround source is encoded as stereo. Every automatic
 encode, with an estimate or without, stays within its class's highest menu rung,
-a conversion at the source's own size included, except on the local network with
+a conversion at the source's own size included (under an estimate that
+conversion also fits the 80% budget, though the source would play as-is up to
+the whole estimate), except on the local network with
 no estimate and no cap, where a conversion or burn-in keeps the source's bitrate.
 A transcode also never targets more than the source's own bitrate,
 counted in the output codec (H.264 for a scaled encode, or HEVC for any encode
@@ -2999,10 +3003,11 @@ link), and the reading is never recorded. Auto plans with the lower of the
 request estimate and the unexpired limit, or the limit alone when the request
 has none. Fixed qualities ignore the limit.
 `ignore` plans without the limit, records nothing and leaves the limit
-stored; `clear` deletes it before planning. The 80% margin and the
-administrator and client caps still apply. When any estimate or learned limit
-puts the source over budget and alternate versions are allowed, Auto first
-tries versions of the same edition that fit and play without video encoding,
+stored; `clear` deletes it before planning. The direct-play threshold (the whole
+figure), the encode's 80% margin and the administrator and client caps still
+apply. When any estimate or learned limit puts the source over it and
+alternate versions are allowed, Auto first tries versions of the same edition
+within it that play without video encoding,
 those that keep the source's dynamic range first, then the highest bitrate,
 then a transcode; an unchanged source carries `quality_reduction_unavailable`.
 This buffering search runs on a start, a `quality_change` or `output_change`

@@ -108,8 +108,9 @@ export const BUFFERING_QUALITY_COPY = {
 
 /**
  * The estimate Auto replans with after `deliveredKbps` stalled, or undefined
- * when it would fall below the contract's floor. Auto plans for 80% of an
- * estimate, so the next stream targets about 56% of the one that stalled. The
+ * when it would fall below the contract's floor. An Auto encode plans for 80%
+ * of an estimate, so the next stream targets about 56% of the one that
+ * stalled; an original plays only within 70% of it. The
  * integer arithmetic is exact: multiplying by 0.7 can land one kbps low.
  */
 function stepDownEstimateKbps(deliveredKbps: number): number | undefined {

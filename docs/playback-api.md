@@ -648,7 +648,8 @@ clients judge them against `bandwidth_probe_max_age_seconds`. It also adds
 `auto_budget_kbps`: 80% of the lower of the reading and the unexpired learned
 limit, then capped by the administrator limit, where the reading is the higher
 of the probe and the sample within their lifetime. Without either observation
-the budget is absent.
+the budget is absent. It is what an Auto encode targets; since 2026-12-29 an
+original plays as-is up to the whole uncapped figure the budget is 80% of.
 `DELETE /api/v2/playback/connection/learned-limit` clears that connection's
 limit and returns 204. It requires `X-Silo-Device-Id`; a reset without one is
 a `422` validation problem, since it would clear nothing.

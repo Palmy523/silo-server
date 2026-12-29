@@ -1041,10 +1041,10 @@ type QualityResultV3 struct {
 // ResolveQualityPolicyV3 selects the delivery quality for a plan.
 //
 // "auto" is best-effort direct play: it preserves the source unless the
-// device's maximum resolution rules it out or the source's bitrate exceeds the
-// budget of a measured bandwidth estimate. A source that fits the budget is sent
-// as-is at any resolution; only one the link cannot carry drops to the class
-// the estimate earns. Without an estimate auto assumes the link can carry the
+// device's maximum resolution rules it out or the source's bitrate exceeds a
+// measured bandwidth estimate. A source within the estimate is sent as-is at
+// any resolution; only one the link cannot carry drops to the class the
+// estimate's 80% budget earns. Without an estimate auto assumes the link can carry the
 // source; metered is ignored, since clients apply their own cellular quality.
 // A fixed rung or plain resolution never reads the estimate.
 //
@@ -1094,10 +1094,14 @@ func ResolveQualityPolicyV3(request StartRequestV3, source SourceDescriptorV3) Q
 		}
 		classLimit = maxHeight
 	}
+	// conversionBudgetKbps bounds an encode of a source Auto keeps, such as a
+	// codec conversion at the source's size, to the estimate's 80% budget.
+	conversionBudgetKbps := 0
 	if quality == QualityAutoV3 {
 		earned, budget, overSource := estimateLimitV3(optionalValueV3(request.BandwidthEstimateKbps), targetHeight, classLimit, source)
+		conversionBudgetKbps = budget
 		// A source the link can carry plays as-is. An encode the link forces,
-		// or one the device already requires, stays within the estimate.
+		// or one the device already requires, stays within the budget.
 		deviceEncode := source.Height > 0 && targetHeight < source.Height
 		if budget > 0 && (overSource || deviceEncode) {
 			targetHeight = minPositiveV3(targetHeight, earned)
@@ -1150,6 +1154,7 @@ func ResolveQualityPolicyV3(request StartRequestV3, source SourceDescriptorV3) Q
 			BitrateKbps:     source.BitrateKbps,
 			PreservesSource: true,
 			ExplicitRung:    explicitRung,
+			BudgetKbps:      conversionBudgetKbps,
 			Reason:          reason,
 			Warnings:        warnings,
 		}
@@ -1195,9 +1200,10 @@ func ResolveQualityPolicyV3(request StartRequestV3, source SourceDescriptorV3) Q
 
 // estimateLimitV3 reads a measured bandwidth estimate for automatic quality:
 // the ladder class it earns, the 80% budget an encode stays within, and
-// whether the source's bitrate exceeds that budget. A source of unknown
-// bitrate counts as needing the full bitrate of the class it would be sent at.
-// Without an estimate it returns zeros.
+// whether the source's bitrate exceeds what an original may use
+// (DirectPlayKbpsV3). A source of unknown bitrate counts as needing the full
+// bitrate of the class it would be sent at. Without an estimate it returns
+// zeros.
 func estimateLimitV3(estimateKbps, targetHeight, classLimit int, source SourceDescriptorV3) (earned, budget int, overSource bool) {
 	if estimateKbps <= 0 {
 		return 0, 0, false
@@ -1207,7 +1213,7 @@ func estimateLimitV3(estimateKbps, targetHeight, classLimit int, source SourceDe
 		sourceKbps = ladderClassBitrateKbpsV3(streamClassV3(minPositiveV3(targetHeight, source.Height), classLimit, source))
 	}
 	budget = StreamBudgetKbpsV3(estimateKbps)
-	return streamLadderClassV3(estimateKbps, source), budget, sourceKbps > budget
+	return streamLadderClassV3(estimateKbps, source), budget, sourceKbps > DirectPlayKbpsV3(estimateKbps)
 }
 
 // compoundRungQualityResultV3 resolves one explicit menu step. Its resolution
@@ -1536,10 +1542,23 @@ func capLadderClassV3(capKbps int) int {
 	return bitrateLadder[len(bitrateLadder)-1].Height
 }
 
-// StreamBudgetKbpsV3 is the part of a bandwidth figure automatic quality
+// StreamBudgetKbpsV3 is the part of a bandwidth figure an automatic encode
 // plans to use.
 func StreamBudgetKbpsV3(kbps int) int {
 	return int(float64(kbps) * 0.8)
+}
+
+// directPlayPercentV3 is the part of a bandwidth figure an original, sent
+// as-is or copy-remuxed, may use under automatic quality: all of it, where an
+// encode keeps a fifth as headroom. Direct play fills a large client buffer
+// and has no encoder to fall behind; sustained buffering still steps it down
+// through the learned-limit strikes.
+const directPlayPercentV3 = 100
+
+// DirectPlayKbpsV3 is the highest source bitrate automatic quality sends
+// without an encode under a bandwidth figure.
+func DirectPlayKbpsV3(kbps int) int {
+	return kbps * directPlayPercentV3 / 100
 }
 func minPositiveV3(a, b int) int {
 	if a <= 0 {

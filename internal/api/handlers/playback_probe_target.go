@@ -104,8 +104,9 @@ func (c *probeTargetCache) finish(key string, kbps int, failed bool) {
 }
 
 // bandwidthProbeTargetKbps is the rate a quick speed test has to prove for
-// this viewer: the highest bitrate the server would plan for them, plus the
-// 25% headroom Auto's 80% margin needs to send it untouched. That bitrate is
+// this viewer: the highest bitrate the server would plan for them, plus 25%.
+// An original at that bitrate plays as-is on a reading of the bitrate itself;
+// the 25% lets an Auto encode at it fit its 80% budget too. That bitrate is
 // the percentile of the files they can play, lowered to the administrator's
 // cap for their network, and never below the floor of a probe result. It is 0
 // when there are no bitrates to go on, or none read yet.

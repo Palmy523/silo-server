@@ -285,8 +285,9 @@ func Reading(probe *Probe, sample *Sample) int {
 	return kbps
 }
 
-// Budget uses the same margin as Auto (playback.StreamBudgetKbpsV3): 80% of
-// the lower of the Reading and the learned limit, capped by capKbps. The
+// Budget uses the same margin as an Auto encode (playback.StreamBudgetKbpsV3):
+// 80% of the lower of the Reading and the learned limit, capped by capKbps.
+// An original plays as-is up to the whole of that lower figure. The
 // limit counts no lower than the Floor of the Reading. A missing measurement
 // is not a zero-speed link.
 func Budget(probe *Probe, sample *Sample, limit *Limit, capKbps int) *int {
