@@ -42,13 +42,15 @@ func (h *PlaybackHandler) PlaybackConnection(ctx context.Context, device string,
 	state.Probe, state.PlaybackSample, state.LearnedLimit = c.Probe, c.PlaybackSample, c.LearnedLimit
 	// Both readings are returned for display whatever their age; only those
 	// within the reading lifetime count toward the budget.
-	probe, sample := h.currentReadings(state.Probe, state.PlaybackSample)
+	probe, sample := h.currentReadings(state.Probe, state.PlaybackSample, c.ProbeBest)
 	state.AutoBudgetKbps = connectionstore.Budget(probe, sample, state.LearnedLimit, requestBitrateCapV3(ctx))
 	return state, nil
 }
 
-// currentReadings keeps the readings younger than the reading lifetime.
-func (h *PlaybackHandler) currentReadings(probe *connectionstore.Probe, sample *connectionstore.Sample) (*connectionstore.Probe, *connectionstore.Sample) {
+// currentReadings keeps the readings younger than the reading lifetime. The
+// probe counts as the best test within that lifetime when best beats it, so
+// one low automatic test does not outvote the connection's history.
+func (h *PlaybackHandler) currentReadings(probe *connectionstore.Probe, sample, best *connectionstore.Sample) (*connectionstore.Probe, *connectionstore.Sample) {
 	maxAge := h.playbackConfig().BandwidthProbeMaxAge()
 	if probe != nil && time.Since(probe.MeasuredAt) > maxAge {
 		probe = nil
@@ -56,7 +58,23 @@ func (h *PlaybackHandler) currentReadings(probe *connectionstore.Probe, sample *
 	if sample != nil && time.Since(sample.MeasuredAt) > maxAge {
 		sample = nil
 	}
+	if best != nil && time.Since(best.MeasuredAt) <= maxAge && (probe == nil || best.Kbps > probe.Kbps) {
+		robust := connectionstore.Probe{Kbps: best.Kbps, MeasuredAt: best.MeasuredAt}
+		if probe != nil {
+			robust.Transport = probe.Transport
+		}
+		probe = &robust
+	}
 	return probe, sample
+}
+
+// connectionFloorV3 is the lowest estimate a learned limit or a rebuffer may
+// set on the connection row c describes; 0 without a current reading.
+func (h *PlaybackHandler) connectionFloorV3(c *connectionstore.AdminConnection) int {
+	if c == nil {
+		return 0
+	}
+	return connectionstore.Floor(connectionstore.Reading(h.currentReadings(c.Probe, c.PlaybackSample, c.ProbeBest)))
 }
 
 // applyConnectionReading gives an Auto request without an estimate the
@@ -88,7 +106,7 @@ func (h *PlaybackHandler) applyConnectionReadingRow(r *http.Request, req *playba
 	if c == nil {
 		return nil, true, nil
 	}
-	if kbps := connectionstore.Reading(h.currentReadings(c.Probe, c.PlaybackSample)); kbps > 0 {
+	if kbps := connectionstore.Reading(h.currentReadings(c.Probe, c.PlaybackSample, c.ProbeBest)); kbps > 0 {
 		req.BandwidthEstimateKbps, req.BandwidthEstimateSource = &kbps, playback.BandwidthEstimateProbeV3
 	}
 	return c, true, nil
@@ -154,46 +172,54 @@ func (h *PlaybackHandler) applyLearnedLimitWithRow(r *http.Request, req *playbac
 	if req.LearnedLimit == playback.LearnedLimitIgnoreV3 {
 		return nil, nil
 	}
-	wrote := false
+	learned := false
 	if clientSent && req.BandwidthEstimateSource == playback.BandwidthEstimateObservedRebufferV3 && req.BandwidthEstimateKbps != nil && req.QualityPreference == playback.QualityAutoV3 {
 		switch {
 		case device == "" || record == "":
-			// Observe stores nothing without a device and a connection, so
-			// the replan need not wait on a node to ask.
+			// ReportRebuffer stores nothing without a device and a
+			// connection, so the replan need not wait on a node to ask.
 		case outputBound != nil && outputBound():
 			slog.InfoContext(r.Context(), "learned limit not recorded: the server paced playback, or whether it did is unknown", "component", "playback",
 				"estimate_kbps", *req.BandwidthEstimateKbps)
 		default:
-			if err := h.Connections.Observe(r.Context(), user, device, record, *req.BandwidthEstimateKbps); err != nil {
+			var err error
+			if learned, err = h.Connections.ReportRebuffer(r.Context(), user, device, record, *req.BandwidthEstimateKbps); err != nil {
 				return nil, err
 			}
-			wrote = true
+			if !learned {
+				slog.InfoContext(r.Context(), "rebuffer recorded as a strike; a limit needs sustained buffering", "component", "playback",
+					"estimate_kbps", *req.BandwidthEstimateKbps)
+			}
 		}
 	}
 	if req.QualityPreference != playback.QualityAutoV3 {
 		return nil, nil
 	}
-	var (
-		limit *connectionstore.Limit
-		err   error
-	)
-	if hasPrefetched && !wrote {
-		if prefetched != nil {
-			limit = prefetched.LearnedLimit
+	row := prefetched
+	if !hasPrefetched || learned {
+		var err error
+		if row, err = h.Connections.Connection(r.Context(), user, device, key); err != nil {
+			return nil, err
 		}
-	} else {
-		limit, err = h.Connections.Get(r.Context(), user, device, key)
 	}
-	if err != nil || limit == nil {
-		return nil, err
+	// A dip, or a speed test taken in one, cannot take Auto below the floor
+	// of what this connection recently proved it carries.
+	floor := h.connectionFloorV3(row)
+	if req.BandwidthEstimateKbps != nil && *req.BandwidthEstimateKbps < floor {
+		req.BandwidthEstimateKbps = new(floor)
 	}
-	if req.BandwidthEstimateKbps != nil && *req.BandwidthEstimateKbps < limit.Kbps {
+	if row == nil || row.LearnedLimit == nil {
+		return nil, nil
+	}
+	limit := row.LearnedLimit
+	kbps := max(limit.Kbps, floor)
+	if req.BandwidthEstimateKbps != nil && *req.BandwidthEstimateKbps < kbps {
 		// The stricter request estimate wins; the limit did not lower the plan.
 		return nil, nil
 	}
-	req.BandwidthEstimateKbps = new(limit.Kbps)
+	req.BandwidthEstimateKbps = new(kbps)
 	req.BandwidthEstimateSource = playback.BandwidthEstimateObservedRebufferV3
-	return &playback.BandwidthLimitV3{Kbps: limit.Kbps, Source: playback.BandwidthEstimateObservedRebufferV3, ExpiresAt: limit.ExpiresAt.UTC().Format(time.RFC3339)}, nil
+	return &playback.BandwidthLimitV3{Kbps: kbps, Source: playback.BandwidthEstimateObservedRebufferV3, ExpiresAt: limit.ExpiresAt.UTC().Format(time.RFC3339)}, nil
 }
 
 // transcodeOutputBoundV3 says whether sessionID's transcode has no lead over
@@ -415,7 +441,7 @@ func (h *PlaybackHandler) ReportPlaybackProbe(ctx context.Context, device string
 	if err != nil {
 		return err
 	}
-	return h.Connections.ReportProbe(ctx, user, device, key, result)
+	return h.Connections.ReportProbe(ctx, user, device, key, result, h.playbackConfig().BandwidthProbeMaxAge())
 }
 func (h *PlaybackHandler) AdminPlaybackConnections(ctx context.Context, user int, device string) ([]connectionstore.AdminConnection, error) {
 	return h.Connections.List(ctx, user, device)

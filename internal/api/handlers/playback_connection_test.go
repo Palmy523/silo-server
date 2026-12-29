@@ -40,6 +40,29 @@ func connectionTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+// seedStrikeV3 records a rebuffer on device's connection as long ago as
+// sustained buffering needs, so the next observed_rebuffer request learns a
+// limit.
+func seedStrikeV3(t *testing.T, pool *pgxpool.Pool, user int, device, key string, kbps int) {
+	t.Helper()
+	if _, err := pool.Exec(t.Context(), `
+		INSERT INTO playback_connections (user_id, device_id, connection_key, strike_kbps, strike_at, updated_at)
+		VALUES ($1, $2, $3, $4, now() - $5::interval, now())
+		ON CONFLICT (user_id, device_id, connection_key) DO UPDATE SET strike_kbps = $4, strike_at = now() - $5::interval`,
+		user, device, key, kbps, connectionstore.StrikeMinSpan+time.Minute); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ageStrikeV3 moves user's pending strikes back past StrikeMinSpan.
+func ageStrikeV3(t *testing.T, pool *pgxpool.Pool, user int) {
+	t.Helper()
+	if _, err := pool.Exec(t.Context(), `UPDATE playback_connections SET strike_at = now() - $2::interval WHERE user_id = $1 AND strike_at IS NOT NULL`,
+		user, connectionstore.StrikeMinSpan+time.Minute); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestSeekReplayKeepsLearnedLimitDB: only a request carrying observed_rebuffer
 // records a limit. A client replan that repeats its kept step-down estimate has
 // no source and records nothing. A seek-scoped replan replays the stored
@@ -81,11 +104,21 @@ func TestSeekReplayKeepsLearnedLimitDB(t *testing.T) {
 	// Only a request that would record asks whether a transcode paced it:
 	// for a remote transcode that is a call to its node.
 	notAsked := func() bool { t.Fatal("asked whether a transcode paced a request that records nothing"); return false }
+	// One rebuffer is only a strike: the request plans under its estimate,
+	// but a brief dip learns no limit.
 	lowered := request(playback.BandwidthEstimateObservedRebufferV3, new(44100), "")
-	if limit, err := h.applyLearnedLimit(r, &lowered, true, key, key, nil); err != nil || limit == nil || limit.Kbps != 44100 {
-		t.Fatalf("client lowering: limit=%+v err=%v", limit, err)
+	if limit, err := h.applyLearnedLimit(r, &lowered, true, key, key, nil); err != nil || limit != nil || *lowered.BandwidthEstimateKbps != 44100 {
+		t.Fatalf("first lowering: limit=%+v planned %d err=%v, want no limit and 44100 planned", limit, *lowered.BandwidthEstimateKbps, err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET observed_at = now() - interval '1 hour' WHERE user_id = $1`, user); err != nil {
+	if _, _, ok := stored(); ok {
+		t.Fatal("one rebuffer learned a limit")
+	}
+	ageStrikeV3(t, pool, user)
+	lowered = request(playback.BandwidthEstimateObservedRebufferV3, new(44100), "")
+	if limit, err := h.applyLearnedLimit(r, &lowered, true, key, key, nil); err != nil || limit == nil || limit.Kbps != 44100 {
+		t.Fatalf("sustained lowering: limit=%+v err=%v", limit, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET observed_at = now() - interval '5 minutes' WHERE user_id = $1`, user); err != nil {
 		t.Fatal(err)
 	}
 	_, before, _ := stored()
@@ -131,8 +164,14 @@ func TestSeekReplayKeepsLearnedLimitDB(t *testing.T) {
 	// estimate plans with, and records, the throughput.
 	measured := request(playback.BandwidthEstimateObservedRebufferV3, new(44100), "")
 	measured.ObservedThroughputKbps = new(31000)
-	if _, err := h.applyLearnedLimit(r, &measured, true, key, key, nil); err != nil {
-		t.Fatal(err)
+	for i := range 2 {
+		if i > 0 {
+			ageStrikeV3(t, pool, user)
+		}
+		measured.BandwidthEstimateKbps = new(44100)
+		if _, err := h.applyLearnedLimit(r, &measured, true, key, key, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if kbps, _, _ := stored(); kbps != 31000 || *measured.BandwidthEstimateKbps != 31000 {
 		t.Fatalf("measured lowering recorded %d and planned %d, want 31000", kbps, *measured.BandwidthEstimateKbps)
@@ -151,6 +190,59 @@ func TestSeekReplayKeepsLearnedLimitDB(t *testing.T) {
 	}
 
 	requireSeekRecoveryKeepsLimitV3(t, pool, user, stored)
+}
+
+// TestBriefDipKeepsQualityDB: on a link that proved 8 Mbps, one rebuffer, even
+// one whose plan measured 450 kbps, plans no lower than the floor of that
+// reading and learns nothing, so the next start plans at the full reading. A
+// single 334 kbps speed test afterwards does not lower it either.
+func TestBriefDipKeepsQualityDB(t *testing.T) {
+	pool := connectionTestPool(t)
+	ctx := t.Context()
+	var user int
+	if err := pool.QueryRow(ctx, `INSERT INTO users(username, role) VALUES ($1, 'user') RETURNING id`, fmt.Sprintf("brief-dip-%d", time.Now().UnixNano())).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.WithoutCancel(ctx), `DELETE FROM users WHERE id = $1`, user) })
+
+	h := &PlaybackHandler{Connections: &connectionstore.Store{Pool: pool}, JWTSecret: "brief-dip-secret", NodeKeys: nodeauthtest.SameKey("brief-dip-secret")}
+	remote := clientip.SetContext(apimw.SetClaims(WithNativeAPIV2(ctx), &auth.Claims{UserID: user, Role: "user", TokenType: auth.TokenTypeAccess}), "203.0.113.7")
+	remote = context.WithValue(remote, playbackConnectionDeviceContextKey{}, "tv-1")
+	r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(remote)
+	key, _ := connectionstore.Key(remote, h.JWTSecret, connectionstore.ClassRegular, "")
+	probe := func(kbps int) {
+		t.Helper()
+		if err := h.ReportPlaybackProbe(remote, "tv-1", connectionstore.ProbeResult{Kbps: kbps, Bytes: int64(kbps) * 125, DurationMS: 1000, Transport: "wifi"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextStart := func() int {
+		t.Helper()
+		req := playback.StartRequestV3{QualityPreference: playback.QualityAutoV3, ClientFeatures: []string{playback.FeatureBufferingQualityV1}}
+		if err := h.applyConnectionReading(r, &req, key); err != nil {
+			t.Fatal(err)
+		}
+		limit, err := h.applyLearnedLimit(r, &req, true, key, key, nil)
+		if err != nil || limit != nil || req.BandwidthEstimateKbps == nil {
+			t.Fatalf("next start: limit=%+v estimate=%v err=%v", limit, req.BandwidthEstimateKbps, err)
+		}
+		return *req.BandwidthEstimateKbps
+	}
+
+	probe(8000)
+	dip := playback.StartRequestV3{QualityPreference: playback.QualityAutoV3, ClientFeatures: []string{playback.FeatureBufferingQualityV1},
+		BandwidthEstimateKbps: new(1900), BandwidthEstimateSource: playback.BandwidthEstimateObservedRebufferV3, ObservedThroughputKbps: new(450)}
+	limit, err := h.applyLearnedLimit(r, &dip, true, key, key, nil)
+	if err != nil || limit != nil || *dip.BandwidthEstimateKbps != 4000 {
+		t.Fatalf("one rebuffer: limit=%+v planned %d err=%v, want no limit and the 4000 floor", limit, *dip.BandwidthEstimateKbps, err)
+	}
+	if got := nextStart(); got != 8000 {
+		t.Fatalf("after one rebuffer the next start planned %d, want 8000", got)
+	}
+	probe(334)
+	if got := nextStart(); got != 8000 {
+		t.Fatalf("after one low speed test the next start planned %d, want 8000", got)
+	}
 }
 
 // requireSeekRecoveryKeepsLimitV3 sends a seek_failure_recovery through the
@@ -192,11 +284,12 @@ func requireSeekRecoveryKeepsLimitV3(t *testing.T, pool *pgxpool.Pool, user int,
 		}
 		return response.PlaybackPlan
 	}
+	seedStrikeV3(t, pool, user, caller.ConnectionDeviceID, "local", 44100)
 	stalled := replan(0, playback.ReplanOperationQualityChangeV3, started.PlaybackPlan, new(44100), playback.BandwidthEstimateObservedRebufferV3, playback.FailureV3{})
 	if stalled.EffectiveMediaFileID != alternate.ID {
 		t.Fatalf("the stall played file %d, want the lower version %d", stalled.EffectiveMediaFileID, alternate.ID)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET observed_at = now() - interval '1 hour' WHERE user_id = $1`, user); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET observed_at = now() - interval '5 minutes' WHERE user_id = $1`, user); err != nil {
 		t.Fatal(err)
 	}
 	_, before, _ := stored()
@@ -279,6 +372,8 @@ func TestLearnedLimitCarriesThroughReplansDB(t *testing.T) {
 		t.Fatalf("start: err=%v response=%#v", err, started)
 	}
 	t.Cleanup(func() { handler.tm.CloseTranscodeSession(started.SessionID, "") })
+	key, _ := connectionstore.Key(ctx, handler.JWTSecret, connectionstore.ClassRegular, "")
+	seedStrikeV3(t, pool, user, caller.ConnectionDeviceID, key, 44100)
 
 	plan := started.PlaybackPlan
 	for i, step := range []struct {
@@ -435,6 +530,8 @@ func TestLearnedLimitMarksOnlyAReplanItLoweredDB(t *testing.T) {
 				t.Fatalf("start: err=%v response=%#v, want file %d", err, started, want)
 			}
 			t.Cleanup(func() { handler.tm.CloseTranscodeSession(started.SessionID, "") })
+			key, _ := connectionstore.Key(ctx, handler.JWTSecret, connectionstore.ClassRegular, "")
+			seedStrikeV3(t, pool, user, caller.ConnectionDeviceID, key, 44100)
 
 			plan := started.PlaybackPlan
 			for i, step := range []struct {
@@ -542,7 +639,7 @@ func TestConnectionReadingsDB(t *testing.T) {
 		t.Fatalf("ignore planned under %d, want no estimate", *got)
 	}
 	// Past the 7-day lifetime the probe is still shown but no longer counts.
-	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET measured_at = now() - interval '8 days', sample_at = now() - interval '8 days' WHERE user_id = $1`, user); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE playback_connections SET measured_at = now() - interval '8 days', sample_at = now() - interval '8 days', probe_best_at = now() - interval '8 days' WHERE user_id = $1`, user); err != nil {
 		t.Fatal(err)
 	}
 	state, err = h.PlaybackConnection(remote, "tv-1", false)

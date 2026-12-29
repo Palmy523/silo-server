@@ -6473,6 +6473,13 @@
       "playback_sample_kbps": 60000,
       "learned_limit_kbps": 44100,
       "expected_kbps": 35280
+    },
+    {
+      "name": "learned_limit_floored_by_reading",
+      "probe_kbps": 7098,
+      "playback_sample_kbps": 7938,
+      "learned_limit_kbps": 2044,
+      "expected_kbps": 3175
     }
   ],
   "probe_about": "probe_cases replay the speed test arithmetic in Connection speed test > Measuring. chunks are [t, bytes] arrivals in ms after the first byte; a chunk counts in window floor(t / PROBE_WINDOW_MS) and only before the test stops. end is when the client saw the body end cleanly; absent, the transfer ran past the test's limit. A transfer that fails, or ends short of its Content-Length, measured nothing and has no case here. expect is null when the test measured nothing, else {kbps, lower_bound, bytes, duration_ms, stop}, stop being when the client stops reading. connection_budget_cases take current readings only; the reading is the higher of probe_kbps and playback_sample_kbps. When the transfer ends having delivered every byte the mode requests (QUICK_PROBE_BYTES or ACCURATE_PROBE_BYTES) before the first complete window after window 0, the test reports the average over the whole transfer, bytes x 8 / end, with lower_bound true, or the target when a quick test's average reaches it.",

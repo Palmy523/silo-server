@@ -37,20 +37,60 @@ const (
 	ClassDirect
 )
 
+// A home uplink such as Starlink dips for seconds to a minute at a time. A
+// learned limit must come from sustained low throughput, fade once the link
+// recovers, and never take Auto far below what the link recently proved.
 const (
-	// TTL is how long a learned limit applies after its latest observation:
-	// one bad evening, not a week.
-	TTL = 24 * time.Hour
+	// TTL is the longest a learned limit applies after its latest observation.
+	TTL = 2 * time.Hour
+	// LimitHold is how long a learned limit applies at full strength. After
+	// it the limit doubles every LimitDoubling, so Auto probes upward again
+	// within minutes and a limit stops mattering once it passes the reading.
+	LimitHold     = 10 * time.Minute
+	LimitDoubling = 10 * time.Minute
+	// A rebuffer only records a strike. A limit is learned from a second
+	// strike at least StrikeMinSpan after the first and within StrikeWindow of
+	// it: the replans of one dip arrive within a minute or two of each other,
+	// so they never span StrikeMinSpan, while a link that stays slow stalls
+	// the stepped-down plan again minutes later.
+	StrikeMinSpan = 3 * time.Minute
+	StrikeWindow  = 20 * time.Minute
+	// FloorPercent is the share of the connection's reading that no learned
+	// limit or rebuffer estimate takes Auto below.
+	FloorPercent = 50
 	// Retention is how long a row survives without an update.
 	Retention = 30 * 24 * time.Hour
 )
 
-// Limit is a learned limit: the step-down estimate a buffering client last
-// reported for one device on one connection.
+// Limit is a learned limit: the step-down estimate sustained buffering
+// recorded for one device on one connection. Kbps is the limit as it applies
+// now, after decay; LearnedKbps is the value learned at ObservedAt.
 type Limit struct {
-	Kbps       int
-	ObservedAt time.Time
-	ExpiresAt  time.Time
+	Kbps        int
+	LearnedKbps int
+	ObservedAt  time.Time
+	ExpiresAt   time.Time
+}
+
+// newLimit is the limit learned as kbps, age after it was observed.
+func newLimit(kbps int, observedAt time.Time, age time.Duration) *Limit {
+	return &Limit{Kbps: DecayedKbps(kbps, age), LearnedKbps: kbps, ObservedAt: observedAt, ExpiresAt: observedAt.Add(TTL)}
+}
+
+// DecayedKbps is a limit learned as kbps, age after it was observed: kbps
+// through LimitHold, then doubled at LimitHold and every LimitDoubling after.
+func DecayedKbps(kbps int, age time.Duration) int {
+	if age <= LimitHold {
+		return kbps
+	}
+	steps := min(int((age-LimitHold)/LimitDoubling)+1, 16)
+	return min(kbps<<steps, 1000000)
+}
+
+// Floor is the lowest estimate a limit or a rebuffer may set for a
+// connection whose reading is reading; 0 without a reading.
+func Floor(reading int) int {
+	return reading * FloorPercent / 100
 }
 
 // Probe is the latest connection speed test a device reported. LowerBound
@@ -137,21 +177,55 @@ func (s *Store) Get(ctx context.Context, user int, device, key string) (*Limit, 
 	if s == nil || device == "" || key == "" {
 		return nil, nil
 	}
-	var limit Limit
+	var (
+		kbps     int
+		observed time.Time
+		age      float64
+	)
 	err := s.Pool.QueryRow(ctx, `
-		SELECT limit_kbps, observed_at, observed_at + $4::interval
+		SELECT limit_kbps, observed_at, extract(epoch FROM now() - observed_at)
 		FROM playback_connections
 		WHERE user_id = $1 AND device_id = $2 AND connection_key = $3
-		  AND observed_at > now() - $4::interval`,
-		user, device, key, TTL).Scan(&limit.Kbps, &limit.ObservedAt, &limit.ExpiresAt)
+		  AND limit_kbps IS NOT NULL AND observed_at > now() - $4::interval`,
+		user, device, key, TTL).Scan(&kbps, &observed, &age)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return &limit, err
+	if err != nil {
+		return nil, err
+	}
+	return newLimit(kbps, observed, time.Duration(age*float64(time.Second))), nil
 }
 
-// Observe records a learned limit, replacing any earlier one and restarting
-// its TTL.
+// ReportRebuffer records a buffering client's step-down estimate and says
+// whether it became the learned limit. The first rebuffer of an episode is
+// only a strike; repeats within StrikeMinSpan keep the strike's start and its
+// highest estimate. A rebuffer between StrikeMinSpan and StrikeWindow after
+// the strike began learns the higher of the two estimates as the limit. A
+// strike older than StrikeWindow is replaced.
+func (s *Store) ReportRebuffer(ctx context.Context, user int, device, key string, kbps int) (bool, error) {
+	if s == nil || device == "" || key == "" {
+		return false, nil
+	}
+	const pending = `playback_connections.strike_kbps IS NOT NULL AND playback_connections.strike_at > now() - $6::interval`
+	const promote = `(` + pending + ` AND playback_connections.strike_at <= now() - $5::interval)`
+	var learned bool
+	err := s.Pool.QueryRow(ctx, `
+		INSERT INTO playback_connections (user_id, device_id, connection_key, strike_kbps, strike_at, updated_at)
+		VALUES ($1, $2, $3, $4, now(), now())
+		ON CONFLICT (user_id, device_id, connection_key) DO UPDATE
+		SET limit_kbps = CASE WHEN `+promote+` THEN GREATEST(playback_connections.strike_kbps, $4) ELSE playback_connections.limit_kbps END,
+		    observed_at = CASE WHEN `+promote+` THEN now() ELSE playback_connections.observed_at END,
+		    strike_kbps = CASE WHEN `+promote+` THEN NULL WHEN `+pending+` THEN GREATEST(playback_connections.strike_kbps, $4) ELSE $4 END,
+		    strike_at = CASE WHEN `+promote+` THEN NULL WHEN `+pending+` THEN playback_connections.strike_at ELSE now() END,
+		    updated_at = now()
+		RETURNING observed_at IS NOT NULL AND observed_at = now()`,
+		user, device, key, kbps, StrikeMinSpan, StrikeWindow).Scan(&learned)
+	return learned, err
+}
+
+// Observe records a learned limit directly, replacing any earlier one and
+// restarting its TTL. Playback learns through ReportRebuffer.
 func (s *Store) Observe(ctx context.Context, user int, device, key string, kbps int) error {
 	if s == nil || device == "" || key == "" {
 		return nil
@@ -165,14 +239,15 @@ func (s *Store) Observe(ctx context.Context, user int, device, key string, kbps 
 	return err
 }
 
-// Clear removes a learned limit and keeps the probe and plan summary.
+// Clear removes a learned limit and any pending strike, and keeps the probe
+// and plan summary.
 func (s *Store) Clear(ctx context.Context, user int, device, key string) error {
 	if s == nil || device == "" || key == "" {
 		return nil
 	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE playback_connections
-		SET limit_kbps = NULL, observed_at = NULL, updated_at = now()
+		SET limit_kbps = NULL, observed_at = NULL, strike_kbps = NULL, strike_at = NULL, updated_at = now()
 		WHERE user_id = $1 AND device_id = $2 AND connection_key = $3`,
 		user, device, key)
 	return err
@@ -211,12 +286,16 @@ func Reading(probe *Probe, sample *Sample) int {
 }
 
 // Budget uses the same margin as Auto (playback.StreamBudgetKbpsV3): 80% of
-// the lower of the Reading and the learned limit, capped by capKbps. A missing
-// measurement is not a zero-speed link.
+// the lower of the Reading and the learned limit, capped by capKbps. The
+// limit counts no lower than the Floor of the Reading. A missing measurement
+// is not a zero-speed link.
 func Budget(probe *Probe, sample *Sample, limit *Limit, capKbps int) *int {
-	kbps := Reading(probe, sample)
-	if limit != nil && (kbps == 0 || limit.Kbps < kbps) {
-		kbps = limit.Kbps
+	reading := Reading(probe, sample)
+	kbps := reading
+	if limit != nil {
+		if limited := max(limit.Kbps, Floor(reading)); kbps == 0 || limited < kbps {
+			kbps = limited
+		}
 	}
 	if kbps == 0 {
 		return nil
@@ -228,42 +307,54 @@ func Budget(probe *Probe, sample *Sample, limit *Limit, capKbps int) *int {
 	return &kbps
 }
 
-// ReportProbe stores a device's latest speed test on a connection. A manual
-// test also clears the playback sample, so an older, higher sample cannot
-// outvote it, and when faster than the learned limit clears the limit, as a
-// reset does.
-func (s *Store) ReportProbe(ctx context.Context, user int, device, key string, result ProbeResult) error {
+// recoverSQL clears a learned limit and a pending strike that the reading $4
+// shows the link outran: the dip that set them is over.
+const recoverSQL = `
+		    limit_kbps = CASE WHEN playback_connections.limit_kbps < $4 THEN NULL ELSE playback_connections.limit_kbps END,
+		    observed_at = CASE WHEN playback_connections.limit_kbps < $4 THEN NULL ELSE playback_connections.observed_at END,
+		    strike_kbps = CASE WHEN playback_connections.strike_kbps < $4 THEN NULL ELSE playback_connections.strike_kbps END,
+		    strike_at = CASE WHEN playback_connections.strike_kbps < $4 THEN NULL ELSE playback_connections.strike_at END`
+
+// ReportProbe stores a device's latest speed test on a connection and keeps
+// the best test within lifetime, the reading lifetime, so one low automatic
+// test cannot replace a good history. A test faster than the learned limit
+// or a pending strike clears it. A manual test, which the viewer started,
+// also restarts the history and clears the playback sample, so an older,
+// higher reading cannot outvote it.
+func (s *Store) ReportProbe(ctx context.Context, user int, device, key string, result ProbeResult, lifetime time.Duration) error {
 	if s == nil || device == "" || key == "" {
 		return nil
 	}
+	const replaceBest = `($9 OR playback_connections.probe_best_kbps IS NULL OR playback_connections.probe_best_kbps <= $4 OR playback_connections.probe_best_at <= now() - $10::interval)`
 	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO playback_connections (user_id, device_id, connection_key, probe_kbps, probe_bytes, probe_duration_ms, probe_transport, probe_lower_bound, measured_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+		INSERT INTO playback_connections (user_id, device_id, connection_key, probe_kbps, probe_bytes, probe_duration_ms, probe_transport, probe_lower_bound, measured_at, probe_best_kbps, probe_best_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $4, now(), now())
 		ON CONFLICT (user_id, device_id, connection_key) DO UPDATE
 		SET probe_kbps = $4, probe_bytes = $5, probe_duration_ms = $6, probe_transport = $7, probe_lower_bound = $8, measured_at = now(), updated_at = now(),
-		    limit_kbps = CASE WHEN $9 AND playback_connections.limit_kbps < $4 THEN NULL ELSE playback_connections.limit_kbps END,
-		    observed_at = CASE WHEN $9 AND playback_connections.limit_kbps < $4 THEN NULL ELSE playback_connections.observed_at END,
+		    probe_best_kbps = CASE WHEN `+replaceBest+` THEN $4 ELSE playback_connections.probe_best_kbps END,
+		    probe_best_at = CASE WHEN `+replaceBest+` THEN now() ELSE playback_connections.probe_best_at END,
 		    sample_kbps = CASE WHEN $9 THEN NULL ELSE playback_connections.sample_kbps END,
-		    sample_at = CASE WHEN $9 THEN NULL ELSE playback_connections.sample_at END`,
-		user, device, key, result.Kbps, result.Bytes, result.DurationMS, result.Transport, result.LowerBound, result.Manual)
+		    sample_at = CASE WHEN $9 THEN NULL ELSE playback_connections.sample_at END,`+recoverSQL,
+		user, device, key, result.Kbps, result.Bytes, result.DurationMS, result.Transport, result.LowerBound, result.Manual, lifetime)
 	return err
 }
 
 // ReportSample keeps the best playback throughput on a connection: kbps
 // replaces the kept sample when it is at least as high, or when the kept one
-// is older than lifetime, the reading lifetime.
+// is older than lifetime, the reading lifetime. A sample faster than the
+// learned limit or a pending strike clears it.
 func (s *Store) ReportSample(ctx context.Context, user int, device, key string, kbps int, lifetime time.Duration) error {
 	if s == nil || device == "" || key == "" {
 		return nil
 	}
+	const replace = `(playback_connections.sample_kbps IS NULL OR playback_connections.sample_kbps <= $4 OR playback_connections.sample_at <= now() - $5::interval)`
 	_, err := s.Pool.Exec(ctx, `
 		INSERT INTO playback_connections (user_id, device_id, connection_key, sample_kbps, sample_at, updated_at)
 		VALUES ($1, $2, $3, $4, now(), now())
 		ON CONFLICT (user_id, device_id, connection_key) DO UPDATE
-		SET sample_kbps = EXCLUDED.sample_kbps, sample_at = now(), updated_at = now()
-		WHERE playback_connections.sample_kbps IS NULL
-		   OR playback_connections.sample_kbps <= EXCLUDED.sample_kbps
-		   OR playback_connections.sample_at <= now() - $5::interval`,
+		SET sample_kbps = CASE WHEN `+replace+` THEN $4 ELSE playback_connections.sample_kbps END,
+		    sample_at = CASE WHEN `+replace+` THEN now() ELSE playback_connections.sample_at END,
+		    updated_at = now(),`+recoverSQL,
 		user, device, key, kbps, lifetime)
 	return err
 }
@@ -275,8 +366,11 @@ type AdminConnection struct {
 	Connection     string
 	Probe          *Probe
 	PlaybackSample *Sample
-	LearnedLimit   *Limit
-	PlanSummary    *PlanSummary
+	// ProbeBest is the best speed test within its lifetime, kept so a single
+	// low test does not replace the connection's history.
+	ProbeBest    *Sample
+	LearnedLimit *Limit
+	PlanSummary  *PlanSummary
 }
 
 // List returns a device's retained connections, most recently updated first.
@@ -308,6 +402,8 @@ func (s *Store) list(ctx context.Context, user int, device, key string) ([]Admin
 		       sample_kbps, sample_at,
 		       CASE WHEN observed_at > now() - $3::interval THEN limit_kbps END,
 		       CASE WHEN observed_at > now() - $3::interval THEN observed_at END,
+		       coalesce(extract(epoch FROM now() - observed_at), 0),
+		       probe_best_kbps, probe_best_at,
 		       plan_summary
 		FROM playback_connections
 		WHERE user_id = $1 AND device_id = $2 AND updated_at > now() - $4::interval
@@ -320,12 +416,16 @@ func (s *Store) list(ctx context.Context, user int, device, key string) ([]Admin
 	defer rows.Close()
 	for rows.Next() {
 		var r AdminConnection
-		var probeKbps, sampleKbps, limitKbps *int
+		var probeKbps, sampleKbps, limitKbps, bestKbps *int
 		var lowerBound bool
-		var measured, sampled, observed *time.Time
+		var measured, sampled, observed, bestAt *time.Time
 		var transport *string
-		if err := rows.Scan(&r.ID, &probeKbps, &lowerBound, &measured, &transport, &sampleKbps, &sampled, &limitKbps, &observed, &r.PlanSummary); err != nil {
+		var age float64
+		if err := rows.Scan(&r.ID, &probeKbps, &lowerBound, &measured, &transport, &sampleKbps, &sampled, &limitKbps, &observed, &age, &bestKbps, &bestAt, &r.PlanSummary); err != nil {
 			return nil, err
+		}
+		if bestKbps != nil && bestAt != nil {
+			r.ProbeBest = &Sample{Kbps: *bestKbps, MeasuredAt: *bestAt}
 		}
 		r.Connection = r.ID
 		if strings.HasPrefix(r.ID, labelRemote+":") {
@@ -341,7 +441,7 @@ func (s *Store) list(ctx context.Context, user int, device, key string) ([]Admin
 			r.PlaybackSample = &Sample{Kbps: *sampleKbps, MeasuredAt: *sampled}
 		}
 		if limitKbps != nil && observed != nil {
-			r.LearnedLimit = &Limit{Kbps: *limitKbps, ObservedAt: *observed, ExpiresAt: observed.Add(TTL)}
+			r.LearnedLimit = newLimit(*limitKbps, *observed, time.Duration(age*float64(time.Second)))
 		}
 		result = append(result, r)
 	}

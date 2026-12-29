@@ -76,6 +76,17 @@ answers where they differ:
 | When is a replacement a source reload? | Only when it replaces a source that has played. A replacement adopted before any plan of the attempt has played continues the attempt's start wait, under the attempt's original grace. |
 | Can an outage end playback? | No. The client waits for media data or the network, sends no failure recovery during it, and resends a replan that got no response. After it reopens the source, it sends failure recovery only while the network is connected and the server answers. |
 
+Settled on 2026-12-28, after a Starlink-served home pinned viewers to 456 and
+1361 kbps for an evening on the strength of one dip each. These replace the
+earlier answers where they differ:
+
+| Question | Decision |
+| --- | --- |
+| What learns a limit? | Sustained buffering only. A rebuffer records a strike; a limit is learned from a second rebuffer `STRIKE_MIN_SPAN = 3 minutes` to `STRIKE_WINDOW = 20 minutes` after the strike began, as the higher of the two estimates. The replans of one dip arrive within a minute or two and never learn. A faster reading between them ends the episode. |
+| How long a learned limit lasts | Full strength for `LIMIT_HOLD = 10 minutes`, then doubled at 10 minutes and every `LIMIT_DOUBLING = 10 minutes` after, gone after 2 hours. Any speed test or playback sample faster than the limit clears it. |
+| How low can a dip take Auto? | No lower than `FLOOR_PERCENT = 50`% of the connection's current reading, for the learned limit and for a request's own rebuffer or probe estimate alike. |
+| Which speed test counts? | The best test within the reading lifetime, not the latest, so one low automatic test does not replace a good history. A **Test speed** result restarts that history. |
+
 ## Motivation
 
 On 2026-10-17 an onn 4K Pro (Android TV) buffered all the way through a
@@ -543,15 +554,22 @@ A limit is recorded when a start or replan carries
   Clients need no network identity, so no Wi-Fi name and no location
   permission. A request without a device ID records and applies no limit.
 - **Value**: the lower of that request's estimate and its
-  `observed_throughput_kbps`, which is also what the request plans with. A
-  later lowering on the same key replaces it, and it is lower by
-  construction, because Auto was already planning under the old limit.
-- **Lifetime**: `LEARNED_LIMIT_TTL = 24 hours` from the most recent
-  observation, so one bad evening does not cap a week. A changed home IP
-  address simply starts a new key. That fails toward the source, and a new
-  lowering follows. Only a request that carries `observed_rebuffer` is an
-  observation. A replan that repeats the kept estimate without a source, and
-  any seek replan, records nothing and does not extend the 24 hours.
+  `observed_throughput_kbps`, which is also what the request plans with. The
+  first such request only records a strike; the limit is learned when a
+  second arrives between `STRIKE_MIN_SPAN` (3 minutes) and `STRIKE_WINDOW`
+  (20 minutes) after the strike began, as the higher of the two. A speed test
+  or playback sample faster than the strike clears it.
+- **Lifetime**: full strength for `LIMIT_HOLD = 10 minutes` from the most
+  recent observation, then doubled at that point and every
+  `LIMIT_DOUBLING = 10 minutes` after, and dropped after
+  `LEARNED_LIMIT_TTL = 2 hours`. A speed test or playback sample faster than
+  the limit clears it. A changed home IP address simply starts a new key. Only
+  a request that carries `observed_rebuffer` is an observation. A replan that
+  repeats the kept estimate without a source, and any seek replan, records
+  nothing and does not extend it.
+- **Floor**: neither the limit nor a request's estimate takes Auto below
+  `FLOOR_PERCENT = 50`% of the connection's current reading, so a brief dip
+  cannot push Auto far below what the link recently proved.
 - **Use**: Auto on a matching key plans with `min(request estimate, limit)`, or
   with the limit alone when the request has no estimate. A request without an
   estimate first takes the connection's current reading in its place (see
